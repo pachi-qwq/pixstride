@@ -7,11 +7,10 @@ use std::{
     io::{self, Read, Seek, SeekFrom, Write},
     os::windows::{
         ffi::OsStrExt,
-        fs::{MetadataExt, OpenOptionsExt},
+        fs::{FileExt, MetadataExt, OpenOptionsExt},
         io::AsRawHandle,
     },
     path::{Path, PathBuf},
-    sync::Mutex,
     time::{Duration, Instant, UNIX_EPOCH},
 };
 
@@ -204,11 +203,11 @@ pub(crate) fn check_local_attributes(attrs: u32) -> Result<()> {
     Ok(())
 }
 
-/// 已发布缓存持有只读 File，拒绝其他实例删除该数据文件；Mutex 只在 Tile I/O 线程使用。
+/// 已发布缓存持有只读 File，拒绝其他实例删除该数据文件；通过 Windows `seek_read` 支持无锁并发读取。
 #[derive(Debug)]
 pub(crate) struct DiskCache {
     pub(crate) plan: Plan,
-    file: Mutex<File>,
+    file: File,
     pub(crate) directory: PathBuf,
 }
 
@@ -240,13 +239,7 @@ impl DiskCache {
             // 只供独立 Release 诊断模拟慢存储，不存在于正式可执行文件，也不冒充真实磁盘耗时。
             std::thread::sleep(Duration::from_millis(delay.min(100)));
         }
-        let mut file = self
-            .file
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Tile 文件锁已损坏"))?;
-        file.seek(SeekFrom::Start(t.offset))?;
-        file.read_exact(&mut bytes)?;
-        drop(file);
+        read_exact_at(&self.file, t.offset, &mut bytes)?;
         let file_read = at.elapsed();
         let at = Instant::now();
         ensure!(
@@ -698,9 +691,26 @@ fn open_cache(directory: &Path, expected: &Stamp) -> Result<DiskCache> {
     ensure!(file.metadata()?.len() == plan.bytes, "缓存数据长度不符");
     Ok(DiskCache {
         plan,
-        file: Mutex::new(file),
+        file,
         directory: directory.to_owned(),
     })
+}
+
+fn read_exact_at(file: &File, mut offset: u64, mut buf: &mut [u8]) -> io::Result<()> {
+    while !buf.is_empty() {
+        let n = file.seek_read(buf, offset)?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "Tile 像素文件读取提前结束",
+            ));
+        }
+        offset = offset
+            .checked_add(n as u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Tile 读取偏移溢出"))?;
+        buf = &mut buf[n..];
+    }
+    Ok(())
 }
 
 /// 返回该缓存所在卷的可用字节；只查询空间，不修改文件或系统设置。

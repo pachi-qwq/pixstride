@@ -364,8 +364,10 @@ fn run(control: &Control) {
                 cpu.clear();
                 cache_key = job.cache.directory.clone();
             }
+            let mut disk_misses = Vec::new();
             for id in job.ids {
                 if !control.valid(job.generation) || control.lock().sequence != job.sequence {
+                    disk_misses.clear();
                     break;
                 }
                 let at = Instant::now();
@@ -373,22 +375,87 @@ fn run(control: &Control) {
                 if let Some(s) = control.shared.upgrade() {
                     s.record(crate::diagnostics::Metric::TileWorkerQueue, queue);
                 }
-                let found = cpu
+                if let Some(pixels) = cpu
                     .iter()
                     .position(|p| p.id == id)
-                    .and_then(|i| cpu.remove(i));
-                let cpu_hit = found.is_some();
-                let mut read = cache::ReadProfile::default();
-                if cpu_hit {
+                    .and_then(|i| cpu.remove(i))
+                {
                     hits += 1;
+                    if let Some(s) = control.shared.upgrade() {
+                        s.record(crate::diagnostics::Metric::TileRead, at.elapsed());
+                        s.record(crate::diagnostics::Metric::TileCpuHit, at.elapsed());
+                    }
+                    cpu.push_back(Arc::clone(&pixels));
+                    while cpu.iter().map(|p| p.bytes.len()).sum::<usize>() > 64 * 1024 * 1024 {
+                        cpu.pop_front();
+                    }
+                    peak_cpu = peak_cpu.max(cpu.iter().map(|p| p.bytes.len()).sum());
+                    if control.valid(job.generation) && control.lock().sequence == job.sequence {
+                        control.publish(
+                            job.generation,
+                            Reply::Tile {
+                                generation: job.generation,
+                                pixels,
+                                sequence: job.sequence,
+                                ready_at: Instant::now(),
+                                read: cache::ReadProfile::default(),
+                                cpu_hit: true,
+                                queue,
+                                backpressure: Duration::ZERO,
+                            },
+                        );
+                    }
                 } else {
-                    misses += 1;
+                    disk_misses.push(id);
                 }
-                let pixels = match found {
-                    Some(p) => p,
-                    None => match job.cache.read_tile_profiled(id) {
+            }
+            // 对未命中的多块视口需求采用最多 4 路有界并发读取，共享无锁 seek_read，显著压缩冷盘平移长尾。
+            const PARALLEL_TILE_READERS: usize = 4;
+            let mut aborted = false;
+            for chunk in disk_misses.chunks(PARALLEL_TILE_READERS) {
+                if aborted
+                    || !control.valid(job.generation)
+                    || control.lock().sequence != job.sequence
+                {
+                    break;
+                }
+                let queue = job.queued_at.elapsed();
+                let results = if chunk.len() == 1 {
+                    let id = chunk[0];
+                    let t0 = Instant::now();
+                    let r = job.cache.read_tile_profiled(id);
+                    vec![(id, t0.elapsed(), r)]
+                } else {
+                    let cache_ref = &job.cache;
+                    thread::scope(|scope| {
+                        let handles: Vec<_> = chunk
+                            .iter()
+                            .map(|&id| {
+                                scope.spawn(move || {
+                                    let t0 = Instant::now();
+                                    let r = cache_ref.read_tile_profiled(id);
+                                    (id, t0.elapsed(), r)
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|h| {
+                                h.join().unwrap_or_else(|_| {
+                                    (
+                                        0,
+                                        Duration::ZERO,
+                                        Err(anyhow::anyhow!("并行 Tile 读取线程 panic")),
+                                    )
+                                })
+                            })
+                            .collect()
+                    })
+                };
+                for (_id, read_elapsed, outcome) in results {
+                    misses += 1;
+                    match outcome {
                         Ok((p, profile)) => {
-                            read = profile;
                             if let Some(s) = control.shared.upgrade() {
                                 s.record(
                                     crate::diagnostics::Metric::TileAllocation,
@@ -399,8 +466,34 @@ fn run(control: &Control) {
                                     profile.file_read,
                                 );
                                 s.record(crate::diagnostics::Metric::TileCrc, profile.crc);
+                                s.record(crate::diagnostics::Metric::TileRead, read_elapsed);
+                                s.record(crate::diagnostics::Metric::TileDiskRead, read_elapsed);
                             }
-                            Arc::new(p)
+                            let pixels = Arc::new(p);
+                            cpu.push_back(Arc::clone(&pixels));
+                            while cpu.iter().map(|p| p.bytes.len()).sum::<usize>()
+                                > 64 * 1024 * 1024
+                            {
+                                cpu.pop_front();
+                            }
+                            peak_cpu = peak_cpu.max(cpu.iter().map(|p| p.bytes.len()).sum());
+                            if control.valid(job.generation)
+                                && control.lock().sequence == job.sequence
+                            {
+                                control.publish(
+                                    job.generation,
+                                    Reply::Tile {
+                                        generation: job.generation,
+                                        pixels,
+                                        sequence: job.sequence,
+                                        ready_at: Instant::now(),
+                                        read: profile,
+                                        cpu_hit: false,
+                                        queue,
+                                        backpressure: Duration::ZERO,
+                                    },
+                                );
+                            }
                         }
                         Err(e) => {
                             control.publish(
@@ -410,40 +503,10 @@ fn run(control: &Control) {
                                     message: format!("{e:#}"),
                                 },
                             );
+                            aborted = true;
                             break;
                         }
-                    },
-                };
-                if let Some(s) = control.shared.upgrade() {
-                    s.record(crate::diagnostics::Metric::TileRead, at.elapsed());
-                    s.record(
-                        if cpu_hit {
-                            crate::diagnostics::Metric::TileCpuHit
-                        } else {
-                            crate::diagnostics::Metric::TileDiskRead
-                        },
-                        at.elapsed(),
-                    );
-                }
-                cpu.push_back(Arc::clone(&pixels));
-                while cpu.iter().map(|p| p.bytes.len()).sum::<usize>() > 64 * 1024 * 1024 {
-                    cpu.pop_front();
-                }
-                peak_cpu = peak_cpu.max(cpu.iter().map(|p| p.bytes.len()).sum());
-                if control.valid(job.generation) && control.lock().sequence == job.sequence {
-                    control.publish(
-                        job.generation,
-                        Reply::Tile {
-                            generation: job.generation,
-                            pixels,
-                            sequence: job.sequence,
-                            ready_at: Instant::now(),
-                            read,
-                            cpu_hit,
-                            queue,
-                            backpressure: Duration::ZERO,
-                        },
-                    );
+                    }
                 }
             }
         }

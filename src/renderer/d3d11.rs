@@ -830,7 +830,7 @@ impl Renderer {
                 Count: 1,
                 Quality: 0,
             },
-            Usage: windows::Win32::Graphics::Direct3D11::D3D11_USAGE_DEFAULT,
+            Usage: windows::Win32::Graphics::Direct3D11::D3D11_USAGE_IMMUTABLE,
             BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
             CPUAccessFlags: 0,
             MiscFlags: 0,
