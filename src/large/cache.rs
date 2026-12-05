@@ -2069,6 +2069,23 @@ mod tests {
             cache.plan.tiles.len(),
             fs::metadata(cache.directory.join("index.bin"))?.len()
         );
+        if let Some(s) = r.scan.as_ref() {
+            // 分阶段剖面只读既有计数器，不新增计时点，避免改变被测构建的时序。
+            println!(
+                "REAL stages decode_us={} convert_us={} visitor_us={} reserve_us={} strip_write_us={} strip_calls={} strip_bytes={} checksum_us={} data_sync_us={} index_sync_us={} publish_us={}",
+                s.decode_rows.as_micros(),
+                s.convert_rows.as_micros(),
+                s.visitor.as_micros(),
+                r.phases.reserve.as_micros(),
+                r.phases.writes.elapsed.as_micros(),
+                r.phases.writes.calls,
+                r.phases.writes.bytes,
+                r.phases.checksum.as_micros(),
+                r.phases.data_sync.as_micros(),
+                r.phases.index_sync.as_micros(),
+                r.phases.publish.as_micros()
+            );
+        }
         let l = &cache.plan.levels[0];
         let mut reads = Vec::new();
         for (x, y) in [
