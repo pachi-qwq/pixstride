@@ -28,7 +28,7 @@ use super::{
     cache::CpuCache, check_decode_current, decode_wic_reserved, navigation::ImageDirectory,
 };
 
-const PRELOAD_IDLE_DELAY: Duration = Duration::from_millis(120);
+const PRELOAD_IDLE_DELAY: Duration = Duration::from_millis(10);
 
 #[derive(Debug)]
 pub(crate) enum LoaderMessage {

@@ -11,7 +11,7 @@ use windows::Win32::{
     Graphics::Imaging::{
         IWICBitmapDecoder, IWICBitmapFrameDecode, IWICMetadataQueryReader, WICRect,
     },
-    System::Com::StructuredStorage::PropVariantToUInt32,
+    System::Com::StructuredStorage::{PROPVARIANT, PropVariantClear, PropVariantToUInt32},
 };
 
 const MAX_SCAN: u64 = 64 * 1024 * 1024;
