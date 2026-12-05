@@ -2,11 +2,15 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use std::{
-    fs::File,
+    fs::{File, OpenOptions},
     io::{BufReader, Read, Seek, SeekFrom},
+    os::windows::fs::OpenOptionsExt,
     path::Path,
     time::{Duration, Instant},
 };
+
+const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+const PNG_READ_BUFFER_BYTES: usize = 512 * 1024;
 
 /// 解码前已经验证的 PNG 几何信息；不携带整个文件或 COM 接口。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,15 +133,20 @@ pub(crate) fn scan(
     ensure!(valid(), "PNG 扫描已取消");
     let size = inspect(path)?;
     let rgba_len = row_layout(size, budget)?;
-    let mut file = File::open(path)?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
+        .open(path)?;
     check_chunks(&mut file, &valid)?;
     let mut options = png::DecodeOptions::default();
     options.set_ignore_checksums(false);
     options.set_skip_ancillary_crc_failures(false);
     options.set_ignore_text_chunk(true);
     options.set_ignore_iccp_chunk(true);
-    let mut decoder =
-        png::Decoder::new_with_options(BufReader::with_capacity(64 * 1024, file), options);
+    let mut decoder = png::Decoder::new_with_options(
+        BufReader::with_capacity(PNG_READ_BUFFER_BYTES, file),
+        options,
+    );
     decoder.set_limits(png::Limits {
         bytes: budget.decoder_bytes,
     });
@@ -201,6 +210,86 @@ pub(crate) fn allocated(len: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+#[inline(always)]
+fn premultiply_channel(c: u8, a: u8) -> u8 {
+    // 对所有 0..=255 组合与 (c * a + 127) / 255 逐位一致，避免每像素整数除法。
+    let t = u32::from(c) * u32::from(a) + 127;
+    ((t + 1 + (t >> 8)) >> 8) as u8
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn convert_rgba_avx2(raw: &[u8], output: &mut [u8]) {
+    use std::arch::x86_64::*;
+
+    let chunks = raw.len() / 32;
+    let swap_rb = _mm256_setr_epi8(
+        2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15, 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11,
+        14, 13, 12, 15,
+    );
+    let alpha_mask = _mm256_set1_epi32(0xFF00_0000u32 as i32);
+    let c127 = _mm256_set1_epi16(127);
+    let c1 = _mm256_set1_epi16(1);
+
+    let mut i = 0usize;
+    while i < chunks {
+        let off = i * 32;
+        // SAFETY: raw 与 output 等长且 off + 32 <= len，使用未对齐向量加载。
+        let px = unsafe { _mm256_loadu_si256(raw.as_ptr().add(off).cast()) };
+        let res = if _mm256_testc_si256(px, alpha_mask) != 0 {
+            _mm256_shuffle_epi8(px, swap_rb)
+        } else {
+            let lo = _mm256_cvtepu8_epi16(_mm256_castsi256_si128(px));
+            let hi = _mm256_cvtepu8_epi16(_mm256_extracti128_si256::<1>(px));
+
+            let lo_bgra = _mm256_shufflehi_epi16::<0xC6>(_mm256_shufflelo_epi16::<0xC6>(lo));
+            let lo_a = _mm256_shufflehi_epi16::<0xFF>(_mm256_shufflelo_epi16::<0xFF>(lo_bgra));
+            let lo_t = _mm256_add_epi16(_mm256_mullo_epi16(lo_bgra, lo_a), c127);
+            let lo_p = _mm256_srli_epi16::<8>(_mm256_add_epi16(
+                _mm256_add_epi16(lo_t, c1),
+                _mm256_srli_epi16::<8>(lo_t),
+            ));
+            let lo_out = _mm256_blend_epi16::<0x88>(lo_p, lo_bgra);
+
+            let hi_bgra = _mm256_shufflehi_epi16::<0xC6>(_mm256_shufflelo_epi16::<0xC6>(hi));
+            let hi_a = _mm256_shufflehi_epi16::<0xFF>(_mm256_shufflelo_epi16::<0xFF>(hi_bgra));
+            let hi_t = _mm256_add_epi16(_mm256_mullo_epi16(hi_bgra, hi_a), c127);
+            let hi_p = _mm256_srli_epi16::<8>(_mm256_add_epi16(
+                _mm256_add_epi16(hi_t, c1),
+                _mm256_srli_epi16::<8>(hi_t),
+            ));
+            let hi_out = _mm256_blend_epi16::<0x88>(hi_p, hi_bgra);
+
+            _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(lo_out, hi_out))
+        };
+        // SAFETY: output 与 raw 等长且 off + 32 <= output.len()，使用未对齐存储。
+        unsafe { _mm256_storeu_si256(output.as_mut_ptr().add(off).cast(), res) };
+        i += 1;
+    }
+
+    let tail = chunks * 32;
+    convert_rgba_scalar(&raw[tail..], &mut output[tail..]);
+}
+
+fn convert_rgba_scalar(raw: &[u8], output: &mut [u8]) {
+    for (src, dst) in raw.chunks_exact(4).zip(output.chunks_exact_mut(4)) {
+        let a = src[3];
+        if a == 255 {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = 255;
+        } else if a == 0 {
+            dst.copy_from_slice(&[0, 0, 0, 0]);
+        } else {
+            dst[0] = premultiply_channel(src[2], a);
+            dst[1] = premultiply_channel(src[1], a);
+            dst[2] = premultiply_channel(src[0], a);
+            dst[3] = a;
+        }
+    }
+}
+
 fn convert_row(raw: &[u8], output: &mut [u8], color: png::ColorType) -> Result<()> {
     let channels = match color {
         png::ColorType::Rgba => 4,
@@ -213,18 +302,44 @@ fn convert_row(raw: &[u8], output: &mut [u8], color: png::ColorType) -> Result<(
         raw.len() / channels == output.len() / 4 && raw.len() % channels == 0,
         "PNG 行布局不符"
     );
-    for (source, pixel) in raw.chunks_exact(channels).zip(output.chunks_exact_mut(4)) {
-        let (r, g, b, a) = match channels {
-            4 => (source[0], source[1], source[2], source[3]),
-            3 => (source[0], source[1], source[2], 255),
-            2 => (source[0], source[0], source[0], source[1]),
-            _ => (source[0], source[0], source[0], 255),
-        };
-        // 和预乘 BGRA 契约一致；在当前编码值域按四舍五入计算，不做 ICC/HDR 转换。
-        for (v, c) in pixel[..3].iter_mut().zip([b, g, r]) {
-            *v = ((u16::from(c) * u16::from(a) + 127) / 255) as u8;
+    // 和预乘 BGRA 契约一致；在当前编码值域按四舍五入计算，不做 ICC/HDR 转换。
+    match color {
+        png::ColorType::Rgba => {
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: 已在运行期确认 CPU 支持 AVX2，且上方 ensure 保证 raw 与 output 等长。
+                unsafe { convert_rgba_avx2(raw, output) };
+                return Ok(());
+            }
+            convert_rgba_scalar(raw, output);
         }
-        pixel[3] = a;
+        png::ColorType::Rgb => {
+            for (src, dst) in raw.chunks_exact(3).zip(output.chunks_exact_mut(4)) {
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
+                dst[3] = 255;
+            }
+        }
+        png::ColorType::Grayscale => {
+            for (&g, dst) in raw.iter().zip(output.chunks_exact_mut(4)) {
+                dst[0] = g;
+                dst[1] = g;
+                dst[2] = g;
+                dst[3] = 255;
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            for (src, dst) in raw.chunks_exact(2).zip(output.chunks_exact_mut(4)) {
+                let a = src[1];
+                let v = premultiply_channel(src[0], a);
+                dst[0] = v;
+                dst[1] = v;
+                dst[2] = v;
+                dst[3] = a;
+            }
+        }
+        _ => unreachable!(),
     }
     Ok(())
 }
@@ -523,6 +638,41 @@ pub(crate) mod tests {
             "增加高度导致进程工作集过度增长"
         );
         std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn fast_convert_row_matches_exact_premultiply_for_all_256x256_pairs() -> Result<()> {
+        let mut raw = Vec::with_capacity(256 * 256 * 4);
+        let mut expected = Vec::with_capacity(256 * 256 * 4);
+        for a in 0u8..=255 {
+            for c in 0u8..=255 {
+                let r = c;
+                let g = c.wrapping_mul(3);
+                let b = c.wrapping_add(17);
+                raw.extend_from_slice(&[r, g, b, a]);
+                expected.push(((u16::from(b) * u16::from(a) + 127) / 255) as u8);
+                expected.push(((u16::from(g) * u16::from(a) + 127) / 255) as u8);
+                expected.push(((u16::from(r) * u16::from(a) + 127) / 255) as u8);
+                expected.push(a);
+            }
+        }
+        // 含非 8 像素对齐的尾部长度，同时验证 SIMD 主循环与标量尾部。
+        for tail_pixels in [0usize, 1, 3, 7] {
+            let mut input = raw.clone();
+            let mut reference = expected.clone();
+            for i in 0..tail_pixels {
+                let (r, g, b, a) = (i as u8 * 37, 200, 91, if i % 2 == 0 { 255 } else { 113 });
+                input.extend_from_slice(&[r, g, b, a]);
+                reference.push(((u16::from(b) * u16::from(a) + 127) / 255) as u8);
+                reference.push(((u16::from(g) * u16::from(a) + 127) / 255) as u8);
+                reference.push(((u16::from(r) * u16::from(a) + 127) / 255) as u8);
+                reference.push(a);
+            }
+            let mut actual = vec![0u8; input.len()];
+            convert_row(&input, &mut actual, png::ColorType::Rgba)?;
+            assert_eq!(actual, reference, "tail_pixels={tail_pixels}");
+        }
         Ok(())
     }
 }

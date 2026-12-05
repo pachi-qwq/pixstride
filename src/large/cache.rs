@@ -297,10 +297,290 @@ pub(crate) struct WriteProfile {
     pub(crate) elapsed: Duration,
 }
 
-/// 借用单个输出流，统计每行 Seek/Write；不增加缓存或改变持久化语义。
+/// 单个活动 Tile 的行批量缓冲与行内 CRC 状态。
+struct TileSlot {
+    start_row: u32,
+    next_row: u32,
+    rows: u32,
+    buf: Vec<u8>,
+}
+
+/// 借用单个输出流，按 Tile 批量顺序写出并在行内计算 CRC32；总缓冲严格受 Builder 预算约束。
 struct RowWriter<'a, W> {
     output: &'a mut W,
     profile: WriteProfile,
+    slots: Vec<Option<TileSlot>>,
+    hashers: Vec<crc32fast::Hasher>,
+    completed: Vec<bool>,
+    pool: Vec<Vec<u8>>,
+    max_rows_per_flush: u32,
+    strip_budget: usize,
+    live_bytes: usize,
+    next_flush_id: usize,
+    padded: Vec<u8>,
+    previous: Vec<Vec<u8>>,
+    has_previous: Vec<bool>,
+    smaller: Vec<Vec<u8>>,
+}
+
+impl<'a, W: Write + Seek> RowWriter<'a, W> {
+    fn new(plan: &Plan, output: &'a mut W, strip_budget: usize) -> Result<Self> {
+        let count = plan.tiles.len();
+        // Level k 每 2^k 个源行才产出一行，按实际活跃速率加权估算所需行批大小。
+        let weighted_row_bytes: usize = plan
+            .levels
+            .iter()
+            .enumerate()
+            .map(|(level, l)| {
+                let row_bytes = (l.width as usize + l.columns as usize * 2) * 4;
+                row_bytes.div_ceil(1usize << level.min(20))
+            })
+            .sum();
+        let max_tile_rows = (plan.edge as usize) + 2;
+        let max_rows_per_flush = if strip_budget == 0 || weighted_row_bytes == 0 {
+            1
+        } else {
+            (strip_budget / weighted_row_bytes).clamp(1, max_tile_rows) as u32
+        };
+        let mut slots = Vec::new();
+        slots
+            .try_reserve_exact(count)
+            .context("Tile 写入槽分配失败")?;
+        slots.resize_with(count, || None);
+        let mut hashers = Vec::new();
+        hashers
+            .try_reserve_exact(count)
+            .context("Tile 行内 CRC 分配失败")?;
+        hashers.resize_with(count, crc32fast::Hasher::new);
+        let mut completed = Vec::new();
+        completed
+            .try_reserve_exact(count)
+            .context("Tile 完成标记分配失败")?;
+        completed.resize(count, false);
+        let max_stride = (plan.edge as usize + 2) * 4;
+        let padded = stream::allocated(max_stride)?;
+        let mut previous = Vec::with_capacity(plan.levels.len());
+        let mut smaller = Vec::with_capacity(plan.levels.len());
+        for (i, l) in plan.levels.iter().enumerate() {
+            if i + 1 < plan.levels.len() {
+                previous.push(stream::allocated(l.width as usize * 4)?);
+                smaller.push(stream::allocated(plan.levels[i + 1].width as usize * 4)?);
+            } else {
+                previous.push(Vec::new());
+                smaller.push(Vec::new());
+            }
+        }
+        Ok(Self {
+            output,
+            profile: WriteProfile::default(),
+            slots,
+            hashers,
+            completed,
+            pool: Vec::new(),
+            max_rows_per_flush,
+            strip_budget,
+            live_bytes: 0,
+            next_flush_id: 0,
+            padded,
+            previous,
+            has_previous: vec![false; plan.levels.len()],
+            smaller,
+        })
+    }
+
+    fn flush_slot(&mut self, tile: &Tile, id: usize, recycle: bool) -> Result<()> {
+        let Some(slot) = self.slots[id].as_mut() else {
+            return Ok(());
+        };
+        if !slot.buf.is_empty() {
+            let stride = (tile.width as usize + 2) * 4;
+            let at = Instant::now();
+            self.output.seek(SeekFrom::Start(
+                tile.offset + u64::from(slot.start_row) * stride as u64,
+            ))?;
+            self.output.write_all(&slot.buf)?;
+            self.profile.elapsed += at.elapsed();
+            self.profile.calls += 1;
+            self.profile.bytes += slot.buf.len() as u64;
+            slot.start_row += slot.rows;
+            slot.rows = 0;
+            slot.buf.clear();
+        }
+        if recycle {
+            if let Some(slot) = self.slots[id].take() {
+                let cap = slot.buf.capacity();
+                if self.live_bytes <= self.strip_budget && cap > 0 {
+                    self.pool.push(slot.buf);
+                } else {
+                    self.live_bytes = self.live_bytes.saturating_sub(cap);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn release_pooled_memory(&mut self, target_bytes: usize) {
+        while self.live_bytes > target_bytes {
+            let Some(buf) = self.pool.pop() else {
+                break;
+            };
+            self.live_bytes = self.live_bytes.saturating_sub(buf.capacity());
+        }
+    }
+
+    fn write_row(&mut self, plan: &Plan, id: usize, y: u32, row: &[u8]) -> Result<()> {
+        let tile = &plan.tiles[id];
+        let stride = (tile.width as usize + 2) * 4;
+        ensure!(
+            row.len() == stride && y < tile.height + 2,
+            "Tile 行布局错误"
+        );
+        let is_last = y == tile.height + 1;
+
+        // 严格验证单调行序，保证行内 CRC32 与整块落盘字节完全一致。
+        if let Some(slot) = self.slots[id].as_ref() {
+            ensure!(slot.next_row == y, "Tile 行写入顺序非法");
+        } else {
+            ensure!(y == 0, "Tile 首行必须从 0 开始");
+        }
+        self.hashers[id].update(row);
+
+        // 预算为零时直接落盘（用于测试立即写入语义）。
+        if self.strip_budget == 0 {
+            let at = Instant::now();
+            self.output
+                .seek(SeekFrom::Start(tile.offset + u64::from(y) * stride as u64))?;
+            self.output.write_all(row)?;
+            self.profile.elapsed += at.elapsed();
+            self.profile.calls += 1;
+            self.profile.bytes += row.len() as u64;
+            if is_last {
+                self.completed[id] = true;
+            }
+            return Ok(());
+        }
+
+        let target_rows = self.max_rows_per_flush.min(tile.height + 2) as usize;
+        let target_bytes = target_rows * stride;
+        if self.slots[id].is_none() {
+            let buf = if let Some(mut recycled) = self.pool.pop() {
+                recycled.clear();
+                recycled
+            } else {
+                let mut v = Vec::new();
+                // 过渡行（第 0 行）先只按需增长，避免同条带边界瞬时占用双倍预算。
+                let initial = if y == 0 && tile.height + 2 > 1 {
+                    stride
+                } else {
+                    target_bytes.min(
+                        self.strip_budget
+                            .saturating_sub(self.live_bytes)
+                            .max(stride),
+                    )
+                };
+                if v.try_reserve_exact(initial).is_ok() {
+                    self.live_bytes = self.live_bytes.saturating_add(v.capacity());
+                }
+                v
+            };
+            self.slots[id] = Some(TileSlot {
+                start_row: y,
+                next_row: y,
+                rows: 0,
+                buf,
+            });
+        }
+
+        // 若追加当前行可能超出剩余动态预算，先释放空闲池内存，再刷出最靠前的活动块并回收其容量。
+        let need_grow = {
+            let slot = self.slots[id].as_ref().unwrap();
+            slot.buf.len() + stride > slot.buf.capacity()
+        };
+        if need_grow && self.live_bytes + stride > self.strip_budget {
+            self.release_pooled_memory(self.strip_budget.saturating_sub(stride));
+        }
+        if need_grow && self.live_bytes + stride > self.strip_budget {
+            // 优先选出最靠前且已有足够批量（至少 64 行）的活动块：既避免 1 行碎片，也不跳到高层末尾触发 NTFS 清零。
+            let min_chunk = stride.saturating_mul(64);
+            let mut candidate: Option<usize> = None;
+            let mut fallback: Option<usize> = None;
+            for (other_id, opt) in self.slots.iter().enumerate() {
+                if other_id != id {
+                    if let Some(s) = opt {
+                        if s.buf.len() >= min_chunk {
+                            candidate = Some(other_id);
+                            break;
+                        }
+                        if !s.buf.is_empty() && fallback.is_none() {
+                            fallback = Some(other_id);
+                        }
+                    }
+                }
+            }
+            if let Some(other_id) = candidate.or(fallback) {
+                let recycle = self.completed[other_id];
+                self.flush_slot(&plan.tiles[other_id], other_id, recycle)?;
+                if !recycle {
+                    if let Some(slot) = self.slots[other_id].as_mut() {
+                        let old_cap = slot.buf.capacity();
+                        slot.buf = Vec::new();
+                        self.live_bytes = self.live_bytes.saturating_sub(old_cap);
+                    }
+                } else {
+                    self.release_pooled_memory(self.strip_budget.saturating_sub(stride));
+                }
+            }
+        }
+
+        let reached_batch = {
+            let slot = self.slots[id].as_mut().unwrap();
+            let old_cap = slot.buf.capacity();
+            if slot.buf.len() + stride > old_cap {
+                let desired = target_bytes
+                    .min(
+                        self.strip_budget
+                            .saturating_sub(self.live_bytes.saturating_sub(old_cap))
+                            .max(slot.buf.len() + stride),
+                    )
+                    .max(slot.buf.len() + stride);
+                let extra = desired.saturating_sub(slot.buf.len());
+                slot.buf
+                    .try_reserve(extra)
+                    .context("Tile 批量缓冲内存分配失败")?;
+                let new_cap = slot.buf.capacity();
+                self.live_bytes = self.live_bytes.saturating_sub(old_cap) + new_cap;
+            }
+            slot.buf.extend_from_slice(row);
+            slot.rows += 1;
+            slot.next_row += 1;
+            slot.rows >= self.max_rows_per_flush || slot.buf.len() >= target_bytes
+        };
+
+        if is_last {
+            self.completed[id] = true;
+            // 按严格递增的 Tile 偏移顺序刷盘，避免高层小块提前跳到文件末尾触发 NTFS 同步清零。
+            while self.next_flush_id < self.completed.len() && self.completed[self.next_flush_id] {
+                let flush_id = self.next_flush_id;
+                self.flush_slot(&plan.tiles[flush_id], flush_id, true)?;
+                self.next_flush_id += 1;
+            }
+        } else if reached_batch && id == self.next_flush_id {
+            self.flush_slot(tile, id, false)?;
+        }
+        Ok(())
+    }
+
+    fn finalize_crcs(mut self, plan: &mut Plan) -> Result<WriteProfile> {
+        for (id, tile) in plan.tiles.iter_mut().enumerate() {
+            if self.slots[id].is_some() {
+                self.flush_slot(tile, id, true)?;
+            }
+            ensure!(self.completed[id], "Tile {id} 未完整写入所有行");
+            let hasher = std::mem::take(&mut self.hashers[id]);
+            tile.crc = hasher.finalize();
+        }
+        Ok(self.profile)
+    }
 }
 
 /// 本次构建或复用的应用侧测量。cache_hit 不表示所有 Tile 已载入 RAM/VRAM。
@@ -926,38 +1206,33 @@ fn build_reporting(
     progress.report(Stage::Reserving);
     data.set_len(plan.bytes)?;
     phases.reserve = at.elapsed();
-    let mut previous: Vec<Option<Vec<u8>>> = vec![None; plan.levels.len()];
-    let mut writer = RowWriter {
-        output: &mut data,
-        profile: WriteProfile::default(),
-    };
+    let headroom = budget
+        .builder_bytes
+        .saturating_sub(StreamBudget::default().decoder_bytes)
+        .saturating_sub(builder_owned);
+    // 留出 4 MiB 安全余量，其余用于有界分块批量写入缓冲，严格不突破 128 MiB Builder 预算。
+    let strip_budget = headroom.saturating_sub(4 * 1024 * 1024);
+    let mut writer = RowWriter::new(&plan, &mut data, strip_budget)?;
     progress.report(Stage::Scanning {
         rows: 0,
         total: size.height,
     });
     let report = stream::scan(source, StreamBudget::default(), &valid, |y, row, _| {
-        push_row(&plan, &mut writer, &mut previous, 0, y, row, &valid)?;
+        push_row(&plan, &mut writer, 0, y, row, &valid)?;
         progress.report(Stage::Scanning {
             rows: y + 1,
             total: size.height,
         });
         Ok(())
     })?;
-    phases.writes = writer.profile;
     let at = Instant::now();
     let total = plan.tiles.len();
     progress.report(Stage::Checksumming { tiles: 0, total });
-    for (i, t) in plan.tiles.iter_mut().enumerate() {
-        ensure!(valid(), "大图任务已取消");
-        let mut bytes = stream::allocated(t.length as usize)?;
-        data.seek(SeekFrom::Start(t.offset))?;
-        data.read_exact(&mut bytes)?;
-        t.crc = crc32fast::hash(&bytes);
-        progress.report(Stage::Checksumming {
-            tiles: i + 1,
-            total,
-        });
-    }
+    phases.writes = writer.finalize_crcs(&mut plan)?;
+    progress.report(Stage::Checksumming {
+        tiles: total,
+        total,
+    });
     phases.checksum = at.elapsed();
     ensure!(Stamp::read(source)? == stamp, "原图在缓存构建期间发生变化");
     ensure!(valid(), "大图任务已取消");
@@ -990,10 +1265,119 @@ fn build_reporting(
     ))
 }
 
+fn pad_tile_row(row: &[u8], x_origin: usize, tile_width: usize, dst: &mut [u8]) {
+    let start = x_origin * 4;
+    let inner = tile_width * 4;
+    let left_off = start.saturating_sub(4);
+    dst[0..4].copy_from_slice(&row[left_off..left_off + 4]);
+    dst[4..4 + inner].copy_from_slice(&row[start..start + inner]);
+    let right_off = if start + inner < row.len() {
+        start + inner
+    } else {
+        row.len() - 4
+    };
+    dst[4 + inner..8 + inner].copy_from_slice(&row[right_off..right_off + 4]);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn downsample_2x2_avx2(top: &[u8], bottom: &[u8], out: &mut [u8], pairs: usize) {
+    use std::arch::x86_64::*;
+
+    let c2 = _mm256_set1_epi16(2);
+    let mut x = 0usize;
+    let vec_pairs = pairs & !3usize;
+    while x < vec_pairs {
+        let src_off = x * 8;
+        let dst_off = x * 4;
+        // SAFETY: x + 4 <= pairs，故 src_off + 32 <= top.len() 且 dst_off + 16 <= out.len()。
+        let t_raw = unsafe { _mm256_loadu_si256(top.as_ptr().add(src_off).cast()) };
+        // SAFETY: 同上，bottom 与 top 等长。
+        let b_raw = unsafe { _mm256_loadu_si256(bottom.as_ptr().add(src_off).cast()) };
+
+        let t_lo = _mm256_cvtepu8_epi16(_mm256_castsi256_si128(t_raw));
+        let b_lo = _mm256_cvtepu8_epi16(_mm256_castsi256_si128(b_raw));
+        let sum_lo = _mm256_add_epi16(t_lo, b_lo);
+        let pair_lo = _mm256_add_epi16(sum_lo, _mm256_srli_si256::<8>(sum_lo));
+        let avg_lo = _mm256_srli_epi16::<2>(_mm256_add_epi16(pair_lo, c2));
+
+        let t_hi = _mm256_cvtepu8_epi16(_mm256_extracti128_si256::<1>(t_raw));
+        let b_hi = _mm256_cvtepu8_epi16(_mm256_extracti128_si256::<1>(b_raw));
+        let sum_hi = _mm256_add_epi16(t_hi, b_hi);
+        let pair_hi = _mm256_add_epi16(sum_hi, _mm256_srli_si256::<8>(sum_hi));
+        let avg_hi = _mm256_srli_epi16::<2>(_mm256_add_epi16(pair_hi, c2));
+
+        // avg_lo 低 64 位含 [p0 | p1]（分别在 128 位通道 0 和 1），avg_hi 含 [p2 | p3]。
+        // unpacklo_epi64 得到 lane0=[p0, p2], lane1=[p1, p3]，permute4x64(0xD8) 重排为 [p0, p1 | p2, p3]。
+        let merged = _mm256_permute4x64_epi64::<0xD8>(_mm256_unpacklo_epi64(avg_lo, avg_hi));
+        let packed = _mm256_packus_epi16(merged, merged);
+        let p01 = _mm256_castsi256_si128(packed);
+        let p23 = _mm256_extracti128_si256::<1>(packed);
+        let out_px = _mm_unpacklo_epi64(p01, p23);
+        // SAFETY: dst_off + 16 <= out.len()，未对齐 16 字节写入 4 个输出像素。
+        unsafe { _mm_storeu_si128(out.as_mut_ptr().add(dst_off).cast(), out_px) };
+        x += 4;
+    }
+    for i in vec_pairs..pairs {
+        let l = i * 8;
+        let r = l + 4;
+        let d = i * 4;
+        for c in 0..4 {
+            let sum = u32::from(top[l + c])
+                + u32::from(top[r + c])
+                + u32::from(bottom[l + c])
+                + u32::from(bottom[r + c]);
+            out[d + c] = ((sum + 2) >> 2) as u8;
+        }
+    }
+}
+
+fn downsample_2x2_row(top: &[u8], bottom: &[u8], out: &mut [u8], src_width: usize) {
+    let pairs = src_width / 2;
+    #[cfg(target_arch = "x86_64")]
+    if pairs >= 4 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: 已检测 CPU 支持 AVX2，且 top/bottom 长度至少为 src_width * 4 >= pairs * 8。
+        unsafe { downsample_2x2_avx2(top, bottom, out, pairs) };
+    } else {
+        for x in 0..pairs {
+            let l = x * 8;
+            let r = l + 4;
+            let d = x * 4;
+            for c in 0..4 {
+                let sum = u32::from(top[l + c])
+                    + u32::from(top[r + c])
+                    + u32::from(bottom[l + c])
+                    + u32::from(bottom[r + c]);
+                out[d + c] = ((sum + 2) >> 2) as u8;
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    for x in 0..pairs {
+        let l = x * 8;
+        let r = l + 4;
+        let d = x * 4;
+        for c in 0..4 {
+            let sum = u32::from(top[l + c])
+                + u32::from(top[r + c])
+                + u32::from(bottom[l + c])
+                + u32::from(bottom[r + c]);
+            out[d + c] = ((sum + 2) >> 2) as u8;
+        }
+    }
+    if src_width % 2 == 1 {
+        let last = (src_width - 1) * 4;
+        let d = pairs * 4;
+        for c in 0..4 {
+            let sum = (u32::from(top[last + c]) + u32::from(bottom[last + c])) * 2;
+            out[d + c] = ((sum + 2) >> 2) as u8;
+        }
+    }
+}
+
 fn push_row(
     plan: &Plan,
     data: &mut RowWriter<'_, impl Write + Seek>,
-    previous: &mut [Option<Vec<u8>>],
     level: usize,
     y: u32,
     row: &[u8],
@@ -1002,83 +1386,77 @@ fn push_row(
     ensure!(valid(), "大图任务已取消");
     let l = &plan.levels[level];
     let ty = y / plan.edge;
+    let local = y % plan.edge;
+    // 先按列顺序完成并刷出上一条带（ty - 1），再写本条带，避免跳过未写块触发 NTFS 同步清零空洞。
+    if local == 0 && ty > 0 {
+        for x in 0..l.columns {
+            let above_id = plan.tile_id(level, x, ty - 1).context("上邻 Tile 越界")?;
+            let tile = &plan.tiles[above_id];
+            let stride = (tile.width as usize + 2) * 4;
+            let mut padded = std::mem::take(&mut data.padded);
+            pad_tile_row(
+                row,
+                (x * plan.edge) as usize,
+                tile.width as usize,
+                &mut padded[..stride],
+            );
+            let res = data.write_row(plan, above_id, tile.height + 1, &padded[..stride]);
+            data.padded = padded;
+            res?;
+        }
+    }
     for x in 0..l.columns {
         let id = plan.tile_id(level, x, ty).context("Tile 坐标越界")?;
         let tile = &plan.tiles[id];
-        let mut padded = stream::allocated((tile.width as usize + 2) * 4)?;
-        for px in 0..tile.width + 2 {
-            let global = (i64::from(x * plan.edge) + i64::from(px) - 1)
-                .clamp(0, i64::from(l.width) - 1) as usize;
-            padded[px as usize * 4..px as usize * 4 + 4]
-                .copy_from_slice(&row[global * 4..global * 4 + 4]);
-        }
-        let local = y % plan.edge;
-        write_tile_row(data, tile, local + 1, &padded)?;
-        if local == 0 {
-            if ty == 0 {
-                write_tile_row(data, tile, 0, &padded)?;
-            } else {
-                let above =
-                    &plan.tiles[plan.tile_id(level, x, ty - 1).context("上邻 Tile 越界")?];
-                write_tile_row(data, above, above.height + 1, &padded)?;
+        let stride = (tile.width as usize + 2) * 4;
+        let mut padded = std::mem::take(&mut data.padded);
+        pad_tile_row(
+            row,
+            (x * plan.edge) as usize,
+            tile.width as usize,
+            &mut padded[..stride],
+        );
+        let write_result = (|| -> Result<()> {
+            let slice = &padded[..stride];
+            // 严格保持单调行序 0..tile.height+2，使行内 CRC32 无需回读磁盘。
+            if local == 0 && ty == 0 {
+                data.write_row(plan, id, 0, slice)?;
             }
-        }
-        if local == tile.height - 1 {
-            if ty + 1 == l.rows {
-                write_tile_row(data, tile, tile.height + 1, &padded)?;
-            } else {
-                let below =
-                    &plan.tiles[plan.tile_id(level, x, ty + 1).context("下邻 Tile 越界")?];
-                write_tile_row(data, below, 0, &padded)?;
+            data.write_row(plan, id, local + 1, slice)?;
+            if local == tile.height - 1 {
+                if ty + 1 == l.rows {
+                    data.write_row(plan, id, tile.height + 1, slice)?;
+                } else {
+                    let below_id = plan.tile_id(level, x, ty + 1).context("下邻 Tile 越界")?;
+                    data.write_row(plan, below_id, 0, slice)?;
+                }
             }
-        }
+            Ok(())
+        })();
+        data.padded = padded;
+        write_result?;
     }
     if level + 1 == plan.levels.len() {
         return Ok(());
     }
     if y % 2 == 0 && y + 1 < l.height {
-        let mut saved = stream::allocated(row.len())?;
-        saved.copy_from_slice(row);
-        previous[level] = Some(saved);
+        data.previous[level].copy_from_slice(row);
+        data.has_previous[level] = true;
         return Ok(());
     }
-    let top = previous[level].take();
-    let top = top.as_deref().unwrap_or(row);
-    let next = &plan.levels[level + 1];
-    let mut smaller = stream::allocated(next.width as usize * 4)?;
-    for x in 0..next.width as usize {
-        let left = x * 2;
-        let right = (left + 1).min(l.width as usize - 1);
-        for c in 0..4 {
-            let sum = u32::from(top[left * 4 + c])
-                + u32::from(top[right * 4 + c])
-                + u32::from(row[left * 4 + c])
-                + u32::from(row[right * 4 + c]);
-            smaller[x * 4 + c] = ((sum + 2) / 4) as u8;
-        }
+    let has_prev = std::mem::replace(&mut data.has_previous[level], false);
+    let mut smaller = std::mem::take(&mut data.smaller[level]);
+    {
+        let top = if has_prev {
+            data.previous[level].as_slice()
+        } else {
+            row
+        };
+        downsample_2x2_row(top, row, &mut smaller, l.width as usize);
     }
-    push_row(plan, data, previous, level + 1, y / 2, &smaller, valid)
-}
-
-fn write_tile_row(
-    data: &mut RowWriter<'_, impl Write + Seek>,
-    tile: &Tile,
-    y: u32,
-    row: &[u8],
-) -> Result<()> {
-    ensure!(
-        row.len() == (tile.width as usize + 2) * 4 && y < tile.height + 2,
-        "Tile 行布局错误"
-    );
-    let at = Instant::now();
-    data.output.seek(SeekFrom::Start(
-        tile.offset + u64::from(y) * row.len() as u64,
-    ))?;
-    data.output.write_all(row)?;
-    data.profile.elapsed += at.elapsed();
-    data.profile.calls += 1;
-    data.profile.bytes += row.len() as u64;
-    Ok(())
+    let next_result = push_row(plan, data, level + 1, y / 2, &smaller, valid);
+    data.smaller[level] = smaller;
+    next_result
 }
 
 #[cfg(test)]
@@ -1238,20 +1616,8 @@ mod tests {
         {
             let _guard = PartialBuild(temporary.clone());
             let mut sink = Fails;
-            let mut writer = RowWriter {
-                output: &mut sink,
-                profile: WriteProfile::default(),
-            };
-            let error = push_row(
-                &plan,
-                &mut writer,
-                &mut vec![None; plan.levels.len()],
-                0,
-                0,
-                &[0; 12],
-                &|| true,
-            )
-            .unwrap_err();
+            let mut writer = RowWriter::new(&plan, &mut sink, 0)?;
+            let error = push_row(&plan, &mut writer, 0, 0, &[0; 12], &|| true).unwrap_err();
             assert_eq!(
                 error
                     .downcast_ref::<std::io::Error>()
@@ -1321,26 +1687,22 @@ mod tests {
                         drop(cache);
                     } else {
                         let mut sink = Discard;
-                        let mut writer = RowWriter {
-                            output: &mut sink,
-                            profile: WriteProfile::default(),
-                        };
-                        let mut previous = vec![None; plan.levels.len()];
+                        let mut writer = RowWriter::new(&plan, &mut sink, 32 * 1024 * 1024)?;
                         let scan = stream::scan(
                             &source,
                             StreamBudget::default(),
                             || true,
-                            |y, row, _| {
-                                push_row(&plan, &mut writer, &mut previous, 0, y, row, &|| true)
-                            },
+                            |y, row, _| push_row(&plan, &mut writer, 0, y, row, &|| true),
                         )?;
+                        let mut discard_plan = plan.clone();
+                        let profile = writer.finalize_crcs(&mut discard_plan)?;
                         println!(
                             "BUILD size={width}x{height} round={round} disk=false scan_us={} decode_us={} convert_us={} visitor_us={} writes={:?}",
                             scan.elapsed.as_micros(),
                             scan.decode_rows.as_micros(),
                             scan.convert_rows.as_micros(),
                             scan.visitor.as_micros(),
-                            writer.profile
+                            profile
                         );
                     }
                 }
@@ -1761,6 +2123,34 @@ mod tests {
             "PERF_METRIC name={name} n={} min_us={min} p50_us={p50} p95_us={p95} max_us={max} {extra}",
             sorted.len()
         );
+    }
+
+    #[test]
+    fn fast_downsample_2x2_matches_scalar_reference_bit_for_bit() {
+        for width in [1usize, 2, 3, 7, 8, 9, 15, 16, 17, 63, 64, 65, 1025] {
+            let mut top = vec![0u8; width * 4];
+            let mut bottom = vec![0u8; width * 4];
+            for i in 0..top.len() {
+                top[i] = ((i * 73 + 19) & 0xff) as u8;
+                bottom[i] = ((i * 41 + 211) & 0xff) as u8;
+            }
+            let out_width = width.div_ceil(2);
+            let mut actual = vec![0u8; out_width * 4];
+            downsample_2x2_row(&top, &bottom, &mut actual, width);
+            let mut expected = vec![0u8; out_width * 4];
+            for x in 0..out_width {
+                let left = x * 2;
+                let right = (left + 1).min(width - 1);
+                for c in 0..4 {
+                    let sum = u32::from(top[left * 4 + c])
+                        + u32::from(top[right * 4 + c])
+                        + u32::from(bottom[left * 4 + c])
+                        + u32::from(bottom[right * 4 + c]);
+                    expected[x * 4 + c] = ((sum + 2) / 4) as u8;
+                }
+            }
+            assert_eq!(actual, expected, "width={width}");
+        }
     }
 
     /// 合成大图多轮构建与暖重开基准，输出分阶段瓶颈与写入调用次数。
