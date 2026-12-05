@@ -202,3 +202,139 @@ fn exif_all_eight_pixel_maps_and_cpu_cache_revisions() -> Result<()> {
 }
 
 use std::time::SystemTime;
+
+/// 使用 WIC 生成 1920×1080 合成 JPEG、PNG 与 BMP，多轮测量 EXIF 与冷解码各阶段耗时。
+#[test]
+#[ignore = "PR-02 常规图片解码与 EXIF 多轮性能基线探针；使用仓库外 PIXSTRIDE_TEST_ROOT"]
+fn release_perf_regular_decode_suite() -> Result<()> {
+    use crate::diagnostics::Metric;
+    use std::cell::RefCell;
+
+    let _com = ComMta::initialize()?;
+    let root = std::env::var_os("PIXSTRIDE_TEST_ROOT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(format!(
+            "perf-decode-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+        ));
+    fs::create_dir_all(&root)?;
+    let (w, h) = (1920u32, 1080u32);
+    let mut bgr = Vec::with_capacity((w * h * 3) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            bgr.push(((x * 7 + y * 3) & 0xff) as u8);
+            bgr.push(((x * 3 + y * 11) & 0xff) as u8);
+            bgr.push(((x ^ y) & 0xff) as u8);
+        }
+    }
+    let encode_wic = |path: &Path, container: &windows::core::GUID| -> Result<()> {
+        // SAFETY: 当前测试线程持有 ComMta，所有 COM 对象在闭包返回前释放。
+        unsafe {
+            let factory: IWICImagingFactory =
+                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+            let stream = factory.CreateStream()?;
+            let wide = wide_nul(path);
+            stream.InitializeFromFilename(PCWSTR(wide.as_ptr()), GENERIC_WRITE.0)?;
+            let encoder = factory.CreateEncoder(container, std::ptr::null())?;
+            encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
+            let (mut frame, mut options) = (None, None);
+            encoder.CreateNewFrame(&mut frame, &mut options)?;
+            let frame = frame.context("缺少编码 Frame")?;
+            frame.Initialize(None)?;
+            frame.SetSize(w, h)?;
+            let mut format = GUID_WICPixelFormat24bppBGR;
+            frame.SetPixelFormat(&mut format)?;
+            frame.WritePixels(h, w * 3, &bgr)?;
+            frame.Commit()?;
+            encoder.Commit()?;
+        }
+        Ok(())
+    };
+
+    let jpg_plain = root.join("sample-1080p.jpg");
+    let png_path = root.join("sample-1080p.png");
+    let bmp_path = root.join("sample-1080p.bmp");
+    encode_wic(&jpg_plain, &GUID_ContainerFormatJpeg)?;
+    encode_wic(&png_path, &GUID_ContainerFormatPng)?;
+    encode_wic(&bmp_path, &GUID_ContainerFormatBmp)?;
+
+    let raw_jpg = fs::read(&jpg_plain)?;
+    let jpg_exif6 = root.join("sample-1080p-exif6.jpg");
+    let mut with_exif = raw_jpg[..2].to_vec();
+    let mut exif = b"Exif\0\0II\x2a\0\x08\0\0\0\x01\0".to_vec();
+    exif.extend_from_slice(&274u16.to_le_bytes());
+    exif.extend_from_slice(&3u16.to_le_bytes());
+    exif.extend_from_slice(&1u32.to_le_bytes());
+    exif.extend_from_slice(&6u16.to_le_bytes());
+    exif.extend_from_slice(&[0; 6]);
+    with_exif.extend_from_slice(&[0xff, 0xe1]);
+    with_exif.extend_from_slice(&u16::try_from(exif.len() + 2)?.to_be_bytes());
+    with_exif.extend_from_slice(&exif);
+    with_exif.extend_from_slice(&raw_jpg[2..]);
+    fs::write(&jpg_exif6, with_exif)?;
+
+    let emit = |name: &str, samples: &[u128]| {
+        let mut sorted = samples.to_vec();
+        sorted.sort_unstable();
+        let min = sorted.first().copied().unwrap_or(0);
+        let max = sorted.last().copied().unwrap_or(0);
+        let p50 = sorted[(sorted.len() * 50).div_ceil(100).saturating_sub(1)];
+        let p95 = sorted[(sorted.len() * 95).div_ceil(100).saturating_sub(1)];
+        println!(
+            "PERF_METRIC name={name} n={} min_us={min} p50_us={p50} p95_us={p95} max_us={max}",
+            sorted.len()
+        );
+    };
+
+    for (label, path) in [
+        ("decode_1080p_jpg_plain", &jpg_plain),
+        ("decode_1080p_jpg_exif6", &jpg_exif6),
+        ("decode_1080p_png", &png_path),
+        ("decode_1080p_bmp", &bmp_path),
+    ] {
+        let id = SourceIdentity::read(path)?;
+        let mut totals = Vec::new();
+        let mut exifs = Vec::new();
+        let mut copies = Vec::new();
+        let mut opens = Vec::new();
+        let label_started = Instant::now();
+        for round in 0..10 {
+            let stages: RefCell<Vec<(Metric, Duration)>> = RefCell::new(Vec::new());
+            let decoded = decode_wic(
+                path,
+                &id,
+                ImageBudget::default(),
+                |m, d| stages.borrow_mut().push((m, d)),
+                || true,
+            )?;
+            assert!(decoded.pixels.len() == (w * h * 4) as usize);
+            for (m, d) in stages.into_inner() {
+                match m {
+                    Metric::ImageDecodeTotal => totals.push(d.as_micros()),
+                    Metric::WicExif => exifs.push(d.as_micros()),
+                    Metric::WicCopyPixels => copies.push(d.as_micros()),
+                    Metric::WicOpen => opens.push(d.as_micros()),
+                    _ => {}
+                }
+            }
+            // 单张极慢路径（如未缓存的 WIC 90° 旋转重解码）在至少两轮后停止，保留真实基线而不卡死测试。
+            if round >= 1 && label_started.elapsed() >= Duration::from_secs(3) {
+                break;
+            }
+        }
+        emit(&format!("{label}_total"), &totals);
+        if !exifs.is_empty() {
+            emit(&format!("{label}_exif"), &exifs);
+        }
+        if !copies.is_empty() {
+            emit(&format!("{label}_copy_pixels"), &copies);
+        }
+        if !opens.is_empty() {
+            emit(&format!("{label}_open"), &opens);
+        }
+    }
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}

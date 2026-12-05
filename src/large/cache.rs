@@ -1739,4 +1739,109 @@ mod tests {
         println!("REAL source length and modification time unchanged; source opened read-only");
         Ok(())
     }
+
+    fn percentile_us(samples: &[u128], p: usize) -> u128 {
+        if samples.is_empty() {
+            return 0;
+        }
+        let mut sorted = samples.to_vec();
+        sorted.sort_unstable();
+        let rank = (sorted.len() * p).div_ceil(100).saturating_sub(1);
+        sorted[rank.min(sorted.len() - 1)]
+    }
+
+    fn emit_metric(name: &str, samples: &[u128], extra: &str) {
+        let mut sorted = samples.to_vec();
+        sorted.sort_unstable();
+        let min = sorted.first().copied().unwrap_or(0);
+        let max = sorted.last().copied().unwrap_or(0);
+        let p50 = percentile_us(&sorted, 50);
+        let p95 = percentile_us(&sorted, 95);
+        println!(
+            "PERF_METRIC name={name} n={} min_us={min} p50_us={p50} p95_us={p95} max_us={max} {extra}",
+            sorted.len()
+        );
+    }
+
+    /// 合成大图多轮构建与暖重开基准，输出分阶段瓶颈与写入调用次数。
+    #[test]
+    #[ignore = "PR-02 合成大图多轮性能基线探针；使用仓库外 PIXSTRIDE_TEST_ROOT"]
+    fn release_perf_large_build_suite() -> Result<()> {
+        let root = root("perf-large-build");
+        for (width, height, rounds) in [(4097u32, 2049u32, 5usize), (8193, 4097, 3)] {
+            let source = root.join(format!("bench-{width}x{height}.png"));
+            generate(&source, width, height)?;
+            let mut total = Vec::with_capacity(rounds);
+            let mut scan_t = Vec::with_capacity(rounds);
+            let mut decode_t = Vec::with_capacity(rounds);
+            let mut convert_t = Vec::with_capacity(rounds);
+            let mut visitor_t = Vec::with_capacity(rounds);
+            let mut write_t = Vec::with_capacity(rounds);
+            let mut checksum_t = Vec::with_capacity(rounds);
+            let mut data_sync_t = Vec::with_capacity(rounds);
+            let mut index_sync_t = Vec::with_capacity(rounds);
+            let mut publish_t = Vec::with_capacity(rounds);
+            let mut write_calls = 0u64;
+            let mut builder_owned = 0usize;
+            let mut warm_cache_dir = None;
+            for round in 0..rounds {
+                let cache_root = root.join(format!("c-{width}x{height}-{round}"));
+                let (cache, report) =
+                    build_or_open(&source, &cache_root, CacheBudget::default(), || true)?;
+                let scan = report.scan.as_ref().context("基线构建应命中冷路径")?;
+                total.push(report.elapsed.as_micros());
+                scan_t.push(scan.elapsed.as_micros());
+                decode_t.push(scan.decode_rows.as_micros());
+                convert_t.push(scan.convert_rows.as_micros());
+                visitor_t.push(scan.visitor.as_micros());
+                write_t.push(report.phases.writes.elapsed.as_micros());
+                checksum_t.push(report.phases.checksum.as_micros());
+                data_sync_t.push(report.phases.data_sync.as_micros());
+                index_sync_t.push(report.phases.index_sync.as_micros());
+                publish_t.push(report.phases.publish.as_micros());
+                write_calls = report.phases.writes.calls;
+                builder_owned = report.builder_owned_bytes;
+                drop(cache);
+                if round + 1 == rounds {
+                    warm_cache_dir = Some(cache_root);
+                } else {
+                    let _ = fs::remove_dir_all(&cache_root);
+                }
+            }
+            let tag = format!("large_build_{width}x{height}");
+            emit_metric(
+                &format!("{tag}_total"),
+                &total,
+                &format!("write_calls={write_calls} builder_owned_bytes={builder_owned}"),
+            );
+            emit_metric(&format!("{tag}_scan"), &scan_t, "");
+            emit_metric(&format!("{tag}_decode"), &decode_t, "");
+            emit_metric(&format!("{tag}_convert"), &convert_t, "");
+            emit_metric(&format!("{tag}_visitor"), &visitor_t, "");
+            emit_metric(
+                &format!("{tag}_write"),
+                &write_t,
+                &format!("write_calls={write_calls}"),
+            );
+            emit_metric(&format!("{tag}_checksum"), &checksum_t, "");
+            emit_metric(&format!("{tag}_data_sync"), &data_sync_t, "");
+            emit_metric(&format!("{tag}_index_sync"), &index_sync_t, "");
+            emit_metric(&format!("{tag}_publish"), &publish_t, "");
+
+            if let Some(cache_root) = warm_cache_dir {
+                let mut warm = Vec::with_capacity(20);
+                for _ in 0..20 {
+                    let (cache, report) =
+                        build_or_open(&source, &cache_root, CacheBudget::default(), || true)?;
+                    ensure!(report.cache_hit, "暖重开应命中缓存");
+                    warm.push(report.elapsed.as_micros());
+                    drop(cache);
+                }
+                emit_metric(&format!("{tag}_warm_open"), &warm, "");
+                let _ = fs::remove_dir_all(&cache_root);
+            }
+        }
+        let _ = fs::remove_dir_all(root);
+        Ok(())
+    }
 }
