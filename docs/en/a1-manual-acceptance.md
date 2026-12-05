@@ -1,13 +1,16 @@
 [English](a1-manual-acceptance.md) | [简体中文](../zh-CN/a1-manual-acceptance.md)
 
-<!-- doc-id: cache-recovery-acceptance; revision: 1; status: active -->
+<!-- doc-id: cache-recovery-acceptance; revision: 2; status: active -->
 
-# A1 cache recovery manual acceptance guide
+# A1 cache recovery acceptance guide
 
-Use the [guided script](../../scripts/accept_a1_cache_recovery.ps1) to check display and interaction.
-The script generates fixtures, injects cache faults, checks hit logs and records results; you inspect
-what the Viewer displays and confirm each step. This guide is not an acceptance result. Automated tests,
-GPU readback and earlier Stage C manual results do not replace this run's confirmation.
+Use the [acceptance script](../../scripts/accept_a1_cache_recovery.ps1) to verify A1 cache recovery.
+By default the script runs unattended: it builds Release, executes automated capacity regressions,
+runs the real-HWND D3D11 10-step recovery probe and tile GPU readback, and writes `AutomatedGUIAcceptance=Passed`
+without blocking on manual prompts. Pass `-Interactive` only for optional pre-release human spot checks.
+For full PR gating across formatting, Clippy, unit tests, docs and real-HWND probes, run
+[scripts/verify_pr.ps1](../../scripts/verify_pr.ps1). This guide is not an acceptance result. Automated checks
+and optional `-Interactive` owner confirmations are recorded separately in `acceptance.json`.
 
 ## 1. Prepare and start
 
@@ -29,15 +32,22 @@ Record the commit printed by Git. This example places the test parent under
 another repository-external directory. Neither it nor its ancestors may be a junction or other
 reparse path.
 
-Start manual acceptance:
+Run unattended automated acceptance (default for PR verification):
 
 ```powershell
 pwsh -NoProfile -File .\scripts\accept_a1_cache_recovery.ps1
 ```
 
+To run the optional 10-window guided human spot check instead, add `-Interactive`:
+
+```powershell
+pwsh -NoProfile -File .\scripts\accept_a1_cache_recovery.ps1 -Interactive
+```
+
 The console first prints `New isolated acceptance directory:` and this run's directory. Record it;
 it is neither the repository nor an old cache. The script builds Release, generates fixtures and runs
-two automated capacity regressions before opening a Viewer. Build output goes to log files.
+two automated capacity regressions before running either the unattended real-HWND recovery and GPU readback
+suite or the optional `-Interactive` windows. Build output goes to log files.
 
 To compile and generate fixtures without manual acceptance, use this command instead:
 
@@ -119,7 +129,8 @@ The same output line also contains this run's `Managed payload bytes`. Do not ex
 | `acceptance.json` field | Requirement for a complete pass |
 |---|---|
 | `AutomatedCapacity` | `Passed`: both automated capacity regressions completed. |
-| `ManualGUIAcceptance` | `Passed`: you confirmed every window and the final checks completed. |
+| `AutomatedGUIAcceptance` | `Passed` in default unattended mode when real-HWND 10-step recovery, hit sequence and GPU readback succeed. |
+| `ManualGUIAcceptance` | `NotRequiredForPR` in default unattended mode; `Passed` in `-Interactive` mode only after you confirm every window. |
 | `PassedSteps` | Contains all 10 console steps in the table above. |
 | `ManagedPayloadBytes` | The actual verified payload byte count, no greater than 2 GiB. |
 

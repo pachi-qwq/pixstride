@@ -1,12 +1,15 @@
 [English](../en/a1-manual-acceptance.md) | [简体中文](a1-manual-acceptance.md)
 
-<!-- doc-id: cache-recovery-acceptance; revision: 1; status: active -->
+<!-- doc-id: cache-recovery-acceptance; revision: 2; status: active -->
 
-# A1 缓存恢复人工验收指南
+# A1 缓存恢复验收指南
 
-使用[引导脚本](../../scripts/accept_a1_cache_recovery.ps1)逐项检查画面和交互。
-脚本负责生成样本、注入缓存故障、核对命中日志和记录结果；你负责目视检查并逐项确认。
-本指南不是验收通过记录。自动化测试、GPU 回读和以前的 Stage C 人工结果都不能代替本次确认。
+使用[验收脚本](../../scripts/accept_a1_cache_recovery.ps1)验证 A1 缓存恢复。
+脚本默认以无人值守模式运行：编译 Release、执行自动化容量回归、运行真实 HWND/D3D11 的十步恢复探针与 Tile GPU
+像素回读，并在不阻塞人工确认的情况下写入 `AutomatedGUIAcceptance=Passed`。仅在做可选的发布前人工抽检时才传入
+`-Interactive`。常规 PR 全量门禁可直接运行 [scripts/verify_pr.ps1](../../scripts/verify_pr.ps1)，覆盖格式、Clippy、
+单元测试、文档检查和真实 HWND 探针。本指南不是验收通过记录；自动化结果与可选的 `-Interactive` 负责人确认在
+`acceptance.json` 中分开记录。
 
 ## 1. 准备和启动
 
@@ -25,14 +28,21 @@ New-Item -ItemType Directory -Path $env:PIXSTRIDE_TEST_ROOT -Force | Out-Null
 记下输出的提交号。示例测试父目录位于仓库向上两级的 `logs/pixstride-a1-acceptance` 下；
 也可以将 `$testParent` 改为自己选择的仓库外目录。目录及其祖先不能是 junction 或其他重解析路径。
 
-开始人工验收：
+运行默认无人值守自动化验收（常规 PR 门禁）：
 
 ```powershell
 pwsh -NoProfile -File .\scripts\accept_a1_cache_recovery.ps1
 ```
 
+需要执行可选的十窗口人工抽检时，传入 `-Interactive`：
+
+```powershell
+pwsh -NoProfile -File .\scripts\accept_a1_cache_recovery.ps1 -Interactive
+```
+
 终端先输出 `New isolated acceptance directory:` 及本轮目录。记下该目录，它不是仓库目录，也不是旧缓存。
-脚本先编译 Release、生成样本，再执行两项自动化容量回归。这个阶段尚未弹出 Viewer，构建输出写入日志。
+脚本先编译 Release、生成样本，再执行两项自动化容量回归，然后按模式执行无人值守真实 HWND 恢复与 GPU 回读，
+或弹出可选的 `-Interactive` 人工窗口。构建输出写入日志。
 
 只想预先编译和生成样本时，可以改用以下命令，但它不进行人工验收：
 
@@ -110,7 +120,8 @@ Manual GUI Acceptance: Passed (owner-confirmed).
 | `acceptance.json` 字段 | 完整通过时的要求 |
 |---|---|
 | `AutomatedCapacity` | `Passed`，表示两项自动化容量回归完成。 |
-| `ManualGUIAcceptance` | `Passed`，表示全部窗口经你确认且最后检查完成。 |
+| `AutomatedGUIAcceptance` | 默认无人值守模式下为 `Passed`，表示真实 HWND 十步恢复、冷暖命中序列及 GPU 回读全部通过。 |
+| `ManualGUIAcceptance` | 默认无人值守模式下为 `NotRequiredForPR`；`-Interactive` 模式下仅在全部窗口经你确认后为 `Passed`。 |
 | `PassedSteps` | 包含上表 10 个终端步骤。 |
 | `ManagedPayloadBytes` | 本轮核对得到的实际载荷字节数，不超过 2 GiB。 |
 

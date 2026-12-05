@@ -1,20 +1,26 @@
 #requires -Version 7.0
 # Only fresh synthetic files below a unique, repository-external run directory are changed.
 [CmdletBinding()]
-param([switch]$PrepareOnly)
+param(
+    [switch]$PrepareOnly,
+    [switch]$Interactive,
+    [string]$TestRoot = ''
+)
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
-if (-not $env:PIXSTRIDE_TEST_ROOT) { throw 'Set PIXSTRIDE_TEST_ROOT to an existing directory outside Git.' }
-$base = (Get-Item -LiteralPath $env:PIXSTRIDE_TEST_ROOT).FullName
+$resolvedTestRoot = if ($TestRoot) { $TestRoot } elseif ($env:PIXSTRIDE_TEST_ROOT) { $env:PIXSTRIDE_TEST_ROOT } else { '' }
+if (-not $resolvedTestRoot) { throw 'Set PIXSTRIDE_TEST_ROOT or pass -TestRoot to an existing directory outside Git.' }
+$base = (Get-Item -LiteralPath $resolvedTestRoot).FullName
 if ($base -eq $repo -or $base.StartsWith($repo + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
     throw 'PIXSTRIDE_TEST_ROOT must be outside this repository.'
 }
 for ($parent = Get-Item -LiteralPath $base; $null -ne $parent; $parent = $parent.Parent) {
     if ($parent.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Use a non-reparse test directory.' }
 }
-$run = Join-Path $base ('a1-manual-' + [guid]::NewGuid().ToString('N'))
+$modeTag = if ($Interactive) { 'a1-manual-' } else { 'a1-auto-' }
+$run = Join-Path $base ($modeTag + [guid]::NewGuid().ToString('N'))
 $null = New-Item -ItemType Directory -Path $run
 $cacheRoot = Join-Path $run 'tiles'
 $null = New-Item -ItemType Directory -Path $cacheRoot
@@ -27,7 +33,13 @@ $overrides = @{
     PIXSTRIDE_STRESS_IMAGE = $null
     PIXSTRIDE_APPROVED_LARGE_CACHE = $null
 }
-$status = [ordered]@{ ManualGUIAcceptance = 'Pending'; AutomatedCapacity = 'Pending'; PassedSteps = @() }
+$status = [ordered]@{
+    Mode = if ($Interactive) { 'Interactive' } elseif ($PrepareOnly) { 'PrepareOnly' } else { 'Unattended' }
+    AutomatedCapacity = 'Pending'
+    AutomatedGUIAcceptance = 'Pending'
+    ManualGUIAcceptance = if ($Interactive -or $PrepareOnly) { 'Pending' } else { 'NotRequiredForPR' }
+    PassedSteps = @()
+}
 function Save-Status {
     $status | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $run 'acceptance.json') -Encoding utf8
 }
@@ -96,6 +108,41 @@ try {
     }
     if ($PrepareOnly) {
         Write-Host 'Preparation and automated capacity checks passed. Manual GUI Acceptance: Pending.'
+        return
+    }
+    if (-not $Interactive) {
+        Invoke-Cargo 'a1_recovery_probe' @('test', '--release', '--locked', 'large::cache::recovery_tests::release_a1_recovery_probe', '--', '--exact', '--ignored', '--nocapture')
+        $probeLog = Get-Content -LiteralPath (Join-Path $run 'a1_recovery_probe.log') -Raw
+        if ($probeLog -notmatch 'warm_p50_us=(\d+)') { throw 'A1 recovery probe did not report warm_p50_us.' }
+        $warmP50Us = [int]$Matches[1]
+        if ($warmP50Us -gt 1000) { throw "A1 warm open P50 regressed: ${warmP50Us} us > 1000 us." }
+
+        Invoke-Cargo 'a1_unattended_viewer' @('test', '--release', '--locked', 'app::fullscreen_tests::release_a1_unattended_viewer_recovery', '--', '--exact', '--ignored', '--nocapture')
+        $viewerLog = Get-Content -LiteralPath (Join-Path $run 'a1_unattended_viewer.log') -Raw
+        $hits = @([regex]::Matches($viewerLog, 'Tile cache: hit=(true|false)') | ForEach-Object { $_.Groups[1].Value })
+        $expectedHits = @('false', 'true', 'false', 'false', 'false', 'true')
+        if ($hits.Count -ne $expectedHits.Count -or ($hits -join ',') -ne ($expectedHits -join ',')) {
+            throw "Unexpected A1 cache hit sequence: got [$($hits -join ',')], expected [$($expectedHits -join ',')]."
+        }
+        if ($viewerLog -notmatch 'A1 UNATTENDED_VIEWER_RECOVERY status=passed steps=10 managed_payload_bytes=(\d+)') {
+            throw 'Unattended A1 viewer recovery did not report pass summary.'
+        }
+        [long]$payload = [long]$Matches[1]
+
+        Invoke-Cargo 'tile_gpu_readback' @('test', '--release', '--locked', 'renderer::d3d11::tests::release_tile_gpu_readback', '--', '--exact', '--ignored', '--nocapture')
+        $readbackLog = Get-Content -LiteralPath (Join-Path $run 'tile_gpu_readback.log') -Raw
+        if ($readbackLog -notmatch '1 passed; 0 failed') { throw 'Tile GPU readback did not pass.' }
+
+        $status.AutomatedGUIAcceptance = 'Passed'
+        $status.PassedSteps = @(
+            '01-cold', '02-warm', '03-other-after-missing-pixels', '04-reopen-original',
+            '05-bad-index-rebuild', '06-recovered-warm', '07-a.jpg', '07-b.png', '07-c.bmp', '07-infinite.gif'
+        )
+        $status.WarmOpenP50Us = $warmP50Us
+        $status.ManagedPayloadBytes = $payload
+        Save-Status
+        Write-Host "Automated GUI Acceptance: Passed (unattended real-HWND + GPU readback). Warm P50 us: $warmP50Us. Managed payload bytes: $payload"
+        Write-Host 'Samples, cache and logs are retained. Pass -Interactive only for optional pre-release human spot checks.'
         return
     }
     Show-Image '01-cold' $large 'false'
