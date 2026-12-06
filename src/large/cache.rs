@@ -319,21 +319,30 @@ struct RowWriter<'a, W> {
 impl<'a, W: Write + Seek> RowWriter<'a, W> {
     fn new(plan: &Plan, output: &'a mut W, strip_budget: usize) -> Result<Self> {
         let count = plan.tiles.len();
-        // Level k 每 2^k 个源行才产出一行，按实际活跃速率加权估算所需行批大小。
-        let weighted_row_bytes: usize = plan
+        // 行批预算必须按“同一时刻活跃的槽位”分摊。所有层在同一次扫描里并行推进，每条带的
+        // 每一列都在积累行批；相邻带交接时新旧两带的槽位还会短暂共存（push_row 先补上带末行，
+        // 再写本带，最后一行再开出下一带首行）。若按单个 Tile 估算，每个活跃槽位都按整份预算
+        // 预留，合计瞬间超支，预留退化成每次只增一行，写盘碎成约 5 KB/次。
+        let concurrent_tiles = plan
             .levels
             .iter()
             .enumerate()
             .map(|(level, l)| {
-                let row_bytes = (l.width as usize + l.columns as usize * 2) * 4;
-                row_bytes.div_ceil(1usize << level.min(20))
+                l.columns as usize * 2
+                    + plan
+                        .levels
+                        .get(level + 1)
+                        .map_or(0, |next| next.columns as usize)
             })
-            .sum();
+            .sum::<usize>()
+            .max(1);
         let max_tile_rows = (plan.edge as usize) + 2;
-        let max_rows_per_flush = if strip_budget == 0 || weighted_row_bytes == 0 {
+        // 槽位行宽只取决于 Tile 边长，与层宽无关。
+        let slot_row_bytes = (plan.edge as usize + 2) * 4;
+        let max_rows_per_flush = if strip_budget == 0 {
             1
         } else {
-            (strip_budget / weighted_row_bytes).clamp(1, max_tile_rows) as u32
+            (strip_budget / concurrent_tiles / slot_row_bytes.max(1)).clamp(1, max_tile_rows) as u32
         };
         let mut slots = Vec::new();
         slots
