@@ -50,6 +50,14 @@ fn main() {
         "PSTile",
         "ps_4_1",
     );
+    // 棋盘背景只用 SV_Position，VS 复用 VSMain（test_vs.cso）的全屏三角形，因此只额外产出一个 PS。
+    compile_shader(
+        &fxc,
+        shader,
+        &out_dir.join("checker_ps.cso"),
+        "PSChecker",
+        "ps_4_1",
+    );
 }
 
 fn find_fxc() -> Option<PathBuf> {

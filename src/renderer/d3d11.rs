@@ -64,6 +64,7 @@ use windows::{
 use crate::app::ViewMode;
 use crate::{
     app::{GpuProbeReply, RenderSnapshot, RequestOrigin, Shared},
+    checker::{CHECKER_CLEAR, CheckerAffine},
     diagnostics::Metric,
     image::{DecodedImage, ImageBudget, PixelFormat, SourceIdentity},
     view_transform::ViewTransform,
@@ -72,6 +73,9 @@ use crate::{
 const TEST_TEXTURE_SIZE: u32 = 256;
 const VERTEX_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tile_vs.cso"));
 const PIXEL_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/test_ps.cso"));
+/// 棋盘背景复用 VSMain 的 `SV_VertexID` 全屏三角形，只换 Pixel Shader；不新建输入布局。
+const FULLSCREEN_VERTEX_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/test_vs.cso"));
+const CHECKER_PIXEL_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/checker_ps.cso"));
 
 #[cfg(test)]
 pub(crate) fn render_thread(hwnd_value: isize, shared: Arc<Shared>) -> Result<()> {
@@ -124,6 +128,10 @@ struct Renderer {
     vertex_shader: ID3D11VertexShader,
     quad_constants: ID3D11Buffer,
     pixel_shader: ID3D11PixelShader,
+    // 棋盘背景：一次全屏 Draw，只绑 PS b1 常量，不碰 t0/s0，也不引入每帧分配。
+    background_vertex_shader: ID3D11VertexShader,
+    background_pixel_shader: ID3D11PixelShader,
+    background_constants: ID3D11Buffer,
     sampler: ID3D11SamplerState,
     blend: ID3D11BlendState,
     rasterizer: ID3D11RasterizerState,
@@ -226,6 +234,42 @@ impl Renderer {
         unsafe { device.CreatePixelShader(PIXEL_SHADER, None, Some(&mut pixel_shader)) }
             .context("创建 Pixel Shader 失败")?;
         let pixel_shader = pixel_shader.context("D3D11 未返回 Pixel Shader")?;
+        // 棋盘背景：独立 VS/PS 与 32 字节逆仿射常量，尺寸与 CheckerAffine 的 float4×2 一致。
+        let mut background_vertex_shader = None;
+        // SAFETY: 内嵌 DXBC 由本 crate 构建期生成且全程有效；输出槽是本栈帧的空 Option。
+        unsafe {
+            device.CreateVertexShader(
+                FULLSCREEN_VERTEX_SHADER,
+                None,
+                Some(&mut background_vertex_shader),
+            )
+        }
+        .context("创建全屏背景 Vertex Shader 失败")?;
+        let background_vertex_shader =
+            background_vertex_shader.context("D3D11 未返回全屏背景 Vertex Shader")?;
+        let mut background_pixel_shader = None;
+        // SAFETY: 同上；返回的 COM 接口立即由 Renderer 持有。
+        unsafe {
+            device.CreatePixelShader(
+                CHECKER_PIXEL_SHADER,
+                None,
+                Some(&mut background_pixel_shader),
+            )
+        }
+        .context("创建棋盘 Pixel Shader 失败")?;
+        let background_pixel_shader =
+            background_pixel_shader.context("D3D11 未返回棋盘 Pixel Shader")?;
+        let mut background_constants = None;
+        let background_desc = D3D11_BUFFER_DESC {
+            ByteWidth: std::mem::size_of::<CheckerAffine>() as u32,
+            Usage: windows::Win32::Graphics::Direct3D11::D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+            ..Default::default()
+        };
+        // SAFETY: 32 字节（16 的倍数）常量缓冲与 CheckerView 声明一致，无初始裸指针。
+        unsafe { device.CreateBuffer(&background_desc, None, Some(&mut background_constants)) }
+            .context("创建棋盘常量缓冲失败")?;
+        let background_constants = background_constants.context("未返回棋盘常量缓冲")?;
         let sampler = create_sampler(&device)?;
         let blend = create_alpha_blend(&device)?;
         let rasterizer = create_rasterizer(&device)?;
@@ -256,6 +300,9 @@ impl Renderer {
             vertex_shader,
             quad_constants,
             pixel_shader,
+            background_vertex_shader,
+            background_pixel_shader,
+            background_constants,
             sampler,
             blend,
             rasterizer,
@@ -643,11 +690,6 @@ impl Renderer {
             bail!("渲染目标尚未创建");
         };
 
-        let color = if snapshot.texture_index == 0 {
-            [0.035, 0.045, 0.065, 1.0]
-        } else {
-            [0.015, 0.025, 0.04, 1.0]
-        };
         let (srv, image_width, image_height) = if let Some(key) = self.current_image.as_ref() {
             let (srv, _, _, _) = self
                 .image_cache
@@ -667,14 +709,18 @@ impl Renderer {
                 TEST_TEXTURE_SIZE,
             )
         };
-        let quad = ViewTransform::new(
+        let view = ViewTransform::new(
             (image_width, image_height),
             (snapshot.width, snapshot.height),
             snapshot.view_mode,
             snapshot.zoom,
             snapshot.pan,
-        )
-        .and_then(|view| view.quad());
+        );
+        // 背景与图像共用同一份几何：逆仿射每帧只在 Render Thread 上算一次，落在栈上，无分配。
+        let background = view.as_ref().and_then(|view| {
+            CheckerAffine::new(view.scale, view.offset, (snapshot.width, snapshot.height))
+        });
+        let quad = view.as_ref().and_then(|view| view.quad());
         let viewport = D3D11_VIEWPORT {
             TopLeftX: 0.0,
             TopLeftY: 0.0,
@@ -688,12 +734,35 @@ impl Renderer {
         unsafe {
             self.context
                 .OMSetRenderTargets(Some(&[Some(render_target.clone())]), None);
-            self.context.ClearRenderTargetView(render_target, &color);
+            // 清屏色取棋盘暗格作兜底：背景 quad 因几何非法缺席时画面仍是正确的深灰，不露出未定义内容。
+            self.context
+                .ClearRenderTargetView(render_target, &CHECKER_CLEAR);
             self.context.RSSetViewports(Some(&[viewport]));
             self.context.RSSetState(&self.rasterizer);
             self.context.OMSetBlendState(&self.blend, None, u32::MAX);
             self.context
                 .IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            // 图像/瓦片之前先铺满整个视口的棋盘背景：透明像素下面必须是棋盘，而不是纯色。
+            // 一次 Draw、无纹理、无 SRV/Sampler 绑定变化；随后的图像与瓦片绘制各自重绑自己的 shader。
+            if let Some(affine) = background {
+                // SAFETY: `affine` 是 32 字节 `#[repr(C)]` POD，与按同一尺寸创建的常量缓冲一致，
+                // UpdateSubresource 在返回前完成复制；常量缓冲与两个 shader 都由本 Render Thread 持有。
+                self.context.UpdateSubresource(
+                    &self.background_constants,
+                    0,
+                    None,
+                    (&raw const affine).cast(),
+                    0,
+                    0,
+                );
+                self.context
+                    .PSSetConstantBuffers(1, Some(&[Some(self.background_constants.clone())]));
+                self.context
+                    .VSSetShader(&self.background_vertex_shader, None);
+                self.context
+                    .PSSetShader(&self.background_pixel_shader, None);
+                self.context.Draw(3, 0);
+            }
             self.context.VSSetShader(&self.vertex_shader, None);
             self.context.PSSetShader(&self.pixel_shader, None);
             self.context.PSSetShaderResources(0, Some(&[Some(srv)]));
@@ -721,6 +790,49 @@ impl Renderer {
             tiles.draw(&self.context, snapshot);
         }
         Ok(())
+    }
+
+    /// 回读当前 Render Target 的可见像素。探针用它验证“画上去的到底是什么”，而不是 Present 是否成功。
+    #[cfg(test)]
+    fn target_pixels(&self) -> Result<Vec<u8>> {
+        // SAFETY: Render Target 由本 Renderer 持有；引用在只读 staging 复制结束前保持有效。
+        let source: ID3D11Texture2D =
+            unsafe { self.render_target.as_ref().unwrap().GetResource() }?.cast()?;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: source 存活；desc 指向本栈帧可写结构。
+        unsafe { source.GetDesc(&mut desc) };
+        desc.Usage = windows::Win32::Graphics::Direct3D11::D3D11_USAGE_STAGING;
+        desc.BindFlags = 0;
+        desc.CPUAccessFlags = windows::Win32::Graphics::Direct3D11::D3D11_CPU_ACCESS_READ.0 as u32;
+        let mut staging = None;
+        // SAFETY: 沿用 Render Target 的尺寸/格式，测试只创建小缓冲，无初始指针。
+        unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut staging)) }?;
+        let staging = staging.context("缺少几何回读 staging")?;
+        let mut mapped = windows::Win32::Graphics::Direct3D11::D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: 同一线程独占 Context；Map(READ) 等待复制完成，不以 Present 或帧延迟事件代替同步。
+        unsafe {
+            self.context.CopyResource(&staging, &source);
+            self.context.Map(
+                &staging,
+                0,
+                windows::Win32::Graphics::Direct3D11::D3D11_MAP_READ,
+                0,
+                Some(&mut mapped),
+            )?;
+        }
+        let mut bytes = Vec::new();
+        for y in 0..desc.Height as usize {
+            // SAFETY: Map 已成功，行数/宽度来自同一纹理；RowPitch 保证有效行容量，借用不越过 Unmap。
+            bytes.extend_from_slice(unsafe {
+                std::slice::from_raw_parts(
+                    (mapped.pData as *const u8).add(y * mapped.RowPitch as usize),
+                    desc.Width as usize * 4,
+                )
+            });
+        }
+        // SAFETY: 所有行切片均已复制并结束借用，配对成功的 Map。
+        unsafe { self.context.Unmap(&staging, 0) };
+        Ok(bytes)
     }
 
     fn draw(&mut self, snapshot: &RenderSnapshot, shared: &Shared) -> Result<()> {
@@ -1242,6 +1354,7 @@ mod tests {
         );
     }
     /// GPU 回读校验跨 Tile 边界与预乘 Alpha；不依赖人工观察窗口。
+    /// 背景与正式路径一致，是先铺满视口的图像空间棋盘，再画瓦片：半透明瓦片下面的格子必须逐位命中参考公式。
     /// 第二阶段把视口平移到含 1 像素窄列的区域，验证小层瓦片写进整槽左上角后的裁剪仍然正确。
     #[test]
     #[ignore = "C3 Release GPU 回读，需要硬件或 WARP"]
@@ -1294,6 +1407,25 @@ mod tests {
             )?;
             device.CreatePixelShader(PIXEL_SHADER, None, Some(&mut shader))?;
         }
+        // 棋盘背景按正式绘制路径一起画上去：瓦片的半透明区必须露出图像空间格子，而不是探针自造的纯色。
+        let checker_desc = D3D11_BUFFER_DESC {
+            ByteWidth: std::mem::size_of::<CheckerAffine>() as u32,
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+            ..Default::default()
+        };
+        let mut background_vs = None;
+        let mut background_ps = None;
+        let mut background_cb = None;
+        // SAFETY: 三个对象都由本测试线程创建并在调用结束前保持存活；常量缓冲 32 字节是 16 的倍数。
+        unsafe {
+            device.CreateVertexShader(FULLSCREEN_VERTEX_SHADER, None, Some(&mut background_vs))?;
+            device.CreatePixelShader(CHECKER_PIXEL_SHADER, None, Some(&mut background_ps))?;
+            device.CreateBuffer(&checker_desc, None, Some(&mut background_cb))?;
+        }
+        let background_vs = background_vs.context("缺少全屏背景 Vertex Shader")?;
+        let background_ps = background_ps.context("缺少棋盘 Pixel Shader")?;
+        let background_cb = background_cb.context("缺少棋盘常量缓冲")?;
         let target: ID3D11RenderTargetView = target.context("缺少渲染目标")?;
         let output: ID3D11Texture2D = output.context("缺少输出纹理")?;
         let sampler = create_sampler(&device)?;
@@ -1302,7 +1434,7 @@ mod tests {
         // SAFETY: Context 和所有绑定资源由测试当前线程独占，数组在调用期间有效。
         unsafe {
             context.OMSetRenderTargets(Some(&[Some(target.clone())]), None);
-            context.ClearRenderTargetView(&target, &[0.1, 0.2, 0.3, 1.0]);
+            context.ClearRenderTargetView(&target, &CHECKER_CLEAR);
             context.OMSetBlendState(&blend, None, u32::MAX);
             context.RSSetState(&rasterizer);
             context.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -1321,11 +1453,23 @@ mod tests {
             device.CreateTexture2D(&staging_desc, None, Some(&mut staging))?;
         }
         let staging: ID3D11Texture2D = staging.context("缺少回读纹理")?;
-        // 先把该视口需要的瓦片全部写进图集，再清屏重画并逐像素比对；base 是当前视口最左列的原图列号。
+        // 先把该视口需要的瓦片全部写进图集，再清屏重画并逐像素比对；base 是当前视口最左列的原图列号，
+        // affine 是该视口的棋盘逆仿射（NativePixels、图像 2049×17、客户区 1025×17，scale 恒为 1）。
         let verify_view = |tiles: &mut crate::renderer::tiles::Tiles,
                            view: &RenderSnapshot,
-                           base: usize|
-         -> anyhow::Result<usize> {
+                           base: usize,
+                           offset_x: f64|
+         -> anyhow::Result<(usize, usize)> {
+            let affine = CheckerAffine::new(1.0, (offset_x, 0.0), (1025, 17))
+                .context("Tile 回读视图无法给出棋盘仿射")?;
+            let viewport = D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: 1025.0,
+                Height: 17.0,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
             let deadline = Instant::now() + std::time::Duration::from_secs(10);
             loop {
                 tiles.pump(&device, &context, &shared, view)?;
@@ -1341,8 +1485,23 @@ mod tests {
                     );
                 }
             }
+            // SAFETY: 背景资源由本测试线程持有；affine 是 32 字节 `#[repr(C)]` POD，
+            // UpdateSubresource 在返回前完成复制；Viewport 切片在调用期间有效。
             unsafe {
-                context.ClearRenderTargetView(&target, &[0.1, 0.2, 0.3, 1.0]);
+                context.RSSetViewports(Some(&[viewport]));
+                context.ClearRenderTargetView(&target, &CHECKER_CLEAR);
+                context.UpdateSubresource(
+                    &background_cb,
+                    0,
+                    None,
+                    (&raw const affine).cast(),
+                    0,
+                    0,
+                );
+                context.PSSetConstantBuffers(1, Some(&[Some(background_cb.clone())]));
+                context.VSSetShader(&background_vs, None);
+                context.PSSetShader(&background_ps, None);
+                context.Draw(3, 0);
             }
             tiles.draw(&context, view);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
@@ -1351,7 +1510,8 @@ mod tests {
                 context.CopyResource(&staging, &output);
                 context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
             }
-            let result = (|| -> anyhow::Result<usize> {
+            let result = (|| -> anyhow::Result<(usize, usize)> {
+                let mut light = 0usize;
                 for y in 0..17usize {
                     for x in 0..1025usize {
                         let ox = x + base;
@@ -1365,10 +1525,15 @@ mod tests {
                                 4,
                             )
                         };
+                        let cell = affine.byte_at(x as f32 + 0.5, y as f32 + 0.5);
+                        light += usize::from(cell == crate::checker::CHECKER_LIGHT_BYTE);
+                        // 混合按 0-255 计：premult + 背景字节 × (1 - alpha/255)，与旧探针的 25.5/51/76.5 同尺度。
+                        let background = f32::from(cell);
                         for c in 0..3 {
                             let premult = (src[c] * alpha + 127) / 255;
+                            // 三通道共用同一档棋盘灰阶；alpha 为 255 时背景不参与，仍要求逐位命中源像素。
                             let expected = (premult as f32
-                                + [25.5, 51.0, 76.5][c] * (1.0 - alpha as f32 / 255.0))
+                                + background * (1.0 - alpha as f32 / 255.0))
                                 .round() as i16;
                             anyhow::ensure!(
                                 (i16::from(actual[c]) - expected).abs() <= 2,
@@ -1379,7 +1544,7 @@ mod tests {
                         anyhow::ensure!(actual[3] == 255, "输出 Alpha 不符");
                     }
                 }
-                Ok(1025 * 17)
+                Ok((1025 * 17, light))
             })();
             // SAFETY: Map 已成功，且以上读取已结束；无论断言结果如何均配对 Unmap。
             unsafe {
@@ -1387,12 +1552,17 @@ mod tests {
             }
             result
         };
-        let first = verify_view(&mut tiles, &snapshot, 512)?;
+        let (first, first_light) = verify_view(&mut tiles, &snapshot, 512, -512.0)?;
         // 平移到包含 1 像素窄列（原图第 2048 列）的区域：该瓦片只有 3×19 个纹素有效，
         // 必须留在整槽左上角自己的 (w+2)×(h+2) 区域内，UV 裁剪错位会立刻体现为像素不符。
         shared.pan_by(-512.0, 0.0);
         let panned = shared.current_snapshot();
-        let second = verify_view(&mut tiles, &panned, 1024)?;
+        let (second, second_light) = verify_view(&mut tiles, &panned, 1024, -1024.0)?;
+        // 两个视口的棋盘相位相差 512 图像像素 = 16 格，参考公式随之整体移动，亮格数仍两档齐备。
+        anyhow::ensure!(
+            first_light > 0 && first_light < first && second_light > 0 && second_light < second,
+            "瓦片路径没有画上棋盘: {first_light}/{first}, {second_light}/{second}"
+        );
         // SAFETY: 读取全部结束，ClearState 只释放测试线程自己的绑定。
         unsafe {
             context.ClearState();
@@ -1401,7 +1571,8 @@ mod tests {
         std::fs::remove_dir_all(root)?;
         println!(
             "GPU readback: {first} + {second} pixels over two viewports, \
-             tile boundary, narrow-column slice crop and premultiplied alpha passed"
+             tile boundary, narrow-column slice crop, premultiplied alpha and image-space checker \
+             background (light cells {first_light} + {second_light}) passed"
         );
         Ok(())
     }

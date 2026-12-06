@@ -105,6 +105,8 @@ fn release_animation_gpu_frames() -> Result<()> {
     let mut texture_id = None;
     let oracle = fixture::oracle();
     let mut times = Vec::new();
+    // 十帧里保持 alpha 0（即透出 GPU 棋盘）的画布像素总数，用作“CPU 不压底色”的证据计数。
+    let mut transparent_pixels = 0usize;
     for ordinal in 0..10 {
         let frame = next(&worker, key)?;
         let mut expected = oracle[ordinal % 5].clone();
@@ -145,11 +147,20 @@ fn release_animation_gpu_frames() -> Result<()> {
         }
         // 先释放 CPU 帧，再等待 GPU 回读；证明源像素无需保活到 GPU 执行完成。
         drop(frame);
-        assert_eq!(
-            readback(&device, &context, &texture)?,
-            expected,
-            "ordinal={ordinal}"
-        );
+        let actual = readback(&device, &context, &texture)?;
+        assert_eq!(actual, expected, "ordinal={ordinal}");
+        // CPU 合成不把任何观看器底色压进画布：恢复区保持 alpha 0（预乘即三通道同零），
+        // 可见背景唯一地由 GPU 那张图像空间棋盘给出，逐位一致性见 view_tests 的同名回读。
+        for (index, pixel) in actual.chunks_exact(4).enumerate() {
+            if pixel[3] == 0 {
+                assert_eq!(
+                    pixel,
+                    &[0, 0, 0, 0][..],
+                    "ordinal={ordinal} pixel={index} 残留了 CPU 底色"
+                );
+                transparent_pixels += 1;
+            }
+        }
     }
     wait_state(&worker, |s| s.phase == Phase::Completed);
     assert_eq!(worker.snapshot().credits, 0);
@@ -163,8 +174,12 @@ fn release_animation_gpu_frames() -> Result<()> {
     assert_eq!(gpu.bytes(), 0);
     let shutdown = stop(&mut worker)?;
     times.sort_unstable();
+    assert!(
+        transparent_pixels > 0,
+        "动画帧没有出现 alpha 0 像素，透明语义走偏"
+    );
     println!(
-        "GPU animation exact_pixels=120 uploads=10 texture_objects=1 payload_peak={} upload_p50_us={} upload_p95_us={} shutdown_us={} credits={} bytes={}",
+        "GPU animation exact_pixels=120 uploads=10 texture_objects=1 transparent_pixels={transparent_pixels} payload_peak={} upload_p50_us={} upload_p95_us={} shutdown_us={} credits={} bytes={}",
         gpu.peak,
         times[4],
         times[9],

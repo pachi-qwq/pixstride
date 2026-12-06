@@ -3,6 +3,7 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 mod app;
+mod checker;
 mod diagnostics;
 mod image;
 mod large;

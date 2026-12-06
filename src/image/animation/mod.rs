@@ -36,6 +36,7 @@ pub(crate) struct SessionKey {
 /// Disposal 2 的明确输入策略，不代表 Viewer 的最终默认值。
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum RestoreBackground {
+    /// 画布保持 alpha 0，恢复区透出渲染层的图像空间棋盘背景，而不是某个 CPU 底色。
     Transparent,
     #[cfg_attr(
         not(test),
@@ -658,9 +659,13 @@ fn produce(core: &Arc<Core>, key: SessionKey, request: &Request) -> Result<()> {
         s.metadata = Some(Arc::clone(&metadata));
         core.notify();
     }
+    // 透明画布不再携带任何观看器底色：可见背景是渲染层那张锚定图像空间的棋盘（`checker.rs` 的常量
+    // 与 HLSL 双向对齐），CPU 侧只写 alpha 0，避免同一背景出现两套算法。
     let background = match request.background {
-        RestoreBackground::Transparent => [0; 4],
-        RestoreBackground::LogicalScreen => metadata.logical_background.unwrap_or([0; 4]),
+        RestoreBackground::Transparent => compose::CanvasBackground::Viewer,
+        RestoreBackground::LogicalScreen => {
+            compose::CanvasBackground::Solid(metadata.logical_background.unwrap_or([0; 4]))
+        }
     };
     let mut composer =
         compose::Composer::new(&core.pool, metadata.width, metadata.height, background)?;
