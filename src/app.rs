@@ -518,6 +518,11 @@ impl Shared {
         );
     }
 
+    /// GIF 是否被用户暂停。只读状态，播放控制仍由 `toggle_animation_pause` 唯一负责。
+    pub(crate) fn animation_paused(&self) -> bool {
+        self.pending().animation_control.user_paused
+    }
+
     /// 当前视图正在显示的图片（世代与像素尺寸）。还没上图时返回 `None`，标题栏据此省略尺寸段。
     pub(crate) fn viewed_image(&self) -> Option<(u64, (u32, u32))> {
         self.pending().view_image
@@ -1371,7 +1376,13 @@ fn process_window_action(
         return;
     };
     match action {
-        WindowAction::ToggleAnimation => context.shared.toggle_animation_pause(),
+        WindowAction::ToggleAnimation => {
+            context.shared.toggle_animation_pause();
+            // 暂停状态要立刻反映到标题栏，否则用户只能靠画面静止来判断。
+            if let Some(path) = context.navigation.current_path.clone() {
+                refresh_image_title(context, hwnd, &path);
+            }
+        }
         WindowAction::Open => {
             window::cancel_drag(context);
             stop_navigation(context, loader);
@@ -1484,6 +1495,32 @@ fn window_title(
     parts.join(" | ")
 }
 
+/// 标题栏的状态段：大图构建进度优先（它有时限且需要百分比），其次是 GIF 已暂停。
+///
+/// 只读现有状态，不新增计时或通知；构建完成（Ready）后不再占用标题。
+fn title_state(context: &WindowContext) -> Option<String> {
+    let progress = context
+        .shared
+        .large_progress
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let building = progress.as_ref().is_some_and(|(generation, stage, _)| {
+        *generation == context.navigation.generation
+            && !matches!(stage, crate::large::progress::Stage::Ready)
+    });
+    if building {
+        // SAFETY-free：只读锁内已有的阶段值，description 不触碰共享状态。
+        let stage = progress.as_ref().map(|(_, stage, _)| *stage);
+        drop(progress);
+        return stage.map(|stage| stage.description());
+    }
+    drop(progress);
+    context
+        .shared
+        .animation_paused()
+        .then(|| "已暂停".to_string())
+}
+
 /// 用当前视图与导航状态刷新标题；拿不到尺寸或目录时退回文件名，不做假数据。
 fn refresh_image_title(
     context: &WindowContext,
@@ -1505,9 +1542,10 @@ fn refresh_image_title(
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_else(|| path.display().to_string());
+    let state = title_state(context);
     set_window_title(
         hwnd,
-        &window_title(&file_name, size, snapshot.zoom, position, None),
+        &window_title(&file_name, size, snapshot.zoom, position, state.as_deref()),
     );
 }
 
