@@ -53,7 +53,7 @@ function Save-Report {
     $report | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $run 'verify-report.json') -Encoding utf8
 }
 
-function Invoke-GateStep([string]$Name, [string]$Exe, [string[]]$CommandArguments, [hashtable]$StepEnv = @{}) {
+function Invoke-GateStep([string]$Name, [string]$Exe, [string[]]$CommandArguments, [hashtable]$StepEnv = @{}, [switch]$RequireTested) {
     $log = Join-Path $run ($Name + '.log')
     $prev = @{}
     foreach ($k in $StepEnv.Keys) {
@@ -84,7 +84,19 @@ function Invoke-GateStep([string]$Name, [string]$Exe, [string[]]$CommandArgument
         Save-Report
         throw "Verification step failed: $Name. Inspect $log"
     }
-    return (Get-Content -LiteralPath $log -Raw)
+    $text = Get-Content -LiteralPath $log -Raw
+    if ($RequireTested) {
+        # 过滤器打错时 cargo test 跑 0 个用例仍退出 0；探针步骤必须真的执行了用例。
+        $m = [regex]::Matches($text, 'test result: ok\. (\d+) passed')
+        $total = 0
+        foreach ($g in $m) { $total += [int]$g.Groups[1].Value }
+        if ($total -lt 1) {
+            $report.Status = 'Failed'
+            Save-Report
+            throw "Verification step $Name executed zero tests. Check the test path in this script."
+        }
+    }
+    return $text
 }
 
 Push-Location $repo
@@ -119,12 +131,12 @@ try {
             throw "Unexpected A1 cache hit sequence: $($hits -join ',')"
         }
 
-        $null = Invoke-GateStep 'probe-tile-gpu-readback' 'cargo' @('test', '--release', '--locked', 'renderer::d3d11::tests::release_tile_gpu_readback', '--', '--exact', '--ignored', '--nocapture')
-        $null = Invoke-GateStep 'probe-view-transform-gpu-pixels' 'cargo' @('test', '--release', '--locked', 'renderer::view_tests::release_view_transform_gpu_pixels', '--', '--exact', '--ignored', '--nocapture')
-        $null = Invoke-GateStep 'probe-fullscreen-gpu-pixels' 'cargo' @('test', '--release', '--locked', 'renderer::view_tests::release_fullscreen_gpu_pixels', '--', '--exact', '--ignored', '--nocapture')
+        $null = Invoke-GateStep 'probe-tile-gpu-readback' 'cargo' @('test', '--release', '--locked', 'renderer::d3d11::tests::release_tile_gpu_readback', '--', '--exact', '--ignored', '--nocapture') -RequireTested
+        $null = Invoke-GateStep 'probe-view-transform-gpu-pixels' 'cargo' @('test', '--release', '--locked', 'renderer::d3d11::view_tests::release_view_transform_gpu_pixels', '--', '--exact', '--ignored', '--nocapture') -RequireTested
+        $null = Invoke-GateStep 'probe-fullscreen-gpu-pixels' 'cargo' @('test', '--release', '--locked', 'renderer::d3d11::view_tests::release_fullscreen_gpu_pixels', '--', '--exact', '--ignored', '--nocapture') -RequireTested
         $fullscreenCache = Join-Path $run 'tiles-fullscreen-viewer'
         $null = New-Item -ItemType Directory -Path $fullscreenCache
-        $null = Invoke-GateStep 'probe-fullscreen-viewer' 'cargo' @('test', '--release', '--locked', 'app::fullscreen_tests::release_fullscreen_viewer', '--', '--exact', '--ignored', '--nocapture') @{
+        $null = Invoke-GateStep 'probe-fullscreen-viewer' 'cargo' @('test', '--release', '--locked', 'app::fullscreen_tests::release_fullscreen_viewer', '--', '--exact', '--ignored', '--nocapture') -RequireTested @{
             PIXSTRIDE_TILE_CACHE = $fullscreenCache
         }
     }
