@@ -12,17 +12,18 @@ use windows::{
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Input::KeyboardAndMouse::{
-                GetKeyState, ReleaseCapture, SetCapture, VK_1, VK_CONTROL, VK_F, VK_LEFT, VK_O,
-                VK_RIGHT,
+                GetKeyState, ReleaseCapture, SetCapture, VK_1, VK_CONTROL, VK_F, VK_F4, VK_LEFT,
+                VK_O, VK_RIGHT,
             },
             WindowsAndMessaging::{
                 CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW,
                 DefWindowProcW, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, IDC_ARROW,
-                LoadCursorW, RegisterClassW, SIZE_MINIMIZED, SWP_NOACTIVATE, SWP_NOZORDER,
-                SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CANCELMODE, WM_CAPTURECHANGED,
-                WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP,
-                WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-                WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SIZE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+                LoadCursorW, PostMessageW, RegisterClassW, SIZE_MINIMIZED, SWP_NOACTIVATE,
+                SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CANCELMODE,
+                WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN,
+                WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+                WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SIZE, WM_SYSKEYDOWN, WNDCLASSW,
+                WS_OVERLAPPEDWINDOW,
             },
         },
     },
@@ -250,6 +251,18 @@ unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
+        // 无边框全屏会移除 WS_OVERLAPPEDWINDOW（连同 WS_SYSMENU），DefWindowProc 因此不再把
+        // 带 Alt 上下文的 F4 合成为 SC_CLOSE；这里显式还原该关闭路径。
+        WM_SYSKEYDOWN
+            if wparam.0 == VK_F4.0 as usize
+                && lparam.0 & (1 << 29) != 0
+                && !context.close_started =>
+        {
+            // SAFETY: 只向当前线程自有的 HWND 投递 WM_CLOSE，不触碰其他窗口或线程的队列。
+            unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM::default(), LPARAM::default()) }
+                .ok();
+            LRESULT(0)
+        }
         WM_CLOSE => {
             if !context.close_started {
                 cancel_drag(context);
