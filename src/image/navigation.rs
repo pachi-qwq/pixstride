@@ -58,10 +58,21 @@ impl ImageDirectory {
         let files = Self::collect(directory)?;
 
         let current_key = path_key(current);
+        // 空目录与"当前文件不见了"是两件事，混成一句会让人以为程序丢了文件。
+        anyhow::ensure!(
+            !files.is_empty(),
+            "该目录里没有可显示的图片：{}",
+            directory.display()
+        );
         let selected = files
             .iter()
             .position(|path| path_key(path) == current_key)
-            .context("当前图片在目录扫描期间已被删除或改名")?;
+            .with_context(|| {
+                format!(
+                    "当前图片已被删除、改名，或格式不再受支持：{}",
+                    current.display()
+                )
+            })?;
         Ok(Self { files, selected })
     }
 
@@ -250,7 +261,40 @@ mod tests {
     fn missing_selected_file_is_reported() {
         let directory = TestDirectory::new();
         directory.file("present.png");
-        assert!(ImageDirectory::scan(&directory.0, Path::new("missing.png")).is_err());
+        let error = ImageDirectory::scan(&directory.0, Path::new("missing.png"))
+            .expect_err("当前文件不在目录里必须报错");
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("已被删除、改名") || text.contains("格式不再受支持"),
+            "应说明是当前文件的问题而不是目录空：{text}"
+        );
+    }
+
+    /// 空目录与"当前文件不见了"必须报不同的话：把前者说成后者会让人以为程序弄丢了自己的图片。
+    #[test]
+    fn empty_directory_is_reported_as_empty_not_as_a_lost_file() {
+        let barren = TestDirectory::new();
+        barren.file("notes.txt");
+        barren.file("video.mp4");
+        let error = ImageDirectory::scan(&barren.0, &barren.0.join("notes.txt"))
+            .expect_err("没有任何图片的目录不该扫描成功");
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("没有可显示的图片"),
+            "空目录要说清是没有图片：{text}"
+        );
+        assert!(
+            !text.contains("已被删除"),
+            "不该把空目录误报成文件丢失：{text}"
+        );
+        // 目录真的不存在时仍走原来的读目录错误，不被空态分支吞掉。
+        let ghost = TestDirectory::new().0.join("never-existed");
+        let other =
+            ImageDirectory::scan(&ghost, &ghost.join("a.png")).expect_err("不存在的目录必须报错");
+        assert!(
+            format!("{other:#}").contains("无法扫描图片目录"),
+            "目录不存在的提示应指向扫描失败：{other:#}"
+        );
     }
 
     #[test]
