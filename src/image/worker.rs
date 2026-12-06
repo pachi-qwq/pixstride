@@ -509,6 +509,7 @@ impl ImageLoader {
 
     /// GPU 未命中后提交一次解码；调用者和 Worker 都必须使用同一选择代际。
     pub(crate) fn request_decode(&self, selection: ResolvedSelection) {
+        crate::diagnostics::cold_start_mark("decode_queued");
         let mut state = self.control.lock();
         if state.stopping || state.generation != selection.generation {
             return;
@@ -657,7 +658,9 @@ fn worker_loop(
                 let _ = release.recv_timeout(Duration::from_secs(5));
             }
             Work::Current(job) => {
+                crate::diagnostics::cold_start_mark("decode_started");
                 let result = service_image_job(&mut cache, &job, control, budget, shared, true);
+                crate::diagnostics::cold_start_mark("decode_done");
                 shared.set_cpu_cache_bytes(cache.byte_cost());
                 shared.record(Metric::ImageRequestToWorker, job.requested_at.elapsed());
                 if control.can_finish_current(job.generation)
@@ -692,7 +695,9 @@ fn worker_loop(
                     continue;
                 }
                 let started = Instant::now();
+                crate::diagnostics::cold_start_mark("scan_started");
                 let result = ImageDirectory::scan(&job.directory, &job.current);
+                crate::diagnostics::cold_start_mark("scan_done");
                 shared.record(Metric::DirectoryScan, started.elapsed());
                 if control.is_current(job.generation) {
                     send(
@@ -857,6 +862,7 @@ fn identity_loop(
         let identity_started = Instant::now();
         let result = SourceIdentity::read(&job.path);
         shared.record(Metric::SourceIdentityRead, identity_started.elapsed());
+        crate::diagnostics::cold_start_mark("identity_read");
         if control.is_current(job.generation) {
             send(
                 sender,

@@ -92,6 +92,7 @@ pub(crate) fn render_thread_with_animation(
     // 线程边界上只传递 HWND 的整数表示；UI 收到渲染线程完成消息之前一直持有并保持原窗口有效。
     let hwnd = HWND(hwnd_value as _);
     let render_thread_started = Instant::now();
+    crate::diagnostics::cold_start_mark("render_thread_start");
     let init_started = Instant::now();
     let mut renderer =
         Renderer::new(hwnd, &shared, render_thread_started).context("初始化 D3D11 渲染器失败")?;
@@ -186,6 +187,7 @@ impl Renderer {
         let device_started = Instant::now();
         let (device, feature_level, context, driver_type) = create_device()?;
         shared.record(Metric::DeviceCreation, device_started.elapsed());
+        crate::diagnostics::cold_start_mark("device_ready");
 
         let dxgi_device = device.cast::<windows::Win32::Graphics::Dxgi::IDXGIDevice>()?;
         // SAFETY: `dxgi_device` 是通过 `cast` 获取并由当前作用域持有的 COM 接口；GetAdapter 返回独立持有的 Adapter 引用。
@@ -266,6 +268,7 @@ impl Renderer {
             bail!("DXGI 未提供 Frame Latency Waitable Object");
         }
         shared.record(Metric::SwapChainCreation, swap_chain_started.elapsed());
+        crate::diagnostics::cold_start_mark("swapchain_ready");
 
         let shader_started = Instant::now();
         let mut vertex_shader = None;
@@ -328,6 +331,7 @@ impl Renderer {
         let blend = create_alpha_blend(&device)?;
         let rasterizer = create_rasterizer(&device)?;
         shared.record(Metric::ShaderInitialization, shader_started.elapsed());
+        crate::diagnostics::cold_start_mark("shaders_ready");
 
         let texture_upload_started = Instant::now();
         let textures = [
@@ -335,6 +339,7 @@ impl Renderer {
             create_test_texture(&device, TestPattern::Gradient)?,
         ];
         shared.record(Metric::TextureUpload, texture_upload_started.elapsed());
+        crate::diagnostics::cold_start_mark("test_textures_ready");
 
         let mut renderer = Self {
             #[cfg(test)]
@@ -388,17 +393,22 @@ impl Renderer {
         if snapshot.width > 0 && snapshot.height > 0 {
             renderer.resize_resources(snapshot.width, snapshot.height, false, shared)?;
         }
+        crate::diagnostics::cold_start_mark("renderer_ready");
         Ok(renderer)
     }
 
     fn run(&mut self, shared: &Arc<Shared>) -> Result<()> {
         let mut snapshot = shared.current_snapshot();
         let mut needs_render = snapshot.width > 0 && snapshot.height > 0;
+        crate::diagnostics::cold_start_mark("render_loop_start");
 
         loop {
             let wait_result = self.wait_for_work(shared, needs_render)?;
             shared.increment(crate::diagnostics::Counter::AnimationRenderWake);
             if wait_result == WaitResult::Work {
+                if !self.first_present_reported {
+                    crate::diagnostics::cold_start_mark("work_taken");
+                }
                 let mut work = shared.take_pending();
                 #[cfg(test)]
                 if work.image.is_some() && work.gpu_probe.is_some() {
@@ -484,6 +494,7 @@ impl Renderer {
                             message: format!("图片上传失败：{error:#}"),
                         });
                     } else {
+                        crate::diagnostics::cold_start_mark("image_uploaded");
                         self.selection_generation = Some(generation);
                         if let Some(view) = shared.activate_view(generation, size) {
                             work.snapshot = view;
@@ -542,6 +553,7 @@ impl Renderer {
                             });
                             probe_hit = true;
                         } else {
+                            crate::diagnostics::cold_start_mark("probe_miss_render");
                             shared.publish_gpu_probe_reply(GpuProbeReply::Miss(selection));
                         }
                     }
@@ -551,7 +563,9 @@ impl Renderer {
                     && snapshot.height > 0
                     && (snapshot.width != self.width || snapshot.height != self.height)
                 {
+                    crate::diagnostics::cold_start_mark("resize_buffers_start");
                     self.resize_resources(snapshot.width, snapshot.height, true, shared)?;
+                    crate::diagnostics::cold_start_mark("resize_buffers_done");
                 }
                 if let Some(tiles) = self.tiles.as_mut() {
                     if let Some(generation) =
@@ -899,8 +913,14 @@ impl Renderer {
         }
         let started = Instant::now();
         self.draw_content(snapshot)?;
+        if !self.first_present_reported {
+            crate::diagnostics::cold_start_mark("content_drawn");
+        }
         shared.record(Metric::RenderCommands, started.elapsed());
 
+        if !self.first_present_reported {
+            crate::diagnostics::cold_start_mark("present_call_start");
+        }
         let present_started = Instant::now();
         // 连续平移手势判定见 pan_gesture_active。tearing_supported 为假时永不带
         // ALLOW_TEARING，Present 语义与改动前完全一致。
@@ -920,6 +940,9 @@ impl Renderer {
         // ALLOW_TEARING 只在 tearing_supported（Swap Chain 创建时带 ALLOW_TEARING）时传入，
         // 否则该标志会触发 DXGI_ERROR_INVALID_CALL。
         let present_status = unsafe { self.swap_chain.Present(sync_interval, present_flags) };
+        if !self.first_present_reported {
+            crate::diagnostics::cold_start_mark("present_returned");
+        }
         self.frame_available = false;
         // 每次内容 Present 都记录 (sequence, pan, 时刻)，下一次据此判断"相邻两帧 pan 是否
         // 变化且间隔够短"。平移停止后不再有 Present，最后记录的 pan 保持不变；下一次离散
@@ -958,11 +981,20 @@ impl Renderer {
         if self.current_image.is_some() && !self.first_image_present_reported {
             shared.record(Metric::ImageFirstPresent, snapshot.requested_at.elapsed());
             self.first_image_present_reported = true;
+            // 冷启动探针终点：首帧图片的 Present 调用已返回。写出时间线后请求退出，
+            // 让外部脚本按"一次启动一个样本"重复采样；探针关闭时这里只剩一次空判断。
+            crate::diagnostics::cold_start_mark("first_image_present");
+            if crate::diagnostics::cold_start_active() {
+                let _ = crate::diagnostics::cold_start_dump();
+                shared.request_shutdown();
+            }
         }
         if !self.first_present_reported {
+            crate::diagnostics::cold_start_mark("first_blank_present");
             println!(
                 "First Present call returned successfully; display timing is not measured here."
             );
+            crate::diagnostics::cold_start_mark("startup_log_done");
             self.first_present_reported = true;
         }
         if let Some((requested_at, gpu_cache_hit, cpu_cache_hit)) =
@@ -1064,6 +1096,8 @@ impl Renderer {
         let key = image.source.clone();
         self.image_cache
             .insert(key.clone(), (view, byte_cost, image.width, image.height));
+        // 缓存从此可能命中；UI 依据该单向标记决定是否还要为下一张图付一次探测往返。
+        shared.mark_gpu_cache_warm();
         if let Some(poster) = image.gif_poster {
             self.gif_posters.insert(key.clone(), poster);
         }
