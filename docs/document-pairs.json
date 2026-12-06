@@ -199,7 +199,7 @@
       "id": "stage-b",
       "en": "docs/en/stage-b.md",
       "zh-CN": "docs/zh-CN/stage-b.md",
-      "revision": 9,
+      "revision": 10,
       "shared_literals": [
         "WIC",
         "JPEG",
@@ -214,6 +214,8 @@
         "161.58 ms",
         "The cloud file provider is not running.",
         "120 ms",
+        "10 ms",
+        "PRELOAD_IDLE_DELAY",
         "394,516,200",
         "1.200 s",
         "3.426 ms",

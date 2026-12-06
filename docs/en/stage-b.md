@@ -1,6 +1,6 @@
 [English](stage-b.md) | [简体中文](../zh-CN/stage-b.md)
 
-<!-- doc-id: stage-b; revision: 9; status: merged -->
+<!-- doc-id: stage-b; revision: 10; status: merged -->
 
 # Stage B: image browsing core
 
@@ -66,7 +66,8 @@ GPU hit or decode scheduling decision, so it does not start ahead of that decisi
 
 New selections discard queued GPU preloads. The renderer presents the current selection before
 uploading preloads, then uploads at most one queued neighbor per wake. The WIC worker starts queued
-neighbors only after a 120 ms idle delay. New selections reset that delay and take priority. An active
+neighbors only after a 10 ms idle delay (`PRELOAD_IDLE_DELAY`, shortened from 120 ms during the current
+performance work). New selections reset that delay and take priority. An active
 WIC call, metadata read, directory scan, or texture upload cannot be preempted. In particular, a cache
 miss may still wait for an active preload; a GPU hit now bypasses that decoder wait. This retains
 Latest Selection Wins: every valid navigation changes the target index, pending work can coalesce,
@@ -393,7 +394,7 @@ selection-to-`Present`, target changes, presented selections, and cache peaks. A
 and CPU lookup; CPU-hit requests still wait for the single WIC worker and texture upload if the GPU
 entry was evicted. Sustained key repeat has the owner-run evidence above. Controlled cloud latency, real-directory
 GPU-eviction/CPU-hit distributions, shutdown during an actual long cloud/WIC call, and a controlled
-comparison of the 120 ms preload policy still need further runs.
+comparison of the preload idle delay, now 10 ms and 120 ms when Stage B was accepted, still need further runs.
 `Present` return remains an application boundary; displayed-frame timing needs separate instrumentation.
 
 The automated suite includes path sorting and boundaries, checked image layout and budgets, EXIF
