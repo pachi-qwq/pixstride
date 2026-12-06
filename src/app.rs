@@ -2024,6 +2024,51 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// 视口归零只该压住"提交帧"，不该把最新目标弄丢。`src/window.rs` 收到
+    /// `WM_SIZE`+`SIZE_MINIMIZED` 时调用 `shared.resize(0, 0)`，`src/renderer/d3d11.rs` 以非零视口
+    /// 为提交帧的前提；本例钉住这条契约的另一半：归零期间代际水位、可呈现判定、像素单槽和视图
+    /// 激活入口全部保持原样，因此窗口恢复可见后同一目标仍然照常走到 `Present`。
+    #[test]
+    fn minimized_viewport_suppresses_frames_without_stranding_the_target() -> Result<()> {
+        let (shared, _event) = test_shared()?;
+        shared.resize(1200, 800);
+        shared.set_image_generation(7);
+        let image = Arc::new(crate::image::DecodedImage {
+            source: crate::image::SourceIdentity::read(std::path::Path::new("Cargo.toml"))?,
+            width: 64,
+            height: 64,
+            format: crate::image::PixelFormat::Bgra8Premultiplied,
+            stride: 256,
+            pixels: vec![0; 64 * 256],
+            gif_poster: None,
+            _charge: None,
+        });
+        // 与窗口过程处理最小化时完全相同的一次发布：客户区归零。
+        shared.resize(0, 0);
+        let minimized = shared.current_snapshot();
+        assert_eq!(
+            (minimized.width, minimized.height),
+            (0, 0),
+            "最小化必须把视口归零，渲染线程据此不再提交帧"
+        );
+        assert!(shared.can_present_image_generation(7));
+        assert!(shared.claim_image_generation(7));
+        shared.set_image(7, Arc::clone(&image), Instant::now(), false);
+        assert_eq!(
+            shared.take_pending().image.map(|(g, _, _)| g),
+            Some(7),
+            "归零视口不得丢弃已发布的目标像素"
+        );
+        // 恢复可见：同一个目标仍是渲染线程愿意接受的选择，视图激活入口照旧放行。
+        shared.resize(1200, 800);
+        let restored = shared.current_snapshot();
+        assert_eq!((restored.width, restored.height), (1200, 800));
+        assert!(shared.can_present_image_generation(7));
+        assert!(shared.activate_view(7, (64, 64)).is_some());
+        assert_eq!(shared.pending().view_image, Some((7, (64, 64))));
+        Ok(())
+    }
+
     #[test]
     fn navigation_reversal_and_opposite_key_release_keep_the_latest_direction() -> Result<()> {
         use crate::image::{ImageBudget, navigation::ImageDirectory, worker::ImageLoader};
@@ -2204,6 +2249,30 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// 观察循环的前置条件修复：探针窗口被外部最小化时按不抢焦点的方式恢复显示。
+    ///
+    /// 桌面"显示桌面"（Win+D）、任务栏右键最小化一类的动作会让窗口收到 `WM_SIZE` +
+    /// `SIZE_MINIMIZED`，`src/window.rs` 据此把客户区报成 0×0，渲染线程随即不再提交帧
+    /// （`src/renderer/d3d11.rs` 的 `needs_render` 与 `draw` 都以非零视口为前提）。对不可见的
+    /// 窗口不画是正确行为，恢复可见后同一目标会照常 Present；但观察循环等的是 `Present`，
+    /// 于是把环境的动作报成"应用卡死"。量具只能量自己看得见的东西，所以这里由量具自己把
+    /// 前提补回来：恢复用 `SW_SHOWNOACTIVATE`，与正式启动路径一样不激活窗口，不抢用户焦点。
+    ///
+    /// 返回 `true` 表示本次调用确实恢复了一个被最小化的窗口。
+    fn restore_minimized_probe_window(hwnd: windows::Win32::Foundation::HWND) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{IsIconic, SW_SHOWNOACTIVATE, ShowWindow};
+        // SAFETY: 只查询并改变当前测试线程自有 HWND 的显示状态，不触碰其他进程的窗口；
+        // `SW_SHOWNOACTIVATE` 只恢复显示而不激活，前台窗口与用户焦点保持不变。
+        if !unsafe { IsIconic(hwnd).as_bool() } {
+            return false;
+        }
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        eprintln!("探针窗口被外部最小化，观察循环已按不激活的方式恢复其可见，继续本轮观察");
+        true
+    }
+
     pub(super) fn pump(
         context: &mut super::WindowContext,
         loader: &crate::image::worker::ImageLoader,
@@ -2218,6 +2287,8 @@ pub(crate) mod tests {
             if Instant::now() >= deadline {
                 anyhow::bail!("诊断等待超时");
             }
+            // 每轮先补回"窗口可见"这一观察前提，再等事件；本循环已经按 20 ms 取整，检查成本可忽略。
+            restore_minimized_probe_window(hwnd);
             // SAFETY: 当前测试持有 ImageLoader，等待的事件在测试收尾 join 后才关闭；20 ms 超时只用于检查诊断期限。
             unsafe {
                 let _ = WaitForSingleObject(loader.ready_handle(), 20);
@@ -2259,6 +2330,165 @@ pub(crate) mod tests {
     #[ignore = "Windows Release：全屏 GIF 长按、反向、KeyUp 与关闭"]
     fn release_fullscreen_gif_hold_navigation() -> Result<()> {
         hold_navigation_probe(true, true)
+    }
+
+    /// 长按途中桌面把探针窗口最小化（Win+D、任务栏右键、"显示桌面"滑动），最终目标是否还能上图。
+    ///
+    /// 最小化让窗口过程收到 `WM_SIZE`+`SIZE_MINIMIZED` 并把视口归零，渲染线程据此不再提交帧——
+    /// 对看不见的窗口不画是对的，恢复可见后同一目标会照常 Present。但观察循环等的是 `Present`，
+    /// 于是把环境的动作报成应用卡死。本诊断用同步注入的最小化把这条现场钉死：旧实现在这里必然
+    /// 等到 `pump` 的 10 秒期限（实测注入 1/1 复现，报错与门禁里 1/10 的偶发失败同一指纹），
+    /// 修复后由观察循环自己按不激活的方式恢复可见。
+    #[test]
+    #[ignore = "Release 外部最小化存活诊断，需要 HWND、D3D11 与仓库外 PIXSTRIDE_TEST_ROOT"]
+    fn release_minimized_window_liveness_probe() -> Result<()> {
+        use crate::{
+            diagnostics::Counter,
+            image::{ImageBudget, worker::ImageLoader},
+            window,
+        };
+        use windows::Win32::{
+            Foundation::WPARAM,
+            UI::{
+                Input::KeyboardAndMouse::VK_RIGHT,
+                WindowsAndMessaging::{
+                    DestroyWindow, GetForegroundWindow, IsIconic, SW_MINIMIZE, SendMessageW,
+                    ShowWindow, WM_KEYUP,
+                },
+            },
+        };
+
+        let root = std::env::var_os("PIXSTRIDE_TEST_ROOT")
+            .map(std::path::PathBuf::from)
+            .context("设置 PIXSTRIDE_TEST_ROOT 指向仓库外诊断目录")?
+            .join(format!("minimize-probe-{}", std::process::id()));
+        std::fs::create_dir_all(&root)?;
+        // 64×64 单色 BMP，手写文件头即可被 WIC 读出，不需要 COM 编码，也不读任何用户文件。
+        let write_bmp = |seed: u8| -> Result<std::path::PathBuf> {
+            let size = 54 + 64 * 64 * 4;
+            let mut bmp = vec![seed; size];
+            bmp[..54].fill(0);
+            bmp[..2].copy_from_slice(b"BM");
+            bmp[2..6].copy_from_slice(&(size as u32).to_le_bytes());
+            bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+            bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+            bmp[18..22].copy_from_slice(&64i32.to_le_bytes());
+            bmp[22..26].copy_from_slice(&64i32.to_le_bytes());
+            bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+            bmp[28..30].copy_from_slice(&32u16.to_le_bytes());
+            let path = root.join(format!("{seed}.bmp"));
+            std::fs::write(&path, bmp)?;
+            Ok(path)
+        };
+        let first = write_bmp(0)?;
+        let neighbour = write_bmp(2)?;
+        // 目标必须是一张从未解码过的新文件，否则 GPU 命中直接绕过 WIC，解码闸门也就永远不会被触发。
+        let slow = root.join("slow.bmp");
+        std::fs::copy(&first, &slow)?;
+
+        let (shared, _event) = test_shared()?;
+        let mut loader = ImageLoader::start(ImageBudget::default(), Arc::clone(&shared))?;
+        shared.set_ui_ready_event(loader.ready_handle());
+        let mut context = window_context(Arc::clone(&shared));
+        let hwnd = window::create_main_window(&mut context)?;
+        window::show_main_window(hwnd);
+        let render_shared = Arc::clone(&shared);
+        let raw_hwnd = hwnd.0 as isize;
+        let render_thread =
+            std::thread::spawn(move || crate::renderer::render_thread(raw_hwnd, render_shared));
+        let count = |counter| shared.metrics.lock().unwrap().counter(counter);
+        let result = (|| -> Result<()> {
+            super::request_open(&mut context, &loader, hwnd, first.clone())?;
+            pump(&mut context, &loader, hwnd, || {
+                count(Counter::ImageSelectionPresented) > 0
+            })?;
+            // 目录固定成三张，目标夹在中间，长按方向与既有探针保持一致。
+            context.navigation.directory = Some(crate::image::navigation::ImageDirectory {
+                files: vec![first.clone(), slow.clone(), neighbour.clone()],
+                selected: 1,
+            });
+            // 把当前解码停在 CopyPixels 内，模拟"目标已定、像素还在路上"的长按瞬间。
+            let (copy_started, copy_release) = loader.hold_copy_for_test();
+            context.navigation.direction = Some(1);
+            context.navigation.progress_floor = Some(context.navigation.generation + 1);
+            super::schedule_selection(&mut context, &loader, slow.clone());
+            let target = context.navigation.generation;
+            pump(&mut context, &loader, hwnd, || {
+                copy_started.try_recv().is_ok()
+            })?;
+            // 环境动作：桌面"显示桌面"。`ShowWindow` 在同一线程内同步走完 `WM_SIZE`，不靠时序运气。
+            // SAFETY: 只查询并改变当前测试线程自有 HWND 的显示状态，不触碰其他进程的窗口，
+            // 也不接收或解引用任何指针。
+            assert!(
+                unsafe { !IsIconic(hwnd) }.as_bool(),
+                "注入前探针窗口本应可见"
+            );
+            let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
+            // SAFETY: 同上，只读自有 HWND 的显示状态。
+            assert!(
+                unsafe { IsIconic(hwnd) }.as_bool(),
+                "注入的最小化没有生效，本诊断没有复现现场"
+            );
+            assert_eq!(
+                (
+                    shared.current_snapshot().width,
+                    shared.current_snapshot().height
+                ),
+                (0, 0),
+                "窗口过程没有把视口归零，渲染线程的提交前提没有被改变"
+            );
+            copy_release.send(())?;
+            // 松键走真实路径：WM_KEYUP → navigation_key_released → WindowAction::NavigationReleased。
+            // SAFETY: 只向本测试线程自有的 HWND 同步发送键盘消息，wParam 是真实虚拟键码。
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_KEYUP,
+                    Some(WPARAM(usize::from(VK_RIGHT.0))),
+                    Some(windows::Win32::Foundation::LPARAM(0xC000_0001)),
+                );
+            }
+            super::process_window_action(&mut context, &loader, hwnd);
+            assert_eq!(context.navigation.direction, None, "松键没有结束长按方向");
+            pump(&mut context, &loader, hwnd, || {
+                shared.metrics.lock().unwrap().presented_generation() == target
+            })?;
+            // SAFETY: 只读自有 HWND 的显示状态与系统当前前台窗口，用于断言恢复动作确实生效且没有
+            // 抢焦点；两个调用都不接收指针，返回的 HWND 只与本测试自有 HWND 比较。
+            let (restored, foreground) = unsafe { (IsIconic(hwnd), GetForegroundWindow()) };
+            assert!(
+                !restored.as_bool(),
+                "观察循环没有把被外部最小化的探针窗口恢复成可见"
+            );
+            assert_ne!(
+                foreground, hwnd,
+                "恢复可见时抢占了前台焦点，量具在用户桌面上不该有这样的副作用"
+            );
+            assert_eq!(
+                shared.pending().view_image,
+                Some((target, (64, 64))),
+                "最小化后最终目标没有真正上图"
+            );
+            assert_eq!(context.navigation.current_path.as_ref(), Some(&slow));
+            Ok(())
+        })();
+        shared.request_shutdown();
+        loader.request_stop();
+        let render_result = render_thread
+            .join()
+            .map_err(|_| anyhow::anyhow!("最小化诊断渲染线程 panic"))?;
+        loader.join()?;
+        // SAFETY: 渲染线程与两个 Worker 已退出，HWND 仍由当前测试线程持有，WindowContext 尚未释放。
+        unsafe {
+            DestroyWindow(hwnd)?;
+        }
+        // 窗口类是进程级资源；注销它，同一进程里后续建窗的诊断才能重新注册。
+        window::unregister_main_window_class()?;
+        println!("{}", shared.metrics_report());
+        result?;
+        render_result?;
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     fn hold_navigation_probe(gif: bool, fullscreen: bool) -> Result<()> {
@@ -2984,8 +3214,17 @@ pub(crate) mod tests {
         // 避免异常情况下长时间空转。忙等期间仍按正式消息循环的顺序推进消息与回信。
         const SPIN_BUDGET: Duration = Duration::from_millis(200);
         let spin_until = Instant::now() + SPIN_BUDGET;
+        // "窗口可见"是本循环量 Present 的前提（见 `restore_minimized_probe_window`），但忙等阶段一轮
+        // 只有几微秒，逐轮查询会给微秒级测量本身叠加系统调用成本；按 20 ms 轮询，相对 10 秒期限
+        // 足够快，也不会把 16 ms 的按键节奏拖开。
+        const VISIBILITY_POLL: Duration = Duration::from_millis(20);
+        let mut next_visibility_check = Instant::now();
         let mut last_seen = presented_generation(shared);
         loop {
+            if Instant::now() >= next_visibility_check {
+                next_visibility_check = Instant::now() + VISIBILITY_POLL;
+                restore_minimized_probe_window(hwnd);
+            }
             if Instant::now() < spin_until {
                 std::hint::spin_loop();
             } else {
@@ -3024,7 +3263,22 @@ pub(crate) mod tests {
                 return Ok(());
             }
             if Instant::now() >= deadline {
-                anyhow::bail!("长按翻图观察超时，最后 Present 代际={last_seen}");
+                // 超时必须自带现场：光报"没等到"无法区分"渲染线程卡住"、"目标被后续按键顶替"
+                // 和"窗口失焦导致长按提前结束"这三种情况，而这三者的处置完全不同。
+                let metrics = shared.metrics.lock().unwrap();
+                let shown = metrics.counter(crate::diagnostics::Counter::ImageSelectionPresented);
+                let progress =
+                    metrics.counter(crate::diagnostics::Counter::NavigationProgressPresented);
+                let changed = metrics.counter(crate::diagnostics::Counter::NavigationTargetChanged);
+                let cancelled = metrics.counter(crate::diagnostics::Counter::DecodeCancelled);
+                drop(metrics);
+                anyhow::bail!(
+                    "长按翻图观察超时，最后 Present 代际={last_seen}，UI 侧当前代际={}，\
+                     导航方向={:?}，已上图={shown}，长按进度上图={progress}，目标变化={changed}，\
+                     解码取消={cancelled}",
+                    context.navigation.generation,
+                    context.navigation.direction
+                );
             }
         }
     }
