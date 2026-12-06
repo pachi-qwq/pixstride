@@ -249,8 +249,14 @@ impl DiskCache {
     /// 瓦片在追加日志里可能跨多段，逐段各做一次无锁 `seek_read`，段间仍可与其他 Tile 的读取并行。
     pub(crate) fn read_tile_profiled(&self, id: usize) -> Result<(TilePixels, ReadProfile)> {
         let t = self.plan.tiles.get(id).context("Tile 索引越界")?;
+        let length = usize::try_from(t.length)?;
         let at = Instant::now();
-        let mut bytes = stream::allocated(usize::try_from(t.length)?)?;
+        // 预留容量但跳过 4 MiB 级零填充：每个字节都会被下面的分段读取原样覆盖，
+        // memset 只会立即被冲掉，纯属浪费一次全瓦片带宽。
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(length)
+            .context("像素/缓存内存分配失败")?;
         let allocation = at.elapsed();
         let at = Instant::now();
         #[cfg(test)]
@@ -261,7 +267,15 @@ impl DiskCache {
             // 只供独立 Release 诊断模拟慢存储，不存在于正式可执行文件，也不冒充真实磁盘耗时。
             std::thread::sleep(Duration::from_millis(delay.min(100)));
         }
-        let mut rest = bytes.as_mut_slice();
+        let spare = bytes.spare_capacity_mut();
+        ensure!(spare.len() >= length, "Tile 预留容量不足");
+        // SAFETY: 循环保证先把 spare[..length] 的每个字节用磁盘数据完整初始化，才在下方
+        // set_len 之前不暴露给任何读取方；任一 read_exact_at 失败都会提前返回，Vec 的 len
+        // 保持 0，未初始化容量从未成为可见内容，Drop 也不读取字节。指针只把
+        // MaybeUninit<u8> 切片按 run 边界切成互不重叠的 &mut [u8]，不越界、无别名。
+        let buffer =
+            unsafe { std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<u8>(), length) };
+        let mut rest = buffer;
         for run in &t.runs {
             let len = usize::try_from(run.len)?;
             ensure!(len <= rest.len(), "Tile 分段长度与索引不符");
@@ -269,6 +283,9 @@ impl DiskCache {
             read_exact_at(&self.file, run.offset, head)?;
             rest = tail;
         }
+        ensure!(rest.is_empty(), "Tile 分段总长与瓦片字节数不符");
+        // SAFETY: 到这里 buffer 的全部 length 个字节都已由 read_exact_at 写入磁盘数据。
+        unsafe { bytes.set_len(length) };
         let file_read = at.elapsed();
         let at = Instant::now();
         // 行内 CRC 语义不变：一次校验覆盖瓦片全部字节，这里按 run 表逐段累计。
