@@ -1,6 +1,6 @@
 [English](stage-c.md) | [简体中文](../zh-CN/stage-c.md)
 
-<!-- doc-id: stage-c; revision: 15; status: merged -->
+<!-- doc-id: stage-c; revision: 16; status: merged -->
 
 # Stage C: large PNG path
 
@@ -28,8 +28,11 @@ There is no periodic idle timer or redraw from progress. In fullscreen, use F11 
 Alt+Tab to the launch console; this change does not add an in-image overlay.
 
 This follow-up does not change the cache format, budgets, build algorithm, or progressive-preview
-status. Tests use generated small PNGs to cover phase order, throttling, cache-hit scan avoidance,
-cancellation cleanup, and stale notifications. Private images and existing private caches are untouched.
+status. That statement scopes the progress work itself: later changes on this line replaced the v1 disk
+layout with the append-only v2 format and added the build-time coarse overview described in C3, and they did
+not alter the progress reporting described here. Tests use generated small PNGs to cover phase order,
+throttling, cache-hit scan avoidance, cancellation cleanup, and stale notifications. Private images and
+existing private caches are untouched.
 The earlier Stage C evidence below is unchanged.
 
 ### Owner-reported Windows acceptance of build progress
@@ -93,11 +96,24 @@ owned-buffer estimates were 1,189,994 / 4,343,154 / 12,752,050 bytes, excluding 
 For the 1024 sample tile, PNG reduced 4,210,704 bytes to 1,192,620 but added 135.821 ms encoding and
 4.321 ms decoding. The initial cache stores raw PBGRA8, trading disk space for simpler bounded reads.
 
-`pixels.bin` contains padded tiles. `index.bin` records format version, dimensions, source identity,
-levels implied by checked geometry, 64-bit offsets/lengths, and tile CRC32; the index has its own CRC.
-Readers validate lengths and geometry before allocation and validate each tile when read. The default
-aggregate disk budget is 2 GiB, Builder budget 128 MiB including the decoder allowance, with 1 GiB
-additional free-space headroom. Neither estimate is a hard process-memory limit.
+`pixels.bin` holds padded tile pixels as an append-only log. `index.bin` records the format version,
+dimensions, source identity, levels implied by checked geometry, and each tile's CRC32; the index has
+its own CRC. A Tile is no longer one `(offset, length)` pair as in v1: its entry carries an ordered run
+table, where a run is an 8-byte offset plus a 4-byte length. The writer appends a run when a row batch
+fills or when the Tile ends, so offsets only increase and a build never seeks. v1's `set_len`
+pre-allocation was removed because NTFS first writes the whole span as zero pages, which costs a second
+full pass over an 8 GB-class payload. The header records `PXSTILE1` and `VERSION` = 2, and readers
+validate lengths and geometry before allocation and validate each tile when read. The default aggregate
+disk budget is 2 GiB, Builder budget 128 MiB including the decoder allowance, with 1 GiB additional
+free-space headroom. Neither estimate is a hard process-memory limit.
+
+Before an index is reused, every run is checked against four hard conditions: its length is at least one
+whole padded tile row and an exact multiple of that row, its offset is at or after the previous run's
+end, its end is within the total pixel length implied by the geometry, and a tile's run lengths sum
+exactly to that tile's pixel length. A tile's run count is also capped by its row count, which bounds
+index size and read-back calls. The magic and version are compared exactly. A cache written by another
+format version fails the check, is treated as a cache miss, and is rebuilt; nothing is upgraded in
+place, and no old data is read through the new layout.
 
 A root file lease serializes builders, opens, and cleanup. Active read handles prevent eviction.
 Completed data/index files are synced and published by a same-volume directory rename; cancellation
@@ -111,6 +127,20 @@ first/middle/last 64 KiB. A read guard denies source writes/deletes during const
 is rechecked before publication. Changes outside the sampled bytes with preserved metadata can evade
 this check; CRC32 is not a cryptographic content identity. Cache-version, sampled-content-change,
 active-cache pinning, corruption, overflow, and interrupted-build tests passed.
+
+### Row-batch write budgeting
+
+`RowWriter` sizes one row batch by dividing the strip budget across the slots that are actually live at
+the same time, never as if a single Tile owned the whole budget. Within one level every column advances
+on the same source row, and the band handover can keep two bands alive, so the peak equals the
+concurrent column count times the batch rows plus two, priced at that level's widest row. `fit_run_rows`
+then walks candidate batch sizes down from `CacheBudget::run_rows` and keeps the first that fits
+together with the run table, the index, the build-time overview buffer, and a 4 MiB safety margin inside
+`builder_bytes`. Before this change each slot reserved the full budget, the total overran at once, batch
+growth collapsed to one row at a time, and neighbors were flushed as one-row fragments. On the
+48000 × 32000 sample this reduced write calls from about 1.54 million to 286,726; the append-only v2
+layout then reduced them to the 15,809 calls recorded in the re-measurement below. Those are measured
+call counts for that one sample, not a general rate.
 
 ### A1 cache recovery hardening
 
@@ -197,6 +227,32 @@ bounded Tile buffers. The render thread owns a separate 128 MiB Tile GPU cache. 
 Tiles are requested; unusually large viewports use a coarser layer. The Builder's 128 MiB budget
 includes its decoder allowance. OS file cache and allocator overhead are separate. No IPC is introduced.
 
+Construction now uses two threads. `large::stream::scan` runs inflate and PNG unfiltering on a scoped
+decoder thread and hands completed row batches back through a bounded queue with one batch in flight.
+Premultiplication, downsampling, per-row CRC, and the `RowWriter` stay on the Tile worker thread that
+owns the cache files. A batch targets 16 MiB, is capped at 128 rows, and is drawn from a three-buffer
+pool: 48 MiB charged inside the 64 MiB decoder allowance, which is itself inside the 128 MiB Builder
+budget. The first batch is limited to 4 rows so the build-time overview below can publish without
+waiting for a full batch. Two pool buffers are the pipeline floor; with one shared buffer the two
+threads re-serialize at every batch boundary. The decoder thread borrows the decoder and the queue only.
+No file handle, `HWND`, or D3D11 interface crosses it, and no new worker or IPC was added.
+
+**Measurement boundary.** Inflate/unfilter is timed on the decoder thread while conversion and the
+visitor are timed on the Tile worker thread, so those intervals overlap by design. `decode_us` now
+measures the decoder thread, not a serial step inside the calling thread. `decode + convert + visitor`
+exceeding the reported scan `elapsed` is the expected result of a pipelined build, not an accounting
+error, and the three segments must never be summed to compare against wall time. The console line
+`PNG phases us: read_rows=... convert_rows=... pyramid_visitor=...` reports the same three overlapping
+counters and is not an additive breakdown; `visitor` already contains the row writes it performs.
+Nested timing scopes remain non-additive, as stated above.
+
+A cache Tile read no longer zero-fills its pixel buffer first. `DiskCache::read_tile_profiled` reserves
+exact capacity, fills the spare region run by run with lock-free `seek_read`, and sets the length only
+after every byte has arrived. Any read failure returns before that point, so uninitialized capacity
+never reaches a caller or the CRC pass. One CRC32 still covers the whole padded Tile, accumulated
+across its runs, so CRC semantics did not change with the run table. Skipping the fill removed one
+whole-Tile write from the pan path; the corner/center cold reads recorded below are measured after it.
+
 Selection Generation invalidates source work; the existing Render Snapshot sequence invalidates
 viewport work. Cancellation checks run between rows/Tiles. A blocked read cannot be preempted:
 shutdown waits up to two seconds, then detaches a worker with no HWND, GPU interfaces, or usable UI-event
@@ -207,9 +263,9 @@ injected. A panicked Tile worker rejects subsequent builds with a restart instru
 
 The renderer draws each visible logical region once, using the Tile if ready or its preview UVs if
 missing. It never blends a Tile over the same preview pixels. One-pixel gutters prevent boundary
-sampling across unrelated data. The first complete preview currently waits for the full PNG scan,
-pyramid writes, checksum pass, and atomic publication. There is no partial-file resume or early
-complete-preview promise.
+sampling across unrelated data. The first complete preview waits for the full PNG scan, pyramid writes,
+checksum pass, and atomic publication. A coarse overview now grows during the same scan, described
+below, but it is not a complete preview and no partial-file resume exists.
 
 Press **F** for Fit, **1** for native pixels. On the large-image path, wheel zooms around the window
 center and left-drag pans. Resize updates visible Tiles; minimize suspends drawing. The worker sleeps
@@ -232,10 +288,59 @@ cargo test --release --locked release_tile_gpu_readback -- --ignored --nocapture
 ```
 
 Set both path variables outside Git. Default cache: `%LOCALAPPDATA%/Pixstride/tiles-v1`. Use a dedicated
-root, never a source folder. `PIXSTRIDE_TILE_CACHE_GIB` accepts 1–10, defaults to 2; values above 2 require
-separate owner approval. The real experiment has approval for 10 GiB after C3 passes; the C4 results
+root, never a source folder. The `tiles-v1` name is not the cache format version: format compatibility is
+decided only by the magic and `VERSION` inside each `index.bin`. The directory was deliberately not
+renamed when the format became v2: a rename orphans every completed pyramid already stored there, which
+on the extreme sample is an 8 GB-class payload that nothing would reclaim. Treat the folder name as a
+stable location identifier, not as a version to correct. `PIXSTRIDE_TILE_CACHE_GIB` accepts 1–10, defaults
+to 2; values above 2 require separate owner approval. The real experiment has approval for 10 GiB after C3 passes; the C4 results
 below record its execution. The owner's final six-scenario manual acceptance is recorded below;
 it does not replace the remaining stress tests or extend format/color support.
+
+### Fixed-slot Tile atlas and one instanced draw
+
+The Render Thread previously created one `IMMUTABLE` texture per Tile and issued three device-context
+calls for every visible piece each frame. It now creates one `Texture2DArray` atlas per scene generation
+with 31 slots of 1026 × 1026 BGRA8: the slot count is the existing 128 MiB Tile GPU budget divided by the
+slot size, then reduced to the number of Tiles the index can actually hold, so a small image does not
+reserve the whole atlas. One array SRV is bound once per frame and the visible pieces are submitted with
+a single `DrawInstanced`; the instance count cannot exceed the 24 visible Tiles (`MAX_TILE_INSTANCES`,
+mirrored by the HLSL constant of the same name). The published preview Tile occupies slot 0 and is
+excluded from reuse, so coarse fallback is never evicted by Tile traffic. Only the Render Thread touches
+the atlas, and the Tile worker still performs every file read. The build-time overview below uses its own
+single-layer `Texture2DArray` through the same shaders and pipeline state, and is released when `Ready`, a
+generation change, a failure, or a new image ends the build.
+
+Slot ownership is one LRU table. An upload takes a free slot; otherwise it reuses the least recently used
+slot that holds neither a Tile the current viewport needs nor the preview slot, and a slot marked as
+prefetched yields before a slot the viewport requested. Per-frame uploads are throttled instead of being
+submitted as replies arrive: a frame writes at least 2 and at most 8 Tiles and stops early at the 8 MiB
+byte cap, with the count adapted from measured per-Tile upload cost, using a conservative 400 µs estimate
+until samples exist, against the 16,667 µs frame target. The pending queue holds at most
+`MAX_VISIBLE + 8` = 32 entries, so an overflow drops speculative work rather than leaving a viewport hole.
+Prefetch follows the pan direction: at most 2 extra Tiles per viewport dispatch, at most one quarter of
+atlas capacity reserved for speculative slots, and the direction signal expires after a 500 ms TTL, after
+which the renderer requests viewport Tiles only.
+
+### Build-time progressive coarse overview
+
+A cold build no longer leaves the window empty until publication. The scan already decodes rows top to
+bottom, so the builder samples a nearest-neighbor overview while it scans: the factor is
+`ceil(max(width, height) / 1024)` rounded up to a power of two, which gives 64 for the 48000 × 32000
+sample and a 750 × 500 overview of 1,500,000 bytes. The buffer is hard-capped at 4 MiB (1024 × 1024 PBGRA8),
+and its size for
+the current geometry is priced into the Builder budget before the build starts, so the overview cannot
+push peak ownership past the 128 MiB limit. Nearest-neighbor sampling is deliberate: the 2 × 2 box filter
+belongs to the pyramid path, and the overview only has to arrive early, so its pixels are not promised to
+match a Tile or the published preview.
+
+Publishing reuses the existing bounded reply channel. Every 32 overview rows, plus the first and last row,
+the builder emits `Reply::PreviewGrow { generation, rows }` to wake the Render Thread and stores snapshot
+bytes in one latest-value slot in `Shared`; a newer snapshot replaces an unread older one, and no new
+thread, timer, IPC, or unbounded queue was added. The picture grows from the top downward and `Ready` hands
+over to the published preview without another decode. An expired Generation is rejected at the sink, so
+cancellation or a file switch stops publication. The 4-row first-batch limit above exists so the first
+grow frame does not wait for a full 16 MiB batch.
 
 ## C4 real-sample results
 
@@ -273,8 +378,10 @@ visual seams/gesture quality on a human-operated desktop. Real build interruptio
 generated sources, not by interrupting the private 12-minute build.
 
 This first build is slow. More than a million small write calls were observed while it ran; row-write
-batching is a follow-up experiment. There was no controlled storage/decoder comparison, so this is not
-a claim that PNG decoding alone caused the wall time. No cache was rebuilt merely to repeat the timing.
+batching was a follow-up experiment at that checkpoint, and it has since been carried out together with the
+append-only v2 layout. The re-measurement recorded below reports what that follow-up achieved, and does not
+restate this run. There was no controlled storage/decoder comparison during this first build, so this is
+not a claim that PNG decoding alone caused the wall time. No cache was rebuilt merely to repeat the timing.
 The working-set measurements demonstrate this input's streaming behavior, not a hard process-memory
 ceiling for every decoder/driver. The small C1 repeat also passed its limits: peak working sets
 10,141,696 / 10,158,080 bytes for heights 256 / 8192, with 65,536 owned row bytes.
@@ -356,6 +463,49 @@ Close all viewer/probe instances before deleting that dedicated root; the next o
 build again. Partial directories are cleaned on a later build; completed caches do not resume partial
 work and corrupted Tile data requires explicit cleanup.
 
+### Re-measured extreme-sample build
+
+The same private extreme sample was rebuilt on two volumes after this round's cache, writer, and pipeline
+changes: a 48000 × 32000, 2,071,102,933-byte non-interlaced RGBA8 PNG producing an 8,224,561,220-byte
+pyramid of 2,027 Tiles. Both sides used Release builds on the same host with a dedicated cache root.
+“Baseline” means `main`'s Stage C behaviour on the same volume. Every value below is a measured result.
+
+| Scenario | Result | Boundary |
+| --- | --- | --- |
+| Build on the NVMe volume | 51.72 s baseline → 13.30 s | 3.89×; n=1 each side, wall time of the build call |
+| Build on the HDD volume | 755.87 s baseline → 57.05 s | 13.2×; n=1 each side; the baseline is the 755.866 s run recorded above, rounded |
+| Write calls for that payload | 15,809 calls averaging 520,245 bytes | counted by `RowWriter`; excludes the final `sync_all` |
+| Index payload | 264,399 bytes | v2 stores a run table per Tile, so the index is larger than v1's 81,228 bytes |
+| Warm metadata reopen | p50 946 µs (NVMe), 1,042 µs (HDD) | n=20 per volume; open and index validation only, no Tile read |
+| Corner/center Tile cold reads | 1067/874/226/188/1241 µs | five level-zero Tiles, NVMe, OS file cache warm, includes CRC |
+| First overview frame during a build | 0.011–0.18 s after build start | counted to the first published grow reply; an application event, not a displayed frame. Extreme sample on NVMe; the synthetic a1 path gave 0.13–0.21 s |
+
+The HDD total needs an explicit caveat. For the identical 8,224,561,220-byte payload, `strip_write` moved
+between 33.6 s and 48.1 s across runs, and that volume shows roughly ±25% run-to-run variation, so no
+single HDD run settles a total. The structural conclusion survives that spread, and these four durations
+are nested, not sequential: the 57.05 s build contains a 52.7 s scan, which contains a 49.2 s visitor, which
+contains the 33.6–48.1 s of strip writes; the 12.4 s decode interval is measured on the decoder thread and
+overlaps that write window. Under the C3 measurement boundary, decode is therefore hidden under the writes,
+not added to them, and none of these four numbers may be summed with another.
+
+A pipelined scan must not change decoded pixels. Thirteen same-volume alternating A/B pairs, branch and
+baseline run inside one session against one volume, measured a build p50 of 16.32 s versus 13.57 s, a
+16.9% reduction, with 12 of 13 pairs faster on the branch. Each pair built the same extreme source into
+its own cache root and the resulting `pixels.bin` was 8,224,561,220 bytes with an identical SHA256 on both
+sides, so the overlap changed timing only. That p50 pair set is a separate NVMe session and is not mixed
+with the single-run 51.72 s/13.30 s figures above.
+
+Two earlier rows are not comparable to this table. The v1 warm metadata reopen P50 values (0.313 ms and
+0.408 ms) and the v1 corner/center Tile read range (0.123–1.044 ms) came from different sessions, a
+different index size, and a different read path, so they are retained as historical evidence and are not
+presented as before/after pairs.
+
+One handoff item was **not** re-measured on the real sample: the 53-viewport pan P50 on the HDD volume,
+recorded historically as 4.433 ms with a target below 1.5 ms. This round produced no new real-sample
+viewport run, so 4.433 ms stays a historical observation and 1.5 ms stays a target. Synthetic pan numbers
+are in [development](development.md#synthetic-performance-suite-results), and the warm GPU-reuse regression
+listed there is the closest measured evidence on this branch.
+
 ## Performance review with synthetic sources
 
 This review uses Release builds on the same Windows host and local volume. It never opens or rebuilds
@@ -421,7 +571,18 @@ eviction workload. Sample counts are too small to characterize rare tails. Ordin
 passed with 110 GPU-hit and 100 forced CPU-hit selections: P50/P95 0.558/7.132 ms and 0.601/4.358 ms.
 This is a regression check, not a controlled performance comparison against an earlier host session.
 
-### Progressive preview proposal — not implemented
+### Progressive preview proposal (historical)
+
+This comparison was written before any progressive path existed. The build-time coarse overview described
+in C3 implements the second option in a reduced form: a nearest-neighbor overview that grows top to
+bottom during the current scan, on the existing reply channel, with no second scan and no incomplete
+`DiskCache` publication. The first and third options remain unimplemented, and a complete preview still
+needs pixels through the last row. Keep this table as the decision record for that choice.
+
+One further alternative was built and then removed. Painting the first frame through a GDI path was
+implemented, and the whole change was reverted: the probe could not prove that the painted pixels reached
+the screen, so it would have traded the documented presentation path for an unverifiable event. It is
+recorded here as measured-and-rejected, not as an untested idea.
 
 Non-interlaced PNG still requires sequential decoding. A complete preview needs pixels through the
 last row. Compare these options before changing the implementation:
@@ -443,6 +604,12 @@ validation failure, discard it; never publish partial disk data as a completed c
 This adds a provisional scene state and new failure transitions. First test bounded write batching
 and remeasure preview latency; then review whether bands or a preview-first scan justify that cost.
 No new thread, IPC, cache format, budget increase, or progressive scene was implemented here.
+
+What the shipped overview changed relative to this checkpoint: bounded write batching was tested and
+adopted, preview latency was re-measured, and the band variant was implemented with one latest-value
+snapshot slot instead of two queued immutable snapshots, and with a 32-row publish threshold instead of a
+per-second throttle. The scoped decoder thread added later belongs to the pipelined scan, not to the
+overview, and the reply channel, cache budgets, and publication order stayed as described in C3.
 
 ## Review regression and Windows GUI checklist
 
@@ -513,13 +680,26 @@ This is qualitative functional acceptance and adds no new performance samples. T
 construction test does not establish responsiveness or cancellation throughout the private source's
 full initial build. All earlier performance measurements and their limits remain unchanged.
 
-Cold-cache full construction remains slow and has no progressive preview. The historical viewport
-tail has not been attributed in the real environment. Device Lost, actual disk exhaustion, allocation
-failure, and long-duration stability have not been comprehensively validated. Large-image formats,
-EXIF Orientation, and ICC/HDR remain limited as documented above. A successful Present return does
-not establish completion on the physical display or input-to-photon latency.
+Cold-cache full construction is no longer the multi-minute wait recorded at the C4 checkpoint, but it is
+still the dominant cost before a complete preview: after this round's changes, one build each measured
+13.30 s on the NVMe volume and 57.05 s on the HDD volume. A coarse overview now grows during the build
+instead of nothing being shown, and it is not a complete preview. The historical viewport tail has not
+been attributed in the real environment, and the 53-viewport pan figure was not re-measured on the real
+sample this round. Device Lost, actual disk exhaustion, allocation failure, and long-duration stability
+have not been comprehensively validated. Large-image formats, EXIF Orientation, and ICC/HDR remain limited
+as documented above. A successful Present return does not establish completion on the physical display or
+input-to-photon latency.
 
 ## Dependencies and evidence
+
+Alternative codecs were evaluated during this round and none was adopted, so `Cargo.toml` and `Cargo.lock`
+are unchanged. libjpeg-turbo, ISA-L igzip, and libdeflate were candidates for the inflate-heavy paths.
+`png 0.18.1` already inflates through fdeflate internally, and its `read_row` binds inflate to unfiltering
+in one call, so the row builder has no pluggable inflate backend to replace. For the ordinary JPEG path,
+zune-jpeg was measured against WIC on the same 1080p input after adding the premultiplication the
+comparison requires: it was 0.7–1.3 ms slower and did not produce equivalent pixels, with deterministic
+differences rather than rounding noise. These are measured reasons for keeping the current dependency set,
+not preferences left untested.
 
 `png 0.18.1` and `crc32fast 1.5.2` use MIT OR Apache-2.0. Pure Rust decoding avoids a separate libpng
 DLL and supplies the row API that the WIC ordinary path does not expose as a guaranteed bounded stream.

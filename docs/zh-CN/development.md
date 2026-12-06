@@ -1,6 +1,6 @@
 [English](../en/development.md) | [简体中文](development.md)
 
-<!-- doc-id: development; revision: 20; status: fullscreen-review -->
+<!-- doc-id: development; revision: 21; status: fullscreen-review -->
 
 # 开发状态与检查
 
@@ -110,16 +110,104 @@ python -B scripts/check_docs.py --external-links
 测试只创建临时文件。默认临时目录不合适时，通过 `PIXSTRIDE_DOC_TEST_ROOT` 指定已存在的仓库外目录。
 报告也写在仓库外。`-B` 防止 Python 在工作区生成字节码。
 
+## 免焦点验证门禁
+
+门禁只从一个入口运行：
+
+```powershell
+pwsh7 scripts/gate_nofocus.ps1
+```
+
+`scripts/gate_nofocus.ps1` 在整个运行期间持有 `LSFW_LOCK`，并把 `scripts/verify_pr.ps1` 作为子进程启动，
+探针窗口因此无法把前台从用户当前的应用上抢走。窗口仍可能短暂在 Z 序里冒出来，但键盘焦点留在用户手里；
+进程退出即释放该锁。加 `-SkipReleaseProbes` 只跑静态与测试步骤。不需要前台保护时，
+`scripts/verify_pr.ps1` 仍可单独运行。
+
+门禁共 12 步：`cargo-fmt`、`cargo-clippy`、`cargo-test`、`docs-check`、`docs-tests`、
+`cargo-build-release`，以及六项 Release 探针（`probe-a1-recovery`、`probe-a1-unattended-viewer`、
+`probe-tile-gpu-readback`、`probe-view-transform-gpu-pixels`、`probe-fullscreen-gpu-pixels`、
+`probe-fullscreen-viewer`）。它在仓库外新建带 GUID 的运行目录，把 `PIXSTRIDE_TEST_ROOT` 和
+`PIXSTRIDE_TILE_CACHE` 指过去，清空 `PIXSTRIDE_STRESS_IMAGE` 与 `PIXSTRIDE_APPROVED_LARGE_CACHE`，
+每步单独留日志并写出 `verify-report.json`，退出时恢复环境变量。验证根目录不得位于仓库内，也不得包含重解析点。
+
+门禁自身有两个问题在本轮被修掉。第一个决定旧的绿色记录还能代表多少：`probe-view-transform-gpu-pixels` 和
+`probe-fullscreen-gpu-pixels` 写的是 `renderer::view_tests::*`，这个模块路径并不存在，而 `cargo test`
+在过滤器没有匹配到任何用例时仍然成功退出，这两步因此一直在“零用例 PASS”。路径现已改为
+`renderer::d3d11::view_tests::*`，并增加 `RequireTested` 守卫：Release 探针执行零个用例时门禁直接失败。
+第二个问题是前台焦点：Viewer 探针走的是真实启动路径，`show_main_window` 原先用 `SW_SHOW`，会把探针窗口激活到
+用户的桌面上。`cfg(test)` 下现在改用 `SW_SHOWNOACTIVATE`，正式可执行文件行为不变，门禁再在整个运行期间持有
+`LSFW_LOCK`。
+
+## 性能测量杠杆
+
+`scripts/bench_perf.ps1` 以确定的多轮顺序运行合成套件，可用 `-SaveBaseline` / `-CompareBaseline` 存取
+JSON 基线。输入全部生成在仓库外的目录，私人极限样本不参与。
+
+`scripts/bench_cold_start.ps1` 测量冷启动首帧耗时：它真正启动 Release 可执行文件（不是 `cfg(test)` 内联），
+打开一张生成的小图，统计从进程锚点到首个内容 `Present` 返回的墙钟，重复多次取中位数。应用侧时间线由
+`PIXSTRIDE_COLD_START_PROBE` 开启：设置该变量时，程序把 Device 创建、交换链、身份读取、GPU 探测、解码、
+上传和首个 Present 共 21 个标记写成 `COLDSTART key=value` 行；未设置时探针完全不生效，正常运行不受影响。
+脚本支持同一会话内交替运行两个可执行文件、stdout 去向对照，以及确认指标能区分工作量的灵敏度自检。
+
+这台机器上的两个实测结果：轮间噪声约 ±8.8 ms；一份记录到的剖面里 `D3D11CreateDevice` 占冷启动总耗时
+91.2%。二者都是该样本、该机器的实测值，不是新目标。本轮交接清单里那个 25–40 ms 冷启动目标因此不在本文采用：
+它假设应用侧裁剪主导首帧耗时，而实测占比并不支持这个前提，也没有达成任何 25–40 ms 的结果。
+本轮真正落地的启动改动更窄，而且它是结果：GPU 图片缓存从未暖过时，直接跳过那次答案必然是 Miss 的探测
+（`Shared::gpu_cache_ever_warm` 由渲染线程首次插入 `image_cache` 时置位且不再清除），首张图因此少一次
+UI → Render → UI 往返。
+
+构建脚本的一次失效驱动了一个守卫。`build.rs` 被 cargo 判定为“新鲜”而跳过时（多个 worktree 共用 `target`
+目录真的发生过），嵌入的 DXBC 可能比 HLSL 源更旧：GPU 回读于是报告旧 Shader 的行为，而源码级断言和
+`cargo build` 全绿。现在 `build.rs` 把 Shader 源的 FNV-1a 64 位摘要写进输出目录，测试再用 `include_str!`
+现读同一份源重算并比对。构建脚本没有重跑时两边对不上，测试直接失败。`build.rs` 与 `src/checker.rs` 里的两份
+`fnv1a64` 必须逐字节一致。
+
+## 合成基准套件实测结果
+
+以下数据来自 Head `f61603b` 上的 `scripts/bench_perf.ps1`，对照保存的 `baseline-trunk.json`：同一台主机、
+只用生成样本，逐负载取 p50。最后一列是相对该 trunk 基线的加速比，小于 1.00× 即为回退。
+
+| 负载 | p50（µs） | 相对 trunk |
+| --- | --- | --- |
+| `large_build_4097x2049_total` | 388,990 | 3.01 倍 |
+| `large_build_4097x2049` 写入阶段 | 8,649 | 94.18 倍（91 次调用） |
+| `large_build_4097x2049` visitor 阶段 | 13,939 | 60.0 倍 |
+| `large_build_8193x4097_total` | 1,182,160 | 3.93 倍 |
+| `large_build_8193x4097` 写入阶段 | 36,799 | 95.60 倍（284 次调用） |
+| `decode_1080p_jpg_exif6_total` | 14,489 | 1,159.26 倍（trunk 为 16,796,553） |
+| `decode_1080p_png_total` | 3,971 | 0.94 倍 |
+| `decode_1080p_bmp_total` | 3,254 | 1.25 倍 |
+| `tile_pan_0ms_cold_pan` | 4,072 | 1.75 倍 |
+| `tile_pan_20ms_cold_pan` | 25,549 | 3.37 倍 |
+| `tile_pan_0ms_gpu_reuse_pan` | 142 | 0.79 倍 |
+| `tile_pan_20ms_gpu_reuse_pan` | 148 | 0.67 倍 |
+
+两行暖 GPU 复用平移都是回退，按回退记录：142 µs（0.79 倍）与 148 µs（0.67 倍）。透明棋盘背景每帧多一次
+全屏 `Draw(3)` 和一次常量更新，这是机制层面的推断，没有独立实测归因；观察到的量级为 31–55 µs，
+约占 60 fps 帧预算的 0.9%。套件不把它写成“持平”。
+
+`decode_1080p_png_total` 的 0.94 倍同样低于 trunk。本轮没有为这个差值采集受控归因，因此只登记实测短板，
+不作解释。
+
+样本数、每轮范围和负载定义保存在 harness 输出里，那些文件留在仓库外。合成套件只是生成样本上的回归筛网：
+不测量私人极限样本，不隔离 OS/驱动缓存和桌面调度，也不给出已显示帧或 Input-to-Photon 延迟。
+48000 × 32000 的数据单独记录在[阶段 C 极限样本重测](stage-c.md#极限样本重测)。
+
 ## 已验证的本地工具链与限制
 
 当前验证环境有 Rust/Cargo 1.96.0、`x86_64-pc-windows-msvc` Target、Visual Studio Build Tools 2022
 （MSVC 14.44）和 Windows SDK 10.0.26100.0。项目依赖 `windows` 0.62.2 和 `anyhow` 1.0.104；
-`Cargo.lock` 记录了完整解析结果。阶段 A 的 Release 构建通过 FXC 编译两个 HLSL 入口，阶段 C 另加 Tile Vertex Shader 入口。
+`Cargo.lock` 记录了完整解析结果。Release 构建用 SDK 的 FXC 从 `shaders/test_pattern.hlsl` 编译六个 HLSL 入口：
+阶段 A 的顶点/像素一对、阶段 C 的 Tile 顶点入口、Tile 图集的实例化一对 `VSTileArray`/`PSTile`
+（`vs_4_1`/`ps_4_1`），以及透明背景的 `PSChecker`。
 
 项目负责人在 NVIDIA GeForce RTX 4080 SUPER、Hardware Driver、Feature Level 11.1 的机器上运行 Release 程序，
-人工确认棋盘格、Left/Right 纹理切换、最大化/最小化/恢复、连续 Resize 和 Alt+F4 关闭正常。测得 D3D11 初始化
-183.236 ms，Device 创建 177.742 ms。完整计时及其限制见[阶段 A 验证](stage-a.md)。受控冷/热启动、Input-to-Photon、
-Device Lost 压力测试和长期稳定性仍未验证。仅通过编译不能证明 GUI 行为正常。
+人工确认阶段 A 生成的棋盘格测试纹理、Left/Right 纹理切换、最大化/最小化/恢复、连续 Resize 和 Alt+F4 关闭正常。
+这里的棋盘格测试纹理与[查看器透明背景](stage-d3a1.md#查看器透明背景)不是同一件事。测得 D3D11 初始化
+183.236 ms，Device 创建 177.742 ms。完整计时及其限制见[阶段 A 验证](stage-a.md)。冷启动首帧耗时不再是只能
+手读的数值：`scripts/bench_cold_start.ps1` 会重复真实进程启动并给出实测噪声，见
+[性能测量杠杆](#性能测量杠杆)。跨版本的受控冷/热启动对照、Input-to-Photon、Device Lost 压力测试和长期稳定性
+仍未验证。仅通过编译不能证明 GUI 行为正常。
 
 早期环境探针的 Debug Device 创建返回 `0x887A002D`，原因是缺少 SDK 调试组件。当前程序未启用 D3D11 Debug Layer。
 安装 Graphics Tools 可能需要管理员权限，须另行批准。此前已核实 PresentMon 2.6.0 CLI 帮助、官方校验值和签名；

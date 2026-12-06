@@ -1,6 +1,6 @@
 [English](development.md) | [简体中文](../zh-CN/development.md)
 
-<!-- doc-id: development; revision: 20; status: fullscreen-review -->
+<!-- doc-id: development; revision: 21; status: fullscreen-review -->
 
 # Development status and checks
 
@@ -124,19 +124,124 @@ Tests use temporary files only. Set `PIXSTRIDE_DOC_TEST_ROOT` to an existing rep
 if the platform's default temporary directory is unsuitable. Keep reports outside the repository.
 The `-B` option avoids Python bytecode output in the working tree.
 
+## Unattended verification gate
+
+Run the whole gate through one entry point:
+
+```powershell
+pwsh7 scripts/gate_nofocus.ps1
+```
+
+`scripts/gate_nofocus.ps1` holds `LSFW_LOCK` for the duration of the run and starts
+`scripts/verify_pr.ps1` as a child process, so probe windows cannot move the foreground away from the
+user's application. Windows may still flash briefly in the Z order, but keyboard focus stays where the
+user put it; the lock is released when the process exits. Pass `-SkipReleaseProbes` to run the static and
+test steps only. `scripts/verify_pr.ps1` remains usable on its own when no foreground protection is
+needed.
+
+The gate has 12 steps: `cargo-fmt`, `cargo-clippy`, `cargo-test`, `docs-check`, `docs-tests`,
+`cargo-build-release`, and six Release probes (`probe-a1-recovery`, `probe-a1-unattended-viewer`,
+`probe-tile-gpu-readback`, `probe-view-transform-gpu-pixels`, `probe-fullscreen-gpu-pixels`,
+`probe-fullscreen-viewer`). It creates a GUID-named run directory outside the repository, points
+`PIXSTRIDE_TEST_ROOT` and `PIXSTRIDE_TILE_CACHE` at it, clears `PIXSTRIDE_STRESS_IMAGE` and
+`PIXSTRIDE_APPROVED_LARGE_CACHE`, keeps a per-step log plus `verify-report.json`, and restores the
+environment on exit. The verification root may not be inside the repository or contain reparse points.
+
+Two defects in the gate were fixed in this round. The first decides how much weight an older green run
+carries: `probe-view-transform-gpu-pixels` and `probe-fullscreen-gpu-pixels` named `renderer::view_tests::*`,
+a module path that does not exist, and because `cargo test` exits successfully when a filter matches nothing,
+both steps reported PASS while executing zero cases. The paths now name `renderer::d3d11::view_tests::*`, and
+a `RequireTested` guard fails the gate outright when a Release probe runs no test. The second defect was the
+foreground: viewer probes run the real start path, and `show_main_window` used `SW_SHOW`, activating the probe
+window on the user's desktop. Under `cfg(test)` it now shows with `SW_SHOWNOACTIVATE`, the production
+executable is unchanged, and the gate holds `LSFW_LOCK` for the whole run.
+
+## Performance measurement levers
+
+`scripts/bench_perf.ps1` runs the synthetic suite in deterministic multi-round order and can store or
+compare a JSON baseline with `-SaveBaseline` / `-CompareBaseline`. Inputs are generated under a root
+outside the repository; the private extreme sample is never an input.
+
+`scripts/bench_cold_start.ps1` measures cold-start first-frame latency by starting the real Release
+executable as a separate process, opening a generated small image, and timing the process anchor through
+the first content `Present` return over repeated runs. The in-application timeline is gated by
+`PIXSTRIDE_COLD_START_PROBE`: when set, the app writes 21 marks as `COLDSTART key=value` lines covering
+device creation, Swap Chain, identity read, GPU probe, decode, upload, and first Present; when unset, the
+probe is inert and normal runs are unaffected. The script supports alternating two executables in one
+session, a stdout-sink control, and a sensitivity check that confirms the metric can distinguish workloads.
+
+Two measured results from that lever, on this machine, single samples of the recorded runs: run-to-run
+noise is about ±8.8 ms, and `D3D11CreateDevice` accounts for 91.2% of the cold-start total. A 25–40 ms
+cold-start goal was carried in the round's handoff list. That goal assumed application-side trimming
+dominates first-frame latency; the measurement does not support the assumption, and no 25–40 ms result was
+achieved. This round's actual startup change is narrower and is a result: a cache that has never been warm
+skips the GPU-cache probe whose answer is necessarily a miss
+(`Shared::gpu_cache_ever_warm`, set once by the Render Thread on its first `image_cache` insert and never
+cleared), which removes one UI → Render → UI round trip ahead of decode on the first image.
+
+A build-script freshness defect drove one guard. When `build.rs` is judged fresh and skipped, which
+happened when worktrees shared a `target` directory, the embedded DXBC could be older than the HLSL source:
+GPU readback then reported the old shader while every source-level assertion stayed green. `build.rs` now
+writes an FNV-1a 64-bit digest of the shader source next to the compiled output, and a test recomputes the
+digest from the same source through `include_str!` and compares. If the build script did not re-run, the two
+values disagree and the test fails. The two copies of `fnv1a64`, in `build.rs` and `src/checker.rs`, must
+stay byte-identical.
+
+## Synthetic performance suite results
+
+These values come from `scripts/bench_perf.ps1` at Head `f61603b` against the stored `baseline-trunk.json`:
+p50 per workload on the same host, generated fixtures only. The last column is the speedup relative to that
+trunk baseline, so a value below 1.00× is a regression.
+
+| Workload | p50 (µs) | Relative to trunk |
+| --- | --- | --- |
+| `large_build_4097x2049_total` | 388,990 | 3.01× |
+| `large_build_4097x2049` write stage | 8,649 | 94.18× (91 calls) |
+| `large_build_4097x2049` visitor stage | 13,939 | 60.0× |
+| `large_build_8193x4097_total` | 1,182,160 | 3.93× |
+| `large_build_8193x4097` write stage | 36,799 | 95.60× (284 calls) |
+| `decode_1080p_jpg_exif6_total` | 14,489 | 1,159.26× (trunk 16,796,553) |
+| `decode_1080p_png_total` | 3,971 | 0.94× |
+| `decode_1080p_bmp_total` | 3,254 | 1.25× |
+| `tile_pan_0ms_cold_pan` | 4,072 | 1.75× |
+| `tile_pan_20ms_cold_pan` | 25,549 | 3.37× |
+| `tile_pan_0ms_gpu_reuse_pan` | 142 | 0.79× |
+| `tile_pan_20ms_gpu_reuse_pan` | 148 | 0.67× |
+
+Both warm GPU-reuse pan rows are regressions and are recorded as such: a reused-GPU pan is slower than trunk
+at 142 µs (0.79×) and 148 µs (0.67×). The transparency checkerboard adds one full-screen `Draw(3)` and one
+constant-buffer update per frame, which is the mechanism; it was not attributed by an independent
+measurement, and the observed magnitude is 31–55 µs, about 0.9% of a 60 fps frame budget. The suite does not
+report this as neutral or as a wash.
+
+`decode_1080p_png_total` at 0.94× is likewise below trunk. This round recorded no controlled attribution for
+that difference, so it is listed as a measured shortfall rather than explained.
+
+Sample counts, per-run ranges, and the workload definitions live in the harness output, which is kept
+outside the repository. The suite is a regression screen on generated inputs: it does not measure the
+private extreme sample, does not isolate OS/driver caches or desktop scheduling, and does not establish
+displayed-frame or Input-to-Photon latency. The 48000 × 32000 measurements are recorded separately in
+[Stage C](stage-c.md#re-measured-extreme-sample-build).
+
 ## Verified local toolchain and limits
 
 The current validation environment has Rust/Cargo 1.96.0, target `x86_64-pc-windows-msvc`, Visual Studio
 Build Tools 2022 with MSVC 14.44, and Windows SDK 10.0.26100.0. The project pins `windows` 0.62.2 and
-uses `anyhow` 1.0.104. `Cargo.lock` records the resolved dependency graph. The Release build compiled
-both HLSL entries with the SDK's FXC.
+uses `anyhow` 1.0.104. `Cargo.lock` records the resolved dependency graph. The Release build compiles six
+HLSL entries from `shaders/test_pattern.hlsl` with the SDK's FXC: the Stage A vertex/pixel pair, the Stage C
+Tile vertex entry, the Tile atlas instanced pair `VSTileArray`/`PSTile` at `vs_4_1`/`ps_4_1`, and the
+transparency background `PSChecker`. No shader compiler runs during normal application use.
 
 A project-owner manual Release run on an NVIDIA GeForce RTX 4080 SUPER using the Hardware Driver at
-Feature Level 11.1 confirmed the checkerboard, Left/Right texture switching, maximize/minimize/restore,
-repeated resize, and Alt+F4 shutdown. The owner recorded D3D11 initialization at 183.236 ms and device
-creation at 177.742 ms. See [Stage A verification](stage-a.md) for the full timings and their limits.
-Controlled cold/warm startup, Input-to-Photon, Device Lost stress, and long-duration stability remain
-unverified. Compilation alone does not establish GUI behavior.
+Feature Level 11.1 confirmed the generated Stage A checkerboard test texture, Left/Right texture switching,
+maximize/minimize/restore, repeated resize, and Alt+F4 shutdown. That Stage A texture is a different thing
+from the [viewer transparency background](stage-d3a1.md#viewer-transparency-background). The owner recorded
+D3D11 initialization at 183.236 ms and device creation at 177.742 ms. See [Stage A verification](stage-a.md) for the full timings and their limits.
+Cold-start first-frame latency is no longer only a hand-read figure: `scripts/bench_cold_start.ps1` repeats
+the real process start and reports the measured noise, as described in
+[Performance measurement levers](#performance-measurement-levers). Controlled warm/cold startup comparisons
+across versions, Input-to-Photon, Device Lost stress, and long-duration stability remain unverified.
+Compilation alone does not establish GUI behavior.
 
 The earlier environment probe's debug-device creation returned `0x887A002D` (missing SDK debug
 component). The current application does not request the D3D11 debug layer. Installing Graphics Tools

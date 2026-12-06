@@ -1,6 +1,6 @@
 [English](../en/stage-d3a1.md) | [简体中文](stage-d3a1.md)
 
-<!-- doc-id: view-transform; revision: 3; status: view-transform-merged -->
+<!-- doc-id: view-transform; revision: 4; status: view-transform-merged -->
 
 # D3-a1：统一缩放、平移与视口几何
 
@@ -58,7 +58,43 @@ GIF 换帧不调用此方法。静态 GPU 命中走同一入口，不重新解�
 
 D3D11 对象仍由现有 Render Thread 独占。视图变化只更新 Quad 常量，不替换当前 SRV，不增加 Worker、计时器或渲染循环。
 普通单图仍为 256 MiB，CPU/GPU 共享额度仍各为 512 MiB；动画 CPU 256 MiB、GPU 128 MiB 子额度仍在总额内。
-Stage C 预算及缓存格式不变。固定 32 字节管线缓冲不属于图片载荷。
+“Stage C 预算及缓存格式不变”只说这次视图改动没有碰它们。本仓库后续的工作确实改了阶段 C 的磁盘布局，
+当前格式以[阶段 C 的磁盘金字塔一节](stage-c.md#c2-磁盘金字塔)为准。固定 32 字节管线缓冲不属于图片载荷。
+
+## 连续平移期间的呈现
+
+双缓冲 Flip Discard 交换链、帧延迟可等待对象和最大帧延迟 1 在本轮之前就存在，这里没有新增任何延迟设置。
+变的是某一帧用哪一组 `Present` 参数。
+
+创建 Swap Chain 时先查询 `DXGI_FEATURE_PRESENT_ALLOW_TEARING`。Driver 报告支持时，交换链带
+`DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING` 创建，`ResizeBuffers` 原样传回这组协商标志，等待对象位与撕裂位在 resize
+之后仍然有效。处于连续平移手势内的那一帧改用 `Present(0, DXGI_PRESENT_ALLOW_TEARING)`；其余帧仍旧调用
+`Present(1, 0)`，缩放、切图、GIF 调度和首帧都仍在 vsync 呈现。手势判定是纯函数：必须支持撕裂、存在上一次内容
+Present、Snapshot 序号已前进、`pan` 相对上次有变化，且距上次 Present 不超过 `PAN_GESTURE_GAP`
+（100 ms，约相当于 10 fps 下限）。移动停下后，下一次变化就是离散变化，回到 vsync。未协商到支持时绝不传入该标志，
+否则会返回 `DXGI_ERROR_INVALID_CALL`，此时呈现行为与改动前完全一致；单次运行的协商结果会打印为
+`DXGI tearing negotiation: supported=...`。
+
+省下的是一个垂直消隐区间。带可等待对象、最大帧延迟为 1 时，按 vsync 呈现的离散变化最多要等一个 vblank 才可能上屏。
+画面本就在移动时撕裂不可见，脱离 vsync 呈现就省掉这次等待。这是协商结果而不是保证：本轮没有测量已显示帧时序，
+也没有测量 Input-to-Photon，`Present` 返回仍是应用侧事件。
+
+## 查看器透明背景
+
+透明区域原先只清成单一底色，平移或缩放时没有任何视觉反馈。现在渲染内容之前会先铺满一次棋盘：
+一个全屏三角形走 `PSChecker`，不绑纹理，也不改变 SRV/Sampler，用 `#262626` 和 `#2e2e2e` 两档深灰，
+避免图案与图片抢对比度。清屏色取暗格那一档，几何非法导致背景 quad 缺席时画面仍是正确的深灰，不会露出未定义内容。
+
+格子恒为 32 屏幕像素（`CHECKER_CELL_SCREEN_PX`），相位跟随 Pan 偏移：图案随图片移动，尺寸不随缩放变化。
+这是最终语义，而且是先测后改的：最初的实现把图案锚定在图像空间，实测 100% 下是 32 屏幕像素、200% 下变成 64，
+也就是格子随放大而变大，确认之后被替换。代价是棋盘不再兼任缩放指示，平移反馈保留，而图片自身的缩放本就是更强的
+缩放信号。
+
+背景是画出来的，不是烘进去的。GIF 透明区保持 alpha 0，在 GPU 上合成到棋盘之上；`CanvasBackground::Viewer`
+这个合成状态的含义就是“交给查看器背景”，不允许携带固定颜色。Logical Screen 背景、GIF 透明索引和这层查看器背景
+仍是三个不同概念，[D1-b1](stage-d1b1.md) 已有说明。`src/checker.rs` 提供与 Shader 同公式的 CPU 参考，
+回读测试不再各自抄一份，另有断言把 HLSL 常量钉在 Rust 常量上。这层背景每帧多一次全屏绘制和一次常量更新，
+它对暖平移耗时的实测影响记录在[开发文档](development.md#合成基准套件实测结果)。
 
 ## 验证证据
 
@@ -103,6 +139,11 @@ Stage C 预算及缓存格式不变。固定 32 字节管线缓冲不属于图�
 独立的 8193 × 4097 Tile 探针两轮访问五个位置；五次暖 GPU 命中视口完成 P50/P95 为 113/123 µs，
 没有额外 Tile 读取或上传。Tile CPU 驻留峰值 63,197,532 字节，GPU 载荷 93,206,000 字节，均在既有限制内。
 本次包含冷构建，不能与历史 Stage C 数据作严格前后对照。
+
+本轮的合成平移对照（含冷平移）连同暖 GPU 复用的回退一起记录在
+[开发文档](development.md#合成基准套件实测结果)。改动之后没有在真实样本上重测那 53 次视口平移，
+因此历史的 4.433 ms P50 与低于 1.5 ms 的目标在这里都不更新，边界见
+[阶段 C](stage-c.md#极限样本重测)。
 
 ## 人工验收与限制
 

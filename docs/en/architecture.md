@@ -1,6 +1,6 @@
 [English](architecture.md) | [简体中文](../zh-CN/architecture.md)
 
-<!-- doc-id: architecture; revision: 17; status: fullscreen-review -->
+<!-- doc-id: architecture; revision: 18; status: fullscreen-review -->
 
 # Architecture and implementation scope
 
@@ -44,7 +44,8 @@ and releases the old Back Buffer view. Zero-sized minimized surfaces suspend dra
 
 The renderer tries a hardware device at Feature Level 11.1 or 11.0, then tries WARP if device creation
 fails. It uses a two-buffer Flip Discard Swap Chain, a frame-latency waitable object with maximum
-latency 1, and `Present(1, 0)`. The program creates two 256 × 256 RGBA8 test textures at startup and
+latency 1, and `Present(1, 0)`. Later work keeps that call for every frame except one inside a negotiated
+continuous pan gesture; see the D3-a1 section. The program creates two 256 × 256 RGBA8 test textures at startup and
 uses Left/Right to select their existing Shader Resource Views. `build.rs` compiles HLSL with the
 Windows SDK `fxc.exe` and embeds DXBC into the executable.
 
@@ -68,7 +69,11 @@ The UI thread owns the current `Generation` and directory selection. A single bo
 WIC, the CPU LRU, directory scanning, and adjacent preloads. It sends owned BGRA8 buffers through a
 channel; no WIC COM interface crosses threads. The render thread owns the D3D11 texture LRU and performs
 texture creation and drawing. A separate bounded identity thread validates source metadata before a
-render-thread GPU-cache probe; hits bypass the WIC worker, and misses schedule decode. UI, identity,
+render-thread GPU-cache probe; hits bypass the WIC worker, and misses schedule decode. That probe is skipped
+while the GPU image cache has never held an entry: `Shared::gpu_cache_ever_warm` is set once by the Render
+Thread on its first insert and never cleared, so the first image goes straight to decode instead of paying a
+UI → Render → UI round trip whose answer is necessarily a miss. A cache that has been warm keeps the existing
+probe-first behavior. UI, identity,
 decode, and render stages use the same selection Generation to reject obsolete work. The owner approved
 same-direction progress during a hold: the UI keeps a lower bound in that existing Generation range,
 and the renderer accepts only nondecreasing completed images without changing the target. Release,
@@ -105,8 +110,25 @@ one latest viewport request, and two replies bound work. Existing source Generat
 sequence reject stale work. Cancellation is cooperative; a blocked read can outlive the two-second
 shutdown grace but cannot use HWND/GPU/UI handles afterwards. The renderer never reads Tile files.
 
-The preview is only published after full construction. Each visible region draws either its selected
-Tile or a corresponding preview region, preserving alpha without overlapping layers. CRC-protected
+Construction itself now spans two threads inside that one worker. `large::stream::scan` runs inflate and PNG
+unfiltering on a `thread::scope` worker thread and hands completed row batches back through a bounded queue,
+while premultiplication, downsampling, per-row CRC, and the pixel-file writer stay on the Tile worker that
+owns the files. The batch pool is charged inside the existing 64 MiB decoder allowance, which is inside the
+128 MiB Builder budget; the cache format, budgets, publication order, and reply limits are otherwise
+unchanged. No new worker, IPC, or handle crossing was added. Because the two intervals are timed on
+different threads, the reported decode, convert, and visitor phases overlap: `decode + convert + visitor`
+exceeding the scan `elapsed` is the expected shape of a pipelined build, and the phases must not be summed to
+compare with wall time. [Stage C](stage-c.md#c3-viewer-integration) states the boundary in full.
+
+The complete preview is still published only after full construction and validation, but the screen is no
+longer empty while that runs: the builder samples a nearest-neighbor coarse overview during the same scan and
+publishes it incrementally through the existing bounded reply channel and one latest-value snapshot slot, so
+the picture grows top to bottom and hands over to the published preview at `Ready`. The overview buffer is hard-capped
+at 4 MiB and priced into the Builder budget, and it is not a complete preview. Each visible region draws either
+its selected Tile or a corresponding preview region, preserving alpha without overlapping layers. The Render
+Thread holds one `Texture2DArray` atlas per scene with 31 fixed slots inside its existing 128 MiB Tile budget,
+binds one array SRV once per frame, and submits the visible pieces with a single `DrawInstanced`; uploads are
+throttled per frame and directional prefetch is bounded by a TTL. CRC-protected
 index/data records and atomic directory publication reject incomplete/corrupt data. Source consistency
 uses metadata and three sampled CRCs, not a full or cryptographic identity. An active cache handle
 prevents eviction; a root file lease serializes builders and cleanup. No cache database, worker process,
@@ -146,8 +168,17 @@ animation deadlines do not change when only the view changes.
 
 The Render Thread acknowledges accepted Generation and final dimensions under the existing shared
 state lock; it resets extra Zoom/Pan only for a new accepted selection. GIF frame advancement does
-not acknowledge a new image. Input remains on the UI thread and performs no file I/O. See
-[D3-a1](stage-d3a1.md) for coordinates, resource boundaries and the ten Windows manual checks reported passed by the project owner.
+not acknowledge a new image. Input remains on the UI thread and performs no file I/O.
+
+Presentation also stays on the Render Thread with the pre-existing waitable-object Swap Chain at maximum frame
+latency 1; that configuration is not new here. Inside a continuous pan gesture, and only there, the renderer
+presents with `Present(0, DXGI_PRESENT_ALLOW_TEARING)` after negotiating
+`DXGI_FEATURE_PRESENT_ALLOW_TEARING` at Swap Chain creation, and every other frame still uses `Present(1, 0)`.
+`ResizeBuffers` re-passes the negotiated creation flags so the waitable-object and tearing bits survive a
+resize. Transparent client regions are covered by a drawn checkerboard whose cell is a constant 32 screen
+pixels and whose phase follows the Pan offset; transparent GIF pixels keep alpha 0 and no composition buffer
+bakes a viewer background color. See [D3-a1](stage-d3a1.md) for coordinates, resource boundaries, both
+presentation rules and their costs, and the ten Windows manual checks reported passed by the project owner.
 
 ## D3-a2 UI window transactions
 
@@ -159,7 +190,9 @@ Only actual client-size changes reach the existing Render Snapshot. ViewTransfor
 center; GIF Session/Loop and GPU resources remain owned by their existing components. No exclusive
 DXGI fullscreen, new rendering loop or budget change is introduced. The Swap Chain Factory explicitly
 disables automatic DXGI mode/Alt+Enter handling; native window styles remain the UI's responsibility.
-See [D3-a2](stage-d3a2.md) for
+Because entry clears `WS_OVERLAPPEDWINDOW` together with `WS_SYSMENU`, `DefWindowProc` stops synthesizing
+`SC_CLOSE` from the Alt-context F4 keystroke while fullscreen, so the window procedure posts `WM_CLOSE` for
+that keystroke itself and reuses the existing asynchronous shutdown path. See [D3-a2](stage-d3a2.md) for
 failure semantics, measured evidence and pending desktop acceptance.
 
 ## Completed stage scope and deferred work
@@ -168,7 +201,7 @@ failure semantics, measured evidence and pending desktop acceptance.
 |---|---|---|
 | A | Win32 lifecycle, one render owner, latest snapshot, simple sequence/Device Epoch if needed, embedded test texture, QPC events, resize/shutdown/recovery tests. | No file navigation, decoder pool, CPU/GPU image cache, IPC, Job Object, Color Cache, or Tile scheduler. |
 | B | Merged WIC JPEG/PNG/BMP decoding, checked pixel layout, source identity, one WIC worker plus one source-validation thread, CPU/GPU LRU caches, directory navigation, adjacent preloads, and stale-generation rejection. GUI acceptance and rapid-navigation retesting passed. | Keep one WIC worker, bounded source validation, and a two-image preload window; defer a general priority framework and pooled Texture allocator until measured. Merged D3-a1 adds ordinary-image pan. |
-| C | Merged sequential large-PNG streaming, preview, disk Tile Cache/Pyramid, visible-region rendering, zoom/pan, and resource-failure regressions; six owner-run GUI scenarios passed. | Progressive preview and comprehensive Device Lost/resource-exhaustion/stability validation remain open; worker IPC and Job Object isolation require evidence, with no stable plugin or IPC ABI. |
+| C | Merged sequential large-PNG streaming, preview, append-only v2 disk Tile Cache/Pyramid, visible-region rendering through one atlas and one instanced draw, build-time coarse overview, zoom/pan, and resource-failure regressions; six owner-run GUI scenarios passed. | An early complete preview (the overview is coarse, not complete) and comprehensive Device Lost/resource-exhaustion/stability validation remain open; worker IPC and Job Object isolation require evidence, with no stable plugin or IPC ABI. |
 | D (partial) | Merged EXIF 5/7 correction, static GIF posters and background production; merged D1-b2 playback passed automated tests and all eight owner-reported Windows manual scenarios. D3-a1 shared view geometry is merged through PR #10; all ten owner-reported Windows manual checks passed. The D3-a2 feature branch adds borderless fullscreen and build progress, with automated verification passed; the owner reports normal exercised fullscreen cases and five progress checks passed. Uncovered monitor/DPI scenarios remain unverified; PR review/merge are pending. | Further formats, basic ICC, configurable input and comic reading require separate approval. Add derived color caches only with a tested color path; HDR remains deferred. |
 
 Stages A–C are complete; further Stage D work requires separate approval. Existing
@@ -186,7 +219,10 @@ events; weak size/time metadata alone cannot guarantee immutable contents.
 Large PNGs need a separate path. Their concatenated IDAT payloads form a continuous compressed
 stream; arbitrary rectangles cannot be located by an independent file offset. The Stage C builder
 reads rows, creates lower resolutions, and writes independently readable disk Tiles. A complete first
-preview may require scanning the entire image stream. See the
+preview may require scanning the entire image stream; a nearest-neighbor coarse overview now grows during
+that scan so the window is not empty, but it does not shorten the scan and is not a complete preview. Tiles
+are served from the append-only `pixels.bin` log plus its `index.bin` run tables, whose compatibility is
+decided by `VERSION` inside the index rather than by the cache directory name. See the
 [PNG specification](https://www.w3.org/TR/png-3/) and [stress test plan](stress-testing.md).
 
 The early candidate was a 1024-pixel logical Tile with a 512 MiB builder allocation budget.
