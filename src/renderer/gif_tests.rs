@@ -107,10 +107,8 @@ fn release_gif_poster_gpu() -> Result<()> {
     r.draw_content(&view)?;
     let target = r.target_pixels()?;
     // Fit 下 scale = min(64/4, 64/3) = 16，offset = (32-32, 32-24) = (0, 8)；探针自己算，不调 ViewTransform。
-    // 棋盘只跟视图偏移走：scale = 16 不进公式，格子仍是 32 屏幕像素。
-    let offset = (0.0f64, 8.0f64);
-    let affine = crate::checker::CheckerAffine::new(offset, (64, 64))
-        .expect("poster 探针视图必须能给出可精确对齐的棋盘相位");
+    // 这个 scale/offset 只决定图像矩形落在哪儿，跟棋盘无关：棋盘既不跟平移也不跟缩放，
+    // 格子恒为 32 屏幕像素、原点钉在客户区左上，所以期望格色只需要屏幕坐标。
     // 唯一不透明像素在画布 (1,1)，双线性采样让它影响到屏幕上的 [8,40]×[16,48]，其余必须见棋盘。
     let blurred = 8..=40;
     let blurred_rows = 16..=48;
@@ -121,7 +119,7 @@ fn release_gif_poster_gpu() -> Result<()> {
             if blurred.contains(&x) && blurred_rows.contains(&y) {
                 continue;
             }
-            let want = affine.byte_at(x as f32 + 0.5, y as f32 + 0.5);
+            let want = crate::checker::byte_at(x as f32 + 0.5, y as f32 + 0.5);
             let pixel = &target[((y * 64 + x) * 4) as usize..][..4];
             assert_eq!(
                 pixel,

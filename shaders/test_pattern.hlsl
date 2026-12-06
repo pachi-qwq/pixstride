@@ -101,36 +101,29 @@ float4 PSTile(TileArrayOutput input) : SV_Target
 }
 
 // ---- 透明棋盘背景 ----
-// 全屏三角形 + 逐像素取模：格子尺寸恒为 CHECKER_CELL_SCREEN_PX 屏幕像素，不随缩放变化；
-// 相位减去视图偏移，因此平移时格子跟着图走。
-// 三个常量与 cbuffer 布局与 src/checker.rs 双向断言（checker::tests::hlsl_constants_match_rust），改一边即红。
+// 全屏三角形 + 逐像素取模：格子恒为 CHECKER_CELL_SCREEN_PX 屏幕像素，原点是客户区左上角，
+// 既不随缩放变大小，也不随平移改相位 —— 棋盘只回答"这块是透明的"，不跟着视图跑、不喧宾夺主。
+// 因此这里没有任何视图入参：不需要常量缓冲、不需要仿射、也不需要"几何非法"的兜底分支。
+// 三个常量与 src/checker.rs 双向断言（checker::tests::hlsl_constants_match_rust），改一边即红。
 // 不用纹理、不用 SRV/Sampler，也不写 t0：图像与瓦片照常在其上混合，绑定顺序不变。
 
 #define CHECKER_CELL_SCREEN_PX 32
 #define CHECKER_DARK_LEVEL 0.14901961
 #define CHECKER_LIGHT_LEVEL 0.18039216
 
-cbuffer CheckerView : register(b1)
-{
-    float2 checker_offset;   // 对齐到锚点后的视图偏移（屏幕像素）
-    float2 checker_reserved; // 补齐到 16 字节的常量缓冲最小粒度
-};
-
 struct CheckerInput
 {
     float4 position : SV_Position;
 };
 
-// SV_Position 是像素中心（x+0.5, y+0.5），因此这里不需要插值出来的坐标：逐像素自己算相位，
-// 结果与 CPU 参考可逐位复现，插值精度不参与判定。偏移已在 CPU 侧对齐到 2×格宽的整周期，
-// 减去整周期不改变任何格的奇偶，只把这里的输入压回 0 附近，避免巨大 Pan 丢掉 f32 精度。
+// SV_Position 是像素中心（x+0.5, y+0.5），因此这里不需要插值出来的坐标：逐像素自己算格号，
+// 结果与 CPU 参考可逐位复现，插值精度不参与判定。屏幕像素中心恒为非负且格宽是 2 的幂，
+// 所以除法与 floor 都不引入舍入；写成 floor 而不是截断，是为了让公式对任何坐标都完备。
 float4 PSChecker(CheckerInput input) : SV_Target
 {
     const float cell = (float)CHECKER_CELL_SCREEN_PX;
-    float ix = input.position.x - checker_offset.x;
-    float iy = input.position.y - checker_offset.y;
-    // floor 保证负相位坐标向下取整；两轴格号相加后取模 2，负余数与 0 同样判为亮格。
-    float phase = fmod(floor(ix / cell) + floor(iy / cell), 2.0);
+    // 两轴格号相加后取模 2：负余数与 0 同样判为亮格，公式不依赖坐标符号。
+    float phase = fmod(floor(input.position.x / cell) + floor(input.position.y / cell), 2.0);
     float level = phase != 0.0 ? CHECKER_LIGHT_LEVEL : CHECKER_DARK_LEVEL;
     return float4(level, level, level, 1.0);
 }

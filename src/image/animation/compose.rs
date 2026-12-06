@@ -5,7 +5,8 @@ use anyhow::{Result, ensure};
 
 /// Disposal 2 与空画布要"恢复"成什么。
 ///
-/// 这里刻意不接受任意观看器底色：可见背景是渲染层那张屏幕空间棋盘（尺寸恒 32 屏幕像素、相位跟视图偏移走），
+/// 这里刻意不接受任意观看器底色：可见背景是渲染层那张屏幕空间棋盘（尺寸恒 32 屏幕像素、锚在客户区
+/// 左上角，既不跟平移也不跟缩放），
 /// 唯一真相源在 `shaders/test_pattern.hlsl` 的 `PSChecker`。CPU 侧一旦把某个纯色压进画布，就会与棋盘形成
 /// 两套背景，所以 `Viewer` 只能写成 alpha 0，让 GPU 背景原样透出；
 /// 逐位一致性由 `renderer::d3d11::view_tests::release_checker_background_gpu_pixels` 回读证明。
