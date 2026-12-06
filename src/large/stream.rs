@@ -1,11 +1,17 @@
 //! 逐行读取非隔行静态 PNG，输出借用的 BGRA8 预乘像素；调用方不得将它当作完整图片缓冲区。
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::{
     fs::{File, OpenOptions},
     io::{BufReader, Read, Seek, SeekFrom},
     os::windows::fs::OpenOptionsExt,
     path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, SyncSender, sync_channel},
+    },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -122,7 +128,51 @@ fn check_chunks(file: &mut File, valid: &impl Fn() -> bool) -> Result<()> {
     bail!("PNG 块数超过上限")
 }
 
+/// 解码线程交给调用线程的一批展开后（未预乘）扫描行，按 `raw_len` 紧密排列。
+struct RowBatch {
+    y0: u32,
+    rows: u32,
+    data: Vec<u8>,
+}
+
+/// 单次扫描共享的行形状：原始行字节数、展开后的颜色类型与整幅几何。两个线程各自按值取用。
+#[derive(Clone, Copy)]
+struct RowShape {
+    raw_len: usize,
+    color: png::ColorType,
+    size: PngSize,
+}
+
+/// 行批字节目标：只决定交接次数与两线程能否重叠，不改变任何解码语义。48k 样本（行跨度
+/// 192 000 字节）下 16 MiB 批 = 87 行，整幅约 369 次交接。
+///
+/// 慢盘（F: USB-SSD，写盘 12.6s）实测：2 MiB 批（10 行、3200 次交接）把两个线程拖成锁步——
+/// 解码线程阻塞 9.5s 等交接、调用线程阻塞 7.9s 等数据，构建 21.4s；16 MiB 批 14.2s；32 MiB 批
+/// （160 行）反而退化到 15.0s。快盘（E: NVMe，写盘 2.0s）实测：同会话与 HEAD 交替 A/B 10 对中
+/// 9 对更快，构建中位数 16.3s → 13.6s（-17%）。
+const DECODE_BATCH_BYTES: usize = 16 * 1024 * 1024;
+/// 行批的最大行数，同时约束取消响应延迟与窄行图片的单批尺寸。
+const DECODE_BATCH_MAX_ROWS: usize = 128;
+/// 缓冲池个数：1 批在解码、1 批在飞、1 批待回收，让两个线程都不必等待分配。少于 2 个池时唯一
+/// 的缓冲要在读完一批后才能复用，两线程重新串行化，因此 2 是流水线的下限。
+/// 池总量 = 3 × 16 MiB = 48 MiB，记在 `StreamBudget::decoder_bytes` 的 64 MiB 解码额度内：
+/// 48k 真实探针峰值工作集 113.9 MiB（HEAD 同路径 66.7 MiB），仍在 `CacheBudget::builder_bytes`
+/// 的 128 MiB 预算内。2 池实测慢 5%（同会话 4 对全输）但省 16 MiB，取 3 池。
+const DECODE_BATCH_POOL: usize = 3;
+/// 首批行数上限：让构建期粗览预览不必等满一整批。48k 实测首帧粗览：基线 11.5-14.9ms，首批 4 行
+/// 时 17.0-18.9ms，等满 87 行则要 48-56ms。
+const FIRST_BATCH_ROWS: u32 = 4;
+
 /// 依次借出一行 PBGRA8。行切片只在回调期间有效；取消在行和阶段之间检查，不能中断 OS 文件调用。
+///
+/// inflate + 反滤波在 `png` 的 `read_row` 里是同一段串行工作，预乘和写盘又必须留在持有
+/// `RowWriter` 的调用线程上，所以这里把前者搬到工作线程、两边用有界行批队列对接。
+///
+/// E: NVMe 真实 48k 探针（同会话与 HEAD 交替，10 对）：解码 11.9s 与预乘+写盘 3.4s 重叠后只保留
+/// 较长的一段，构建墙钟中位数 16.3s → 13.6s（-17%，9 胜 1 负）；像素输出与 HEAD 逐位一致
+/// （8 224 561 220 字节缓存 `pixels.bin` SHA256 相同）。代价是两线程争抢内存带宽与写盘队列：
+/// 调用线程的 visitor 3.12s → 3.40s、写盘 2.03s → 2.27s，首帧粗览 12.6ms → 18.4ms，峰值工作集
+/// 66.7 MiB → 113.9 MiB。
 pub(crate) fn scan(
     path: &Path,
     budget: StreamBudget,
@@ -151,7 +201,7 @@ pub(crate) fn scan(
         bytes: budget.decoder_bytes,
     });
     decoder.set_transformations(png::Transformations::EXPAND);
-    let mut reader = decoder.read_info()?;
+    let reader = decoder.read_info()?;
     ensure!(
         !reader.info().interlaced && reader.info().animation_control.is_none(),
         "不支持隔行/动画 PNG"
@@ -166,38 +216,193 @@ pub(crate) fn scan(
         .output_line_size(size.width)
         .context("PNG 输出行长度溢出")?;
     ensure!(raw_len <= budget.row_bytes, "PNG 输出行超过预算");
-    let mut raw = allocated(raw_len)?;
+    // 批行数上界：16 MiB 目标、128 行上限，再叠加"池内总行数不超过半帧"的行数收缩（高度 ≥ 6 时
+    // 才收缩得到）。因此 `owned_row_bytes` 的绝对上界恒为 3 × 16 MiB + 一行预乘缓冲 ≤ 52 MiB；
+    // 行数 ≤ 3 的极矮图会让池子达到甚至超过整幅位图，但绝对量只有十几 MiB（行宽上限 4 MiB）。
+    let frame_rows = (size.height as usize / (2 * DECODE_BATCH_POOL)).max(1);
+    let batch_rows = (DECODE_BATCH_BYTES / raw_len.max(1))
+        .clamp(1, DECODE_BATCH_MAX_ROWS)
+        .min(frame_rows)
+        .max(1) as u32;
+    let batch_bytes = raw_len * batch_rows as usize;
     let mut bgra = allocated(rgba_len)?;
-    let mut rows = 0;
-    let mut decode_rows = Duration::ZERO;
-    let mut convert_rows = Duration::ZERO;
-    let mut visitor = Duration::ZERO;
-    for y in 0..size.height {
-        ensure!(valid(), "PNG 扫描已取消");
-        let at = Instant::now();
-        ensure!(reader.read_row(&mut raw)?.is_some(), "PNG 缺少扫描行");
-        decode_rows += at.elapsed();
-        let at = Instant::now();
-        convert_row(&raw, &mut bgra, color)?;
-        convert_rows += at.elapsed();
-        ensure!(valid(), "PNG 扫描已取消");
-        let at = Instant::now();
-        visit(y, &bgra, size)?;
-        visitor += at.elapsed();
-        rows += 1;
+    // 在飞队列只留 1 批：实测再深并没有让调用线程更早拿到数据，反而多占一整批内存。
+    let (tx, rx) = sync_channel::<Result<RowBatch>>(1);
+    let (free_tx, free_rx) = sync_channel::<Vec<u8>>(DECODE_BATCH_POOL);
+    for _ in 0..DECODE_BATCH_POOL {
+        free_tx
+            .send(allocated(batch_bytes)?)
+            .map_err(|_| anyhow!("行批缓冲池初始化失败"))?;
     }
-    ensure!(reader.next_row()?.is_none(), "PNG 扫描行数量不符");
-    reader.finish()?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let worker_stop = Arc::clone(&stop);
+    let shape = RowShape {
+        raw_len,
+        color,
+        size,
+    };
+    let (consumed, worker) = thread::scope(|scope| {
+        let decoder_thread = scope
+            .spawn(move || decode_rows_worker(reader, shape, batch_rows, free_rx, tx, worker_stop));
+        // consume_rows 拿走两个通道端点，返回即丢弃；解码线程因此只可能被唤醒，不会被 join 卡住。
+        let out = consume_rows(rx, free_tx, &mut bgra, shape, &valid, &mut visit);
+        stop.store(true, Ordering::Relaxed);
+        (out, decoder_thread.join())
+    });
+    let (decode_rows, worker_err) = worker.map_err(|_| anyhow!("PNG 解码线程 panic"))?;
+    let (rows, convert_rows, visitor, consumer_err) = consumed;
+    // 调用线程的错误（取消、写盘失败）优先，它才是用户实际触发的那条路径。
+    if let Some(error) = consumer_err {
+        return Err(error);
+    }
+    if let Some(error) = worker_err {
+        return Err(error);
+    }
+    ensure!(rows == size.height, "PNG 扫描行数量不符");
     ensure!(valid(), "PNG 扫描已取消");
     Ok(StreamReport {
         size,
         rows,
-        owned_row_bytes: raw.capacity() + bgra.capacity(),
+        owned_row_bytes: batch_bytes * DECODE_BATCH_POOL + bgra.capacity(),
         elapsed: started.elapsed(),
         decode_rows,
         convert_rows,
         visitor,
     })
+}
+
+/// 解码线程：把 `read_row`（内含 inflate + 反滤波 + 元数据展开）按行批交给调用线程。
+/// 返回 (解码阶段累计耗时, 交付/收尾错误)；错误只在这里记账，由调用线程统一抛出。
+fn decode_rows_worker(
+    mut reader: png::Reader<BufReader<File>>,
+    shape: RowShape,
+    batch_rows: u32,
+    free_rx: Receiver<Vec<u8>>,
+    tx: SyncSender<Result<RowBatch>>,
+    stop: Arc<AtomicBool>,
+) -> (Duration, Option<anyhow::Error>) {
+    let RowShape { raw_len, size, .. } = shape;
+    let total_rows = size.height;
+    let mut decode = Duration::ZERO;
+    let mut y = 0u32;
+    while y < total_rows {
+        if stop.load(Ordering::Relaxed) {
+            return (decode, Some(anyhow!("PNG 扫描已取消")));
+        }
+        let mut data = match free_rx.recv() {
+            Ok(data) => data,
+            Err(_) => return (decode, None),
+        };
+        // 首批只交付几行：构建期粗览预览（P08-C）靠 visit 的早期行发布首帧，等一整批 16 MiB
+        // 会把首帧从 ~15ms 推到 ~50ms。后续批按大粒度交接，把唤醒开销压到 390 次。
+        let want = if y == 0 {
+            FIRST_BATCH_ROWS.min(batch_rows)
+        } else {
+            batch_rows
+        };
+        let take = want.min(total_rows - y);
+        // 缓冲由本函数与调用线程共用同一 `batch_rows` 算出；跨线程前再确认一次，宁可报错也不越界。
+        if take as usize * raw_len > data.len() {
+            return (
+                decode,
+                Some(anyhow!("行批缓冲装不下 {take} 行 × {raw_len} 字节")),
+            );
+        }
+        let at = Instant::now();
+        let read = (|| -> Result<()> {
+            for slot in 0..take {
+                let off = slot as usize * raw_len;
+                ensure!(
+                    reader.read_row(&mut data[off..off + raw_len])?.is_some(),
+                    "PNG 缺少扫描行"
+                );
+            }
+            Ok(())
+        })();
+        decode += at.elapsed();
+        if let Err(error) = read {
+            return (decode, Some(error));
+        }
+        if tx
+            .send(Ok(RowBatch {
+                y0: y,
+                rows: take,
+                data,
+            }))
+            .is_err()
+        {
+            return (decode, None);
+        }
+        y += take;
+    }
+    let at = Instant::now();
+    let tail = (|| -> Result<()> {
+        ensure!(reader.next_row()?.is_none(), "PNG 扫描行数量不符");
+        Ok(reader.finish()?)
+    })();
+    decode += at.elapsed();
+    (decode, tail.err())
+}
+
+/// 调用线程：预乘成 BGRA 后逐行交给 visitor，并把用完的行批送回缓冲池。
+/// 返回 (已交付行数, 预乘耗时, visitor 耗时, 错误)。
+fn consume_rows(
+    rx: Receiver<Result<RowBatch>>,
+    free_tx: SyncSender<Vec<u8>>,
+    bgra: &mut [u8],
+    shape: RowShape,
+    valid: &impl Fn() -> bool,
+    visit: &mut impl FnMut(u32, &[u8], PngSize) -> Result<()>,
+) -> (u32, Duration, Duration, Option<anyhow::Error>) {
+    let RowShape {
+        raw_len,
+        color,
+        size,
+    } = shape;
+    let mut rows = 0u32;
+    let mut convert = Duration::ZERO;
+    let mut visitor = Duration::ZERO;
+    while rows < size.height {
+        if !valid() {
+            return (rows, convert, visitor, Some(anyhow!("PNG 扫描已取消")));
+        }
+        let batch = match rx.recv() {
+            Ok(Ok(batch)) => batch,
+            Ok(Err(error)) => return (rows, convert, visitor, Some(error)),
+            Err(_) => {
+                return (
+                    rows,
+                    convert,
+                    visitor,
+                    Some(anyhow!("PNG 解码线程提前结束")),
+                );
+            }
+        };
+        let RowBatch { y0, rows: n, data } = batch;
+        for slot in 0..n {
+            let off = slot as usize * raw_len;
+            let at = Instant::now();
+            let converted = convert_row(&data[off..off + raw_len], bgra, color);
+            convert += at.elapsed();
+            if let Err(error) = converted {
+                return (rows, convert, visitor, Some(error));
+            }
+            if !valid() {
+                return (rows, convert, visitor, Some(anyhow!("PNG 扫描已取消")));
+            }
+            let at = Instant::now();
+            let visited = visit(y0 + slot, bgra, size);
+            visitor += at.elapsed();
+            if let Err(error) = visited {
+                return (rows, convert, visitor, Some(error));
+            }
+            rows += 1;
+        }
+        // 归还缓冲只在解码线程还活着时才有必要；它已退出时归还必然失败，但剩余的批仍留在通道里
+        // 可读，所以这里不能当成错误——否则会漏掉尾批，把正常的收尾报成"扫描行数量不符"。
+        let _ = free_tx.send(data);
+    }
+    (rows, convert, visitor, None)
 }
 
 /// 使用可返回错误的分配，调用方已验证相应资源预算。
@@ -565,6 +770,151 @@ pub(crate) mod tests {
         apng.extend_from_slice(&original[33..]);
         std::fs::write(&path, apng)?;
         assert!(scan(&path, StreamBudget::default(), || true, |_, _, _| Ok(())).is_err());
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// 单线程参考实现：沿用 P10 之前的顺序（read_row → convert_row → 回调），只用公开的 png API
+    /// 与同一个 `convert_row`。行批化把解码搬到工作线程后，每一行的字节必须与它逐位相同。
+    fn scan_sequential(
+        path: &Path,
+        budget: StreamBudget,
+        mut visit: impl FnMut(u32, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let size = inspect(path)?;
+        let rgba_len = row_layout(size, budget)?;
+        let file = OpenOptions::new().read(true).open(path)?;
+        let mut options = png::DecodeOptions::default();
+        options.set_ignore_checksums(false);
+        options.set_skip_ancillary_crc_failures(false);
+        options.set_ignore_text_chunk(true);
+        options.set_ignore_iccp_chunk(true);
+        let mut decoder = png::Decoder::new_with_options(
+            BufReader::with_capacity(PNG_READ_BUFFER_BYTES, file),
+            options,
+        );
+        decoder.set_limits(png::Limits {
+            bytes: budget.decoder_bytes,
+        });
+        decoder.set_transformations(png::Transformations::EXPAND);
+        let mut reader = decoder.read_info()?;
+        let (color, _) = reader.output_color_type();
+        let raw_len = reader
+            .output_line_size(size.width)
+            .ok_or_else(|| anyhow!("PNG 输出行长度溢出"))?;
+        let mut raw = allocated(raw_len)?;
+        let mut bgra = allocated(rgba_len)?;
+        for y in 0..size.height {
+            ensure!(reader.read_row(&mut raw)?.is_some(), "PNG 缺少扫描行");
+            convert_row(&raw, &mut bgra, color)?;
+            visit(y, &bgra)?;
+        }
+        ensure!(reader.next_row()?.is_none(), "PNG 扫描行数量不符");
+        reader.finish()?;
+        Ok(())
+    }
+
+    fn write_fixture(path: &Path, color: png::ColorType, filter: png::Filter) -> Result<()> {
+        let (w, h) = (137u32, 331u32);
+        let channels = match color {
+            png::ColorType::Rgba => 4,
+            png::ColorType::Rgb => 3,
+            png::ColorType::GrayscaleAlpha => 2,
+            _ => 1,
+        };
+        let mut e = png::Encoder::new(File::create(path)?, w, h);
+        e.set_color(color);
+        e.set_depth(png::BitDepth::Eight);
+        e.set_filter(filter);
+        let mut writer = e.write_header()?;
+        {
+            let mut stream = writer.stream_writer()?;
+            let mut row = vec![0u8; (w as usize) * channels];
+            for y in 0..h {
+                for x in 0..w {
+                    for (k, slot) in row[x as usize * channels..][..channels]
+                        .iter_mut()
+                        .enumerate()
+                    {
+                        *slot = if k + 1 == channels && channels != 1 {
+                            // .alpha 通道：混合半透明与不透明，逼出预乘舍入的每一条分支。
+                            match (x + y) % 3 {
+                                0 => 128,
+                                1 => 0,
+                                _ => 255,
+                            }
+                        } else {
+                            (x * 7 + y * 13 + k as u32 * 29) as u8
+                        };
+                    }
+                }
+                stream.write_all(&row)?;
+            }
+            stream.finish()?;
+        }
+        writer.finish()?;
+        Ok(())
+    }
+
+    /// 行批 + 工作线程不得改变任何一行的字节、顺序或行数：与单线程参考逐位对比。
+    #[test]
+    fn threaded_row_batches_emit_bit_identical_rows_in_order() -> Result<()> {
+        let root = root("threaded-rows");
+        for (name, color, filter) in [
+            ("rgba-paeth", png::ColorType::Rgba, png::Filter::Paeth),
+            ("rgba-up", png::ColorType::Rgba, png::Filter::Up),
+            ("rgba-adaptive", png::ColorType::Rgba, png::Filter::Adaptive),
+            ("rgb-avg", png::ColorType::Rgb, png::Filter::Avg),
+            ("rgb-sub", png::ColorType::Rgb, png::Filter::Sub),
+            (
+                "gray-none",
+                png::ColorType::Grayscale,
+                png::Filter::NoFilter,
+            ),
+            (
+                "grayalpha-paeth",
+                png::ColorType::GrayscaleAlpha,
+                png::Filter::Paeth,
+            ),
+        ] {
+            let path = root.join(format!("{name}.png"));
+            write_fixture(&path, color, filter)?;
+            let (w, h) = (137u32, 331u32);
+            let mut order = Vec::new();
+            let mut threaded = Vec::new();
+            let report = scan(
+                &path,
+                StreamBudget::default(),
+                || true,
+                |y, row, _| {
+                    order.push(y);
+                    threaded.extend_from_slice(row);
+                    Ok(())
+                },
+            )?;
+            assert_eq!(order, (0..h).collect::<Vec<u32>>(), "{name} 行序被打乱");
+            assert_eq!(report.rows, h, "{name} 行数不符");
+            // 半帧上限：流式扫描的自有内存必须始终小于整幅位图。
+            assert!(
+                report.owned_row_bytes < (w as usize * h as usize * 4),
+                "{name} 行批自有内存超过整幅位图：{}",
+                report.owned_row_bytes
+            );
+            // 绝对上限：行批池要始终落在 `StreamBudget::decoder_bytes` 的解码额度内，否则
+            // `price_build` 的 Builder 预算（128 MiB）会被流水线的缓冲吃掉。
+            assert!(
+                report.owned_row_bytes <= DECODE_BATCH_BYTES * DECODE_BATCH_POOL + (w as usize * 4),
+                "{name} 行批自有内存超过解码额度：{}",
+                report.owned_row_bytes
+            );
+            let mut sequential = Vec::new();
+            scan_sequential(&path, StreamBudget::default(), |_, row| {
+                sequential.extend_from_slice(row);
+                Ok(())
+            })?;
+            assert_eq!(threaded.len(), sequential.len(), "{name} 输出长度不符");
+            assert_eq!(threaded, sequential, "{name} 与单线程参考不一致");
+        }
         std::fs::remove_dir_all(root)?;
         Ok(())
     }
