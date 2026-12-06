@@ -132,6 +132,15 @@ try {
         }
 
         $null = Invoke-GateStep 'probe-tile-gpu-readback' 'cargo' @('test', '--release', '--locked', 'renderer::d3d11::tests::release_tile_gpu_readback', '--', '--exact', '--ignored', '--nocapture') -RequireTested
+        # 棋盘背景的不变性守卫：探针自己打印的三条判据必须出现，否则等于没验。
+        # 此前它只能靠人工显式运行，删掉背景绘制或让棋盘重新跟回视图都不会让门禁变红。
+        $checkerProbe = Invoke-GateStep 'probe-checker-background-gpu-pixels' 'cargo' @('test', '--release', '--locked', 'renderer::d3d11::view_tests::release_checker_background_gpu_pixels', '--', '--exact', '--ignored', '--nocapture') -RequireTested
+        if ($checkerProbe -notmatch 'exact_pixels=(\d+)') { throw 'probe-checker-background-gpu-pixels missing exact_pixels' }
+        if ([int]$Matches[1] -lt 20000) { throw "probe-checker-background-gpu-pixels exact_pixels too small: $($Matches[1])" }
+        if ($checkerProbe -notmatch 'pan_invariant=\[[^\]]{5,}\]') { throw 'probe-checker-background-gpu-pixels missing pan_invariant evidence' }
+        if ($checkerProbe -notmatch 'zoom2_pan32_identical=true') { throw 'probe-checker-background-gpu-pixels zoom/pan invariance not proven' }
+        if ($checkerProbe -notmatch 'resize_overlap_identical=true') { throw 'probe-checker-background-gpu-pixels resize anchor not proven' }
+        if ($checkerProbe -notmatch 'cell_screen_px_measured=100%:32x32 150%:32x32 200%:32x32') { throw 'probe-checker-background-gpu-pixels cell width not a constant 32 screen pixels at all three zooms' }
         $null = Invoke-GateStep 'probe-view-transform-gpu-pixels' 'cargo' @('test', '--release', '--locked', 'renderer::d3d11::view_tests::release_view_transform_gpu_pixels', '--', '--exact', '--ignored', '--nocapture') -RequireTested
         $null = Invoke-GateStep 'probe-fullscreen-gpu-pixels' 'cargo' @('test', '--release', '--locked', 'renderer::d3d11::view_tests::release_fullscreen_gpu_pixels', '--', '--exact', '--ignored', '--nocapture') -RequireTested
         $fullscreenCache = Join-Path $run 'tiles-fullscreen-viewer'

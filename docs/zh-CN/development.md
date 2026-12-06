@@ -1,6 +1,6 @@
 [English](../en/development.md) | [简体中文](development.md)
 
-<!-- doc-id: development; revision: 22; status: fullscreen-review -->
+<!-- doc-id: development; revision: 23; status: fullscreen-review -->
 
 # 开发状态与检查
 
@@ -123,10 +123,13 @@ pwsh7 scripts/gate_nofocus.ps1
 进程退出即释放该锁。加 `-SkipReleaseProbes` 只跑静态与测试步骤。不需要前台保护时，
 `scripts/verify_pr.ps1` 仍可单独运行。
 
-门禁共 12 步：`cargo-fmt`、`cargo-clippy`、`cargo-test`、`docs-check`、`docs-tests`、
-`cargo-build-release`，以及六项 Release 探针（`probe-a1-recovery`、`probe-a1-unattended-viewer`、
-`probe-tile-gpu-readback`、`probe-view-transform-gpu-pixels`、`probe-fullscreen-gpu-pixels`、
-`probe-fullscreen-viewer`）。它在仓库外新建带 GUID 的运行目录，把 `PIXSTRIDE_TEST_ROOT` 和
+门禁共 13 步：`cargo-fmt`、`cargo-clippy`、`cargo-test`、`docs-check`、`docs-tests`、
+`cargo-build-release`，以及七项 Release 探针（`probe-a1-recovery`、`probe-a1-unattended-viewer`、
+`probe-tile-gpu-readback`、`probe-checker-background-gpu-pixels`、`probe-view-transform-gpu-pixels`、
+`probe-fullscreen-gpu-pixels`、`probe-fullscreen-viewer`）。棋盘探针不只是"跑过就算"：该步还要求它
+打印出的证据齐全（`exact_pixels` 不小于 20000、`pan_invariant` 列表非空、`zoom2_pan32_identical=true`、
+`resize_overlap_identical=true`，以及 100%、150%、200% 三档实测格宽都是 32x32）。加这一步之前，
+棋盘的不变性只在有人手动跑探针时才被检验，删掉背景绘制或让它重新跟回视图都不会让门禁变红。它在仓库外新建带 GUID 的运行目录，把 `PIXSTRIDE_TEST_ROOT` 和
 `PIXSTRIDE_TILE_CACHE` 指过去，清空 `PIXSTRIDE_STRESS_IMAGE` 与 `PIXSTRIDE_APPROVED_LARGE_CACHE`，
 每步单独留日志并写出 `verify-report.json`，退出时恢复环境变量。验证根目录不得位于仓库内，也不得包含重解析点。
 
@@ -167,7 +170,12 @@ UI → Render → UI 往返。
 ## 合成基准套件实测结果
 
 以下数据来自 Head `117c20e` 上的 `scripts/bench_perf.ps1`，对照保存的 `baseline-trunk.json`：同一台主机、
-只用生成样本，逐负载取 p50。最后一列是相对该 trunk 基线的加速比，小于 1.00× 即为回退。
+只用生成样本，逐负载取 p50。最后一列用 trunk 中位数除以本轮中位数，小于 1.00× 只说明这一行值得查。
+
+这张表要按它的实际身份读：一次性、非配对的回归筛网，不是实验。两行在它衡量的代码毫无改动的情况下
+自己动了，`decode_1080p_png_total` 从 0.94 倍变 0.98 倍、`decode_1080p_bmp_total` 从 1.25 倍变 1.37 倍，
+可见单个比值本身就携带这个量级的噪声。因此"某个改动导致了某一行"这种说法必须靠同会话配对 A/B 成立，
+下面两行暖平移就是这么定的；本分支的规矩是现测，不是引用保存下来的基线数字。
 
 | 负载 | p50（µs） | 相对 trunk |
 | --- | --- | --- |
@@ -186,15 +194,13 @@ UI → Render → UI 往返。
 
 两行暖 GPU 复用平移仍低于 trunk，136 µs（0.82 倍）与 128 µs（0.77 倍），按实测登记。它们旁边原先写的
 解释——透明棋盘背景多出的那次全屏 `Draw(3)`——已经被测量否证。用同一个二进制做配对 A/B（临时加一个
-环境变量开关关掉背景绘制）：0 ms 读延迟下变化 4 µs（12 对，5/12 为正），20 ms 下变化 −22 µs
+环境变量开关关掉背景绘制）：0 ms 读延迟下变化 −4 µs（12 对，5/12 为正），20 ms 下变化 −22 µs
 （10 对，3/10 为正），而该指标每对的散布本身就有 ±50 µs。把这次绘制整段删掉都测不出差别，所以它不可能是
 这种量级差距的原因；也没有加“视口被不透明图像铺满就跳过背景”的优化：探针自带的合成样本有三分之一是半透明
 的，棋盘在那里本来就看得见，即使这次绘制很贵，触发条件也不成立。这条差距作为“未归因的观测”保留。
 
-`decode_1080p_png_total` 的 0.98 倍同样低于 trunk。它在同一分支上的上一次读数是 0.94 倍，而解码路径
-两次之间没有改动；`decode_1080p_bmp_total` 也以同样的方式从 1.25 倍变成 1.37 倍。单个比值携带的噪声就是
-这个量级，因此本轮仍不为该差值编造归因，只登记短板。这个散布也正是本分支要求“同会话配对 A/B、
-不引用历史基线数字”的原因。
+`decode_1080p_png_total` 的 0.98 倍同样低于 trunk。本轮没有为它采集受控归因，因此只登记实测短板，
+不作解释。
 
 样本数、每轮范围和负载定义保存在 harness 输出里，那些文件留在仓库外。合成套件只是生成样本上的回归筛网：
 不测量私人极限样本，不隔离 OS/驱动缓存和桌面调度，也不给出已显示帧或 Input-to-Photon 延迟。

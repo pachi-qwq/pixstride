@@ -791,7 +791,8 @@ impl Renderer {
         unsafe {
             self.context
                 .OMSetRenderTargets(Some(&[Some(render_target.clone())]), None);
-            // 清屏色取棋盘暗格作兜底：背景 quad 因几何非法缺席时画面仍是正确的深灰，不露出未定义内容。
+            // 清屏色取棋盘暗格那一档：背景 quad 无条件绘制，这里只是把"任何一帧都有确定底色"这件事
+            // 交给驱动保证，不再充当几何非法时的兜底路径（那条分支已随 P08-G 删除）。
             self.context
                 .ClearRenderTargetView(render_target, &CHECKER_CLEAR);
             self.context.RSSetViewports(Some(&[viewport]));

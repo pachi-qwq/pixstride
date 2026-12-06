@@ -96,7 +96,7 @@
       "id": "development",
       "en": "docs/en/development.md",
       "zh-CN": "docs/zh-CN/development.md",
-      "revision": 22,
+      "revision": 23,
       "shared_literals": [
         "3.11",
         "1.96.0",
@@ -114,7 +114,9 @@
         "91.2%",
         "fnv1a64",
         "117c20e",
-        "Draw(3)"
+        "Draw(3)",
+        "probe-checker-background-gpu-pixels",
+        "0.94"
       ]
     },
     {
@@ -330,7 +332,7 @@
       "id": "view-transform",
       "en": "docs/en/stage-d3a1.md",
       "zh-CN": "docs/zh-CN/stage-d3a1.md",
-      "revision": 5,
+      "revision": 6,
       "shared_literals": [
         "ViewTransform",
         "0.01",
@@ -350,6 +352,7 @@
         "CanvasBackground::Viewer",
         "PSChecker",
         "SV_Position",
+        "147",
         "Present(0, DXGI_PRESENT_ALLOW_TEARING)",
         "DXGI_ERROR_INVALID_CALL"
       ]

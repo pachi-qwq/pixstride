@@ -1,6 +1,6 @@
 [English](stage-d3a1.md) | [简体中文](../zh-CN/stage-d3a1.md)
 
-<!-- doc-id: view-transform; revision: 5; status: view-transform-merged -->
+<!-- doc-id: view-transform; revision: 6; status: view-transform-merged -->
 
 # D3-a1: shared zoom, pan and view geometry
 
@@ -110,7 +110,8 @@ with zoom, so it was replaced by a fixed screen-space size that still followed t
 coupling was then dropped as well, because a checkerboard that moves with the image competes with the image.
 Removing the coupling removed code rather than adding it — `CheckerAffine`, its `cbuffer`, the buffer, the
 per-frame `UpdateSubresource` and the "geometry is invalid, fall back to a solid clear" branch are all gone,
-about 156 lines in the shader plus renderer, and the background draw is now unconditional. The accepted cost
+the three touched files lost 147 lines net, 106 of them implementation and 41 test, and the background draw
+is now unconditional. The accepted cost
 is that the checkerboard is no longer a feedback channel for pan or zoom at all; the image's own motion and
 scaling carry that signal.
 
@@ -123,7 +124,7 @@ and assertions pin the HLSL constants to the Rust ones and forbid any view quant
 `PSChecker`. GPU readback over a 200 × 120 viewport is byte-identical after pans of (32, 0), (0, 32),
 (37, −11) and (1000, −987.5), after 100% / 150% / 200% zoom (whose view offsets all differ), and after a
 resize to 164 × 100; the cell boundaries stay on multiples of 32 from the client origin. What the draw costs
-was measured by a paired A/B on the same binary: skipping it entirely moved warm GPU-reuse pan by 4 µs at a
+was measured by a paired A/B on the same binary: skipping it entirely moved warm GPU-reuse pan by −4 µs at a
 0 ms read delay and by −22 µs at 20 ms, against a per-pair spread of ±50 µs, so this extra `Draw(3)` is not
 the cause of the warm-pan gap recorded in
 [development](development.md#synthetic-performance-suite-results).

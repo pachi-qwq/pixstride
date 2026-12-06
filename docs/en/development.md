@@ -1,6 +1,6 @@
 [English](development.md) | [简体中文](../zh-CN/development.md)
 
-<!-- doc-id: development; revision: 22; status: fullscreen-review -->
+<!-- doc-id: development; revision: 23; status: fullscreen-review -->
 
 # Development status and checks
 
@@ -139,10 +139,15 @@ user put it; the lock is released when the process exits. Pass `-SkipReleaseProb
 test steps only. `scripts/verify_pr.ps1` remains usable on its own when no foreground protection is
 needed.
 
-The gate has 12 steps: `cargo-fmt`, `cargo-clippy`, `cargo-test`, `docs-check`, `docs-tests`,
-`cargo-build-release`, and six Release probes (`probe-a1-recovery`, `probe-a1-unattended-viewer`,
-`probe-tile-gpu-readback`, `probe-view-transform-gpu-pixels`, `probe-fullscreen-gpu-pixels`,
-`probe-fullscreen-viewer`). It creates a GUID-named run directory outside the repository, points
+The gate has 13 steps: `cargo-fmt`, `cargo-clippy`, `cargo-test`, `docs-check`, `docs-tests`,
+`cargo-build-release`, and seven Release probes (`probe-a1-recovery`, `probe-a1-unattended-viewer`,
+`probe-tile-gpu-readback`, `probe-checker-background-gpu-pixels`, `probe-view-transform-gpu-pixels`,
+`probe-fullscreen-gpu-pixels`, `probe-fullscreen-viewer`). The checkerboard probe is not just run and
+trusted: the step also requires its printed evidence (`exact_pixels` at least 20000, a non-empty
+`pan_invariant` list, `zoom2_pan32_identical=true`, `resize_overlap_identical=true`, and a measured
+32x32 cell at 100, 150 and 200 percent). Before that step existed the board's invariants were only
+checked when someone ran the probe by hand, so removing the background draw or re-coupling it to the
+view could not fail the gate. It creates a GUID-named run directory outside the repository, points
 `PIXSTRIDE_TEST_ROOT` and `PIXSTRIDE_TILE_CACHE` at it, clears `PIXSTRIDE_STRESS_IMAGE` and
 `PIXSTRIDE_APPROVED_LARGE_CACHE`, keeps a per-step log plus `verify-report.json`, and restores the
 environment on exit. The verification root may not be inside the repository or contain reparse points.
@@ -194,8 +199,14 @@ must stay byte-identical.
 ## Synthetic performance suite results
 
 These values come from `scripts/bench_perf.ps1` at Head `117c20e` against the stored `baseline-trunk.json`:
-p50 per workload on the same host, generated fixtures only. The last column is the speedup relative to that
-trunk baseline, so a value below 1.00× is a regression.
+p50 per workload on the same host, generated fixtures only. The last column divides the stored trunk median
+by this round's median, so a value below 1.00× marks a row worth investigating.
+
+Read the table as what it is: one pass of a non-paired regression screen, not an experiment. Two rows moved
+between rounds with no change to the code they measure, `decode_1080p_png_total` from 0.94× to 0.98× and
+`decode_1080p_bmp_total` from 1.25× to 1.37×, so a single ratio carries noise of that order. Any claim that
+one specific change caused a row therefore needs a same-session paired A/B, which is how the two warm-pan
+rows below were settled, and the branch rule is to measure rather than to quote a stored baseline.
 
 | Workload | p50 (µs) | Relative to trunk |
 | --- | --- | --- |
@@ -215,18 +226,15 @@ trunk baseline, so a value below 1.00× is a regression.
 Both warm GPU-reuse pan rows are still below trunk, at 136 µs (0.82×) and 128 µs (0.77×), and are recorded as
 such. The explanation previously written next to them — the transparency checkerboard's extra full-screen
 `Draw(3)` — has now been measured and does not hold. A paired A/B on one binary, with the background draw
-switched off through a temporary environment gate, moved the metric by 4 µs at a 0 ms read delay (median of
+switched off through a temporary environment gate, moved the metric by −4 µs at a 0 ms read delay (median of
 12 pairs, sign split 5/12) and by −22 µs at 20 ms (10 pairs, 3/10), against a per-pair spread of ±50 µs.
 Deleting the draw changes nothing measurable, so it cannot be the cause of a gap of this size, and no
 "skip the background when an opaque image covers the viewport" optimisation was added: the probe's own
 synthetic fixture is one third semi-transparent, so the checkerboard is visible there, and the gate condition
 would not be met even if the draw were expensive. The gap stays open as an unattributed observation.
 
-`decode_1080p_png_total` at 0.98× is likewise below trunk. Its previous reading on this branch was 0.94× with
-no change to the decoding path between the two runs, and `decode_1080p_bmp_total` moved 1.25× → 1.37× the
-same way, so a single ratio carries noise of that order and this round again recorded no controlled
-attribution for it. That spread is also why the branch rule is a same-session paired A/B rather than a quoted
-baseline number.
+`decode_1080p_png_total` at 0.98× is likewise below trunk. This round recorded no controlled attribution for
+it, so it stays a measured shortfall rather than an explained one.
 
 Sample counts, per-run ranges, and the workload definitions live in the harness output, which is kept
 outside the repository. The suite is a regression screen on generated inputs: it does not measure the
