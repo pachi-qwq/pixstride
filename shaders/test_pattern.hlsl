@@ -49,3 +49,53 @@ float4 PSMain(VertexOutput input) : SV_Target
 {
     return test_texture.Sample(linear_sampler, input.uv);
 }
+
+// ---- Tile 虚拟纹理图集路径 ----
+// 一个 generation 一张 Texture2DArray，每帧一次 DrawInstanced；实例数据放在常量缓冲数组里，
+// 由 SV_InstanceID 直接索引，避免为实例引入 vertex buffer 的生命周期。
+// 单张普通图（poster/GIF/测试图案）仍走 VSMain/VSTile + PSMain，绑定与语义不变。
+
+#define MAX_TILE_INSTANCES 24
+
+Texture2DArray tile_atlas : register(t0);
+
+struct TileInstance
+{
+    float4 destination; // NDC 矩形：xy 左上、zw 右下
+    float4 tile_uv;     // 槽位内的 UV 裁剪框：xy 左上、zw 右下（已按整槽尺寸归一化）
+    uint slice;         // Texture2DArray 层号
+};
+
+cbuffer TileInstances : register(b0)
+{
+    TileInstance tiles[MAX_TILE_INSTANCES];
+};
+
+struct TileArrayOutput
+{
+    float4 position : SV_Position;
+    float2 uv : TEXCOORD0;
+    nointerpolation uint slice : TEXCOORD1;
+};
+
+TileArrayOutput VSTileArray(uint vertex_id : SV_VertexID, uint instance_id : SV_InstanceID)
+{
+    const float2 corners[6] = {
+        float2(0, 0), float2(1, 0), float2(0, 1),
+        float2(0, 1), float2(1, 0), float2(1, 1)
+    };
+    TileInstance tile = tiles[instance_id];
+    float2 corner = corners[vertex_id];
+
+    TileArrayOutput output;
+    output.position = float4(lerp(tile.destination.xy, tile.destination.zw, corner), 0, 1);
+    output.uv = lerp(tile.tile_uv.xy, tile.tile_uv.zw, corner);
+    output.slice = tile.slice;
+    return output;
+}
+
+// slice 是整数值，纹理数组按 floor(z) 取层，因此转成 float 不会漂移到相邻槽位。
+float4 PSTile(TileArrayOutput input) : SV_Target
+{
+    return tile_atlas.Sample(linear_sampler, float3(input.uv, (float)input.slice));
+}

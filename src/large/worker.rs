@@ -177,7 +177,8 @@ impl Worker {
         self.control.changed.notify_all();
         Ok(())
     }
-    /// 覆盖视口需求，序号来自现有 Render Snapshot；调用方最多传 MAX_VISIBLE 个索引。
+    /// 覆盖视口需求，序号来自现有 Render Snapshot；调用方最多传 `MAX_VISIBLE` 个视口索引，
+    /// 其后可以追加少量方向预取索引。Worker 按传入顺序读取，因此视口块永远先完成、先答复。
     pub(crate) fn view(
         &self,
         generation: u64,

@@ -35,6 +35,21 @@ fn main() {
         "PSMain",
         "ps_4_0",
     );
+    // Tile 图集走独立的实例化 VS/PS：vs_4_1 与 ps_4_1 成对，覆盖 11_0/11_1 两个特性等级。
+    compile_shader(
+        &fxc,
+        shader,
+        &out_dir.join("tile_inst_vs.cso"),
+        "VSTileArray",
+        "vs_4_1",
+    );
+    compile_shader(
+        &fxc,
+        shader,
+        &out_dir.join("tile_ps.cso"),
+        "PSTile",
+        "ps_4_1",
+    );
 }
 
 fn find_fxc() -> Option<PathBuf> {

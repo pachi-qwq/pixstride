@@ -450,7 +450,9 @@ impl Renderer {
                     self.resize_resources(snapshot.width, snapshot.height, true, shared)?;
                 }
                 if let Some(tiles) = self.tiles.as_mut() {
-                    if let Some(generation) = tiles.pump(&self.device, shared, &snapshot)? {
+                    if let Some(generation) =
+                        tiles.pump(&self.device, &self.context, shared, &snapshot)?
+                    {
                         self.current_image = None;
                         self.selection_generation = Some(generation);
                         self.pending_selection_present = None;
@@ -466,6 +468,13 @@ impl Renderer {
                     self.upload_one_preload(shared)?;
                 }
                 continue;
+            }
+
+            // 视口切换后没写完的瓦片按帧限流继续上传；借帧就绪唤醒推进，排队瓦片不会饿死。
+            if let Some(tiles) = self.tiles.as_mut() {
+                if tiles.pending_uploads() > 0 && tiles.flush_pending(&self.context, shared)? > 0 {
+                    needs_render = true;
+                }
             }
 
             if wait_result == WaitResult::Animation || wait_result == WaitResult::Deadline {
@@ -496,6 +505,12 @@ impl Renderer {
                 needs_render = false;
             }
             needs_render |= self.pump_animation(shared, &snapshot)?;
+            // 图集还有排队瓦片时保留下一帧唤醒，限流之后的批次才能继续推进。
+            needs_render = needs_render
+                || self
+                    .tiles
+                    .as_ref()
+                    .is_some_and(|tiles| tiles.pending_uploads() > 0);
             self.upload_one_preload(shared)?;
         }
 
@@ -1063,7 +1078,7 @@ fn create_device_with_driver(
     Ok((device, feature_level, context))
 }
 
-fn create_sampler(device: &ID3D11Device) -> Result<ID3D11SamplerState> {
+pub(super) fn create_sampler(device: &ID3D11Device) -> Result<ID3D11SamplerState> {
     let desc = windows::Win32::Graphics::Direct3D11::D3D11_SAMPLER_DESC {
         Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
         AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
@@ -1224,6 +1239,7 @@ mod tests {
         );
     }
     /// GPU 回读校验跨 Tile 边界与预乘 Alpha；不依赖人工观察窗口。
+    /// 第二阶段把视口平移到含 1 像素窄列的区域，验证小层瓦片写进整槽左上角后的裁剪仍然正确。
     #[test]
     #[ignore = "C3 Release GPU 回读，需要硬件或 WARP"]
     fn release_tile_gpu_readback() -> anyhow::Result<()> {
@@ -1248,18 +1264,6 @@ mod tests {
             path: source,
             started: Instant::now(),
         })?;
-        let deadline = Instant::now() + std::time::Duration::from_secs(10);
-        while !tiles.complete() {
-            anyhow::ensure!(Instant::now() < deadline, "Tile GPU 回读等待超时");
-            tiles.pump(&device, &shared, &snapshot)?;
-            // SAFETY: 测试持有 wake event 到 Tiles 退出；短超时仅用于测试期限，不是正式渲染循环。
-            unsafe {
-                windows::Win32::System::Threading::WaitForSingleObject(
-                    HANDLE(shared.wake_event() as _),
-                    10,
-                );
-            }
-        }
         let desc = D3D11_TEXTURE2D_DESC {
             Width: 1025,
             Height: 17,
@@ -1302,7 +1306,6 @@ mod tests {
             context.PSSetShader(shader.as_ref().context("缺少 Pixel Shader")?, None);
             context.PSSetSamplers(0, Some(&[Some(sampler)]));
         }
-        tiles.draw(&context, &snapshot);
         let staging_desc = D3D11_TEXTURE2D_DESC {
             Usage: D3D11_USAGE_STAGING,
             BindFlags: 0,
@@ -1315,50 +1318,88 @@ mod tests {
             device.CreateTexture2D(&staging_desc, None, Some(&mut staging))?;
         }
         let staging: ID3D11Texture2D = staging.context("缺少回读纹理")?;
-        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        // SAFETY: CopyResource 提交后 Map(READ) 等待 GPU 完成，返回的内存活到配对 Unmap。
-        unsafe {
-            context.CopyResource(&staging, &output);
-            context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-        }
-        let result = (|| -> Result<()> {
-            for y in 0..17usize {
-                for x in 0..1025usize {
-                    let ox = x + 512;
-                    let alpha = if (ox + y) % 3 == 0 { 128u32 } else { 255 };
-                    let src = [(ox % 256) as u32, y as u32, ((ox + y) % 256) as u32];
-                    // SAFETY: x/y 严格小于已映射尺寸，RowPitch 由 D3D11 返回，读取 4 字节不会越过当前行。
-                    let actual = unsafe {
-                        std::slice::from_raw_parts(
-                            (mapped.pData as *const u8).add(y * mapped.RowPitch as usize + x * 4),
-                            4,
-                        )
-                    };
-                    for c in 0..3 {
-                        let premult = (src[c] * alpha + 127) / 255;
-                        let expected = (premult as f32
-                            + [25.5, 51.0, 76.5][c] * (1.0 - alpha as f32 / 255.0))
-                            .round() as i16;
-                        anyhow::ensure!(
-                            (i16::from(actual[c]) - expected).abs() <= 2,
-                            "GPU 像素不符 x={x},y={y},c={c}: actual={},expected={expected}",
-                            actual[c]
-                        );
-                    }
-                    anyhow::ensure!(actual[3] == 255, "输出 Alpha 不符");
+        // 先把该视口需要的瓦片全部写进图集，再清屏重画并逐像素比对；base 是当前视口最左列的原图列号。
+        let verify_view = |tiles: &mut crate::renderer::tiles::Tiles,
+                           view: &RenderSnapshot,
+                           base: usize|
+         -> anyhow::Result<usize> {
+            let deadline = Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                tiles.pump(&device, &context, &shared, view)?;
+                if tiles.complete() {
+                    break;
+                }
+                anyhow::ensure!(Instant::now() < deadline, "Tile GPU 回读等待超时");
+                // SAFETY: 测试持有 wake event 到 Tiles 退出；短超时仅用于测试期限，不是正式渲染循环。
+                unsafe {
+                    windows::Win32::System::Threading::WaitForSingleObject(
+                        HANDLE(shared.wake_event() as _),
+                        10,
+                    );
                 }
             }
-            Ok(())
-        })();
-        // SAFETY: Map 已成功，且以上读取已结束；无论断言结果如何均配对 Unmap。
+            unsafe {
+                context.ClearRenderTargetView(&target, &[0.1, 0.2, 0.3, 1.0]);
+            }
+            tiles.draw(&context, view);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            // SAFETY: CopyResource 提交后 Map(READ) 等待 GPU 完成，返回的内存活到配对 Unmap。
+            unsafe {
+                context.CopyResource(&staging, &output);
+                context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            }
+            let result = (|| -> anyhow::Result<usize> {
+                for y in 0..17usize {
+                    for x in 0..1025usize {
+                        let ox = x + base;
+                        let alpha = if (ox + y) % 3 == 0 { 128u32 } else { 255 };
+                        let src = [(ox % 256) as u32, y as u32, ((ox + y) % 256) as u32];
+                        // SAFETY: x/y 严格小于已映射尺寸，RowPitch 由 D3D11 返回，读取 4 字节不会越过当前行。
+                        let actual = unsafe {
+                            std::slice::from_raw_parts(
+                                (mapped.pData as *const u8)
+                                    .add(y * mapped.RowPitch as usize + x * 4),
+                                4,
+                            )
+                        };
+                        for c in 0..3 {
+                            let premult = (src[c] * alpha + 127) / 255;
+                            let expected = (premult as f32
+                                + [25.5, 51.0, 76.5][c] * (1.0 - alpha as f32 / 255.0))
+                                .round() as i16;
+                            anyhow::ensure!(
+                                (i16::from(actual[c]) - expected).abs() <= 2,
+                                "GPU 像素不符 x={x},y={y},c={c}: actual={},expected={expected}",
+                                actual[c]
+                            );
+                        }
+                        anyhow::ensure!(actual[3] == 255, "输出 Alpha 不符");
+                    }
+                }
+                Ok(1025 * 17)
+            })();
+            // SAFETY: Map 已成功，且以上读取已结束；无论断言结果如何均配对 Unmap。
+            unsafe {
+                context.Unmap(&staging, 0);
+            }
+            result
+        };
+        let first = verify_view(&mut tiles, &snapshot, 512)?;
+        // 平移到包含 1 像素窄列（原图第 2048 列）的区域：该瓦片只有 3×19 个纹素有效，
+        // 必须留在整槽左上角自己的 (w+2)×(h+2) 区域内，UV 裁剪错位会立刻体现为像素不符。
+        shared.pan_by(-512.0, 0.0);
+        let panned = shared.current_snapshot();
+        let second = verify_view(&mut tiles, &panned, 1024)?;
+        // SAFETY: 读取全部结束，ClearState 只释放测试线程自己的绑定。
         unsafe {
-            context.Unmap(&staging, 0);
             context.ClearState();
         }
         drop(tiles);
         std::fs::remove_dir_all(root)?;
-        result?;
-        println!("GPU readback: 17425 pixels, tile boundary and premultiplied alpha passed");
+        println!(
+            "GPU readback: {first} + {second} pixels over two viewports, \
+             tile boundary, narrow-column slice crop and premultiplied alpha passed"
+        );
         Ok(())
     }
 }
