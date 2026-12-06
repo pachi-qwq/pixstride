@@ -45,6 +45,130 @@ use crate::{
 const WINDOW_WIDTH: i32 = 1100;
 const WINDOW_HEIGHT: i32 = 760;
 
+/// 普通运行记住的窗口位置与尺寸。只记几何，不记最大化状态：恢复时保持普通窗口更可控，
+/// 也不会与无边框全屏的事务互相干扰。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WindowGeometry {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+}
+
+/// 状态文件路径。测试构建里一律返回 `None`，探针不得在宿主机器上留文件。
+fn state_path() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    let root = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
+    Some(root.join("Pixstride").join("state.json"))
+}
+
+/// 序列化成扁平 JSON。手写而不是引入 serde：只有四个整数，多一个依赖不划算，
+/// 而且解析端与写出端必须同规则，放在一起最容易核对。
+fn encode_geometry(geometry: WindowGeometry) -> String {
+    format!(
+        "{{\"x\":{},\"y\":{},\"width\":{},\"height\":{}}}",
+        geometry.x, geometry.y, geometry.width, geometry.height
+    )
+}
+
+/// 解析状态文件。任何缺字段、非数字、溢出的情况都返回 `None`，由调用方退回默认窗口位置；
+/// 坏文件不值得让程序启动失败。
+fn decode_geometry(text: &str) -> Option<WindowGeometry> {
+    let mut taken = [0i32; 4];
+    for (index, key) in ["x", "y", "width", "height"].iter().enumerate() {
+        let marker = format!("\"{key}\":");
+        let start = text.find(&marker)? + marker.len();
+        let digits: String = text[start..]
+            .trim_start()
+            .chars()
+            .take_while(|ch| *ch == '-' || ch.is_ascii_digit())
+            .collect();
+        taken[index] = digits.parse().ok()?;
+    }
+    Some(WindowGeometry {
+        x: taken[0],
+        y: taken[1],
+        width: taken[2],
+        height: taken[3],
+    })
+}
+
+/// 把记住的几何钳制回当前虚拟桌面。拔掉副屏后旧坐标常常在屏幕外，没有这一步窗口就再也拖不回来。
+/// `bounds` 是 (左, 上, 右, 下)；标题栏高度留作可见余量。
+fn clamp_to_bounds(geometry: &mut WindowGeometry, bounds: (i32, i32, i32, i32)) -> bool {
+    let (left, top, right, bottom) = bounds;
+    if right <= left || bottom <= top {
+        return false;
+    }
+    // 尺寸非法（0 或超过整个桌面）说明文件被改坏或 DPI 剧变，直接放弃恢复。
+    if geometry.width <= 0
+        || geometry.height <= 0
+        || geometry.width > right - left
+        || geometry.height > bottom - top
+    {
+        return false;
+    }
+    let visible = 48;
+    geometry.x = geometry.x.clamp(left, (right - visible).max(left));
+    geometry.y = geometry.y.clamp(top, (bottom - visible).max(top));
+    true
+}
+
+fn load_geometry() -> Option<WindowGeometry> {
+    let path = state_path()?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut geometry = decode_geometry(&text)?;
+    // SAFETY: GetSystemMetrics 查询的是当前会话桌面度量，无参数也无指针。
+    let bounds = unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+            SM_YVIRTUALSCREEN,
+        };
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN) + GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    };
+    clamp_to_bounds(&mut geometry, bounds).then_some(geometry)
+}
+
+/// 退出时保存几何。取正常态矩形，这样最大化状态下退出也不会记住一个铺满的坐标。
+fn save_geometry(hwnd: HWND) {
+    let Some(path) = state_path() else {
+        return;
+    };
+    // SAFETY: WINDOWPLACEMENT 的 length 已按结构大小填写，hwnd 属于当前 UI 线程。
+    let mut place = windows::Win32::UI::WindowsAndMessaging::WINDOWPLACEMENT {
+        length: std::mem::size_of::<windows::Win32::UI::WindowsAndMessaging::WINDOWPLACEMENT>()
+            as u32,
+        ..Default::default()
+    };
+    if unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowPlacement(hwnd, &mut place) }
+        .is_err()
+    {
+        return;
+    }
+    let rect = place.rcNormalPosition;
+    let geometry = WindowGeometry {
+        x: rect.left,
+        y: rect.top,
+        width: rect.right - rect.left,
+        height: rect.bottom - rect.top,
+    };
+    if geometry.width <= 0 || geometry.height <= 0 {
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    // 写失败只影响下次恢复，不该让关闭流程出错。
+    let _ = std::fs::write(path, encode_geometry(geometry));
+}
+
 pub(crate) fn create_main_window(context: &mut Box<WindowContext>) -> Result<HWND> {
     // SAFETY: 模块句柄来自当前进程；返回的 HINSTANCE 在程序运行期间有效，这里只用于注册窗口类。
     let module = unsafe { GetModuleHandleW(None) }.context("获取模块句柄失败")?;
@@ -70,16 +194,22 @@ pub(crate) fn create_main_window(context: &mut Box<WindowContext>) -> Result<HWN
     let context_pointer = (&mut **context) as *mut WindowContext as *const c_void;
     // SAFETY: Box 中的 WindowContext 地址稳定，且其生命周期长于 HWND。WM_NCCREATE 将指针存入 GWLP_USERDATA。
     // SAFETY: UI 线程在 Box 析构前通过 WM_NCDESTROY 清除此指针；创建期间 lpCreateParams 保持有效。
+    // 有历史几何就用它，没有就交给系统默认位置。测试构建永远走后者。
+    let restored = load_geometry();
+    let (x, y, width, height) = match restored {
+        Some(geometry) => (geometry.x, geometry.y, geometry.width, geometry.height),
+        None => (CW_USEDEFAULT, CW_USEDEFAULT, WINDOW_WIDTH, WINDOW_HEIGHT),
+    };
     let hwnd = unsafe {
         CreateWindowExW(
             Default::default(),
             class_name,
             w!("Pixstride — Stage A D3D11 test window"),
             WS_OVERLAPPEDWINDOW,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            WINDOW_WIDTH,
-            WINDOW_HEIGHT,
+            x,
+            y,
+            width,
+            height,
             None,
             None,
             Some(instance),
@@ -363,6 +493,8 @@ unsafe extern "system" fn window_proc(
         WM_CLOSE => {
             if !context.close_started {
                 cancel_drag(context);
+                // 在窗口仍处正常态时保存几何；再晚就只能读到已销毁或已缩放的矩形。
+                save_geometry(hwnd);
                 context.close_started = true;
                 context.shared.request_shutdown();
             }
@@ -404,6 +536,97 @@ fn mouse_position(value: LPARAM) -> (i32, i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// 几何记忆的三段纯逻辑：编解码、坏文件拒绝、越界钳制。测试构建里 state_path() 恒为 None，
+    /// 所以这里验的是解析与钳制本身，不去碰宿主机的 %LOCALAPPDATA%。
+    #[test]
+    fn window_geometry_round_trips_and_rejects_bad_state() {
+        let geometry = WindowGeometry {
+            x: -120,
+            y: 34,
+            width: 1440,
+            height: 900,
+        };
+        let text = encode_geometry(geometry);
+        assert_eq!(
+            decode_geometry(&text),
+            Some(geometry),
+            "写出的自己读不回来：{text}"
+        );
+        // 负坐标是合法的（副屏常在主屏左侧），不能被解析成 0。
+        assert_eq!(
+            decode_geometry(r#"{"x":-1,"y":-2,"width":3,"height":4}"#).map(|g| (g.x, g.y)),
+            Some((-1, -2))
+        );
+        for broken in [
+            "",
+            "{}",
+            r#"{"x":1,"y":2,"width":3}"#,
+            r#"{"x":"一","y":2,"width":3,"height":4}"#,
+            r#"{"x":99999999999999,"y":2,"width":3,"height":4}"#,
+            "not json at all",
+        ] {
+            assert_eq!(
+                decode_geometry(broken),
+                None,
+                "坏状态必须整体拒绝而不是半采信：{broken:?}"
+            );
+        }
+        // 测试构建里绝不落盘。
+        assert_eq!(state_path(), None);
+    }
+
+    #[test]
+    fn window_geometry_stays_reachable_after_a_monitor_change() {
+        let bounds = (0, 0, 1920, 1080);
+        let mut off_right = WindowGeometry {
+            x: 4000,
+            y: 100,
+            width: 800,
+            height: 600,
+        };
+        assert!(clamp_to_bounds(&mut off_right, bounds));
+        assert!(
+            off_right.x <= 1920 - 48 && off_right.x >= 0,
+            "右侧离屏没有被拉回：{off_right:?}"
+        );
+        let mut off_top_left = WindowGeometry {
+            x: -5000,
+            y: -4000,
+            width: 800,
+            height: 600,
+        };
+        assert!(clamp_to_bounds(&mut off_top_left, bounds));
+        assert!(
+            off_top_left.x >= 0 && off_top_left.y >= 0,
+            "左上离屏没有被拉回：{off_top_left:?}"
+        );
+        // 尺寸非法或桌面度量为空时放弃恢复，而不是把窗口压成一条线。
+        let mut zero = WindowGeometry {
+            x: 10,
+            y: 10,
+            width: 0,
+            height: 600,
+        };
+        assert!(!clamp_to_bounds(&mut zero, bounds));
+        let mut sane = WindowGeometry {
+            x: 10,
+            y: 10,
+            width: 800,
+            height: 600,
+        };
+        assert!(!clamp_to_bounds(&mut sane, (0, 0, 0, 0)));
+        assert_eq!(
+            sane,
+            WindowGeometry {
+                x: 10,
+                y: 10,
+                width: 800,
+                height: 600
+            },
+            "拒绝恢复时不应顺手改动坐标"
+        );
+    }
+
     #[test]
     fn packed_mouse_coordinates_keep_both_signs() {
         let packed = u32::from((-1537i16) as u16) | (u32::from((-281i16) as u16) << 16);
