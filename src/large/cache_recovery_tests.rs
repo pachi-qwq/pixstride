@@ -237,7 +237,8 @@ fn a1_active_reader_and_delete_denial_remain_charged() -> Result<()> {
     let other_stamp = Stamp::read(&other)?;
     let other_needed = other_plan
         .bytes
-        .checked_add(encode(&other_stamp, &other_plan)?.len() as u64)
+        // v2 的 index 含 run 表，准入计费必须与构建端共用同一个定价函数。
+        .checked_add(price_build(&other_plan, &other_stamp, &tight)?.index_bytes)
         .context("other 缓存需求溢出")?;
     assert!(
         other_needed <= tight.disk_bytes,
@@ -521,7 +522,7 @@ fn a1_oldest_cache_is_evicted_when_exact_cap_keeps_newer_and_new() -> Result<()>
     let third_stamp = Stamp::read(&third_image)?;
     let needed = third_plan
         .bytes
-        .checked_add(encode(&third_stamp, &third_plan)?.len() as u64)
+        .checked_add(price_build(&third_plan, &third_stamp, &CacheBudget::default())?.index_bytes)
         .context("第三张缓存需求溢出")?;
     let cap = new_payload.checked_add(needed).context("测试配额溢出")?;
     let budget = CacheBudget {

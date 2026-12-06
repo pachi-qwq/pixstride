@@ -15,9 +15,18 @@ use std::{
 };
 
 const MAGIC: &[u8; 8] = b"PXSTILE1";
-const VERSION: u32 = 1;
+/// v2：`pixels.bin` 是纯追加日志，Tile 用有序 run 表定位字节；v1 的预分配单段布局不能复用。
+const VERSION: u32 = 2;
 const MAX_TILES: usize = 262_144;
 const MAX_INDEX: u64 = 16 * 1024 * 1024;
+/// index 里 run 数的前缀：小于 0xFF 直接写 u8，否则写 0xFF 逃逸再加 u16。
+const RUN_COUNT_ESCAPE: u8 = u8::MAX;
+/// 每瓦片固定字段：level/x/y/width/height/crc，各 u32。
+const TILE_ENTRY_FIXED: usize = 6 * 4;
+/// 每段固定字段：offset u64 + len u32。
+const RUN_ENTRY: usize = 8 + 4;
+/// index 固定头：magic + version/edge/width/height/tile 数/路径长度 + 源长度 + 修改时间 + 三处采样。
+const INDEX_HEADER_FIXED: usize = 8 + 6 * 4 + 8 + 16 + 3 * 4;
 
 /// 磁盘和 Builder 有独立预算；超过 2 GiB 的覆盖值只能在负责人批准后配置。
 #[derive(Clone, Copy, Debug)]
@@ -25,6 +34,8 @@ pub(crate) struct CacheBudget {
     pub(crate) disk_bytes: u64,
     pub(crate) builder_bytes: usize,
     pub(crate) tile_edge: u32,
+    /// 单个 run 允许缓冲的 Tile 行数上限；实际行批由 strip_budget 反推，不会超过它。
+    run_rows: u32,
 }
 impl Default for CacheBudget {
     fn default() -> Self {
@@ -32,6 +43,7 @@ impl Default for CacheBudget {
             disk_bytes: 2 * 1024 * 1024 * 1024,
             builder_bytes: 128 * 1024 * 1024,
             tile_edge: 1024,
+            run_rows: 256,
         }
     }
 }
@@ -46,7 +58,14 @@ pub(crate) struct Level {
     pub(crate) rows: u32,
 }
 
-/// 固定索引条目；offset/length 均为 u64，像素包含四边各一个采样边框。
+/// 追加日志中的一段连续字节；同一 Tile 的 run 按写入顺序排列，全局偏移只增不减。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Run {
+    pub(crate) offset: u64,
+    pub(crate) len: u32,
+}
+
+/// 固定索引条目；像素包含四边各一个采样边框，`length` 恒等于 run 表各段长度之和。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Tile {
     pub(crate) level: u32,
@@ -54,8 +73,9 @@ pub(crate) struct Tile {
     pub(crate) y: u32,
     pub(crate) width: u32,
     pub(crate) height: u32,
-    pub(crate) offset: u64,
     pub(crate) length: u64,
+    /// 瓦片像素在 `pixels.bin` 里的分段位置；构建期由 RowWriter 顺序追加，暖打开时从 index 还原。
+    pub(crate) runs: Vec<Run>,
     pub(crate) crc: u32,
 }
 
@@ -66,10 +86,11 @@ pub(crate) struct Plan {
     pub(crate) edge: u32,
     pub(crate) levels: Vec<Level>,
     pub(crate) tiles: Vec<Tile>,
+    /// 全部瓦片字节之和，也就是 `pixels.bin` 应有的长度：既用于磁盘准入，也用于"未写满即失败"断言。
     pub(crate) bytes: u64,
 }
 impl Plan {
-    /// 只生成有界索引，检查尺寸、Tile 数和 u64 偏移；不分配图片像素。
+    /// 只生成有界索引与几何，检查尺寸、Tile 数和 u64 总长度；不分配图片像素，也不预先决定文件偏移。
     pub(crate) fn new(size: PngSize, edge: u32) -> Result<Self> {
         ensure!([512, 1024, 2048].contains(&edge), "不支持的 Tile 尺寸");
         stream::row_layout(size, StreamBudget::default())?;
@@ -110,8 +131,8 @@ impl Plan {
                         y,
                         width: w,
                         height: h,
-                        offset: bytes,
                         length,
+                        runs: Vec::new(),
                         crc: 0,
                     });
                     bytes = bytes.checked_add(length).context("缓存大小溢出")?;
@@ -225,6 +246,7 @@ impl DiskCache {
         self.read_tile_profiled(id).map(|(pixels, _)| pixels)
     }
     /// 分离分配、文件锁/Seek/Read 和 CRC；文件阶段仍包含 OS 缓存与调度等待。
+    /// 瓦片在追加日志里可能跨多段，逐段各做一次无锁 `seek_read`，段间仍可与其他 Tile 的读取并行。
     pub(crate) fn read_tile_profiled(&self, id: usize) -> Result<(TilePixels, ReadProfile)> {
         let t = self.plan.tiles.get(id).context("Tile 索引越界")?;
         let at = Instant::now();
@@ -239,11 +261,28 @@ impl DiskCache {
             // 只供独立 Release 诊断模拟慢存储，不存在于正式可执行文件，也不冒充真实磁盘耗时。
             std::thread::sleep(Duration::from_millis(delay.min(100)));
         }
-        read_exact_at(&self.file, t.offset, &mut bytes)?;
+        let mut rest = bytes.as_mut_slice();
+        for run in &t.runs {
+            let len = usize::try_from(run.len)?;
+            ensure!(len <= rest.len(), "Tile 分段长度与索引不符");
+            let (head, tail) = rest.split_at_mut(len);
+            read_exact_at(&self.file, run.offset, head)?;
+            rest = tail;
+        }
         let file_read = at.elapsed();
         let at = Instant::now();
+        // 行内 CRC 语义不变：一次校验覆盖瓦片全部字节，这里按 run 表逐段累计。
+        let mut hasher = crc32fast::Hasher::new();
+        let mut rest = bytes.as_slice();
+        for run in &t.runs {
+            let len = usize::try_from(run.len)?;
+            ensure!(len <= rest.len(), "Tile 分段长度与索引不符");
+            let (head, tail) = rest.split_at(len);
+            hasher.update(head);
+            rest = tail;
+        }
         ensure!(
-            crc32fast::hash(&bytes) == t.crc,
+            hasher.finalize() == t.crc,
             "Tile CRC 校验失败，请清理该图片缓存后重建"
         );
         let crc = at.elapsed();
@@ -290,60 +329,208 @@ pub(crate) struct WriteProfile {
     pub(crate) elapsed: Duration,
 }
 
-/// 单个活动 Tile 的行批量缓冲与行内 CRC 状态。
+/// 单个活动 Tile 的行批缓冲；攒满一个行批就整体追加到日志末尾。
 struct TileSlot {
-    start_row: u32,
+    /// 下一条期望写入的 Tile 行号，用于守住严格单调的行序。
     next_row: u32,
+    /// 当前缓冲内已有的行数。
     rows: u32,
     buf: Vec<u8>,
 }
 
-/// 借用单个输出流，按 Tile 批量顺序写出并在行内计算 CRC32；总缓冲严格受 Builder 预算约束。
+/// 借用单个输出流，把每个 Tile 已积累的行批按写入顺序纯追加到 EOF，并在行内累计 CRC32。
+///
+/// v2 布局取消了预分配偏移：run 表边写边记录，构建期只剩顺序写，机械盘不再为每次刷盘寻道。
+/// 行批 `run_rows` 由 strip_budget 反推，缓冲峰值 = Σ 每层并发列数 ×（行批 + 交接余量）× 该层最宽行字节。
 struct RowWriter<'a, W> {
     output: &'a mut W,
     profile: WriteProfile,
     slots: Vec<Option<TileSlot>>,
     hashers: Vec<crc32fast::Hasher>,
-    completed: Vec<bool>,
-    pool: Vec<Vec<u8>>,
-    max_rows_per_flush: u32,
+    /// 每瓦片已落盘的分段表，写入顺序即文件顺序；finalize 时搬进 Plan 供 index 编码。
+    runs: Vec<Vec<Run>>,
+    /// 每层一个缓冲池：同层槽位容量一致，瓦片写完后缓冲直接回池复用。
+    pool: Vec<Vec<Vec<u8>>>,
+    /// 每层单个行批缓冲的字节上界。
+    batch_bytes: Vec<usize>,
     strip_budget: usize,
     live_bytes: usize,
-    next_flush_id: usize,
+    run_rows: u32,
+    /// 追加写游标，恒等于已落盘像素字节数，也就是下一次追加的偏移。
+    append_at: u64,
     padded: Vec<u8>,
     previous: Vec<Vec<u8>>,
     has_previous: Vec<bool>,
     smaller: Vec<Vec<u8>>,
 }
 
-impl<'a, W: Write + Seek> RowWriter<'a, W> {
-    fn new(plan: &Plan, output: &'a mut W, strip_budget: usize) -> Result<Self> {
+/// 每层最宽 Tile 的行字节数；最后一列更窄，按上界预留才能让整批始终装得下。
+fn level_row_bytes(plan: &Plan) -> Vec<usize> {
+    plan.levels
+        .iter()
+        .map(|l| (l.width.min(plan.edge) as usize + 2) * 4)
+        .collect()
+}
+
+/// 同一层的所有列同进同退（每条源行都会推进本层当前带的每一列），所以峰值只是一列一个缓冲，
+/// 再加上新旧两条带交接时那条带里尚未刷掉的过渡行；按并发列数分摊才不会把行批压成几 KB 的碎片。
+fn buffer_peak(run_rows: u32, columns: &[u32], row_bytes: &[usize]) -> usize {
+    columns
+        .iter()
+        .zip(row_bytes)
+        .map(|(cols, rb)| {
+            (run_rows as usize + 2)
+                .saturating_mul(*cols as usize)
+                .saturating_mul(*rb)
+        })
+        .sum()
+}
+
+/// 瓦片会被切成几段：满一个行批追加一次，写完最后一行再追加尾批，所以是行数向上取整。
+fn runs_per_tile(rows: u32, run_rows: u32) -> usize {
+    u64::from(rows).div_ceil(u64::from(run_rows.max(1))) as usize
+}
+
+/// run 数前缀长度：小于逃逸值写 u8，否则 u8 + u16。
+fn run_prefix_len(runs: usize) -> usize {
+    if runs < RUN_COUNT_ESCAPE as usize {
+        1
+    } else {
+        3
+    }
+}
+
+/// 由行批算 index 字节数与 run 表堆占用；字段宽度与 `encode` 共用同一套常量。
+fn cost_of_run_rows(plan: &Plan, stamp: &Stamp, run_rows: u32) -> (u64, usize) {
+    let mut index = (INDEX_HEADER_FIXED + stamp.path.len() + 4) as u64;
+    let mut run_heap = 0usize;
+    for l in &plan.levels {
+        // 同一层只有满带和最后一条短带两种行高，按带分组计费即可覆盖全部瓦片。
+        let full_rows = plan.edge + 2;
+        let last_rows = l.height - (l.rows - 1) * plan.edge + 2;
+        for (tiles, rows) in [
+            (u64::from(l.columns) * u64::from(l.rows - 1), full_rows),
+            (u64::from(l.columns), last_rows),
+        ] {
+            if tiles == 0 {
+                continue;
+            }
+            // 计费比理论值多留一段：缓冲升级失败时允许提前追加，发布时按零补齐到计费字节，
+            // 落盘载荷就恒等于准入需求，不会因为分段略多而突破磁盘预算。
+            let runs = runs_per_tile(rows, run_rows) + 1;
+            let entry = TILE_ENTRY_FIXED as u64
+                + run_prefix_len(runs) as u64
+                + RUN_ENTRY as u64 * runs as u64;
+            index += entry * tiles;
+            run_heap += (runs * size_of::<Run>()) * tiles as usize;
+        }
+    }
+    (index, run_heap)
+}
+
+/// 一次构建的定价：行批、含 run 表的 index 字节数、Builder 自有内存与行批缓冲预算。
+/// 磁盘准入和恢复测试必须共用它，否则"落盘载荷恰好等于准入需求"这类断言会和实际发布尺寸脱节。
+#[derive(Clone, Copy, Debug)]
+struct Pricing {
+    run_rows: u32,
+    index_bytes: u64,
+    builder_owned: usize,
+    strip_budget: usize,
+}
+
+/// 按几何与预算定价。index 的 run 表大小依赖行批，行批又依赖预算，所以三者一起算出来。
+fn price_build(plan: &Plan, stamp: &Stamp, budget: &CacheBudget) -> Result<Pricing> {
+    let owned_rows: usize = plan.levels.iter().map(|l| l.width as usize * 4 * 8).sum();
+    let max_tile = plan
+        .tiles
+        .iter()
+        .map(|t| t.length as usize)
+        .max()
+        .unwrap_or(0);
+    // 不含 index 与 run 表的自有内存：两者大小都取决于行批，这里先按几何与索引数组计费。
+    let fixed_owned = owned_rows
+        .checked_add(max_tile)
+        .and_then(|v| {
+            v.checked_add(
+                plan.tiles
+                    .capacity()
+                    .checked_mul(std::mem::size_of::<Tile>() * 2)?,
+            )
+        })
+        .and_then(|v| {
+            v.checked_add(
+                plan.levels
+                    .capacity()
+                    .checked_mul(std::mem::size_of::<Level>() * 2)?,
+            )
+        })
+        .context("Builder 内存溢出")?;
+    // 留出 4 MiB 安全余量；其余可用于行批缓冲、run 表与 index，严格不突破 Builder 预算。
+    let strip_ceiling = budget
+        .builder_bytes
+        .saturating_sub(StreamBudget::default().decoder_bytes)
+        .saturating_sub(4 * 1024 * 1024);
+    let run_rows = fit_run_rows(plan, stamp, strip_ceiling, fixed_owned, budget.run_rows);
+    let (index_bytes, run_heap) = cost_of_run_rows(plan, stamp, run_rows);
+    let builder_owned = fixed_owned
+        .checked_add(index_bytes as usize)
+        .and_then(|v| v.checked_add(run_heap))
+        .context("Builder 内存溢出")?;
+    let strip_budget = strip_ceiling.saturating_sub(builder_owned);
+    Ok(Pricing {
+        run_rows,
+        index_bytes,
+        builder_owned,
+        strip_budget,
+    })
+}
+
+/// 反推行批：行批越大写块越大，但缓冲峰值、run 表和 index 都要留在 Builder 预算内。
+/// 从上限往下取第一个装得下的行批；更小的行批只会减少缓冲，逐项试下去必然收敛。
+fn fit_run_rows(
+    plan: &Plan,
+    stamp: &Stamp,
+    strip_ceiling: usize,
+    fixed_owned: usize,
+    limit: u32,
+) -> u32 {
+    let columns: Vec<u32> = plan.levels.iter().map(|l| l.columns).collect();
+    let row_bytes = level_row_bytes(plan);
+    let cap = limit.clamp(1, plan.edge + 2);
+    for run_rows in (1..=cap).rev() {
+        let (index_bytes, run_heap) = cost_of_run_rows(plan, stamp, run_rows);
+        let peak = buffer_peak(run_rows, &columns, &row_bytes);
+        if peak
+            .saturating_add(run_heap)
+            .saturating_add(fixed_owned)
+            .saturating_add(index_bytes as usize)
+            <= strip_ceiling
+        {
+            return run_rows;
+        }
+    }
+    1
+}
+
+impl<'a, W: Write> RowWriter<'a, W> {
+    fn new(
+        plan: &Plan,
+        output: &'a mut W,
+        strip_budget: usize,
+        run_rows_limit: u32,
+    ) -> Result<Self> {
         let count = plan.tiles.len();
-        // 行批预算必须按“同一时刻活跃的槽位”分摊。所有层在同一次扫描里并行推进，每条带的
-        // 每一列都在积累行批；相邻带交接时新旧两带的槽位还会短暂共存（push_row 先补上带末行，
-        // 再写本带，最后一行再开出下一带首行）。若按单个 Tile 估算，每个活跃槽位都按整份预算
-        // 预留，合计瞬间超支，预留退化成每次只增一行，写盘碎成约 5 KB/次。
-        let concurrent_tiles = plan
-            .levels
+        let columns: Vec<u32> = plan.levels.iter().map(|l| l.columns).collect();
+        let row_bytes = level_row_bytes(plan);
+        // 调用方给出行批上限；若缓冲峰值装不进 strip_budget，就在更小的行批处收紧，绝不超支。
+        let mut run_rows = run_rows_limit.max(1).clamp(1, plan.edge + 2);
+        while run_rows > 1 && buffer_peak(run_rows, &columns, &row_bytes) > strip_budget {
+            run_rows -= 1;
+        }
+        let batch_bytes: Vec<usize> = row_bytes
             .iter()
-            .enumerate()
-            .map(|(level, l)| {
-                l.columns as usize * 2
-                    + plan
-                        .levels
-                        .get(level + 1)
-                        .map_or(0, |next| next.columns as usize)
-            })
-            .sum::<usize>()
-            .max(1);
-        let max_tile_rows = (plan.edge as usize) + 2;
-        // 槽位行宽只取决于 Tile 边长，与层宽无关。
-        let slot_row_bytes = (plan.edge as usize + 2) * 4;
-        let max_rows_per_flush = if strip_budget == 0 {
-            1
-        } else {
-            (strip_budget / concurrent_tiles / slot_row_bytes.max(1)).clamp(1, max_tile_rows) as u32
-        };
+            .map(|rb| (*rb).max(1) * run_rows as usize)
+            .collect();
         let mut slots = Vec::new();
         slots
             .try_reserve_exact(count)
@@ -354,11 +541,12 @@ impl<'a, W: Write + Seek> RowWriter<'a, W> {
             .try_reserve_exact(count)
             .context("Tile 行内 CRC 分配失败")?;
         hashers.resize_with(count, crc32fast::Hasher::new);
-        let mut completed = Vec::new();
-        completed
-            .try_reserve_exact(count)
-            .context("Tile 完成标记分配失败")?;
-        completed.resize(count, false);
+        let mut runs = Vec::new();
+        runs.try_reserve_exact(count)
+            .context("Tile 分段表分配失败")?;
+        runs.resize_with(count, Vec::new);
+        let mut pool = Vec::with_capacity(plan.levels.len());
+        pool.resize_with(plan.levels.len(), Vec::new);
         let max_stride = (plan.edge as usize + 2) * 4;
         let padded = stream::allocated(max_stride)?;
         let mut previous = Vec::with_capacity(plan.levels.len());
@@ -377,12 +565,13 @@ impl<'a, W: Write + Seek> RowWriter<'a, W> {
             profile: WriteProfile::default(),
             slots,
             hashers,
-            completed,
-            pool: Vec::new(),
-            max_rows_per_flush,
+            runs,
+            pool,
+            batch_bytes,
             strip_budget,
             live_bytes: 0,
-            next_flush_id: 0,
+            run_rows,
+            append_at: 0,
             padded,
             previous,
             has_previous: vec![false; plan.levels.len()],
@@ -390,44 +579,84 @@ impl<'a, W: Write + Seek> RowWriter<'a, W> {
         })
     }
 
-    fn flush_slot(&mut self, tile: &Tile, id: usize, recycle: bool) -> Result<()> {
+    /// 把一个瓦片已积累的行批整体追加到 EOF，并在 run 表记下这一段。
+    /// 瓦片写完最后一行时顺带把缓冲回收到本层池内，活动缓冲数因此不会超过 buffer_peak 的并发上界。
+    fn flush_slot(&mut self, id: usize, level: usize, last_row: u32) -> Result<()> {
         let Some(slot) = self.slots[id].as_mut() else {
             return Ok(());
         };
-        if !slot.buf.is_empty() {
-            let stride = (tile.width as usize + 2) * 4;
-            let at = Instant::now();
-            self.output.seek(SeekFrom::Start(
-                tile.offset + u64::from(slot.start_row) * stride as u64,
-            ))?;
-            self.output.write_all(&slot.buf)?;
-            self.profile.elapsed += at.elapsed();
-            self.profile.calls += 1;
-            self.profile.bytes += slot.buf.len() as u64;
-            slot.start_row += slot.rows;
-            slot.rows = 0;
-            slot.buf.clear();
+        if slot.buf.is_empty() {
+            return Ok(());
         }
-        if recycle {
+        let len = slot.buf.len();
+        ensure!(len <= u32::MAX as usize, "单个 run 长度超过索引上限");
+        let at = Instant::now();
+        self.output.write_all(&slot.buf)?;
+        self.profile.elapsed += at.elapsed();
+        self.profile.calls += 1;
+        self.profile.bytes += len as u64;
+        self.runs[id].push(Run {
+            offset: self.append_at,
+            len: len as u32,
+        });
+        self.append_at += len as u64;
+        slot.buf.clear();
+        slot.rows = 0;
+        if slot.next_row >= last_row {
             if let Some(slot) = self.slots[id].take() {
-                let cap = slot.buf.capacity();
-                if self.live_bytes <= self.strip_budget && cap > 0 {
-                    self.pool.push(slot.buf);
-                } else {
-                    self.live_bytes = self.live_bytes.saturating_sub(cap);
+                if slot.buf.capacity() > 0 {
+                    self.pool[level].push(slot.buf);
                 }
             }
         }
         Ok(())
     }
 
-    fn release_pooled_memory(&mut self, target_bytes: usize) {
-        while self.live_bytes > target_bytes {
-            let Some(buf) = self.pool.pop() else {
-                break;
-            };
-            self.live_bytes = self.live_bytes.saturating_sub(buf.capacity());
+    /// 取一个本层缓冲：优先接管池里的整批缓冲；池空时只先占一行。带末交接会让新旧两条带同时存在，
+    /// 新带先按单行占位，等上一带在同一源行里刷完回池后再升级成整批，峰值就压回"每层一条带"的量级。
+    fn take_buffer(&mut self, level: usize, stride: usize) -> Vec<u8> {
+        if let Some(buf) = self.pool[level].pop() {
+            return buf;
         }
+        let mut buf = Vec::new();
+        if buf.try_reserve_exact(stride).is_ok() {
+            self.live_bytes = self.live_bytes.saturating_add(buf.capacity());
+        }
+        buf
+    }
+
+    /// 把单行缓冲升级成整批缓冲：接管池里的整批缓冲，或按剩余预算就地扩容。返回 false 表示拿不到容量。
+    fn promote_buffer(&mut self, id: usize, level: usize) -> bool {
+        let batch = self.batch_bytes[level];
+        let Some(slot) = self.slots[id].as_mut() else {
+            return false;
+        };
+        if slot.buf.capacity() >= batch {
+            return false;
+        }
+        if let Some(mut big) = self.pool[level].pop() {
+            big.extend_from_slice(&slot.buf);
+            self.live_bytes = self
+                .live_bytes
+                .saturating_add(big.capacity())
+                .saturating_sub(slot.buf.capacity());
+            slot.buf = big;
+            return true;
+        }
+        let old = slot.buf.capacity();
+        // 已经计入预算的容量可以先扣掉，只有新增部分才受 strip_budget 约束。
+        if batch.saturating_sub(old) > self.strip_budget.saturating_sub(self.live_bytes) {
+            return false;
+        }
+        let extra = batch.saturating_sub(slot.buf.len());
+        if slot.buf.try_reserve_exact(extra).is_err() {
+            return false;
+        }
+        self.live_bytes = self
+            .live_bytes
+            .saturating_add(slot.buf.capacity())
+            .saturating_sub(old);
+        true
     }
 
     fn write_row(&mut self, plan: &Plan, id: usize, y: u32, row: &[u8]) -> Result<()> {
@@ -437,150 +666,76 @@ impl<'a, W: Write + Seek> RowWriter<'a, W> {
             row.len() == stride && y < tile.height + 2,
             "Tile 行布局错误"
         );
-        let is_last = y == tile.height + 1;
+        let level = tile.level as usize;
+        let last_row = tile.height + 2;
 
-        // 严格验证单调行序，保证行内 CRC32 与整块落盘字节完全一致。
-        if let Some(slot) = self.slots[id].as_ref() {
-            ensure!(slot.next_row == y, "Tile 行写入顺序非法");
-        } else {
-            ensure!(y == 0, "Tile 首行必须从 0 开始");
+        // 严格验证单调行序，保证行内 CRC32 与整块落盘字节完全一致，run 边界也只落在整行上。
+        match self.slots[id].as_ref() {
+            Some(slot) => ensure!(slot.next_row == y, "Tile 行写入顺序非法"),
+            None => ensure!(y == 0, "Tile 首行必须从 0 开始"),
         }
         self.hashers[id].update(row);
-
-        // 预算为零时直接落盘（用于测试立即写入语义）。
-        if self.strip_budget == 0 {
-            let at = Instant::now();
-            self.output
-                .seek(SeekFrom::Start(tile.offset + u64::from(y) * stride as u64))?;
-            self.output.write_all(row)?;
-            self.profile.elapsed += at.elapsed();
-            self.profile.calls += 1;
-            self.profile.bytes += row.len() as u64;
-            if is_last {
-                self.completed[id] = true;
-            }
-            return Ok(());
-        }
-
-        let target_rows = self.max_rows_per_flush.min(tile.height + 2) as usize;
-        let target_bytes = target_rows * stride;
         if self.slots[id].is_none() {
-            let buf = if let Some(mut recycled) = self.pool.pop() {
-                recycled.clear();
-                recycled
-            } else {
-                let mut v = Vec::new();
-                // 过渡行（第 0 行）先只按需增长，避免同条带边界瞬时占用双倍预算。
-                let initial = if y == 0 && tile.height + 2 > 1 {
-                    stride
-                } else {
-                    target_bytes.min(
-                        self.strip_budget
-                            .saturating_sub(self.live_bytes)
-                            .max(stride),
-                    )
-                };
-                if v.try_reserve_exact(initial).is_ok() {
-                    self.live_bytes = self.live_bytes.saturating_add(v.capacity());
-                }
-                v
-            };
+            let buf = self.take_buffer(level, stride);
             self.slots[id] = Some(TileSlot {
-                start_row: y,
                 next_row: y,
                 rows: 0,
                 buf,
             });
         }
-
-        // 若追加当前行可能超出剩余动态预算，先释放空闲池内存，再刷出最靠前的活动块并回收其容量。
-        let need_grow = {
-            let slot = self.slots[id].as_ref().unwrap();
-            slot.buf.len() + stride > slot.buf.capacity()
-        };
-        if need_grow && self.live_bytes + stride > self.strip_budget {
-            self.release_pooled_memory(self.strip_budget.saturating_sub(stride));
-        }
-        if need_grow && self.live_bytes + stride > self.strip_budget {
-            // 优先选出最靠前且已有足够批量（至少 64 行）的活动块：既避免 1 行碎片，也不跳到高层末尾触发 NTFS 清零。
-            let min_chunk = stride.saturating_mul(64);
-            let mut candidate: Option<usize> = None;
-            let mut fallback: Option<usize> = None;
-            for (other_id, opt) in self.slots.iter().enumerate() {
-                if other_id != id {
-                    if let Some(s) = opt {
-                        if s.buf.len() >= min_chunk {
-                            candidate = Some(other_id);
-                            break;
-                        }
-                        if !s.buf.is_empty() && fallback.is_none() {
-                            fallback = Some(other_id);
-                        }
-                    }
-                }
-            }
-            if let Some(other_id) = candidate.or(fallback) {
-                let recycle = self.completed[other_id];
-                self.flush_slot(&plan.tiles[other_id], other_id, recycle)?;
-                if !recycle {
-                    if let Some(slot) = self.slots[other_id].as_mut() {
-                        let old_cap = slot.buf.capacity();
-                        slot.buf = Vec::new();
-                        self.live_bytes = self.live_bytes.saturating_sub(old_cap);
-                    }
-                } else {
-                    self.release_pooled_memory(self.strip_budget.saturating_sub(stride));
-                }
-            }
-        }
-
-        let reached_batch = {
-            let slot = self.slots[id].as_mut().unwrap();
-            let old_cap = slot.buf.capacity();
-            if slot.buf.len() + stride > old_cap {
-                let desired = target_bytes
-                    .min(
-                        self.strip_budget
-                            .saturating_sub(self.live_bytes.saturating_sub(old_cap))
-                            .max(slot.buf.len() + stride),
-                    )
-                    .max(slot.buf.len() + stride);
-                let extra = desired.saturating_sub(slot.buf.len());
+        // 缓冲装不下下一行就先升级成整批；实在拿不到容量才提前追加，宁可写小块也不能突破 Builder 预算。
+        let short = self.slots[id]
+            .as_ref()
+            .is_some_and(|s| s.buf.len() + stride > s.buf.capacity());
+        if short && !self.promote_buffer(id, level) {
+            self.flush_slot(id, level, last_row)?;
+            let slot = self.slots[id].as_mut().expect("写入槽刚建立");
+            if slot.buf.capacity() < stride {
                 slot.buf
-                    .try_reserve(extra)
-                    .context("Tile 批量缓冲内存分配失败")?;
-                let new_cap = slot.buf.capacity();
-                self.live_bytes = self.live_bytes.saturating_sub(old_cap) + new_cap;
+                    .try_reserve_exact(stride)
+                    .context("Tile 行批缓冲内存分配失败")?;
+                self.live_bytes = self.live_bytes.saturating_add(slot.buf.capacity());
             }
+        }
+        {
+            let slot = self.slots[id].as_mut().expect("写入槽刚建立");
             slot.buf.extend_from_slice(row);
             slot.rows += 1;
             slot.next_row += 1;
-            slot.rows >= self.max_rows_per_flush || slot.buf.len() >= target_bytes
-        };
-
-        if is_last {
-            self.completed[id] = true;
-            // 按严格递增的 Tile 偏移顺序刷盘，避免高层小块提前跳到文件末尾触发 NTFS 同步清零。
-            while self.next_flush_id < self.completed.len() && self.completed[self.next_flush_id] {
-                let flush_id = self.next_flush_id;
-                self.flush_slot(&plan.tiles[flush_id], flush_id, true)?;
-                self.next_flush_id += 1;
-            }
-        } else if reached_batch && id == self.next_flush_id {
-            self.flush_slot(tile, id, false)?;
+        }
+        // 攒满一个行批、或写完最后一行，就把缓冲整段追加到 EOF：追加布局不需要回写，也就没有空洞。
+        let flush_now = self.slots[id]
+            .as_ref()
+            .is_some_and(|s| s.next_row >= last_row || s.rows >= self.run_rows);
+        if flush_now {
+            self.flush_slot(id, level, last_row)?;
         }
         Ok(())
     }
 
+    /// 刷掉残留行批，把 run 表与整块 CRC 写回 Plan，并断言每块瓦片和整条日志都写满计划字节。
     fn finalize_crcs(mut self, plan: &mut Plan) -> Result<WriteProfile> {
         for (id, tile) in plan.tiles.iter_mut().enumerate() {
+            let (level, last_row) = (tile.level as usize, tile.height + 2);
             if self.slots[id].is_some() {
-                self.flush_slot(tile, id, true)?;
+                self.flush_slot(id, level, last_row)?;
             }
-            ensure!(self.completed[id], "Tile {id} 未完整写入所有行");
+            let written: u64 = self.runs[id].iter().map(|r| u64::from(r.len)).sum();
+            ensure!(
+                written == tile.length,
+                "Tile {id} 未完整写入所有行：已写 {written}/{} 字节",
+                tile.length
+            );
             let hasher = std::mem::take(&mut self.hashers[id]);
             tile.crc = hasher.finalize();
+            tile.runs = std::mem::take(&mut self.runs[id]);
         }
+        ensure!(
+            self.append_at == plan.bytes,
+            "像素日志只写入 {} 字节，与计划的 {} 字节不符",
+            self.append_at,
+            plan.bytes
+        );
         Ok(self.profile)
     }
 }
@@ -618,14 +773,40 @@ fn encode(stamp: &Stamp, plan: &Plan) -> Result<Vec<u8>> {
         for n in [t.level, t.x, t.y, t.width, t.height] {
             b.extend_from_slice(&n.to_le_bytes());
         }
-        b.extend_from_slice(&t.offset.to_le_bytes());
-        b.extend_from_slice(&t.length.to_le_bytes());
         b.extend_from_slice(&t.crc.to_le_bytes());
+        // run 数小于 0xFF 时直接写 u8，否则写逃逸字节再跟 u16；每段是 (offset u64, len u32)。
+        let runs = t.runs.len();
+        ensure!(runs <= u16::MAX as usize, "Tile 分段数超过索引上限");
+        if runs < RUN_COUNT_ESCAPE as usize {
+            b.push(runs as u8);
+        } else {
+            b.push(RUN_COUNT_ESCAPE);
+            b.extend_from_slice(&(runs as u16).to_le_bytes());
+        }
+        for r in &t.runs {
+            b.extend_from_slice(&r.offset.to_le_bytes());
+            b.extend_from_slice(&r.len.to_le_bytes());
+        }
     }
     ensure!(b.len() as u64 <= MAX_INDEX, "缓存索引过大");
     let crc = crc32fast::hash(&b);
     b.extend_from_slice(&crc.to_le_bytes());
     Ok(b)
+}
+
+/// 把索引补齐到准入字节再重新封 CRC：分段数只会不比预估多，补齐让落盘载荷与准入计费严格一致。
+fn seal_index(index: Vec<u8>, total: usize) -> Result<Vec<u8>> {
+    ensure!(
+        index.len() <= total,
+        "缓存索引 {} 字节超过准入计费 {total} 字节",
+        index.len()
+    );
+    let mut body = index;
+    body.truncate(body.len() - 4);
+    body.resize(total - 4, 0);
+    let crc = crc32fast::hash(&body);
+    body.extend_from_slice(&crc.to_le_bytes());
+    Ok(body)
 }
 
 struct Cursor<'a>(&'a [u8]);
@@ -635,6 +816,12 @@ impl<'a> Cursor<'a> {
         let (a, b) = self.0.split_at(n);
         self.0 = b;
         Ok(a)
+    }
+    fn u8(&mut self) -> Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+    fn u16(&mut self) -> Result<u16> {
+        Ok(u16::from_le_bytes(self.take(2)?.try_into()?))
     }
     fn u32(&mut self) -> Result<u32> {
         Ok(u32::from_le_bytes(self.take(4)?.try_into()?))
@@ -685,14 +872,48 @@ fn open_cache(directory: &Path, expected: &Stamp) -> Result<DiskCache> {
     for t in &mut plan.tiles {
         ensure!(
             [c.u32()?, c.u32()?, c.u32()?, c.u32()?, c.u32()?]
-                == [t.level, t.x, t.y, t.width, t.height]
-                && c.u64()? == t.offset
-                && c.u64()? == t.length,
-            "缓存 Tile 几何或偏移非法"
+                == [t.level, t.x, t.y, t.width, t.height],
+            "缓存 Tile 几何非法"
         );
         t.crc = c.u32()?;
+        let flag = c.u8()?;
+        let runs = if flag == RUN_COUNT_ESCAPE {
+            c.u16()? as usize
+        } else {
+            flag as usize
+        };
+        // 每段至少一整行、至多整块，段数不会超过瓦片行数：索引尺寸与读回次数都有硬上界。
+        let stride = (t.width as usize + 2) * 4;
+        ensure!(
+            runs >= 1 && runs <= t.height as usize + 2,
+            "缓存 Tile 分段数非法"
+        );
+        let mut table: Vec<Run> = Vec::new();
+        table.try_reserve(runs).context("缓存索引内存分配失败")?;
+        let mut covered = 0u64;
+        let mut previous_end = 0u64;
+        for _ in 0..runs {
+            let offset = c.u64()?;
+            let len = c.u32()?;
+            let end = offset
+                .checked_add(u64::from(len))
+                .context("缓存分段偏移溢出")?;
+            ensure!(
+                len as usize >= stride
+                    && len as usize % stride == 0
+                    && offset >= previous_end
+                    && end <= plan.bytes,
+                "缓存 Tile 分段非法"
+            );
+            covered += u64::from(len);
+            previous_end = end;
+            table.push(Run { offset, len });
+        }
+        ensure!(covered == t.length, "缓存 Tile 分段长度与瓦片不符");
+        t.runs = table;
     }
-    ensure!(c.0.is_empty(), "缓存索引存在尾部数据");
+    // 准入按预估分段计费，实际分段更少时补齐的都是零字节；出现其它尾部数据仍然拒绝复用。
+    ensure!(c.0.iter().all(|&b| b == 0), "缓存索引存在尾部数据");
     let file = OpenOptions::new()
         .read(true)
         .share_mode(1)
@@ -1156,7 +1377,16 @@ fn build_reporting(
             },
         ));
     }
-    let index_bytes = encode(&stamp, &plan)?.len() as u64;
+    let pricing = price_build(&plan, &stamp, &budget)?;
+    let run_rows = pricing.run_rows;
+    let index_bytes = pricing.index_bytes;
+    let builder_owned = pricing.builder_owned;
+    ensure!(
+        builder_owned
+            .checked_add(StreamBudget::default().decoder_bytes)
+            .is_some_and(|n| n <= budget.builder_bytes),
+        "Builder 内存预算不足"
+    );
     let needed = plan
         .bytes
         .checked_add(index_bytes)
@@ -1165,37 +1395,6 @@ fn build_reporting(
         needed <= budget.disk_bytes,
         "预计缓存需要 {needed} 字节，超过磁盘预算 {}；大于 2 GiB 的首次缓存须负责人批准",
         budget.disk_bytes
-    );
-    let owned_rows: usize = plan.levels.iter().map(|l| l.width as usize * 4 * 8).sum();
-    let max_tile = plan
-        .tiles
-        .iter()
-        .map(|t| t.length as usize)
-        .max()
-        .unwrap_or(0);
-    let builder_owned = owned_rows
-        .checked_add(max_tile)
-        .and_then(|v| v.checked_add(index_bytes as usize))
-        .and_then(|v| {
-            v.checked_add(
-                plan.tiles
-                    .capacity()
-                    .checked_mul(std::mem::size_of::<Tile>() * 2)?,
-            )
-        })
-        .and_then(|v| {
-            v.checked_add(
-                plan.levels
-                    .capacity()
-                    .checked_mul(std::mem::size_of::<Level>() * 2)?,
-            )
-        })
-        .context("Builder 内存溢出")?;
-    ensure!(
-        builder_owned
-            .checked_add(StreamBudget::default().decoder_bytes)
-            .is_some_and(|n| n <= budget.builder_bytes),
-        "Builder 内存预算不足"
     );
     clean_for_build(&root, &target, needed, budget.disk_bytes, &valid)?;
     ensure!(
@@ -1215,23 +1414,18 @@ fn build_reporting(
     let guard = PartialBuild::create(&temporary, |owner| owner.write_all(MAGIC))?;
     // 原图只读，在整个扫描期间拒绝写入/删除，避免构建中途被替换；作用域结束释放共享限制。
     let _source_guard = OpenOptions::new().read(true).share_mode(1).open(source)?;
+    let mut phases = BuildProfile::default();
+    let at = Instant::now();
+    progress.report(Stage::Reserving);
+    // v2 不再 set_len 预分配：预分配会让 NTFS 先把整段写成零，反而多出一次 8 GiB 级写入。
+    // plan.bytes 只用于上面的磁盘准入和"未写满即失败"断言，像素文件从第 0 字节起纯追加。
     let mut data = OpenOptions::new()
         .read(true)
         .write(true)
         .create_new(true)
         .open(temporary.join("pixels.bin"))?;
-    let mut phases = BuildProfile::default();
-    let at = Instant::now();
-    progress.report(Stage::Reserving);
-    data.set_len(plan.bytes)?;
+    let mut writer = RowWriter::new(&plan, &mut data, pricing.strip_budget, run_rows)?;
     phases.reserve = at.elapsed();
-    let headroom = budget
-        .builder_bytes
-        .saturating_sub(StreamBudget::default().decoder_bytes)
-        .saturating_sub(builder_owned);
-    // 留出 4 MiB 安全余量，其余用于有界分块批量写入缓冲，严格不突破 128 MiB Builder 预算。
-    let strip_budget = headroom.saturating_sub(4 * 1024 * 1024);
-    let mut writer = RowWriter::new(&plan, &mut data, strip_budget)?;
     progress.report(Stage::Scanning {
         rows: 0,
         total: size.height,
@@ -1263,7 +1457,7 @@ fn build_reporting(
     let at = Instant::now();
     progress.report(Stage::Publishing);
     let mut index = File::create(temporary.join("index.bin"))?;
-    index.write_all(&encode(&stamp, &plan)?)?;
+    index.write_all(&seal_index(encode(&stamp, &plan)?, index_bytes as usize)?)?;
     index.sync_all()?;
     drop(index);
     phases.index_sync = at.elapsed();
@@ -1396,7 +1590,7 @@ fn downsample_2x2_row(top: &[u8], bottom: &[u8], out: &mut [u8], src_width: usiz
 
 fn push_row(
     plan: &Plan,
-    data: &mut RowWriter<'_, impl Write + Seek>,
+    data: &mut RowWriter<'_, impl Write>,
     level: usize,
     y: u32,
     row: &[u8],
@@ -1616,11 +1810,6 @@ mod tests {
                 Ok(())
             }
         }
-        impl Seek for Fails {
-            fn seek(&mut self, _: SeekFrom) -> std::io::Result<u64> {
-                Ok(0)
-            }
-        }
         let root = root("write-failure");
         let temporary = root.join(".build-test");
         fs::create_dir(&temporary)?;
@@ -1635,7 +1824,7 @@ mod tests {
         {
             let _guard = PartialBuild(temporary.clone());
             let mut sink = Fails;
-            let mut writer = RowWriter::new(&plan, &mut sink, 0)?;
+            let mut writer = RowWriter::new(&plan, &mut sink, 0, 256)?;
             let error = push_row(&plan, &mut writer, 0, 0, &[0; 12], &|| true).unwrap_err();
             assert_eq!(
                 error
@@ -1660,14 +1849,6 @@ mod tests {
             }
             fn flush(&mut self) -> std::io::Result<()> {
                 Ok(())
-            }
-        }
-        impl Seek for Discard {
-            fn seek(&mut self, at: SeekFrom) -> std::io::Result<u64> {
-                match at {
-                    SeekFrom::Start(n) => Ok(n),
-                    _ => unreachable!(),
-                }
             }
         }
         let root = root("phases");
@@ -1706,7 +1887,7 @@ mod tests {
                         drop(cache);
                     } else {
                         let mut sink = Discard;
-                        let mut writer = RowWriter::new(&plan, &mut sink, 32 * 1024 * 1024)?;
+                        let mut writer = RowWriter::new(&plan, &mut sink, 32 * 1024 * 1024, 256)?;
                         let scan = stream::scan(
                             &source,
                             StreamBudget::default(),
@@ -1936,7 +2117,8 @@ mod tests {
         let index = cache.directory.join("index.bin");
         drop(cache);
         let mut bytes = fs::read(&index)?;
-        bytes[8] = 2;
+        // 翻转 version 最低位，保证与当前 VERSION 不一致；旧版本头必须当作 miss 重建。
+        bytes[8] ^= 1;
         let end = bytes.len() - 4;
         let crc = crc32fast::hash(&bytes[..end]);
         bytes[end..].copy_from_slice(&crc.to_le_bytes());
@@ -2115,6 +2297,12 @@ mod tests {
                 "预乘通道大于 Alpha"
             );
         }
+        println!(
+            "REAL write_avg_bytes={}; calls={} bytes={}",
+            r.phases.writes.bytes / r.phases.writes.calls.max(1),
+            r.phases.writes.calls,
+            r.phases.writes.bytes
+        );
         println!("REAL corner_center_tile_read_us={reads:?}");
         drop(cache);
         let mut reopen = Vec::new();
@@ -2208,6 +2396,7 @@ mod tests {
             let mut index_sync_t = Vec::with_capacity(rounds);
             let mut publish_t = Vec::with_capacity(rounds);
             let mut write_calls = 0u64;
+            let mut write_bytes = 0u64;
             let mut builder_owned = 0usize;
             let mut warm_cache_dir = None;
             for round in 0..rounds {
@@ -2226,6 +2415,7 @@ mod tests {
                 index_sync_t.push(report.phases.index_sync.as_micros());
                 publish_t.push(report.phases.publish.as_micros());
                 write_calls = report.phases.writes.calls;
+                write_bytes = report.phases.writes.bytes;
                 builder_owned = report.builder_owned_bytes;
                 drop(cache);
                 if round + 1 == rounds {
@@ -2238,7 +2428,10 @@ mod tests {
             emit_metric(
                 &format!("{tag}_total"),
                 &total,
-                &format!("write_calls={write_calls} builder_owned_bytes={builder_owned}"),
+                &format!(
+                    "write_calls={write_calls} builder_owned_bytes={builder_owned} avg_write_bytes={}",
+                    write_bytes / write_calls.max(1)
+                ),
             );
             emit_metric(&format!("{tag}_scan"), &scan_t, "");
             emit_metric(&format!("{tag}_decode"), &decode_t, "");
@@ -2247,7 +2440,10 @@ mod tests {
             emit_metric(
                 &format!("{tag}_write"),
                 &write_t,
-                &format!("write_calls={write_calls}"),
+                &format!(
+                    "write_calls={write_calls} avg_write_bytes={}",
+                    write_bytes / write_calls.max(1)
+                ),
             );
             emit_metric(&format!("{tag}_checksum"), &checksum_t, "");
             emit_metric(&format!("{tag}_data_sync"), &data_sync_t, "");
