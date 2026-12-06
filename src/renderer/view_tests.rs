@@ -577,8 +577,22 @@ fn release_checker_background_gpu_pixels() -> Result<()> {
     // 也不需要知道视图偏移。NativePixels 下的偏移本是 (100 - zoom + pan.x, 60 - zoom + pan.y)，
     // 下面三档缩放与四种平移给出互不相同的偏移，而回读必须完全一致——这就是"不跟视图"的
     // 可证伪形式。
-    let at = |bytes: &[u8], width: u32, x: u32, y: u32| bytes[((y * width + x) * 4) as usize];
-    let want = |x: u32, y: u32| crate::checker::byte_at(x as f32 + 0.5, y as f32 + 0.5);
+    // 一次取回完整 BGRA 四字节，而不是只看一个通道：只比 R 会让"红通道恰好等于暗格灰、但 B/G 或
+    // Alpha 画错了"的输出蒙混过关，而清屏色与暗格在单通道上本来就分不开。
+    let px = |bytes: &[u8], width: u32, x: u32, y: u32| {
+        let offset = ((y * width + x) * 4) as usize;
+        [
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+        ]
+    };
+    // 期望值同样是四字节：棋盘不透明且自身不参与混合，所以 Alpha 必须是 255。
+    let want = |x: u32, y: u32| -> [u8; 4] {
+        let level = crate::checker::byte_at(x as f32 + 0.5, y as f32 + 0.5);
+        [level, level, level, 255]
+    };
     let base = shot(&mut r, client, 1.0, (0.0, 0.0))?;
     let (dark, light) = (
         crate::checker::CHECKER_DARK_BYTE,
@@ -589,12 +603,12 @@ fn release_checker_background_gpu_pixels() -> Result<()> {
     for y in 0..client.1 {
         for x in 0..client.0 {
             assert_eq!(
-                at(&base, client.0, x, y),
+                px(&base, client.0, x, y),
                 want(x, y),
-                "棋盘逐位不符 pixel=({x},{y})",
+                "棋盘 BGRA 逐位不符 pixel=({x},{y})",
             );
-            light_cells += usize::from(want(x, y) == light);
-            dark_cells += usize::from(want(x, y) == dark);
+            light_cells += usize::from(want(x, y)[0] == light);
+            dark_cells += usize::from(want(x, y)[0] == dark);
         }
     }
     // 两档灰都出现才说明背景 quad 真的画上去了；只有暗格无法与清屏色区分。
@@ -602,6 +616,11 @@ fn release_checker_background_gpu_pixels() -> Result<()> {
         light_cells > 0 && dark_cells > 0,
         "棋盘只出现一档灰: light={light_cells} dark={dark_cells}"
     );
+    // 四字节期望本身也要钉住：三通道同灰、Alpha 必须不透明，且两档灰必须真的不同，
+    // 否则上面那条"BGRA 逐位"会因为期望值退化而变成空判据。
+    assert_eq!(want(0, 0), [dark, dark, dark, 255]);
+    assert_eq!(want(32, 0), [light, light, light, 255]);
+    assert_ne!(want(0, 0), want(32, 0));
 
     // (b) 任意缩放下格宽恒为 32 屏幕像素：100%/150%/200% 各取一张快照，pan 一律 0，因此三档的
     // 视图偏移互不相同（(99,59)、(98.5,58.5)、(98,58)）。缩放与视图偏移都不进棋盘公式，
@@ -610,7 +629,7 @@ fn release_checker_background_gpu_pixels() -> Result<()> {
         let mut lengths = Vec::new();
         let mut current = 1;
         for x in 1..width {
-            if at(bytes, width, x, row) == at(bytes, width, x - 1, row) {
+            if px(bytes, width, x, row) == px(bytes, width, x - 1, row) {
                 current += 1;
             } else {
                 lengths.push(current);
@@ -624,7 +643,7 @@ fn release_checker_background_gpu_pixels() -> Result<()> {
         let mut lengths = Vec::new();
         let mut current = 1;
         for y in 1..height {
-            if at(bytes, width, column, y) == at(bytes, width, column, y - 1) {
+            if px(bytes, width, column, y) == px(bytes, width, column, y - 1) {
                 current += 1;
             } else {
                 lengths.push(current);
@@ -698,8 +717,8 @@ fn release_checker_background_gpu_pixels() -> Result<()> {
     }
     // 判别力自证：base 自己错开一格的图案必须与 base 不同，否则上面四条“逐字节相同”是空断言。
     let shift_is_distinguishable = (32..client.0)
-        .any(|x| at(&base, client.0, x, 10) != at(&base, client.0, x - 32, 10))
-        && (32..client.1).any(|y| at(&base, client.0, 10, y) != at(&base, client.0, 10, y - 32));
+        .any(|x| px(&base, client.0, x, 10) != px(&base, client.0, x - 32, 10))
+        && (32..client.1).any(|y| px(&base, client.0, 10, y) != px(&base, client.0, 10, y - 32));
     assert!(
         shift_is_distinguishable,
         "视口里没有可分辨的格边界，平移不变性等于没有断言"
@@ -722,7 +741,7 @@ fn release_checker_background_gpu_pixels() -> Result<()> {
     for y in 0..resized.1 {
         for x in 0..resized.0 {
             overlap_differs +=
-                usize::from(at(&small, resized.0, x, y) != at(&base, client.0, x, y));
+                usize::from(px(&small, resized.0, x, y) != px(&base, client.0, x, y));
         }
     }
     assert_eq!(
