@@ -85,9 +85,16 @@ pub(crate) fn create_main_window(context: &mut Box<WindowContext>) -> Result<HWN
 }
 
 pub(crate) fn show_main_window(hwnd: HWND) {
+    // 测试构建（含 Release 无人值守探针）显示窗口但不激活：探针在用户桌面上运行
+    // 时不应抢占前台焦点；正式 exe 的启动行为保持 SW_SHOW 不变。
+    let cmd = if cfg!(test) {
+        windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE
+    } else {
+        windows::Win32::UI::WindowsAndMessaging::SW_SHOW
+    };
     // SAFETY: 当前 UI 线程只对自己创建的 HWND 调用 ShowWindow。
     unsafe {
-        let _ = ShowWindow(hwnd, windows::Win32::UI::WindowsAndMessaging::SW_SHOW);
+        let _ = ShowWindow(hwnd, cmd);
     }
 }
 
