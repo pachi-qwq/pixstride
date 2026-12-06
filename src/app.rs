@@ -23,7 +23,10 @@ use std::{
     os::windows::ffi::OsStringExt,
     panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -48,7 +51,7 @@ use windows::core::w;
 const IMAGE_WORKER_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
 use crate::{
-    diagnostics::{Counter, ImageTaskTrace, Metric, Metrics},
+    diagnostics::{self, Counter, ImageTaskTrace, Metric, Metrics},
     image::{
         DecodedImage, ImageBudget, SourceIdentity,
         navigation::{ImageDirectory, absolute_path},
@@ -149,6 +152,9 @@ pub(crate) struct Shared {
     ui_ready_event: Mutex<isize>,
     animation_completion: Mutex<Option<crate::image::animation::Completion>>,
     retired_animation_worker: Mutex<Option<crate::image::animation::AnimationWorker>>,
+    /// GPU 纹理缓存是否至少装过一张图片。只由 Render Thread 在写入 `image_cache` 后置真，
+    /// UI 只读：冷启动首图据此跳过必然未命中的 GPU 探测往返。
+    gpu_cache_ever_warm: AtomicBool,
 }
 
 /// 后台已校验的选择请求；只携带源修订和路径，不跨线程传递任何 COM 对象。
@@ -536,6 +542,18 @@ impl Shared {
         });
     }
 
+    /// Render Thread 把一张新图片放进 GPU 缓存后调用；单向、只增不减，无需回收路径。
+    pub(crate) fn mark_gpu_cache_warm(&self) {
+        self.gpu_cache_ever_warm.store(true, Ordering::Release);
+    }
+
+    /// GPU 缓存是否可能命中。为假时探测必然返回 Miss，UI 可以直接入队解码。
+    /// 唯一写者是 Render Thread，因此这里读到过期值（并发预加载刚置真）只会退化成一次多余解码，
+    /// 不会让 GPU 里已有的图片被漏用：`upload_image` 仍会在缓存命中时短路。
+    pub(crate) fn gpu_cache_ever_warm(&self) -> bool {
+        self.gpu_cache_ever_warm.load(Ordering::Acquire)
+    }
+
     /// 向渲染线程发布最新一次已校验的选择；此处不读文件、不访问 GPU。
     pub(crate) fn request_gpu_probe(&self, selection: ResolvedSelection) {
         {
@@ -545,6 +563,7 @@ impl Shared {
             }
             pending.gpu_probe = Some(selection);
         }
+        diagnostics::cold_start_mark("probe_requested");
         self.wake_render_thread();
     }
 
@@ -949,7 +968,11 @@ fn run_render_worker(shared: &Shared, render: impl FnOnce() -> Result<()>) {
 }
 
 pub(crate) fn run() -> Result<()> {
-    let process_started = Instant::now();
+    // 冷启动探针在这里登记进程锚点；未配置 PIXSTRIDE_COLD_START_PROBE 时等价于 Instant::now()。
+    let process_started = diagnostics::cold_start_begin(
+        std::env::var_os(diagnostics::COLD_START_ENV).map(PathBuf::from),
+    );
+    diagnostics::cold_start_mark("process_start");
     // SAFETY: 本进程在创建任何 HWND 前设置 Per-Monitor DPI Awareness，后续不会再次更改进程级 DPI 模式。
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
@@ -1002,6 +1025,7 @@ pub(crate) fn run() -> Result<()> {
         ui_ready_event: Mutex::new(0),
         animation_completion: Mutex::new(None),
         retired_animation_worker: Mutex::new(None),
+        gpu_cache_ever_warm: AtomicBool::new(false),
     });
 
     let mut loader = ImageLoader::start(ImageBudget::default(), Arc::clone(&shared))?;
@@ -1017,6 +1041,7 @@ pub(crate) fn run() -> Result<()> {
     let hwnd = window::create_main_window(&mut context).context("创建 Win32 主窗口失败")?;
     let startup_elapsed = process_started.elapsed();
     shared.record(Metric::Startup, startup_elapsed);
+    diagnostics::cold_start_mark("window_created");
     println!(
         "Startup to CreateWindowExW return: {} us",
         startup_elapsed.as_micros()
@@ -1060,7 +1085,9 @@ pub(crate) fn run() -> Result<()> {
         },
     );
 
+    diagnostics::cold_start_mark("render_spawned");
     window::show_main_window(hwnd);
+    diagnostics::cold_start_mark("window_shown");
 
     let initial_argument = std::env::args_os().nth(1).map(PathBuf::from);
     let mut startup_argument_error = None;
@@ -1069,7 +1096,9 @@ pub(crate) fn run() -> Result<()> {
         startup_argument_error = Some("Pixstride 一次只接受一个图片路径参数。".to_owned());
     }
     if let Some(path) = initial_argument.filter(|_| !has_extra_arguments) {
-        if let Err(error) = request_open(&mut context, &loader, hwnd, path) {
+        let opened = request_open(&mut context, &loader, hwnd, path);
+        diagnostics::cold_start_mark("open_requested");
+        if let Err(error) = opened {
             startup_argument_error = Some(format!("无法打开命令行图片：{error:#}"));
         }
     }
@@ -1481,6 +1510,7 @@ fn process_gpu_probe_reply(
             if selection.generation == context.navigation.generation
                 && context.navigation.current_path.as_deref() == Some(selection.path.as_path())
             {
+                diagnostics::cold_start_mark("probe_miss_ui");
                 loader.request_decode(selection);
             }
         }
@@ -1507,13 +1537,24 @@ fn process_loader_messages(
                     continue;
                 }
                 match result {
-                    Ok(identity) => context.shared.request_gpu_probe(ResolvedSelection {
-                        generation,
-                        path,
-                        identity,
-                        requested_at,
-                        preloads,
-                    }),
+                    Ok(identity) => {
+                        diagnostics::cold_start_mark("identity_resolved");
+                        let selection = ResolvedSelection {
+                            generation,
+                            path,
+                            identity,
+                            requested_at,
+                            preloads,
+                        };
+                        if context.shared.gpu_cache_ever_warm() {
+                            context.shared.request_gpu_probe(selection);
+                        } else {
+                            // 冷启动首图：GPU 缓存从没装过图片，探测一定回 Miss。
+                            // 直接入队解码，让解码与 Device 创建并行；后续图片仍走探测命中快路。
+                            diagnostics::cold_start_mark("probe_skipped_cold");
+                            loader.request_decode(selection);
+                        }
+                    }
                     Err(error) => {
                         context.shared.increment(Counter::ImageLoadFailed);
                         restore_navigation(context, hwnd);
@@ -1540,6 +1581,7 @@ fn process_loader_messages(
                         if context.navigation.pending_steps != 0 {
                             continue;
                         }
+                        diagnostics::cold_start_mark("decode_returned");
                         if target {
                             context.navigation.fallback = None;
                         }
@@ -1581,6 +1623,7 @@ fn process_loader_messages(
                 requested_at,
             } => {
                 if context.shared.is_image_generation_current(generation) {
+                    diagnostics::cold_start_mark("large_route");
                     context.navigation.fallback = None;
                     set_window_title(hwnd, "正在检查大图缓存；可切换图片或关闭窗口");
                     context.shared.request_large(crate::large::worker::Request {
@@ -1725,7 +1768,7 @@ pub(crate) mod tests {
     use anyhow::{Context, Result};
     use std::{
         collections::VecDeque,
-        sync::{Arc, Mutex},
+        sync::{Arc, Mutex, atomic::AtomicBool},
         time::{Duration, Instant},
     };
     use windows::Win32::{
@@ -1786,6 +1829,7 @@ pub(crate) mod tests {
             ui_ready_event: Mutex::new(0),
             animation_completion: Mutex::new(None),
             retired_animation_worker: Mutex::new(None),
+            gpu_cache_ever_warm: AtomicBool::new(false),
         });
         Ok((shared, event))
     }
