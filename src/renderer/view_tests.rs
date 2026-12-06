@@ -355,7 +355,12 @@ fn release_view_transform_gpu_pixels() -> Result<()> {
     assert_eq!(pool.usage().total, 0);
     assert_eq!(worker.snapshot().credits, 0);
     // 这里不断言两档灰同时出现：多数用例的视口比一格还小，单一色也符合参考公式。
-    // “棋盘确实画上了”由 release_checker_background_gpu_pixels 在远宽于一格的视口里逐像素证明。
+    // 但要知道这一行的判别力有多弱：棋盘锚定到屏幕空间之后，本探针的背景像素实测全落在暗格
+    // （checker_light_cells=0），而暗格恰好等于清屏色，所以只看这一行无法区分“画上去了”与
+    // “只有 ClearRenderTargetView”。“背景 quad 确实画上了”由三条逐像素证据支撑：
+    // `release_checker_background_gpu_pixels`（24000 像素，亮 11968）、
+    // `release_gif_poster_gpu`（3007 像素，亮 1496）和门禁内的 `release_fullscreen_gpu_pixels`
+    // （亮 11,468,748 / 暗 11,468,562）——最后一条在 12 步门禁里，因此删掉背景绘制会让门禁变红。
     println!(
         "VIEW GPU pixels_checked={checked} ordinary_cases=6 gif_frames=10 native_integer_alignment=true channel_tolerance=2 checker_exact_pixels={} checker_light_cells={} checker_dark_cells={} (not screen/display timing)",
         checker.background,
