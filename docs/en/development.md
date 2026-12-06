@@ -1,6 +1,6 @@
 [English](development.md) | [简体中文](../zh-CN/development.md)
 
-<!-- doc-id: development; revision: 21; status: fullscreen-review -->
+<!-- doc-id: development; revision: 22; status: fullscreen-review -->
 
 # Development status and checks
 
@@ -183,39 +183,50 @@ A build-script freshness defect drove one guard. When `build.rs` is judged fresh
 happened when worktrees shared a `target` directory, the embedded DXBC could be older than the HLSL source:
 GPU readback then reported the old shader while every source-level assertion stayed green. `build.rs` now
 writes an FNV-1a 64-bit digest of the shader source next to the compiled output, and a test recomputes the
-digest from the same source through `include_str!` and compares. If the build script did not re-run, the two
-values disagree and the test fails. The two copies of `fnv1a64`, in `build.rs` and `src/checker.rs`, must
-stay byte-identical.
+digest and compares. If the build script did not re-run, the two values disagree and the test fails. The
+guard then gained a second comparison, because comparing only those two turned out to be escapable: restoring
+an edited shader with its original mtime makes cargo consider everything fresh, so `include_str!` and the
+digest file move together and stay consistent while both describe a source that is no longer on disk. The
+test therefore also reads the file at run time and fails if the compiled-in copy differs from it. Both
+failure directions were reproduced by hand. The two copies of `fnv1a64`, in `build.rs` and `src/checker.rs`,
+must stay byte-identical.
 
 ## Synthetic performance suite results
 
-These values come from `scripts/bench_perf.ps1` at Head `f61603b` against the stored `baseline-trunk.json`:
+These values come from `scripts/bench_perf.ps1` at Head `117c20e` against the stored `baseline-trunk.json`:
 p50 per workload on the same host, generated fixtures only. The last column is the speedup relative to that
 trunk baseline, so a value below 1.00× is a regression.
 
 | Workload | p50 (µs) | Relative to trunk |
 | --- | --- | --- |
-| `large_build_4097x2049_total` | 388,990 | 3.01× |
-| `large_build_4097x2049` write stage | 8,649 | 94.18× (91 calls) |
-| `large_build_4097x2049` visitor stage | 13,939 | 60.0× |
-| `large_build_8193x4097_total` | 1,182,160 | 3.93× |
-| `large_build_8193x4097` write stage | 36,799 | 95.60× (284 calls) |
-| `decode_1080p_jpg_exif6_total` | 14,489 | 1,159.26× (trunk 16,796,553) |
-| `decode_1080p_png_total` | 3,971 | 0.94× |
-| `decode_1080p_bmp_total` | 3,254 | 1.25× |
-| `tile_pan_0ms_cold_pan` | 4,072 | 1.75× |
-| `tile_pan_20ms_cold_pan` | 25,549 | 3.37× |
-| `tile_pan_0ms_gpu_reuse_pan` | 142 | 0.79× |
-| `tile_pan_20ms_gpu_reuse_pan` | 148 | 0.67× |
+| `large_build_4097x2049_total` | 347,471 | 3.37× |
+| `large_build_4097x2049` write stage | 9,103 | 89.48× (91 calls) |
+| `large_build_4097x2049` visitor stage | 13,952 | 59.94× |
+| `large_build_8193x4097_total` | 1,398,958 | 3.32× |
+| `large_build_8193x4097` write stage | 36,694 | 95.87× (284 calls) |
+| `decode_1080p_jpg_exif6_total` | 14,178 | 1,184.69× (trunk 16,796,553) |
+| `decode_1080p_png_total` | 3,836 | 0.98× |
+| `decode_1080p_bmp_total` | 2,982 | 1.37× |
+| `tile_pan_0ms_cold_pan` | 3,963 | 1.80× |
+| `tile_pan_20ms_cold_pan` | 24,339 | 3.54× |
+| `tile_pan_0ms_gpu_reuse_pan` | 136 | 0.82× |
+| `tile_pan_20ms_gpu_reuse_pan` | 128 | 0.77× |
 
-Both warm GPU-reuse pan rows are regressions and are recorded as such: a reused-GPU pan is slower than trunk
-at 142 µs (0.79×) and 148 µs (0.67×). The transparency checkerboard adds one full-screen `Draw(3)` and one
-constant-buffer update per frame, which is the mechanism; it was not attributed by an independent
-measurement, and the observed magnitude is 31–55 µs, about 0.9% of a 60 fps frame budget. The suite does not
-report this as neutral or as a wash.
+Both warm GPU-reuse pan rows are still below trunk, at 136 µs (0.82×) and 128 µs (0.77×), and are recorded as
+such. The explanation previously written next to them — the transparency checkerboard's extra full-screen
+`Draw(3)` — has now been measured and does not hold. A paired A/B on one binary, with the background draw
+switched off through a temporary environment gate, moved the metric by 4 µs at a 0 ms read delay (median of
+12 pairs, sign split 5/12) and by −22 µs at 20 ms (10 pairs, 3/10), against a per-pair spread of ±50 µs.
+Deleting the draw changes nothing measurable, so it cannot be the cause of a gap of this size, and no
+"skip the background when an opaque image covers the viewport" optimisation was added: the probe's own
+synthetic fixture is one third semi-transparent, so the checkerboard is visible there, and the gate condition
+would not be met even if the draw were expensive. The gap stays open as an unattributed observation.
 
-`decode_1080p_png_total` at 0.94× is likewise below trunk. This round recorded no controlled attribution for
-that difference, so it is listed as a measured shortfall rather than explained.
+`decode_1080p_png_total` at 0.98× is likewise below trunk. Its previous reading on this branch was 0.94× with
+no change to the decoding path between the two runs, and `decode_1080p_bmp_total` moved 1.25× → 1.37× the
+same way, so a single ratio carries noise of that order and this round again recorded no controlled
+attribution for it. That spread is also why the branch rule is a same-session paired A/B rather than a quoted
+baseline number.
 
 Sample counts, per-run ranges, and the workload definitions live in the harness output, which is kept
 outside the repository. The suite is a regression screen on generated inputs: it does not measure the

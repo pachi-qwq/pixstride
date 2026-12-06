@@ -77,7 +77,7 @@
       "id": "architecture",
       "en": "docs/en/architecture.md",
       "zh-CN": "docs/zh-CN/architecture.md",
-      "revision": 18,
+      "revision": 19,
       "shared_literals": [
         "16384",
         "1024",
@@ -96,7 +96,7 @@
       "id": "development",
       "en": "docs/en/development.md",
       "zh-CN": "docs/zh-CN/development.md",
-      "revision": 21,
+      "revision": 22,
       "shared_literals": [
         "3.11",
         "1.96.0",
@@ -113,7 +113,8 @@
         "D3D11CreateDevice",
         "91.2%",
         "fnv1a64",
-        "f61603b"
+        "117c20e",
+        "Draw(3)"
       ]
     },
     {
@@ -329,7 +330,7 @@
       "id": "view-transform",
       "en": "docs/en/stage-d3a1.md",
       "zh-CN": "docs/zh-CN/stage-d3a1.md",
-      "revision": 4,
+      "revision": 5,
       "shared_literals": [
         "ViewTransform",
         "0.01",
@@ -348,6 +349,7 @@
         "CHECKER_CELL_SCREEN_PX",
         "CanvasBackground::Viewer",
         "PSChecker",
+        "SV_Position",
         "Present(0, DXGI_PRESENT_ALLOW_TEARING)",
         "DXGI_ERROR_INVALID_CALL"
       ]

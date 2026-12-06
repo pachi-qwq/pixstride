@@ -1,6 +1,6 @@
 [English](architecture.md) | [简体中文](../zh-CN/architecture.md)
 
-<!-- doc-id: architecture; revision: 18; status: fullscreen-review -->
+<!-- doc-id: architecture; revision: 19; status: fullscreen-review -->
 
 # Architecture and implementation scope
 
@@ -176,8 +176,8 @@ presents with `Present(0, DXGI_PRESENT_ALLOW_TEARING)` after negotiating
 `DXGI_FEATURE_PRESENT_ALLOW_TEARING` at Swap Chain creation, and every other frame still uses `Present(1, 0)`.
 `ResizeBuffers` re-passes the negotiated creation flags so the waitable-object and tearing bits survive a
 resize. Transparent client regions are covered by a drawn checkerboard whose cell is a constant 32 screen
-pixels and whose phase follows the Pan offset; transparent GIF pixels keep alpha 0 and no composition buffer
-bakes a viewer background color. See [D3-a1](stage-d3a1.md) for coordinates, resource boundaries, both
+pixels anchored at the client top-left and which follows neither Pan nor Zoom; transparent GIF pixels keep
+alpha 0 and no composition buffer bakes a viewer background color. See [D3-a1](stage-d3a1.md) for coordinates, resource boundaries, both
 presentation rules and their costs, and the ten Windows manual checks reported passed by the project owner.
 
 ## D3-a2 UI window transactions

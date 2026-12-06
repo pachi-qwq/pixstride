@@ -1,6 +1,6 @@
 [English](../en/development.md) | [简体中文](development.md)
 
-<!-- doc-id: development; revision: 21; status: fullscreen-review -->
+<!-- doc-id: development; revision: 22; status: fullscreen-review -->
 
 # 开发状态与检查
 
@@ -158,36 +158,43 @@ UI → Render → UI 往返。
 
 构建脚本的一次失效驱动了一个守卫。`build.rs` 被 cargo 判定为“新鲜”而跳过时（多个 worktree 共用 `target`
 目录真的发生过），嵌入的 DXBC 可能比 HLSL 源更旧：GPU 回读于是报告旧 Shader 的行为，而源码级断言和
-`cargo build` 全绿。现在 `build.rs` 把 Shader 源的 FNV-1a 64 位摘要写进输出目录，测试再用 `include_str!`
-现读同一份源重算并比对。构建脚本没有重跑时两边对不上，测试直接失败。`build.rs` 与 `src/checker.rs` 里的两份
-`fnv1a64` 必须逐字节一致。
+`cargo build` 全绿。现在 `build.rs` 把 Shader 源的 FNV-1a 64 位摘要写进输出目录，测试重算摘要并比对。
+构建脚本没有重跑时两边对不上，测试直接失败。这个守卫后来又加了第二道比对，因为只比这两者是可以被绕过去的：
+按原时间戳恢复被改过的 Shader 会让 cargo 认为一切都是新的，于是 `include_str!` 与摘要文件一起停在旧内容、
+彼此自洽，而磁盘上早已是另一份。测试因此在运行时再现读一次文件，与编进二进制的副本不符就判失败。
+两个失败方向都手工复现过。`build.rs` 与 `src/checker.rs` 里的两份 `fnv1a64` 必须逐字节一致。
 
 ## 合成基准套件实测结果
 
-以下数据来自 Head `f61603b` 上的 `scripts/bench_perf.ps1`，对照保存的 `baseline-trunk.json`：同一台主机、
+以下数据来自 Head `117c20e` 上的 `scripts/bench_perf.ps1`，对照保存的 `baseline-trunk.json`：同一台主机、
 只用生成样本，逐负载取 p50。最后一列是相对该 trunk 基线的加速比，小于 1.00× 即为回退。
 
 | 负载 | p50（µs） | 相对 trunk |
 | --- | --- | --- |
-| `large_build_4097x2049_total` | 388,990 | 3.01 倍 |
-| `large_build_4097x2049` 写入阶段 | 8,649 | 94.18 倍（91 次调用） |
-| `large_build_4097x2049` visitor 阶段 | 13,939 | 60.0 倍 |
-| `large_build_8193x4097_total` | 1,182,160 | 3.93 倍 |
-| `large_build_8193x4097` 写入阶段 | 36,799 | 95.60 倍（284 次调用） |
-| `decode_1080p_jpg_exif6_total` | 14,489 | 1,159.26 倍（trunk 为 16,796,553） |
-| `decode_1080p_png_total` | 3,971 | 0.94 倍 |
-| `decode_1080p_bmp_total` | 3,254 | 1.25 倍 |
-| `tile_pan_0ms_cold_pan` | 4,072 | 1.75 倍 |
-| `tile_pan_20ms_cold_pan` | 25,549 | 3.37 倍 |
-| `tile_pan_0ms_gpu_reuse_pan` | 142 | 0.79 倍 |
-| `tile_pan_20ms_gpu_reuse_pan` | 148 | 0.67 倍 |
+| `large_build_4097x2049_total` | 347,471 | 3.37 倍 |
+| `large_build_4097x2049` 写入阶段 | 9,103 | 89.48 倍（91 次调用） |
+| `large_build_4097x2049` visitor 阶段 | 13,952 | 59.94 倍 |
+| `large_build_8193x4097_total` | 1,398,958 | 3.32 倍 |
+| `large_build_8193x4097` 写入阶段 | 36,694 | 95.87 倍（284 次调用） |
+| `decode_1080p_jpg_exif6_total` | 14,178 | 1,184.69 倍（trunk 为 16,796,553） |
+| `decode_1080p_png_total` | 3,836 | 0.98 倍 |
+| `decode_1080p_bmp_total` | 2,982 | 1.37 倍 |
+| `tile_pan_0ms_cold_pan` | 3,963 | 1.80 倍 |
+| `tile_pan_20ms_cold_pan` | 24,339 | 3.54 倍 |
+| `tile_pan_0ms_gpu_reuse_pan` | 136 | 0.82 倍 |
+| `tile_pan_20ms_gpu_reuse_pan` | 128 | 0.77 倍 |
 
-两行暖 GPU 复用平移都是回退，按回退记录：142 µs（0.79 倍）与 148 µs（0.67 倍）。透明棋盘背景每帧多一次
-全屏 `Draw(3)` 和一次常量更新，这是机制层面的推断，没有独立实测归因；观察到的量级为 31–55 µs，
-约占 60 fps 帧预算的 0.9%。套件不把它写成“持平”。
+两行暖 GPU 复用平移仍低于 trunk，136 µs（0.82 倍）与 128 µs（0.77 倍），按实测登记。它们旁边原先写的
+解释——透明棋盘背景多出的那次全屏 `Draw(3)`——已经被测量否证。用同一个二进制做配对 A/B（临时加一个
+环境变量开关关掉背景绘制）：0 ms 读延迟下变化 4 µs（12 对，5/12 为正），20 ms 下变化 −22 µs
+（10 对，3/10 为正），而该指标每对的散布本身就有 ±50 µs。把这次绘制整段删掉都测不出差别，所以它不可能是
+这种量级差距的原因；也没有加“视口被不透明图像铺满就跳过背景”的优化：探针自带的合成样本有三分之一是半透明
+的，棋盘在那里本来就看得见，即使这次绘制很贵，触发条件也不成立。这条差距作为“未归因的观测”保留。
 
-`decode_1080p_png_total` 的 0.94 倍同样低于 trunk。本轮没有为这个差值采集受控归因，因此只登记实测短板，
-不作解释。
+`decode_1080p_png_total` 的 0.98 倍同样低于 trunk。它在同一分支上的上一次读数是 0.94 倍，而解码路径
+两次之间没有改动；`decode_1080p_bmp_total` 也以同样的方式从 1.25 倍变成 1.37 倍。单个比值携带的噪声就是
+这个量级，因此本轮仍不为该差值编造归因，只登记短板。这个散布也正是本分支要求“同会话配对 A/B、
+不引用历史基线数字”的原因。
 
 样本数、每轮范围和负载定义保存在 harness 输出里，那些文件留在仓库外。合成套件只是生成样本上的回归筛网：
 不测量私人极限样本，不隔离 OS/驱动缓存和桌面调度，也不给出已显示帧或 Input-to-Photon 延迟。

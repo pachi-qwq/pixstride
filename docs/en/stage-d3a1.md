@@ -1,6 +1,6 @@
 [English](stage-d3a1.md) | [简体中文](../zh-CN/stage-d3a1.md)
 
-<!-- doc-id: view-transform; revision: 4; status: view-transform-merged -->
+<!-- doc-id: view-transform; revision: 5; status: view-transform-merged -->
 
 # D3-a1: shared zoom, pan and view geometry
 
@@ -97,25 +97,35 @@ displayed-frame timing and no Input-to-Photon latency, and `Present` return rema
 
 Transparent client regions used to be cleared to a single solid color, so a pan or zoom over them gave no
 visual feedback. The renderer now fills the viewport with a checkerboard before any content is drawn: one
-full-screen triangle through `PSChecker`, no texture, and no SRV or sampler change, in two dark grays
-(`#262626` and `#2e2e2e`) so the pattern does not compete with the image for contrast. The clear color is the
-dark checker level, which is what the frame shows if the background quad is absent because the geometry is
-invalid; undefined content is never exposed.
+full-screen triangle through `PSChecker`, no texture, no SRV or sampler change and no constant buffer, in two
+dark grays (`#262626` and `#2e2e2e`) so the pattern does not compete with the image for contrast. The clear
+color is the dark checker level, so no frame can expose undefined content.
 
-The cell is a constant 32 screen pixels (`CHECKER_CELL_SCREEN_PX`) whose phase follows the pan offset, so the
-pattern moves with the image while its size stays fixed. That is the final semantics, and it was measured
-first: the initial version anchored the pattern to image space, which gave 32 screen pixels at 100% and 64 at
-200%, i.e. cells grew with zoom. That version was replaced after this observation. The accepted cost is that
-the checkerboard no longer doubles as a zoom indicator; pan feedback remains, and the image's own scaling is
-the stronger signal.
+The cell is a constant 32 screen pixels (`CHECKER_CELL_SCREEN_PX`) anchored at the top-left corner of the
+client area, and the shader reads nothing except `SV_Position`: panning does not shift the pattern and zooming
+does not scale it. The board only answers "this pixel is transparent"; it deliberately does not track the
+view. That is the final semantics, and every step to it was measured rather than argued: the first version
+anchored the pattern to image space and measured 32 screen pixels at 100% against 64 at 200%, i.e. cells grew
+with zoom, so it was replaced by a fixed screen-space size that still followed the pan; the remaining pan
+coupling was then dropped as well, because a checkerboard that moves with the image competes with the image.
+Removing the coupling removed code rather than adding it — `CheckerAffine`, its `cbuffer`, the buffer, the
+per-frame `UpdateSubresource` and the "geometry is invalid, fall back to a solid clear" branch are all gone,
+about 156 lines in the shader plus renderer, and the background draw is now unconditional. The accepted cost
+is that the checkerboard is no longer a feedback channel for pan or zoom at all; the image's own motion and
+scaling carry that signal.
 
 The background is drawn, not baked. Transparent areas of a GIF keep alpha 0 and are composited over the
 checkerboard on the GPU, and `CanvasBackground::Viewer` is the composition state that means “leave this to
 the viewer background”: it must not carry a solid color. The Logical Screen background, the GIF transparent index,
 and this viewer background remain three separate concepts, as [D1-b1](stage-d1b1.md) already states. The CPU
-reference formula in `src/checker.rs` mirrors the shader so readback tests do not each keep a private copy, and
-an assertion pins the HLSL constant to the Rust one. This background costs one extra full-screen draw and one
-constant-buffer update per frame; its measured effect on warm pan latency is recorded in
+reference formula in `src/checker.rs` mirrors the shader so readback tests do not each keep a private copy,
+and assertions pin the HLSL constants to the Rust ones and forbid any view quantity from re-entering
+`PSChecker`. GPU readback over a 200 × 120 viewport is byte-identical after pans of (32, 0), (0, 32),
+(37, −11) and (1000, −987.5), after 100% / 150% / 200% zoom (whose view offsets all differ), and after a
+resize to 164 × 100; the cell boundaries stay on multiples of 32 from the client origin. What the draw costs
+was measured by a paired A/B on the same binary: skipping it entirely moved warm GPU-reuse pan by 4 µs at a
+0 ms read delay and by −22 µs at 20 ms, against a per-pair spread of ±50 µs, so this extra `Draw(3)` is not
+the cause of the warm-pan gap recorded in
 [development](development.md#synthetic-performance-suite-results).
 
 ## Verification evidence

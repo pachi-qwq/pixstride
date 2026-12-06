@@ -1,6 +1,6 @@
 [English](../en/architecture.md) | [简体中文](architecture.md)
 
-<!-- doc-id: architecture; revision: 18; status: fullscreen-review -->
+<!-- doc-id: architecture; revision: 19; status: fullscreen-review -->
 
 # 架构与实现范围
 
@@ -138,7 +138,7 @@ GIF 换帧不确认新图片。输入仍在 UI 线程执行，不读取文件。
 渲染线程才改用 `Present(0, DXGI_PRESENT_ALLOW_TEARING)`，撕裂能力在创建 Swap Chain 时通过
 `DXGI_FEATURE_PRESENT_ALLOW_TEARING` 协商；其余帧仍调用 `Present(1, 0)`。`ResizeBuffers` 原样传回协商后的
 创建标志，等待对象位与撕裂位在 resize 之后不丢失。透明客户区由绘制出来的棋盘覆盖：格子恒为 32 屏幕像素，
-相位跟随 Pan 偏移；GIF 透明像素保持 alpha 0，任何合成缓冲都不烘入查看器底色。坐标、资源边界、这两条呈现规则
+原点锚在客户区左上角，既不跟 Pan 也不跟 Zoom；GIF 透明像素保持 alpha 0，任何合成缓冲都不烘入查看器底色。坐标、资源边界、这两条呈现规则
 及其代价，以及负责人报告通过的十项 Windows 人工验收见 [D3-a1](stage-d3a1.md)。
 
 ## D3-a2 UI 窗口事务
