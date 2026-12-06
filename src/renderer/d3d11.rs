@@ -49,10 +49,11 @@ use windows::{
                     DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN,
                     DXGI_SAMPLE_DESC,
                 },
-                DXGI_MWA_NO_ALT_ENTER, DXGI_MWA_NO_WINDOW_CHANGES, DXGI_SCALING_STRETCH,
-                DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+                DXGI_FEATURE_PRESENT_ALLOW_TEARING, DXGI_MWA_NO_ALT_ENTER,
+                DXGI_MWA_NO_WINDOW_CHANGES, DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_STRETCH,
+                DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
                 DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                IDXGIAdapter, IDXGIFactory2, IDXGISwapChain2,
+                IDXGIAdapter, IDXGIFactory2, IDXGIFactory5, IDXGISwapChain2,
             },
         },
         System::Threading::{INFINITE, WaitForMultipleObjects},
@@ -121,6 +122,12 @@ struct Renderer {
     context: ID3D11DeviceContext,
     swap_chain: IDXGISwapChain2,
     frame_latency_handle: HANDLE,
+    // 创建时协商的 Swap Chain 标志；ResizeBuffers 必须原样传回，否则丢失 ALLOW_TEARING/WAITABLE。
+    swap_chain_flags: DXGI_SWAP_CHAIN_FLAG,
+    // 撕裂呈现能力为真时才可能在连续平移中走无垂直同步的 Present。
+    tearing_supported: bool,
+    // 上一次内容 Present 的 (sequence, pan, 时刻)，用于判定"连续 pan 手势"。
+    last_motion_present: Option<(u64, (f64, f64), Instant)>,
     // 帧就绪通知已取走但尚未 Present。拒绝过期候选不能丢失这次准入，
     // 否则最新图片可能等待一个必须由下一次 Present 才能再次产生的通知。
     frame_available: bool,
@@ -154,6 +161,26 @@ struct Renderer {
     tiles: Option<super::tiles::Tiles>,
 }
 
+/// 连续平移手势判定：`tearing_supported` 为真、上一次内容 Present 存在、本次 `sequence`
+/// 已前进、`pan` 相对上次变化、且距上次 Present 不足 [`PAN_GESTURE_GAP`]（约 10fps 下限）。
+/// 只有画面持续移动、撕裂不可见的场景才值得省一个 vblank 走撕裂 Present；缩放/切图/空闲
+/// 等离散变化 `pan` 不变即判为手势外，回到 vsync。抽成纯函数便于状态机单测。
+fn pan_gesture_active(
+    tearing_supported: bool,
+    last: Option<(u64, (f64, f64), Instant)>,
+    sequence: u64,
+    pan: (f64, f64),
+    now: Instant,
+) -> bool {
+    tearing_supported
+        && last.is_some_and(|(prev_seq, prev_pan, prev_at)| {
+            prev_seq != sequence && prev_pan != pan && now.duration_since(prev_at) < PAN_GESTURE_GAP
+        })
+}
+
+/// 连续平移手势的最大帧间隔。超过即认为手势已停，回到 vsync。
+const PAN_GESTURE_GAP: std::time::Duration = std::time::Duration::from_millis(100);
+
 impl Renderer {
     fn new(hwnd: HWND, shared: &Shared, render_thread_started: Instant) -> Result<Self> {
         let device_started = Instant::now();
@@ -175,6 +202,33 @@ impl Renderer {
             unsafe { adapter.GetParent() }.context("获取 DXGI Factory2 失败")?;
 
         let swap_chain_started = Instant::now();
+        // 撕裂呈现能力只在创建时协商一次：标志位加进 Swap Chain 本身不改变画面，
+        // 只有 Present 显式带 DXGI_PRESENT_ALLOW_TEARING 才生效（draw() 里仅在连续 pan 手势中使用）。
+        let mut tearing_bool = windows::core::BOOL(0);
+        let tearing_supported =
+            factory
+                .cast::<IDXGIFactory5>()
+                .ok()
+                .is_some_and(|factory5: IDXGIFactory5| {
+                    // SAFETY: 传入的是本栈上 BOOL 的地址与精确大小，feature 枚举为合法值；
+                    // 调用返回后只读取该 BOOL，不持有其他出参。
+                    unsafe {
+                        factory5.CheckFeatureSupport(
+                            DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                            &mut tearing_bool as *mut _ as *mut core::ffi::c_void,
+                            size_of::<windows::core::BOOL>() as u32,
+                        )
+                    }
+                    .is_ok()
+                })
+                && tearing_bool.as_bool();
+        let mut swap_chain_flags =
+            DXGI_SWAP_CHAIN_FLAG(DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0);
+        if tearing_supported {
+            swap_chain_flags =
+                DXGI_SWAP_CHAIN_FLAG(swap_chain_flags.0 | DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0);
+        }
+        println!("DXGI tearing negotiation: supported={tearing_supported} (仅连续平移手势启用)");
         let swap_chain_desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: 0,
             Height: 0,
@@ -189,7 +243,7 @@ impl Renderer {
             Scaling: DXGI_SCALING_STRETCH,
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
             AlphaMode: DXGI_ALPHA_MODE_IGNORE,
-            Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
+            Flags: swap_chain_flags.0 as u32,
         };
 
         let swap_chain1 =
@@ -295,6 +349,9 @@ impl Renderer {
             context,
             swap_chain,
             frame_latency_handle,
+            swap_chain_flags,
+            tearing_supported,
+            last_motion_present: None,
             frame_available: false,
             render_target: None,
             vertex_shader,
@@ -639,12 +696,13 @@ impl Renderer {
             // SAFETY: 调用前已释放旧 Render Target 并清空 Immediate Context，解除旧 Back Buffer 引用。
             // SAFETY: Swap Chain 只由当前 Render Thread 使用，尺寸来自仍有效窗口的客户区状态。
             unsafe {
+                // 复用创建时协商的 Flags，保证 WAITABLE 与 ALLOW_TEARING 在 resize 后不丢失。
                 self.swap_chain.ResizeBuffers(
                     0,
                     width,
                     height,
                     DXGI_FORMAT_UNKNOWN,
-                    DXGI_SWAP_CHAIN_FLAG(DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0),
+                    self.swap_chain_flags,
                 )
             }
             .context("调整 DXGI Swap Chain 缓冲区失败")?;
@@ -844,12 +902,29 @@ impl Renderer {
         shared.record(Metric::RenderCommands, started.elapsed());
 
         let present_started = Instant::now();
-        // SAFETY: 当前 Render Thread 独占 Swap Chain；UI 收到渲染线程完成消息前会保持 HWND 有效。
-        let present_status = unsafe {
-            self.swap_chain
-                .Present(1, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0))
+        // 连续平移手势判定见 pan_gesture_active。tearing_supported 为假时永不带
+        // ALLOW_TEARING，Present 语义与改动前完全一致。
+        let in_pan_gesture = pan_gesture_active(
+            self.tearing_supported,
+            self.last_motion_present,
+            snapshot.sequence,
+            snapshot.pan,
+            present_started,
+        );
+        let (sync_interval, present_flags) = if in_pan_gesture {
+            (0, DXGI_PRESENT_ALLOW_TEARING)
+        } else {
+            (1, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0))
         };
+        // SAFETY: 当前 Render Thread 独占 Swap Chain；UI 收到渲染线程完成消息前会保持 HWND 有效。
+        // ALLOW_TEARING 只在 tearing_supported（Swap Chain 创建时带 ALLOW_TEARING）时传入，
+        // 否则该标志会触发 DXGI_ERROR_INVALID_CALL。
+        let present_status = unsafe { self.swap_chain.Present(sync_interval, present_flags) };
         self.frame_available = false;
+        // 每次内容 Present 都记录 (sequence, pan, 时刻)，下一次据此判断"相邻两帧 pan 是否
+        // 变化且间隔够短"。平移停止后不再有 Present，最后记录的 pan 保持不变；下一次离散
+        // 变化（缩放/切图）pan 未变即判为手势外，自然回到 vsync。
+        self.last_motion_present = Some((snapshot.sequence, snapshot.pan, present_started));
         if present_status.is_err() {
             let present_error = Error::from_hresult(present_status);
             // SAFETY: Present 返回失败后 Renderer 仍持有 Device，因此可查询设备移除原因；此调用不接收外部内存。
@@ -1352,6 +1427,58 @@ mod tests {
             fit_viewport(400, 200, 1000, 600, ViewMode::NativePixels),
             (400.0, 200.0)
         );
+    }
+
+    /// 连续平移撕裂 Present 的状态机：只有能力为真、相邻两帧 sequence 前进且 pan 变化、
+    /// 间隔小于阈值时才判为手势；其余（能力关闭、无历史、同帧、pan 未变、间隔过长）一律 vsync。
+    #[test]
+    fn pan_gesture_active_requires_recent_pan_change() {
+        use super::{PAN_GESTURE_GAP, pan_gesture_active};
+        use std::time::Instant;
+        let base = Instant::now();
+        let last = (7u64, (10.0, 20.0), base);
+        // 能力关闭时永不撕裂。
+        assert!(!pan_gesture_active(
+            false,
+            Some(last),
+            8,
+            (11.0, 20.0),
+            base + PAN_GESTURE_GAP / 2
+        ));
+        // 无历史 Present。
+        assert!(!pan_gesture_active(true, None, 8, (11.0, 20.0), base));
+        // sequence 未前进（同一帧重复）。
+        assert!(!pan_gesture_active(
+            true,
+            Some(last),
+            7,
+            (11.0, 20.0),
+            base + PAN_GESTURE_GAP / 2
+        ));
+        // pan 未变（缩放或切图）。
+        assert!(!pan_gesture_active(
+            true,
+            Some(last),
+            8,
+            (10.0, 20.0),
+            base + PAN_GESTURE_GAP / 2
+        ));
+        // 间隔达到阈值（手势已停）。
+        assert!(!pan_gesture_active(
+            true,
+            Some(last),
+            8,
+            (11.0, 20.0),
+            base + PAN_GESTURE_GAP
+        ));
+        // 唯一命中：能力真、sequence 前进、pan 变化、间隔严格小于阈值。
+        assert!(pan_gesture_active(
+            true,
+            Some(last),
+            8,
+            (11.0, 20.0),
+            base + PAN_GESTURE_GAP / 2
+        ));
     }
     /// GPU 回读校验跨 Tile 边界与预乘 Alpha；不依赖人工观察窗口。
     /// 背景与正式路径一致，是先铺满视口的图像空间棋盘，再画瓦片：半透明瓦片下面的格子必须逐位命中参考公式。
