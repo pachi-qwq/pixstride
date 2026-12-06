@@ -150,7 +150,7 @@ fn release_animation_gpu_frames() -> Result<()> {
         let actual = readback(&device, &context, &texture)?;
         assert_eq!(actual, expected, "ordinal={ordinal}");
         // CPU 合成不把任何观看器底色压进画布：恢复区保持 alpha 0（预乘即三通道同零），
-        // 可见背景唯一地由 GPU 那张图像空间棋盘给出，逐位一致性见 view_tests 的同名回读。
+        // 可见背景唯一地由 GPU 那张屏幕空间棋盘给出，逐位一致性见 view_tests 的同名回读。
         for (index, pixel) in actual.chunks_exact(4).enumerate() {
             if pixel[3] == 0 {
                 assert_eq!(

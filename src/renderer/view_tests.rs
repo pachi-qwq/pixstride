@@ -1,4 +1,4 @@
-//! 回读正式绘制的 Render Target；独立按屏幕像素中心计算双线性采样、预乘混合与图像空间棋盘背景。
+//! 回读正式绘制的 Render Target；独立按屏幕像素中心计算双线性采样、预乘混合与屏幕空间棋盘背景。
 use super::*;
 use crate::image::{
     ComMta,
@@ -102,9 +102,9 @@ fn compare(
     offset: (f64, f64),
 ) -> CheckerStats {
     // 参考公式不调用 ViewTransform，也不读取 GPU 常量作为预期；scale/offset 由用例表手写给出。
-    // 背景是 `crate::checker` 的 CPU 棋盘：与 `PSChecker` 同公式、同 f32 量化。
-    let background = crate::checker::CheckerAffine::new(scale, offset, client)
-        .expect("探针视图必须能给出可精确对齐的棋盘仿射");
+    // 背景是 `crate::checker` 的 CPU 棋盘：与 `PSChecker` 同公式、同 f32 量化，只取决于视图偏移。
+    let background = crate::checker::CheckerAffine::new(offset, client)
+        .expect("探针视图必须能给出可精确对齐的棋盘相位");
     let mut stats = CheckerStats::default();
     for y in 0..client.1 {
         for x in 0..client.0 {
@@ -509,10 +509,11 @@ fn release_fullscreen_gpu_pixels() -> Result<()> {
     Ok(())
 }
 
-/// 棋盘背景自己的三条硬断言：相位随平移移动、100% 时格宽恰为 32 屏幕像素、负图像坐标按 floor 取格。
+/// 棋盘背景自己的四条硬断言：相位随平移移动、任意缩放下格宽恒为 32 屏幕像素、
+/// 同一视图偏移下不同倍率的整幅回读逐字节相同、负相位坐标按 floor 取格。
 /// 探针用全透明 2×2 图，使整个视口都必须是纯棋盘，逐位（容差 0）比较，不靠放宽容差过关。
 #[test]
-#[ignore = "Windows Release：棋盘锚定图像空间——平移移相、缩放放格、负图像坐标 floor 相位"]
+#[ignore = "Windows Release：棋盘格宽恒 32 屏幕像素——平移移相、缩放不改格宽、负相位坐标 floor 相位"]
 fn release_checker_background_gpu_pixels() -> Result<()> {
     let _com = ComMta::initialize()?;
     let dir = Directory::new()?;
@@ -571,8 +572,8 @@ fn release_checker_background_gpu_pixels() -> Result<()> {
     let at = |bytes: &[u8], x: u32, y: u32| bytes[((y * client.0 + x) * 4) as usize];
     let (scale, offset) = geometry(1.0, (0.0, 0.0));
     let base = shot(&mut r, 1.0, (0.0, 0.0))?;
-    let affine = crate::checker::CheckerAffine::new(scale, offset, client)
-        .expect("100% 视图必须给出可精确对齐的棋盘仿射");
+    let affine = crate::checker::CheckerAffine::new(offset, client)
+        .expect("100% 视图必须给出可精确对齐的棋盘相位");
     let (dark, light) = (
         crate::checker::CHECKER_DARK_BYTE,
         crate::checker::CHECKER_LIGHT_BYTE,
@@ -597,7 +598,9 @@ fn release_checker_background_gpu_pixels() -> Result<()> {
         "棋盘只出现一档灰: light={light_cells} dark={dark_cells}"
     );
 
-    // (b) 100% 时格宽恰为 32 屏幕像素；200% 时同一批边界拉开到 64。
+    // (b) 任意缩放下格宽恒为 32 屏幕像素：100%/150%/200% 各取一张快照。视图偏移 = (100 - zoom + pan)，
+    // 所以把 pan 补上 (zoom - 1) 后三档落在同一个视图偏移 (99, 59)：此时整幅回读还必须逐字节相同，
+    // 因为缩放已经完全不进棋盘公式。游宽用跨格边界扫描实测，不靠常量自证。
     let runs = |bytes: &[u8], row: u32| -> Vec<usize> {
         let mut lengths = Vec::new();
         let mut current = 1;
@@ -612,19 +615,57 @@ fn release_checker_background_gpu_pixels() -> Result<()> {
         lengths.push(current);
         lengths
     };
+    let column_runs = |bytes: &[u8], column: u32| -> Vec<usize> {
+        let mut lengths = Vec::new();
+        let mut current = 1;
+        for y in 1..client.1 {
+            if at(bytes, column, y) == at(bytes, column, y - 1) {
+                current += 1;
+            } else {
+                lengths.push(current);
+                current = 1;
+            }
+        }
+        lengths.push(current);
+        lengths
+    };
+    let cell_px = 32usize;
     let row_runs = runs(&base, 10);
-    let scaled = shot(&mut r, 2.0, (0.0, 0.0))?;
-    let scaled_runs = runs(&scaled, 10);
-    for (zoom, lengths, cell) in [(1.0, &row_runs, 32usize), (2.0, &scaled_runs, 64usize)] {
-        let interior = &lengths[1..lengths.len() - 1];
-        assert!(
-            !interior.is_empty() && interior.iter().all(|&n| n == cell),
-            "zoom={zoom} 格宽不是 {cell} 屏幕像素: {lengths:?}"
+    let base_column_runs = column_runs(&base, 10);
+    let mut measured = Vec::new();
+    for (label, zoom, pan) in [
+        ("100%", 1.0, (0.0, 0.0)),
+        ("150%", 1.5, (0.5, 0.5)),
+        ("200%", 2.0, (1.0, 1.0)),
+    ] {
+        let bytes = if label == "100%" {
+            base.clone()
+        } else {
+            shot(&mut r, zoom, pan)?
+        };
+        let rows = runs(&bytes, 10);
+        let columns = column_runs(&bytes, 10);
+        for lengths in [&rows, &columns] {
+            let interior = &lengths[1..lengths.len() - 1];
+            assert!(
+                !interior.is_empty() && interior.iter().all(|&n| n == cell_px),
+                "{label} 格宽不是 {cell_px} 屏幕像素: {lengths:?}"
+            );
+            assert!(
+                lengths[0] <= cell_px && *lengths.last().unwrap() <= cell_px,
+                "{label} 视口边缘出现超长格: {lengths:?}"
+            );
+        }
+        let differing = base
+            .iter()
+            .zip(bytes.iter())
+            .filter(|(actual, expected)| actual != expected)
+            .count();
+        assert_eq!(
+            differing, 0,
+            "{label} 与 100% 在同一视图偏移下的棋盘回读不再相同（缩放仍然改变格宽）",
         );
-        assert!(
-            lengths[0] <= cell && *lengths.last().unwrap() <= cell,
-            "zoom={zoom} 视口边缘出现超长格: {lengths:?}"
-        );
+        measured.push(format!("{label}:{}x{}", rows[1], columns[1],));
     }
 
     // (a) 平移一格：整个图案跟着平移 32 屏幕像素，同一屏幕点的格色随之翻转。
@@ -650,10 +691,21 @@ fn release_checker_background_gpu_pixels() -> Result<()> {
         flipped_y += usize::from(at(&panned_y, 10, y) != at(&base, 10, y));
     }
     assert!(flipped_y > 0, "同一屏幕点在纵向平移一格后仍全部同色");
+    // 200% 下平移一格同样是 32 屏幕像素（旧判据里这要移 64 像素才对齐，因此这条能区分两种语义）。
+    let zoom2 = shot(&mut r, 2.0, (0.0, 0.0))?;
+    let zoom2_panned = shot(&mut r, 2.0, (32.0, 0.0))?;
+    for x in 32..client.0 {
+        assert_eq!(
+            at(&zoom2_panned, x, 10),
+            at(&zoom2, x - 32, 10),
+            "200% 横向平移一格后图案没有跟着走 x={x}"
+        );
+    }
 
-    // (c) 负图像坐标：GPU 必须按 floor 取格。只有一个轴为负时，截断取整会把该轴格号少减一、奇偶翻转；
-    // 两个轴同时为负则各差 1、相加后同相，所以分歧只在单轴负区计数，全视口仍逐位要求 floor 结果。
-    let cell = f64::from(crate::checker::CHECKER_CELL_IMAGE_PX);
+    // (c) 负相位坐标（屏幕像素中心减视图偏移）：GPU 必须按 floor 取格。只有一个轴为负时，截断取整会把
+    // 该轴格号少减一、奇偶翻转；两个轴同时为负则各差 1、相加后同相，所以分歧只在单轴负区计数，
+    // 全视口仍逐位要求 floor 结果。
+    let cell = f64::from(crate::checker::CHECKER_CELL_SCREEN_PX);
     let mut single_axis_negative = 0usize;
     let mut truncation_would_differ = 0usize;
     for y in 0..client.1 {
@@ -668,7 +720,7 @@ fn release_checker_background_gpu_pixels() -> Result<()> {
             assert_eq!(
                 at(&base, x, y),
                 if floored { light } else { dark },
-                "负图像坐标像素=({x},{y}) ix={ix} iy={iy}"
+                "负相位坐标像素=({x},{y}) ix={ix} iy={iy}"
             );
         }
     }
@@ -677,12 +729,13 @@ fn release_checker_background_gpu_pixels() -> Result<()> {
         "负坐标区没有覆盖到 floor 与截断的分歧: single_axis={single_axis_negative} differ={truncation_would_differ}"
     );
     println!(
-        "CHECKER GPU viewport={}x{} exact_pixels={} light_cells={} dark_cells={} row_runs={row_runs:?} zoom2_row_runs={scaled_runs:?} phase_flips=({flipped},{flipped_y}) single_axis_negative={single_axis_negative} floor_vs_truncation_differs={truncation_would_differ}",
+        "CHECKER GPU viewport={}x{} exact_pixels={} light_cells={} dark_cells={} cell_screen_px_measured={} row_runs={row_runs:?} column_runs={base_column_runs:?} zoom2_pan32_exact=true phase_flips=({flipped},{flipped_y}) single_axis_negative={single_axis_negative} floor_vs_truncation_differs={truncation_would_differ}",
         client.0,
         client.1,
         client.0 as usize * client.1 as usize,
         light_cells,
         dark_cells,
+        measured.join(" "),
     );
     drop(r);
     drop(window);

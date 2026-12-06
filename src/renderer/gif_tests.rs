@@ -97,7 +97,7 @@ fn release_gif_poster_gpu() -> Result<()> {
     oracle[20..24].copy_from_slice(&[0, 0, 255, 255]);
     assert_eq!(pixels, oracle);
     // poster 只有一个不透明像素，其余全是 alpha 0：走正式 draw_content 回读，
-    // 除该像素的双线性影响范围外，每个屏幕像素都必须逐位等于图像空间棋盘，透明区下面不是纯色。
+    // 除该像素的双线性影响范围外，每个屏幕像素都必须逐位等于屏幕空间棋盘，透明区下面不是纯色。
     shared.resize(64, 64);
     r.resize_resources(1, 1, false, &shared)?;
     r.resize_resources(64, 64, false, &shared)?;
@@ -107,9 +107,10 @@ fn release_gif_poster_gpu() -> Result<()> {
     r.draw_content(&view)?;
     let target = r.target_pixels()?;
     // Fit 下 scale = min(64/4, 64/3) = 16，offset = (32-32, 32-24) = (0, 8)；探针自己算，不调 ViewTransform。
-    let (scale, offset) = (16.0f64, (0.0f64, 8.0f64));
-    let affine = crate::checker::CheckerAffine::new(scale, offset, (64, 64))
-        .expect("poster 探针视图必须能给出可精确对齐的棋盘仿射");
+    // 棋盘只跟视图偏移走：scale = 16 不进公式，格子仍是 32 屏幕像素。
+    let offset = (0.0f64, 8.0f64);
+    let affine = crate::checker::CheckerAffine::new(offset, (64, 64))
+        .expect("poster 探针视图必须能给出可精确对齐的棋盘相位");
     // 唯一不透明像素在画布 (1,1)，双线性采样让它影响到屏幕上的 [8,40]×[16,48]，其余必须见棋盘。
     let blurred = 8..=40;
     let blurred_rows = 16..=48;

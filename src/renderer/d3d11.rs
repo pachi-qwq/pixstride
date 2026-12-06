@@ -291,7 +291,7 @@ impl Renderer {
         unsafe { device.CreatePixelShader(PIXEL_SHADER, None, Some(&mut pixel_shader)) }
             .context("创建 Pixel Shader 失败")?;
         let pixel_shader = pixel_shader.context("D3D11 未返回 Pixel Shader")?;
-        // 棋盘背景：独立 VS/PS 与 32 字节逆仿射常量，尺寸与 CheckerAffine 的 float4×2 一致。
+        // 棋盘背景：独立 VS/PS 与 16 字节相位偏移常量，尺寸与 CheckerAffine 的 float2+补齐一致。
         let mut background_vertex_shader = None;
         // SAFETY: 内嵌 DXBC 由本 crate 构建期生成且全程有效；输出槽是本栈帧的空 Option。
         unsafe {
@@ -323,7 +323,7 @@ impl Renderer {
             BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
             ..Default::default()
         };
-        // SAFETY: 32 字节（16 的倍数）常量缓冲与 CheckerView 声明一致，无初始裸指针。
+        // SAFETY: 16 字节（16 的倍数）常量缓冲与 CheckerView 声明一致，无初始裸指针。
         unsafe { device.CreateBuffer(&background_desc, None, Some(&mut background_constants)) }
             .context("创建棋盘常量缓冲失败")?;
         let background_constants = background_constants.context("未返回棋盘常量缓冲")?;
@@ -788,10 +788,11 @@ impl Renderer {
             snapshot.zoom,
             snapshot.pan,
         );
-        // 背景与图像共用同一份几何：逆仿射每帧只在 Render Thread 上算一次，落在栈上，无分配。
-        let background = view.as_ref().and_then(|view| {
-            CheckerAffine::new(view.scale, view.offset, (snapshot.width, snapshot.height))
-        });
+        // 背景与图像共用同一份几何：棋盘相位偏移每帧只在 Render Thread 上算一次，落在栈上，无分配。
+        // 只取平移分量——格子尺寸是屏幕空间常量，缩放不影响它。
+        let background = view
+            .as_ref()
+            .and_then(|view| CheckerAffine::new(view.offset, (snapshot.width, snapshot.height)));
         let quad = view.as_ref().and_then(|view| view.quad());
         let viewport = D3D11_VIEWPORT {
             TopLeftX: 0.0,
@@ -817,7 +818,7 @@ impl Renderer {
             // 图像/瓦片之前先铺满整个视口的棋盘背景：透明像素下面必须是棋盘，而不是纯色。
             // 一次 Draw、无纹理、无 SRV/Sampler 绑定变化；随后的图像与瓦片绘制各自重绑自己的 shader。
             if let Some(affine) = background {
-                // SAFETY: `affine` 是 32 字节 `#[repr(C)]` POD，与按同一尺寸创建的常量缓冲一致，
+                // SAFETY: `affine` 是 16 字节 `#[repr(C)]` POD，与按同一尺寸创建的常量缓冲一致，
                 // UpdateSubresource 在返回前完成复制；常量缓冲与两个 shader 都由本 Render Thread 持有。
                 self.context.UpdateSubresource(
                     &self.background_constants,
@@ -1515,7 +1516,7 @@ mod tests {
         ));
     }
     /// GPU 回读校验跨 Tile 边界与预乘 Alpha；不依赖人工观察窗口。
-    /// 背景与正式路径一致，是先铺满视口的图像空间棋盘，再画瓦片：半透明瓦片下面的格子必须逐位命中参考公式。
+    /// 背景与正式路径一致，是先铺满视口的屏幕空间棋盘，再画瓦片：半透明瓦片下面的格子必须逐位命中参考公式。
     /// 第二阶段把视口平移到含 1 像素窄列的区域，验证小层瓦片写进整槽左上角后的裁剪仍然正确。
     #[test]
     #[ignore = "C3 Release GPU 回读，需要硬件或 WARP"]
@@ -1568,7 +1569,7 @@ mod tests {
             )?;
             device.CreatePixelShader(PIXEL_SHADER, None, Some(&mut shader))?;
         }
-        // 棋盘背景按正式绘制路径一起画上去：瓦片的半透明区必须露出图像空间格子，而不是探针自造的纯色。
+        // 棋盘背景按正式绘制路径一起画上去：瓦片的半透明区必须露出屏幕空间格子，而不是探针自造的纯色。
         let checker_desc = D3D11_BUFFER_DESC {
             ByteWidth: std::mem::size_of::<CheckerAffine>() as u32,
             Usage: D3D11_USAGE_DEFAULT,
@@ -1578,7 +1579,7 @@ mod tests {
         let mut background_vs = None;
         let mut background_ps = None;
         let mut background_cb = None;
-        // SAFETY: 三个对象都由本测试线程创建并在调用结束前保持存活；常量缓冲 32 字节是 16 的倍数。
+        // SAFETY: 三个对象都由本测试线程创建并在调用结束前保持存活；常量缓冲 16 字节是 16 的倍数。
         unsafe {
             device.CreateVertexShader(FULLSCREEN_VERTEX_SHADER, None, Some(&mut background_vs))?;
             device.CreatePixelShader(CHECKER_PIXEL_SHADER, None, Some(&mut background_ps))?;
@@ -1615,14 +1616,14 @@ mod tests {
         }
         let staging: ID3D11Texture2D = staging.context("缺少回读纹理")?;
         // 先把该视口需要的瓦片全部写进图集，再清屏重画并逐像素比对；base 是当前视口最左列的原图列号，
-        // affine 是该视口的棋盘逆仿射（NativePixels、图像 2049×17、客户区 1025×17，scale 恒为 1）。
+        // affine 是该视口的棋盘相位偏移（NativePixels、图像 2049×17、客户区 1025×17，scale 恒为 1）。
         let verify_view = |tiles: &mut crate::renderer::tiles::Tiles,
                            view: &RenderSnapshot,
                            base: usize,
                            offset_x: f64|
          -> anyhow::Result<(usize, usize)> {
-            let affine = CheckerAffine::new(1.0, (offset_x, 0.0), (1025, 17))
-                .context("Tile 回读视图无法给出棋盘仿射")?;
+            let affine = CheckerAffine::new((offset_x, 0.0), (1025, 17))
+                .context("Tile 回读视图无法给出棋盘相位偏移")?;
             let viewport = D3D11_VIEWPORT {
                 TopLeftX: 0.0,
                 TopLeftY: 0.0,
@@ -1646,7 +1647,7 @@ mod tests {
                     );
                 }
             }
-            // SAFETY: 背景资源由本测试线程持有；affine 是 32 字节 `#[repr(C)]` POD，
+            // SAFETY: 背景资源由本测试线程持有；affine 是 16 字节 `#[repr(C)]` POD，
             // UpdateSubresource 在返回前完成复制；Viewport 切片在调用期间有效。
             unsafe {
                 context.RSSetViewports(Some(&[viewport]));
@@ -1719,7 +1720,7 @@ mod tests {
         shared.pan_by(-512.0, 0.0);
         let panned = shared.current_snapshot();
         let (second, second_light) = verify_view(&mut tiles, &panned, 1024, -1024.0)?;
-        // 两个视口的棋盘相位相差 512 图像像素 = 16 格，参考公式随之整体移动，亮格数仍两档齐备。
+        // 两个视口的棋盘相位相差 512 屏幕像素 = 16 格，参考公式随之整体移动，亮格数仍两档齐备。
         anyhow::ensure!(
             first_light > 0 && first_light < first && second_light > 0 && second_light < second,
             "瓦片路径没有画上棋盘: {first_light}/{first}, {second_light}/{second}"
@@ -1732,7 +1733,7 @@ mod tests {
         std::fs::remove_dir_all(root)?;
         println!(
             "GPU readback: {first} + {second} pixels over two viewports, \
-             tile boundary, narrow-column slice crop, premultiplied alpha and image-space checker \
+             tile boundary, narrow-column slice crop, premultiplied alpha and screen-space checker \
              background (light cells {first_light} + {second_light}) passed"
         );
         Ok(())
