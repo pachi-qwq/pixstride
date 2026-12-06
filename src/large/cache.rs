@@ -1,5 +1,6 @@
 //! 顺序扫描一次 PNG，构建带边框的原始 PBGRA8 分块金字塔；只有完整校验并原子发布的缓存可复用。
 
+use super::overview::{self, OverviewSink};
 use super::stream::{self, PngSize, StreamBudget};
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -29,6 +30,11 @@ const RUN_ENTRY: usize = 8 + 4;
 const INDEX_HEADER_FIXED: usize = 8 + 6 * 4 + 8 + 16 + 3 * 4;
 
 /// 磁盘和 Builder 有独立预算；超过 2 GiB 的覆盖值只能在负责人批准后配置。
+///
+/// builder_bytes 的口径（`price_build` 计费与 `CacheReport::builder_owned_bytes` 同一条线）：
+/// 解码器 allowance（`StreamBudget::decoder_bytes`）+ 行/瓦片自有缓冲 + index 与 run 表 +
+/// 4 MiB 安全余量 + 构建期粗览预览缓冲（`overview::OVERVIEW_BUDGET_BYTES` 为硬上界，实际按
+/// 当前几何 = ceil(长边/f)² ×4 ≤ 4 MiB 计费；仅冷构建路径分配，暖命中与测试路径留空占位）。
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CacheBudget {
     pub(crate) disk_bytes: u64,
@@ -487,11 +493,22 @@ fn price_build(plan: &Plan, stamp: &Stamp, budget: &CacheBudget) -> Result<Prici
         .builder_bytes
         .saturating_sub(StreamBudget::default().decoder_bytes)
         .saturating_sub(4 * 1024 * 1024);
-    let run_rows = fit_run_rows(plan, stamp, strip_ceiling, fixed_owned, budget.run_rows);
+    // 构建期粗览预览的固定 CPU 缓冲按当前几何的实际上界计费（≤ overview::OVERVIEW_BUDGET_BYTES）；
+    // 该缓冲只在带 sink 的冷构建路径真正分配，此处统一计费保证测试与生产共用同一预算口径。
+    let overview_bytes = overview::budget_bytes(plan.size);
+    let run_rows = fit_run_rows(
+        plan,
+        stamp,
+        strip_ceiling,
+        fixed_owned,
+        budget.run_rows,
+        overview_bytes,
+    );
     let (index_bytes, run_heap) = cost_of_run_rows(plan, stamp, run_rows);
     let builder_owned = fixed_owned
         .checked_add(index_bytes as usize)
         .and_then(|v| v.checked_add(run_heap))
+        .and_then(|v| v.checked_add(overview_bytes))
         .context("Builder 内存溢出")?;
     let strip_budget = strip_ceiling.saturating_sub(builder_owned);
     Ok(Pricing {
@@ -502,14 +519,18 @@ fn price_build(plan: &Plan, stamp: &Stamp, budget: &CacheBudget) -> Result<Prici
     })
 }
 
-/// 反推行批：行批越大写块越大，但缓冲峰值、run 表和 index 都要留在 Builder 预算内。
+/// 反推行批：行批越大写块越大，但缓冲峰值、run 表、index 和粗览预览缓冲都要留在 Builder 预算内。
 /// 从上限往下取第一个装得下的行批；更小的行批只会减少缓冲，逐项试下去必然收敛。
+/// `overview_bytes` 与 `price_build` 的 builder_owned 同一口径，保证定价行批不会被
+/// `RowWriter::new` 的 strip_budget 二次收紧——两者不一致时 index 会超过准入计费。
+#[allow(clippy::too_many_arguments)]
 fn fit_run_rows(
     plan: &Plan,
     stamp: &Stamp,
     strip_ceiling: usize,
     fixed_owned: usize,
     limit: u32,
+    overview_bytes: usize,
 ) -> u32 {
     let columns: Vec<u32> = plan.levels.iter().map(|l| l.columns).collect();
     let row_bytes = level_row_bytes(plan);
@@ -521,6 +542,7 @@ fn fit_run_rows(
             .saturating_add(run_heap)
             .saturating_add(fixed_owned)
             .saturating_add(index_bytes as usize)
+            .saturating_add(overview_bytes)
             <= strip_ceiling
         {
             return run_rows;
@@ -765,6 +787,8 @@ pub(crate) struct CacheReport {
     pub(crate) scan: Option<stream::StreamReport>,
     pub(crate) builder_owned_bytes: usize,
     pub(crate) phases: BuildProfile,
+    /// 构建期粗览预览的成功发布次数；未挂 sink 或暖命中路径为 0。
+    pub(crate) preview_publishes: u32,
 }
 
 fn encode(stamp: &Stamp, plan: &Plan) -> Result<Vec<u8>> {
@@ -1325,6 +1349,8 @@ pub(crate) fn build_or_open(
 }
 
 /// 通知只描述已经到达的阶段；不改变缓存格式、文件发布顺序及取消点。
+/// 生产构建走 `build_or_open_with_overview`；此入口仅供测试与将来无预览路径使用。
+#[cfg(test)]
 pub(crate) fn build_or_open_with_progress(
     source: &Path,
     root: &Path,
@@ -1332,7 +1358,28 @@ pub(crate) fn build_or_open_with_progress(
     valid: impl Fn() -> bool,
     progress: impl FnMut(super::progress::Stage),
 ) -> Result<(DiskCache, CacheReport)> {
-    build_reporting(source, root, budget, valid, free_bytes, progress)
+    build_reporting(source, root, budget, valid, free_bytes, progress, None)
+}
+
+/// 大图 Worker 专用：在进度通知之外，扫描期间把粗览预览快照交给 `overview` sink 增量发布。
+/// sink 返回 false 表示代际过期；除发布之外不改变缓存格式、文件发布顺序及取消点。
+pub(crate) fn build_or_open_with_overview(
+    source: &Path,
+    root: &Path,
+    budget: CacheBudget,
+    valid: impl Fn() -> bool,
+    progress: impl FnMut(super::progress::Stage),
+    overview: OverviewSink<'_>,
+) -> Result<(DiskCache, CacheReport)> {
+    build_reporting(
+        source,
+        root,
+        budget,
+        valid,
+        free_bytes,
+        progress,
+        Some(overview),
+    )
 }
 
 #[cfg(test)]
@@ -1343,7 +1390,7 @@ fn build_with_space(
     valid: impl Fn() -> bool,
     available: impl Fn(&Path) -> Result<u64>,
 ) -> Result<(DiskCache, CacheReport)> {
-    build_reporting(source, root, budget, valid, available, |_| {})
+    build_reporting(source, root, budget, valid, available, |_| {}, None)
 }
 
 fn build_reporting(
@@ -1353,6 +1400,7 @@ fn build_reporting(
     valid: impl Fn() -> bool,
     available: impl Fn(&Path) -> Result<u64>,
     progress: impl FnMut(super::progress::Stage),
+    overview_sink: Option<OverviewSink<'_>>,
 ) -> Result<(DiskCache, CacheReport)> {
     use super::progress::{Reporter, Stage};
     let mut progress = Reporter::new(progress);
@@ -1391,6 +1439,7 @@ fn build_reporting(
                 scan: None,
                 builder_owned_bytes: 0,
                 phases: BuildProfile::default(),
+                preview_publishes: 0,
             },
         ));
     }
@@ -1447,8 +1496,22 @@ fn build_reporting(
         rows: 0,
         total: size.height,
     });
+    // 粗览预览仅在挂有 sink 时启用；分配失败只降级为"无预览"，绝不失败主构建路径。
+    let mut overview = match overview_sink {
+        Some(sink) => overview::OverviewCollector::new(size, sink)
+            .map(Some)
+            .unwrap_or_else(|error| {
+                eprintln!("大图粗览缓冲分配失败，本次构建不发布预览：{error:#}");
+                None
+            }),
+        None => None,
+    };
     let report = stream::scan(source, StreamBudget::default(), &valid, |y, row, _| {
         push_row(&plan, &mut writer, 0, y, row, &valid)?;
+        // 挂在 push_row 旁：row 已是 convert 后的预乘 BGRA，逐行最近邻采样不引入额外行缓冲。
+        if let Some(collector) = overview.as_mut() {
+            collector.on_row(y, row);
+        }
         progress.report(Stage::Scanning {
             rows: y + 1,
             total: size.height,
@@ -1491,6 +1554,7 @@ fn build_reporting(
             scan: Some(report),
             builder_owned_bytes: builder_owned,
             phases,
+            preview_publishes: overview.as_ref().map_or(0, |c| c.publishes()),
         },
     ))
 }
@@ -1697,6 +1761,79 @@ mod recovery_tests;
 mod tests {
     use super::super::stream::tests::{generate, root};
     use super::*;
+
+    /// P08-C 渐进粗览探针（合成小图、无私人样本）：f=1 下发布次数 ≥2、行号单调递增到全高、
+    /// 每帧字节 ≤ 预算常量，末帧与源行转换结果逐字节一致；builder 预算必须含概览缓冲。
+    #[test]
+    fn progressive_overview_publishes_grow_to_full_height_within_budget() -> Result<()> {
+        use super::super::overview::{OVERVIEW_BUDGET_BYTES, OverviewFrame};
+        let root = root("overview");
+        let image = root.join("own.png");
+        // 67×137：f=1，137 条概览行，跨越首行 + 4 个 32 行阈值 + 末行，共 6 次发布。
+        generate(&image, 67, 137)?;
+        type Published = std::sync::Arc<std::sync::Mutex<Vec<(u32, Vec<u8>)>>>;
+        let log: Published = Default::default();
+        let sink_log = std::sync::Arc::clone(&log);
+        let sink = Box::new(move |frame: std::sync::Arc<OverviewFrame>| {
+            sink_log
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((frame.rows, frame.bytes.clone()));
+            true
+        });
+        let (cache, report) = build_or_open_with_overview(
+            &image,
+            &root.join("tiles"),
+            CacheBudget::default(),
+            || true,
+            |_| {},
+            sink,
+        )?;
+        let frames = std::mem::take(
+            &mut *log
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        let rows: Vec<u32> = frames.iter().map(|(rows, _)| *rows).collect();
+        assert!(rows.len() >= 2, "预览发布次数不足：{rows:?}");
+        assert!(
+            rows.windows(2).all(|w| w[0] < w[1]),
+            "行号必须单调递增：{rows:?}"
+        );
+        assert_eq!(*rows.last().unwrap(), 137, "末帧必须到全高");
+        assert_eq!(report.preview_publishes as usize, rows.len());
+        for (rows_seen, bytes) in &frames {
+            assert!(
+                bytes.len() <= OVERVIEW_BUDGET_BYTES,
+                "概览缓冲 {bytes} 字节超过预算",
+                bytes = bytes.len()
+            );
+            assert_eq!(
+                bytes.len(),
+                *rows_seen as usize * 67 * 4,
+                "帧行数与字节长度必须一致"
+            );
+        }
+        assert!(
+            report.builder_owned_bytes >= 67 * 137 * 4,
+            "builder_owned 必须计入概览缓冲"
+        );
+        // f=1 时概览就是转换后的源行本身：末帧与 stream::scan 逐行拼接结果逐字节一致。
+        let mut expected = Vec::new();
+        stream::scan(
+            &image,
+            StreamBudget::default(),
+            || true,
+            |_, row, _| {
+                expected.extend_from_slice(row);
+                Ok(())
+            },
+        )?;
+        assert_eq!(frames.last().unwrap().1, expected);
+        drop(cache);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
 
     #[test]
     fn build_progress_reports_real_phases_and_cache_hits_skip_scanning() -> Result<()> {
@@ -2265,7 +2402,39 @@ mod tests {
             budget.disk_bytes,
             free_bytes(root.parent().context("缺少缓存父目录")?)?
         );
-        let (cache, r) = build_or_open(&image, &root, budget, || true)?;
+        // P08-C：与生产 Worker 相同的粗览发布通道，记录首帧行号、到达时刻（相对构建开始）与总次数。
+        let probe_started = Instant::now();
+        let probe_state: std::sync::Arc<std::sync::Mutex<(u32, u128, u32)>> = Default::default();
+        let sink_state = std::sync::Arc::clone(&probe_state);
+        let sink = Box::new(
+            move |frame: std::sync::Arc<super::super::overview::OverviewFrame>| {
+                let mut state = sink_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if state.0 == 0 {
+                    state.0 = frame.rows;
+                    state.1 = probe_started.elapsed().as_micros();
+                }
+                state.2 += 1;
+                true
+            },
+        );
+        let (cache, r) = build_or_open_with_overview(&image, &root, budget, || true, |_| {}, sink)?;
+        {
+            let state = probe_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            println!(
+                "REAL preview first_rows={} first_elapsed_us={} sink_publishes={} report_publishes={}",
+                state.0, state.1, state.2, r.preview_publishes
+            );
+            ensure!(
+                state.0 > 0
+                    && state.2 >= 2
+                    && usize::try_from(state.2) == Ok(r.preview_publishes as usize),
+                "真实大图粗览发布异常"
+            );
+        }
         println!(
             "REAL build hit={} elapsed_us={} scan_us={:?} row_owned_bytes={:?} builder_owned_estimate={} data_bytes={} tiles={} index_bytes={}",
             r.cache_hit,

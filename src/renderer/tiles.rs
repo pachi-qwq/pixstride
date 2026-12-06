@@ -10,10 +10,12 @@ use crate::{
     diagnostics::Metric,
     large::{
         cache::{DiskCache, Plan, Tile, TilePixels},
+        overview::OverviewFrame,
         view::{self, Piece},
         worker::{Reply, Request, Worker},
     },
     renderer::d3d11::create_sampler,
+    view_transform::ViewTransform,
 };
 use anyhow::{Context, Result};
 use std::{
@@ -559,10 +561,31 @@ impl Scene {
     }
 }
 
+/// 构建期粗览预览的 GPU 槽：单层 Texture2DArray（与图集同格式），走 VSTileArray/PSTile 现有
+/// 通道绘制，不新建 PSO；Ready、换图、失败或代际过期时随 Scene 之外单独回收。
+struct BuildPreview {
+    generation: u64,
+    texture: ID3D11Texture2D,
+    srv: ID3D11ShaderResourceView,
+    /// 源图像素尺寸，用于把"已扫描行区间"映射回图像空间。
+    source: (u32, u32),
+    /// 概览采样因子 f：一行概览对应 f 条源行。
+    factor: u32,
+    /// 概览列数与总行数。
+    columns: u32,
+    total_rows: u32,
+    /// 已上传并显示的行数；只会单调递增到 total_rows。
+    rows: u32,
+}
+
 /// 延迟到首次大图才创建，不给普通图片启动路径增加线程或 GPU 对象。
 pub(super) struct Tiles {
     worker: Worker,
     scene: Option<Scene>,
+    /// 构建中的粗览预览；Scene 一旦接管立即置空，正式瓦片路径行为与今天完全一致。
+    build_preview: Option<BuildPreview>,
+    /// 自上次取走后粗览是否新增过行；渲染循环据此重绘，但不计入选择接受（见 pump 内注释）。
+    preview_grown: bool,
     vertex_shader: ID3D11VertexShader,
     pixel_shader: ID3D11PixelShader,
     instances: ID3D11Buffer,
@@ -604,6 +627,8 @@ impl Tiles {
         Ok(Self {
             worker: Worker::start(shared)?,
             scene: None,
+            build_preview: None,
+            preview_grown: false,
             vertex_shader: vertex_shader.context("缺少 Tile 实例化 Vertex Shader")?,
             pixel_shader: pixel_shader.context("缺少 Tile 图集 Pixel Shader")?,
             instances: instances.context("缺少 Tile 实例缓冲")?,
@@ -617,15 +642,24 @@ impl Tiles {
     pub(super) fn request(&self, request: Request) -> Result<()> {
         self.worker.build(request)
     }
-    pub(super) fn clear(&mut self) {
+    /// 换图/新选择到来：瓦片场景与构建期粗览一起回收，共享信箱同步清空，不留孤儿槽。
+    pub(super) fn clear(&mut self, shared: &Shared) {
         self.scene = None;
+        self.build_preview = None;
+        self.preview_grown = false;
+        shared.clear_overview();
     }
+    /// 有场景或有构建期粗览都算占用绘制通道：回退 quad（poster/测试图案）让位给大图路径。
     pub(super) fn active(&self) -> bool {
-        self.scene.is_some()
+        self.scene.is_some() || self.build_preview.is_some()
     }
     /// 队列里还有多少瓦片在等后续帧；渲染线程据此把帧就绪当作唤醒源，限流之后不会停滞。
     pub(super) fn pending_uploads(&self) -> usize {
         self.scene.as_ref().map_or(0, |s| s.pending.len())
+    }
+    /// 取走"构建期粗览新增过行"标志：渲染循环据此请求一次重绘，不触发选择接受语义。
+    pub(super) fn take_preview_grown(&mut self) -> bool {
+        std::mem::take(&mut self.preview_grown)
     }
 
     #[cfg(test)]
@@ -652,7 +686,10 @@ impl Tiles {
                     preview,
                     started,
                 } if shared.is_image_generation_current(generation) => {
-                    // generation 切换直接重建整阵；旧阵随 Scene 一起释放。
+                    // generation 切换直接重建整阵；旧阵随 Scene 一起释放；构建期粗览由瓦片路径无缝接管。
+                    self.build_preview = None;
+                    self.preview_grown = false;
+                    shared.clear_overview();
                     let mut atlas = match Atlas::new(device, &cache.plan) {
                         Ok(atlas) => atlas,
                         Err(error) => {
@@ -740,16 +777,54 @@ impl Tiles {
                         }
                     }
                 }
+                Reply::PreviewGrow { generation, rows }
+                    if shared.is_image_generation_current(generation) && self.scene.is_none() =>
+                {
+                    // 粗览增量：像素走 Shared 单槽，这里只做增量上传并请求重绘。帧以自身行数为准；
+                    // Builder 先写信箱再发信号，因此信号里的 rows 只会 ≤ 帧行数，用于一致性断言。
+                    // 构建中的预览帧绝不走 `changed` 激活通道：那条通道意味着"选择已被接受"，会提前
+                    // 推进 presented_generation 并改变既有门禁语义；这里只置重绘标志。
+                    if let Some(frame) = shared.read_overview(generation) {
+                        debug_assert!(frame.rows >= rows, "粗览信号晚于信箱帧，违反发布顺序");
+                        match self.grow_build_preview(device, context, generation, &frame) {
+                            Ok(updated) => self.preview_grown |= updated,
+                            // 预览 GPU 失败只放弃粗览，不影响构建；瓦片路径与错误处理保持原样。
+                            Err(error) => {
+                                eprintln!(
+                                    "大图粗览预览上传失败（rows={rows}），回退到构建完成再显示：{error:#}"
+                                );
+                                self.build_preview = None;
+                            }
+                        }
+                    }
+                }
                 Reply::Error {
                     generation,
                     message,
-                } if shared.is_image_generation_current(generation) => shared
-                    .publish_gpu_probe_reply(GpuProbeReply::LargeError {
+                } if shared.is_image_generation_current(generation) => {
+                    // 构建失败且尚未 Ready：回收粗览槽，避免继续显示停在半程的预览。
+                    if self.scene.is_none() {
+                        self.build_preview = None;
+                        self.preview_grown = false;
+                        shared.clear_overview();
+                    }
+                    shared.publish_gpu_probe_reply(GpuProbeReply::LargeError {
                         generation,
                         message,
-                    }),
+                    });
+                }
                 _ => {}
             }
+        }
+        // 换图/取消不一定伴随上面的答复：每个批次都按当前代际回收过期的构建期预览。
+        if self
+            .build_preview
+            .as_ref()
+            .is_some_and(|p| !shared.is_image_generation_current(p.generation))
+        {
+            self.build_preview = None;
+            self.preview_grown = false;
+            shared.clear_overview();
         }
         if let Some(scene) = self.scene.as_mut() {
             if scene.bytes() > self.peak {
@@ -817,8 +892,112 @@ impl Tiles {
         }
         Ok(changed)
     }
+    /// 接收一帧粗览快照：必要时重建单层数组纹理，然后只上传新增行。返回是否值得重绘。
+    fn grow_build_preview(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        generation: u64,
+        frame: &OverviewFrame,
+    ) -> Result<bool> {
+        anyhow::ensure!(frame.width > 0 && frame.height > 0, "概览尺寸非法");
+        anyhow::ensure!(
+            frame.bytes.len() >= frame.rows as usize * frame.width as usize * 4,
+            "概览帧行数与字节长度不符"
+        );
+        let stale = self.build_preview.as_ref().is_some_and(|p| {
+            p.generation != generation || p.columns != frame.width || p.total_rows != frame.height
+        });
+        if self.build_preview.is_none() || stale {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: frame.width,
+                Height: frame.height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                ..Default::default()
+            };
+            let mut texture = None;
+            // SAFETY: 宽高来自已校验的概览帧且都大于 0；不传初始数据指针，输出槽是当前栈帧的有效
+            // Option；返回的纹理只由 Render Thread 使用。
+            unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }
+                .context("创建粗览预览纹理失败")?;
+            let texture: ID3D11Texture2D = texture.context("未返回粗览预览纹理")?;
+            let srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2DARRAY,
+                Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2DArray: D3D11_TEX2D_ARRAY_SRV {
+                        MostDetailedMip: 0,
+                        MipLevels: 1,
+                        FirstArraySlice: 0,
+                        ArraySize: 1,
+                    },
+                },
+            };
+            let mut srv = None;
+            // SAFETY: texture 由本线程刚创建且仍持有；SRV 描述与纹理描述逐字段一致，输出槽有效。
+            unsafe { device.CreateShaderResourceView(&texture, Some(&srv_desc), Some(&mut srv)) }
+                .context("创建粗览预览 SRV 失败")?;
+            self.build_preview = Some(BuildPreview {
+                generation,
+                texture,
+                srv: srv.context("未返回粗览预览 SRV")?,
+                source: (frame.source.width, frame.source.height),
+                factor: frame.factor,
+                columns: frame.width,
+                total_rows: frame.height,
+                rows: 0,
+            });
+        }
+        let Some(preview) = self.build_preview.as_mut() else {
+            return Ok(false);
+        };
+        preview.rows = preview.rows.min(frame.rows);
+        if frame.rows <= preview.rows {
+            // 行号没有推进（重复或过期信号）：不重传、不重绘。
+            return Ok(false);
+        }
+        let stride = frame.width as usize * 4;
+        let region = D3D11_BOX {
+            left: 0,
+            top: preview.rows,
+            front: 0,
+            right: frame.width,
+            bottom: frame.rows,
+            back: 1,
+        };
+        // SAFETY: 目标纹理由本方法以 DEFAULT + SHADER_RESOURCE 创建且从不绑定输出合并；层号恒为 0
+        // 小于 ArraySize；源指针取自 frame.bytes[preview.rows*stride..]，上面已断言长度覆盖
+        // frame.rows*stride；row_pitch = width*4 与 box 宽度一致；调用在 Render Thread 独占的
+        // Immediate Context 上，UpdateSubresource 返回前数据已复制进驱动暂存。
+        unsafe {
+            context.UpdateSubresource(
+                &preview.texture,
+                0,
+                Some(&region),
+                frame.bytes[preview.rows as usize * stride..]
+                    .as_ptr()
+                    .cast(),
+                frame.width * 4,
+                0,
+            )
+        };
+        preview.rows = frame.rows;
+        Ok(true)
+    }
     pub(super) fn draw(&self, context: &ID3D11DeviceContext, snapshot: &RenderSnapshot) {
         let Some(scene) = &self.scene else {
+            // 构建中：若已有粗览则画一个随扫描生长的 quad；否则维持今天的回退显示。
+            if self.build_preview.is_some() {
+                self.draw_build_preview(context, snapshot);
+            }
             return;
         };
         if scene.pieces.is_empty() {
@@ -890,6 +1069,44 @@ impl Tiles {
             context.UpdateSubresource(&self.instances, 0, None, instances.as_ptr().cast(), 0, 0);
             // 每块逻辑区域只提交一个实例：缺块改用预览槽自己的 UV，不在透明像素后重复混合另一幅图片。
             context.DrawInstanced(6, count as u32, 0, 0);
+        }
+    }
+    /// 构建期把已扫描的概览行画成一个自顶向下生长的 quad；复用 Tile 实例化 shader，
+    /// 不新建 PSO。视口外的部分由光栅化裁剪，背景保持原有 Clear。
+    fn draw_build_preview(&self, context: &ID3D11DeviceContext, snapshot: &RenderSnapshot) {
+        let Some(preview) = &self.build_preview else {
+            return;
+        };
+        let Some(instance) = preview_instance(
+            preview.source,
+            preview.factor,
+            preview.rows,
+            preview.total_rows,
+            snapshot,
+        ) else {
+            return;
+        };
+        let mut instances = [TileInstance::default(); MAX_TILE_INSTANCES];
+        instances[0] = instance;
+        let viewport = D3D11_VIEWPORT {
+            Width: snapshot.width as f32,
+            Height: snapshot.height as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+            ..Default::default()
+        };
+        // SAFETY: COM 接口均由当前 Render Thread 持有；instances 与常量缓冲尺寸一致，
+        // shader 只会读取 instance 0（DrawInstanced 提交 1 个实例）；绑定切片在调用期间有效。
+        unsafe {
+            context.RSSetViewports(Some(&[viewport]));
+            context.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            context.VSSetShader(&self.vertex_shader, None);
+            context.PSSetShader(&self.pixel_shader, None);
+            context.VSSetConstantBuffers(0, Some(&[Some(self.instances.clone())]));
+            context.PSSetShaderResources(0, Some(&[Some(preview.srv.clone())]));
+            context.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            context.UpdateSubresource(&self.instances, 0, None, instances.as_ptr().cast(), 0, 0);
+            context.DrawInstanced(6, 1, 0, 0);
         }
     }
     /// 渲染循环在帧就绪唤醒时继续把排队瓦片写进图集；返回本帧实际上传的块数。
@@ -972,6 +1189,37 @@ fn tile_uv(tile: &Tile, dim: f32) -> [f32; 4] {
         (tile.width + 1) as f32 / dim,
         (tile.height + 1) as f32 / dim,
     ]
+}
+
+/// 构建期粗览的单实例几何：destination 覆盖图像空间中"已扫描源行区间"
+/// `[0, 0, width, min(rows*f, height)]`（顶部向下生长），tile_uv 取已上传行的比例。
+/// rows=0、概览为空或视图变换非法（零窗口/NaN）时返回 None，本帧不画预览。
+fn preview_instance(
+    source: (u32, u32),
+    factor: u32,
+    rows: u32,
+    total_rows: u32,
+    snapshot: &RenderSnapshot,
+) -> Option<TileInstance> {
+    if rows == 0 || total_rows == 0 || factor == 0 || source.0 == 0 || source.1 == 0 {
+        return None;
+    }
+    let view = ViewTransform::new(
+        source,
+        (snapshot.width, snapshot.height),
+        snapshot.view_mode,
+        snapshot.zoom,
+        snapshot.pan,
+    )?;
+    let scanned = u64::from(rows)
+        .checked_mul(u64::from(factor))?
+        .min(u64::from(source.1)) as f64;
+    Some(TileInstance {
+        destination: view.ndc_rect([0.0, 0.0, f64::from(source.0), scanned]),
+        tile_uv: [0.0, 0.0, 1.0, rows as f32 / total_rows as f32],
+        slice: 0,
+        _padding: [0; 3],
+    })
 }
 
 /// 正常设备的分配失败保留粗预览；设备确实移除时沿用 Renderer 的错误退出流程。
@@ -1162,6 +1410,66 @@ mod tests {
         // 全是视口需求，没有可丢的预取项：新预取被拒收，视口项不会被挤掉。
         assert!(!queue.push(pixels(999), &view, false));
         assert_eq!(queue.len(), PENDING_MAX);
+    }
+
+    fn snapshot(mode: crate::app::ViewMode, width: u32, height: u32) -> RenderSnapshot {
+        RenderSnapshot {
+            sequence: 0,
+            texture_index: 0,
+            width,
+            height,
+            requested_at: Instant::now(),
+            request_origin: crate::app::RequestOrigin::Paint,
+            view_mode: mode,
+            zoom: 1.0,
+            pan: (0.0, 0.0),
+        }
+    }
+
+    /// 生长 quad 的几何：destination 覆盖"已扫描源行区间"的图像空间矩形并映射到 NDC，
+    /// uv 按已上传行比例裁剪；扫描完全部行时恰好等于整幅图像矩形。
+    #[test]
+    fn preview_instance_grows_from_top_and_maps_scanned_rows() {
+        // 400x200 图、1000x800 客户区、Fit：scale=2.5，图像顶边 NDC y=0.625，底边 -0.625。
+        let view = snapshot(crate::app::ViewMode::Fit, 1000, 800);
+        let source = (400u32, 200u32);
+        // f=2：每行概览覆盖 2 源行；50/100 行 → 已扫描 0..100 源行 = 上半幅。
+        let half = preview_instance(source, 2, 50, 100, &view).expect("上半幅应有实例");
+        assert_eq!(half.destination, [-1.0, 0.625, 1.0, 0.0]);
+        assert_eq!(half.tile_uv, [0.0, 0.0, 1.0, 0.5]);
+        assert_eq!(half.slice, 0);
+        // 全部行：矩形与 uv 都覆盖整图，Ready 前后无缝。
+        let full = preview_instance(source, 2, 100, 100, &view).expect("整幅应有实例");
+        assert_eq!(full.destination, [-1.0, 0.625, 1.0, -0.625]);
+        assert_eq!(full.tile_uv[3], 1.0);
+        // rows*factor 超过图像高度时夹到底边：199 行图取满 100/100 概览行仍是整幅。
+        // 期望值用同一变换的整幅矩形计算，避免在测试里重复手写浮点公式。
+        let clamped = preview_instance((400, 199), 2, 100, 100, &view).expect("越界行应被夹取");
+        let full_199 = ViewTransform::new(
+            (400, 199),
+            (1000, 800),
+            crate::app::ViewMode::Fit,
+            1.0,
+            (0.0, 0.0),
+        )
+        .expect("变换应有效")
+        .ndc_rect([0.0, 0.0, 400.0, 199.0]);
+        assert_eq!(clamped.destination, full_199);
+        assert_eq!(clamped.tile_uv, [0.0, 0.0, 1.0, 1.0]);
+    }
+
+    /// 非法输入一律不出实例：零行、空概览、零窗口与 NaN 视图都被拒绝。
+    #[test]
+    fn preview_instance_rejects_empty_and_invalid_geometry() {
+        let view = snapshot(crate::app::ViewMode::Fit, 1000, 800);
+        assert!(preview_instance((400, 200), 2, 0, 200, &view).is_none());
+        assert!(preview_instance((400, 200), 0, 1, 200, &view).is_none());
+        assert!(preview_instance((400, 200), 2, 1, 0, &view).is_none());
+        let zero = snapshot(crate::app::ViewMode::Fit, 0, 0);
+        assert!(preview_instance((400, 200), 2, 10, 200, &zero).is_none());
+        let mut nan = snapshot(crate::app::ViewMode::Fit, 800, 600);
+        nan.zoom = f64::NAN;
+        assert!(preview_instance((400, 200), 2, 10, 200, &nan).is_none());
     }
 
     #[test]

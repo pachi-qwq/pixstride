@@ -364,7 +364,7 @@ impl Renderer {
                         cpu_cache_hit,
                     ));
                     if let Some(tiles) = self.tiles.as_mut() {
-                        tiles.clear();
+                        tiles.clear(shared);
                     }
                     self.selection_started = work.snapshot.requested_at;
                     self.poster_presented_at = None;
@@ -410,7 +410,7 @@ impl Renderer {
                                 continue;
                             }
                             if let Some(tiles) = self.tiles.as_mut() {
-                                tiles.clear();
+                                tiles.clear(shared);
                             }
                             self.current_image = Some(selection.identity.clone());
                             self.current_dimensions = dimensions;
@@ -459,6 +459,9 @@ impl Renderer {
                         snapshot = shared.current_snapshot();
                         needs_render = true;
                     }
+                    // 构建期粗览新增行：本帧重绘，但不进入上面的激活分支——
+                    // 预览帧不代表选择被接受，presented_generation 与门禁语义保持与今天一致。
+                    needs_render |= tiles.take_preview_grown();
                 }
                 needs_render = snapshot.width > 0
                     && snapshot.height > 0

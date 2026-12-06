@@ -143,6 +143,9 @@ pub(crate) struct Shared {
     gpu_probe_reply: Mutex<Option<GpuProbeReply>>,
     // 构建进度独立使用单槽，不能覆盖缓存命中/错误答复；后台只唤醒 UI，不触发绘制。
     large_progress: Mutex<Option<(u64, crate::large::progress::Stage, Duration)>>,
+    // 构建期粗览预览的字节单槽：与 Reply::PreviewGrow 信号配套，新快照直接覆盖旧值；
+    // 只由 Builder 线程写、Render Thread 读，代际不匹配时读写两侧都视为空。
+    overview: Mutex<Option<(u64, Arc<crate::large::overview::OverviewFrame>)>>,
     ui_ready_event: Mutex<isize>,
     animation_completion: Mutex<Option<crate::image::animation::Completion>>,
     retired_animation_worker: Mutex<Option<crate::image::animation::AnimationWorker>>,
@@ -192,6 +195,47 @@ impl Shared {
             // SAFETY: UI 的 ready event 在渲染线程结束前存活；Tile Worker 停止锁禁止退出后发布通知。
             let _ = unsafe { SetEvent(HANDLE(event as _)) };
         }
+    }
+
+    /// Builder 线程发布粗览预览快照：代际过期（取消/换图/关闭）时静默丢弃，不阻塞构建。
+    /// 只覆盖单槽内容，不唤醒 UI；渲染线程由配套的 Reply::PreviewGrow 唤醒后读取。
+    pub(crate) fn publish_overview(
+        &self,
+        generation: u64,
+        frame: Arc<crate::large::overview::OverviewFrame>,
+    ) {
+        if !self.is_image_generation_current(generation) {
+            return;
+        }
+        *self
+            .overview
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((generation, frame));
+    }
+
+    /// Render Thread 读取指定代际的最新粗览帧；代际已切换则返回 None 并拒绝旧帧。
+    pub(crate) fn read_overview(
+        &self,
+        generation: u64,
+    ) -> Option<Arc<crate::large::overview::OverviewFrame>> {
+        if !self.is_image_generation_current(generation) {
+            return None;
+        }
+        let slot = self
+            .overview
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.as_ref()
+            .filter(|(slot_generation, _)| *slot_generation == generation)
+            .map(|(_, frame)| Arc::clone(frame))
+    }
+
+    /// 预览槽回收：Ready 接管、构建失败、取消或换图后由 Render Thread 调用，释放最后一帧像素。
+    pub(crate) fn clear_overview(&self) {
+        *self
+            .overview
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     /// 观察者保活完成事件，UI 等待期间 Render Thread 可以先退出并释放控制器。
@@ -954,6 +998,7 @@ pub(crate) fn run() -> Result<()> {
         fatal_error: Mutex::new(None),
         gpu_probe_reply: Mutex::new(None),
         large_progress: Mutex::new(None),
+        overview: Mutex::new(None),
         ui_ready_event: Mutex::new(0),
         animation_completion: Mutex::new(None),
         retired_animation_worker: Mutex::new(None),
@@ -1737,6 +1782,7 @@ pub(crate) mod tests {
             fatal_error: Mutex::new(None),
             gpu_probe_reply: Mutex::new(None),
             large_progress: Mutex::new(None),
+            overview: Mutex::new(None),
             ui_ready_event: Mutex::new(0),
             animation_completion: Mutex::new(None),
             retired_animation_worker: Mutex::new(None),

@@ -25,6 +25,12 @@ pub(crate) enum Reply {
         preview: Arc<TilePixels>,
         started: Instant,
     },
+    /// 构建期粗览预览增量：`rows` 为概览已完成的行数。像素本体走 Shared 单槽信箱，
+    /// 这里只发信号，渲染线程收到后按当前代际读取最新快照；过期代际在 publish 处即被丢弃。
+    PreviewGrow {
+        generation: u64,
+        rows: u32,
+    },
     Tile {
         generation: u64,
         pixels: Arc<TilePixels>,
@@ -282,7 +288,31 @@ fn run(control: &Control) {
             cache_key.clear();
             let result = (|| -> Result<_> {
                 let (root, budget) = configuration()?;
-                let (cache, r) = cache::build_or_open_with_progress(
+                // 粗览增量发布：字节本体走 Shared 单槽信箱，信号走既有有界 Reply 通道；不开新线程。
+                // sink 返回 false 时 Builder 的采集器立即静默，取消/换图后不会再发布过期代际。
+                // 闭包只捕获 Copy 状态与 &Control（Control: Sync），因此满足 sink 的 Send 约束。
+                let generation = job.generation;
+                let started = job.started;
+                let first_preview = std::cell::Cell::new(true);
+                let sink = Box::new(move |frame: Arc<super::overview::OverviewFrame>| -> bool {
+                    if !control.valid(generation) {
+                        return false;
+                    }
+                    if first_preview.replace(false) {
+                        println!(
+                            "Big image overview preview: first grow rows={} elapsed_us={}",
+                            frame.rows,
+                            started.elapsed().as_micros()
+                        );
+                    }
+                    let rows = frame.rows;
+                    if let Some(shared) = control.shared.upgrade() {
+                        shared.publish_overview(generation, frame);
+                    }
+                    control.publish(generation, Reply::PreviewGrow { generation, rows });
+                    true
+                });
+                let (cache, r) = cache::build_or_open_with_overview(
                     &job.path,
                     &root,
                     budget,
@@ -296,6 +326,7 @@ fn run(control: &Control) {
                             );
                         }
                     },
+                    sink,
                 )?;
                 if let Some(scan) = &r.scan {
                     println!(
@@ -324,14 +355,15 @@ fn run(control: &Control) {
                     .first;
                 let pixels = Arc::new(cache.read_tile(preview)?);
                 println!(
-                    "Tile cache: hit={} build_or_open_us={} scan_us={:?} data_bytes={} tiles={} builder_owned_estimate={} decoder_allowance={}",
+                    "Tile cache: hit={} build_or_open_us={} scan_us={:?} data_bytes={} tiles={} builder_owned_estimate={} decoder_allowance={} preview_publishes={}",
                     r.cache_hit,
                     r.elapsed.as_micros(),
                     r.scan.as_ref().map(|s| s.elapsed.as_micros()),
                     cache.plan.bytes,
                     cache.plan.tiles.len(),
                     r.builder_owned_bytes,
-                    super::stream::StreamBudget::default().decoder_bytes
+                    super::stream::StreamBudget::default().decoder_bytes,
+                    r.preview_publishes
                 );
                 Ok((Arc::new(cache), pixels))
             })();
@@ -578,6 +610,74 @@ mod tests {
         assert!(!control.valid(2));
         Ok(())
     }
+    /// 取消/换图路径不发布过期代际：Reply::PreviewGrow 走 publish 的代际过滤，
+    /// Shared 概览信箱按代际拒绝写入，读取也只认当前代际。
+    #[test]
+    fn preview_grow_reply_and_overview_slot_reject_stale_generations() -> Result<()> {
+        let (shared, _event) = crate::app::tests::test_shared()?;
+        shared.set_image_generation(1);
+        let control = Arc::new(Control {
+            state: Mutex::new(State::default()),
+            changed: Condvar::new(),
+            shared: Arc::downgrade(&shared),
+        });
+        let frame = |rows: u32| {
+            Arc::new(super::super::overview::OverviewFrame {
+                source: super::super::stream::PngSize {
+                    width: 4,
+                    height: 8,
+                },
+                factor: 1,
+                width: 4,
+                height: 8,
+                rows,
+                bytes: vec![0; 4 * rows as usize * 4],
+            })
+        };
+        // 代际 1 在位：信号与字节都能送达渲染线程。
+        shared.publish_overview(1, frame(3));
+        control.publish(
+            1,
+            Reply::PreviewGrow {
+                generation: 1,
+                rows: 3,
+            },
+        );
+        assert_eq!(control.lock().replies.len(), 1);
+        assert!(shared.read_overview(1).is_some());
+        control.lock().replies.clear();
+        // 切图后代际 2：过期信号不进答复队列，过期快照不进信箱，任何旧代际读取都为空。
+        shared.set_image_generation(2);
+        shared.publish_overview(1, frame(5));
+        control.publish(
+            1,
+            Reply::PreviewGrow {
+                generation: 1,
+                rows: 5,
+            },
+        );
+        assert!(control.lock().replies.is_empty());
+        assert!(shared.read_overview(1).is_none());
+        assert!(shared.read_overview(2).is_none());
+        // 新代际的第一次发布覆盖信箱内容；旧代帧随 Arc 一起释放。
+        shared.publish_overview(2, frame(4));
+        assert_eq!(shared.read_overview(2).as_ref().map(|f| f.rows), Some(4));
+        // 关闭路径：与 Reply::Error 相同，publish 与信箱都立即拒收，读侧随代际失效一起变空。
+        control.lock().replies.clear();
+        shared.request_shutdown();
+        control.publish(
+            2,
+            Reply::PreviewGrow {
+                generation: 2,
+                rows: 7,
+            },
+        );
+        shared.publish_overview(2, frame(7));
+        assert!(control.lock().replies.is_empty());
+        assert!(shared.read_overview(2).is_none());
+        Ok(())
+    }
+
     #[test]
     fn latest_build_slot_replaces_old_work_and_idle_shutdown_joins() -> Result<()> {
         let (shared, _event) = crate::app::tests::test_shared()?;
