@@ -2908,6 +2908,720 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// 一次长按翻图请求，以及观察循环记下的 Present 回填时刻。
+    struct FlipObservation {
+        generation: u64,
+        path: std::path::PathBuf,
+        scheduled_at: Instant,
+        presented_at: Option<Instant>,
+        pass: usize,
+        direction: isize,
+        step: usize,
+    }
+
+    /// 两档配置对比需要的汇总值，用于灵敏度自检。`cold_*` 取第一趟向右那段：此前没有任何缓存，
+    /// 量具只有在真实解码参与的段落里才应该拉开两档差距。
+    struct FlipRunStats {
+        step_p50_us: u64,
+        step_p95_us: u64,
+        cold_step_p50_us: u64,
+        decode_service_p50_us: u64,
+    }
+
+    /// 取满足条件的那批翻图的"排入到上图"耗时样本（微秒）；从未上图的记录不贡献样本。
+    fn flip_step_us(
+        flips: &[FlipObservation],
+        keep: impl Fn(&FlipObservation) -> bool,
+    ) -> Vec<u64> {
+        flips
+            .iter()
+            .filter(|flip| keep(flip))
+            .filter_map(|flip| {
+                flip.presented_at
+                    .map(|at| at.saturating_duration_since(flip.scheduled_at).as_micros() as u64)
+            })
+            .collect()
+    }
+
+    /// 渲染线程当前已经 Present 返回的图片代际。Present 返回不是上屏时刻，只是翻图节奏的观测点。
+    fn presented_generation(shared: &Shared) -> u64 {
+        shared
+            .metrics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .presented_generation()
+    }
+
+    /// 最近秩百分位，与 `diagnostics::percentile` 同口径；调用方传入已排序样本，空样本返回 0。
+    fn flip_percentile_us(sorted: &[u64], percentile: usize) -> u64 {
+        if sorted.is_empty() {
+            return 0;
+        }
+        let rank = (sorted.len() * percentile).div_ceil(100).saturating_sub(1);
+        sorted[rank.min(sorted.len() - 1)]
+    }
+
+    /// 长按期间的观察循环：推进窗口消息（含按键动作）、Loader 回信与 GPU 探测答复，并把渲染线程
+    /// 刚 Present 的代际回填到对应翻图记录上。节奏与观测都靠短时间忙等保证亚毫秒精度。
+    fn pump_flip(
+        context: &mut super::WindowContext,
+        loader: &crate::image::worker::ImageLoader,
+        hwnd: windows::Win32::Foundation::HWND,
+        shared: &Shared,
+        flips: &mut [FlipObservation],
+        deadline: Instant,
+        mut stop: impl FnMut(&mut super::WindowContext) -> bool,
+    ) -> Result<()> {
+        use windows::Win32::{
+            System::Threading::WaitForSingleObject,
+            UI::WindowsAndMessaging::{
+                DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+            },
+        };
+        // 渲染线程 Present 之后不会唤醒 UI，而 WaitForSingleObject 的超时粒度约 15.6 ms：
+        // 用它等待会把"排入选择到上图"整体多算十几毫秒，也会把 16 ms 的按键节奏推到 30 ms。
+        // 因此先忙等 200 ms 把观测抖动和节奏误差压到亚毫秒，超预算再退回 1 ms 等待，
+        // 避免异常情况下长时间空转。忙等期间仍按正式消息循环的顺序推进消息与回信。
+        const SPIN_BUDGET: Duration = Duration::from_millis(200);
+        let spin_until = Instant::now() + SPIN_BUDGET;
+        let mut last_seen = presented_generation(shared);
+        loop {
+            if Instant::now() < spin_until {
+                std::hint::spin_loop();
+            } else {
+                // SAFETY: 测试线程持有 ImageLoader，ready 事件在 loader join 之后才关闭；1 ms 超时只用于观察节奏。
+                unsafe {
+                    let _ = WaitForSingleObject(loader.ready_handle(), 1);
+                }
+            }
+            let mut message = MSG::default();
+            // SAFETY: 测试线程拥有 HWND 并独占其消息队列，只分发本线程取出的有效消息。
+            unsafe {
+                while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                    super::process_window_action(context, loader, hwnd);
+                }
+            }
+            super::process_loader_messages(context, loader, hwnd);
+            super::process_gpu_probe_reply(context, loader, hwnd);
+            // 每轮都读一次已上图代际。渲染线程两次记录之间至少隔一次绘制与一次 Present，
+            // 忙等窗口内本轮循环只有几微秒，因此不会把两次上图看成一次。
+            let presented = presented_generation(shared);
+            if presented != last_seen {
+                last_seen = presented;
+                // 记的是观察时刻，比渲染线程 Present 返回晚几微秒。
+                let now = Instant::now();
+                if let Some(flip) = flips
+                    .iter_mut()
+                    .rev()
+                    .find(|flip| flip.generation == presented && flip.presented_at.is_none())
+                {
+                    flip.presented_at = Some(now);
+                }
+            }
+            if stop(context) {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                anyhow::bail!("长按翻图观察超时，最后 Present 代际={last_seen}");
+            }
+        }
+    }
+
+    /// 单档翻图长按测量：生成 30 张合成图片，按约 16 ms 的键盘重复节奏按住右方向键 30 次，松键后
+    /// 再用同样节奏按住左方向键回到起点，共三趟；随后打印 PERF_METRIC 行并核对不变量。
+    fn flip_throughput_probe(label: &'static str, width: u32, height: u32) -> Result<FlipRunStats> {
+        use crate::{
+            diagnostics::{Counter, Metric},
+            image::{ComMta, ImageBudget, orientation_tests, worker::ImageLoader},
+            window,
+        };
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            Graphics::Imaging::GUID_ContainerFormatJpeg,
+            UI::{
+                Input::KeyboardAndMouse::{VK_LEFT, VK_RIGHT},
+                WindowsAndMessaging::{DestroyWindow, SendMessageW, WM_KEYDOWN, WM_KEYUP},
+            },
+        };
+
+        const FIXTURES: usize = 30;
+        const PASSES: usize = 3;
+        const STEPS: usize = 30;
+        const KEY_REPEAT_GAP: Duration = Duration::from_millis(16);
+        const SETTLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+        let root = crate::large::stream::tests::root(&format!("flip-{label}"));
+        let fixture_started = Instant::now();
+        let mut files = Vec::with_capacity(FIXTURES);
+        {
+            let _com = ComMta::initialize()?;
+            for index in 0..FIXTURES as u32 {
+                // 文件名零填充并按索引交替 JPEG/PNG：目录按名称排序后两种解码路径依次出现。
+                let is_jpeg = index % 2 == 0;
+                let path = root.join(format!(
+                    "img-{index:02}.{}",
+                    if is_jpeg { "jpg" } else { "png" }
+                ));
+                if is_jpeg {
+                    orientation_tests::encode_wic_file(
+                        &path,
+                        width,
+                        height,
+                        &orientation_tests::synthetic_bgr(width, height, index),
+                        &GUID_ContainerFormatJpeg,
+                    )?;
+                } else {
+                    crate::large::stream::tests::generate(&path, width, height)?;
+                }
+                files.push(path);
+            }
+        }
+        let fixture_bytes: u64 = files
+            .iter()
+            .map(|path| std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0))
+            .sum();
+        println!(
+            "FIXTURES label={label} count={} size={width}x{height} bytes={fixture_bytes} generate_ms={}",
+            files.len(),
+            fixture_started.elapsed().as_millis()
+        );
+
+        let (shared, _event) = test_shared()?;
+        let mut loader = ImageLoader::start(ImageBudget::default(), Arc::clone(&shared))?;
+        shared.set_ui_ready_event(loader.ready_handle());
+        let mut context = window_context(Arc::clone(&shared));
+        let hwnd = window::create_main_window(&mut context)?;
+        window::show_main_window(hwnd);
+        let render_shared = Arc::clone(&shared);
+        let raw_hwnd = hwnd.0 as isize;
+        let render_thread =
+            std::thread::spawn(move || crate::renderer::render_thread(raw_hwnd, render_shared));
+        let count = |counter| shared.metrics.lock().unwrap().counter(counter);
+        let samples = |metric| shared.metrics.lock().unwrap().samples_us(metric);
+        let file_name = |path: &std::path::Path| -> String {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("?")
+                .to_owned()
+        };
+        let emit = |name: &str, values: &[u64], extra: &str| {
+            let mut sorted = values.to_vec();
+            sorted.sort_unstable();
+            let min = sorted.first().copied().unwrap_or(0);
+            let max = sorted.last().copied().unwrap_or(0);
+            let p50 = flip_percentile_us(&sorted, 50);
+            let p95 = flip_percentile_us(&sorted, 95);
+            println!(
+                "PERF_METRIC name={name} n={} min_us={min} p50_us={p50} p95_us={p95} max_us={max} {extra}",
+                sorted.len()
+            );
+        };
+        // 这一行承载的是计数而不是延迟分布：n 即 GPU 当前选择命中次数。
+        let emit_counter = |name: &str, value: u64, extra: &str| {
+            println!(
+                "PERF_METRIC name={name} n={value} min_us=0 p50_us=0 p95_us=0 max_us=0 {extra}"
+            );
+        };
+
+        let mut flips: Vec<FlipObservation> = Vec::new();
+        let mut presses = 0usize;
+        let mut pending_at_release = 0usize;
+        let mut settle_us: Vec<u64> = Vec::new();
+        let result = (|| -> Result<FlipRunStats> {
+            // 先打开第一张并等它上图：GPU 缓存由此变热，长按节奏从真实的首图之后开始。
+            super::request_open(&mut context, &loader, hwnd, files[0].clone())?;
+            let opened = context.navigation.generation;
+            let watch = Arc::clone(&shared);
+            pump_flip(
+                &mut context,
+                &loader,
+                hwnd,
+                &shared,
+                &mut flips,
+                Instant::now() + SETTLE_TIMEOUT,
+                |_| presented_generation(&watch) == opened,
+            )?;
+            let presents_at_hold_start = count(Counter::ImageSelectionPresented);
+
+            for pass in 1..=PASSES {
+                for direction in [1isize, -1] {
+                    let key = if direction > 0 { VK_RIGHT } else { VK_LEFT };
+                    for step in 1..=STEPS {
+                        let before = context.navigation.generation;
+                        // 第一条 WM_KEYDOWN 的 bit30 为 0，其后是系统自动重复，与真人长按一致。
+                        let lparam = if step == 1 {
+                            LPARAM(1)
+                        } else {
+                            LPARAM(0x4000_0001)
+                        };
+                        // SAFETY: 只向本测试线程自有的 HWND 同步发送键盘消息；wParam 是真实虚拟键码，
+                        // lParam 仅被窗口过程按位读取，不会被当成指针解引用。
+                        unsafe {
+                            SendMessageW(
+                                hwnd,
+                                WM_KEYDOWN,
+                                Some(WPARAM(usize::from(key.0))),
+                                Some(lparam),
+                            );
+                        }
+                        super::process_window_action(&mut context, &loader, hwnd);
+                        presses += 1;
+                        if context.navigation.generation != before {
+                            let scheduled_at =
+                                context.navigation.requested_at.unwrap_or_else(Instant::now);
+                            flips.push(FlipObservation {
+                                generation: context.navigation.generation,
+                                path: context.navigation.current_path.clone().unwrap_or_default(),
+                                scheduled_at,
+                                presented_at: None,
+                                pass,
+                                direction,
+                                step,
+                            });
+                        }
+                        // 不跳过这段间隔：16 ms 是真人按住方向键的重复节奏，也是解码可用的服务窗口。
+                        let pressed_at = Instant::now();
+                        pump_flip(
+                            &mut context,
+                            &loader,
+                            hwnd,
+                            &shared,
+                            &mut flips,
+                            pressed_at + SETTLE_TIMEOUT,
+                            |_| pressed_at.elapsed() >= KEY_REPEAT_GAP,
+                        )?;
+                    }
+                    // 松键走真实路径：WM_KEYUP → navigation_key_released → WindowAction::NavigationReleased。
+                    let released_at = Instant::now();
+                    // SAFETY: 与按键消息相同，只向自有 HWND 同步发送，wParam 是同一虚拟键码。
+                    unsafe {
+                        SendMessageW(
+                            hwnd,
+                            WM_KEYUP,
+                            Some(WPARAM(usize::from(key.0))),
+                            Some(LPARAM(0xC000_0001)),
+                        );
+                    }
+                    super::process_window_action(&mut context, &loader, hwnd);
+                    let target = context.navigation.generation;
+                    // 松键瞬间是否还有没上图的选择。没有则 KeyReleaseToPresent 不会留下样本，
+                    // 这本身就是长按节奏与解码吞吐的结论，不能靠人为拖慢负载去凑数据。
+                    if presented_generation(&shared) != target {
+                        pending_at_release += 1;
+                    }
+                    let watch = Arc::clone(&shared);
+                    pump_flip(
+                        &mut context,
+                        &loader,
+                        hwnd,
+                        &shared,
+                        &mut flips,
+                        Instant::now() + SETTLE_TIMEOUT,
+                        |_| presented_generation(&watch) == target,
+                    )?;
+                    assert_eq!(
+                        presented_generation(&shared),
+                        target,
+                        "第 {pass} 趟 direction={direction:+} 松键后最终目标没有上图"
+                    );
+                    // 松键到最终正确画面真正上图的收尾时间；为 0 量级说明松键时画面已经就位。
+                    settle_us.push(released_at.elapsed().as_micros() as u64);
+                    assert_eq!(
+                        shared.pending().view_image,
+                        Some((target, (width, height))),
+                        "第 {pass} 趟 direction={direction:+} 松键后画面仍停留在旧选择"
+                    );
+                    assert!(
+                        shared.pending().progress_floor.is_none(),
+                        "第 {pass} 趟松键后长按进度区间没有清除"
+                    );
+                    assert_eq!(
+                        context.navigation.direction, None,
+                        "第 {pass} 趟松键后长按方向没有结束"
+                    );
+                    let expected = if direction > 0 {
+                        &files[STEPS - 1]
+                    } else {
+                        &files[0]
+                    };
+                    assert_eq!(
+                        context.navigation.current_path.as_ref(),
+                        Some(expected),
+                        "第 {pass} 趟 direction={direction:+} 的最终选择不是期望文件"
+                    );
+                    let last = flips.last().expect("长按至少排入一次选择");
+                    assert_eq!(last.generation, target, "最终代际应是最后一次排入的选择");
+                    assert_eq!(&last.path, expected, "最后一次排入的选择与导航状态不一致");
+                }
+            }
+
+            // 30 张夹具下每趟只有 29 次成功翻页，第 30 次按在目录边界上是空操作。
+            assert_eq!(
+                flips.len(),
+                PASSES * 2 * (STEPS - 1),
+                "每趟应有 29 次向右 + 29 次向左选择"
+            );
+            assert_eq!(presses, PASSES * 2 * STEPS, "按键次数应等于每趟 60 次");
+            let step_us: Vec<u64> = flips
+                .iter()
+                .filter_map(|flip| {
+                    flip.presented_at.map(|at| {
+                        at.saturating_duration_since(flip.scheduled_at).as_micros() as u64
+                    })
+                })
+                .collect();
+            // 键盘重复节奏由量具自己保证，这里核对它真的跑在约 16 ms：同一段长按内相邻两次
+            // 排入选择的间隔就是实际节奏，偏离目标值说明量具本身在掉帧而不是 App 在掉帧。
+            let repeat_gap_us: Vec<u64> = flips
+                .windows(2)
+                .filter(|pair| {
+                    pair[0].pass == pair[1].pass && pair[0].direction == pair[1].direction
+                })
+                .map(|pair| {
+                    pair[1]
+                        .scheduled_at
+                        .saturating_duration_since(pair[0].scheduled_at)
+                        .as_micros() as u64
+                })
+                .collect();
+            let mut sorted_gaps = repeat_gap_us.clone();
+            sorted_gaps.sort_unstable();
+            let gap_p50_us = flip_percentile_us(&sorted_gaps, 50);
+            assert!(
+                (15_000..=25_000).contains(&gap_p50_us),
+                "长按节奏偏离 16 ms（实测 p50={gap_p50_us} µs），量具没有按人类节奏翻图"
+            );
+            let superseded_us: Vec<u64> = flips
+                .iter()
+                .enumerate()
+                .filter(|(_, flip)| flip.presented_at.is_none())
+                .filter_map(|(index, flip)| {
+                    // 只有排在它后面的那一次按键才是它被顶替的时刻；段末选择总会上图，不参与。
+                    let replaced_at = flips.get(index + 1)?.scheduled_at;
+                    Some(
+                        replaced_at
+                            .saturating_duration_since(flip.scheduled_at)
+                            .as_micros() as u64,
+                    )
+                })
+                .collect();
+            // 已经排到下一次按键之后才上图的翻图：它确实露过脸，但用户已经把目标换掉了，
+            // 属于长按进度帧。它与"从未上图"分开计，才看得出解码吞吐究竟差多少。
+            let presented_late = flips
+                .iter()
+                .enumerate()
+                .filter(|(index, flip)| {
+                    flip.presented_at.is_some_and(|at| {
+                        flips
+                            .get(index + 1)
+                            .is_some_and(|next| at > next.scheduled_at)
+                    })
+                })
+                .count();
+            // 上图次数以 `ImageSelectionPresented` 为准：渲染线程每接受一个新的选择代际才加一，
+            // 观察循环只负责给看得见的代际补时间戳，两者允许差出漏看的那几次。
+            let presented_flips = step_us.len();
+            let hold_presents = count(Counter::ImageSelectionPresented) - presents_at_hold_start;
+            assert!(
+                presented_flips as u64 <= hold_presents,
+                "观察到的上图次数 {presented_flips} 超过 ImageSelectionPresented 计数 {hold_presents}"
+            );
+            assert!(
+                hold_presents <= flips.len() as u64,
+                "上图次数 {hold_presents} 超过被排入的翻图次数 {}",
+                flips.len()
+            );
+            let missed_observations = hold_presents as usize - presented_flips;
+            assert!(
+                missed_observations <= 2,
+                "观察循环漏掉 {missed_observations} 次上图，量具观测粒度已不足以逐次记录，指标不可信"
+            );
+            assert_eq!(
+                presented_flips + superseded_us.len(),
+                flips.len(),
+                "每次翻图要么记到上图耗时、要么计入被顶替，不得静默丢弃"
+            );
+            let superseded_flips = flips.len() - hold_presents as usize;
+            let cancelled = count(Counter::DecodeCancelled);
+            let preload_jobs = samples(Metric::PreloadDecode).len();
+            // 一个被顶替的选择最多留下一个当前任务，一个预加载任务最多取消一次，故为上界。
+            assert!(
+                cancelled <= (superseded_flips + preload_jobs) as u64,
+                "DecodeCancelled={cancelled} 与顶替次数 {superseded_flips}、预加载任务数 {preload_jobs} 不一致"
+            );
+            assert_eq!(count(Counter::ImageDecodeFailed), 0, "合成夹具不得解码失败");
+            assert_eq!(
+                count(Counter::ImageLoadFailed),
+                0,
+                "长按翻图不得出现读取失败提示"
+            );
+
+            let budget = ImageBudget::default();
+            let (cpu_bytes, gpu_bytes, cpu_peak, gpu_peak) =
+                shared.metrics.lock().unwrap().cache_bytes();
+            assert!(
+                cpu_bytes <= budget.cpu_cache_bytes,
+                "CPU 常驻缓存 {cpu_bytes} 超出文档预算 {}",
+                budget.cpu_cache_bytes
+            );
+            assert!(
+                gpu_bytes <= budget.gpu_cache_bytes,
+                "GPU 常驻缓存 {gpu_bytes} 超出文档预算 {}",
+                budget.gpu_cache_bytes
+            );
+            assert!(
+                gpu_peak <= budget.gpu_cache_bytes,
+                "GPU 峰值缓存 {gpu_peak} 超出文档预算 {}",
+                budget.gpu_cache_bytes
+            );
+            assert!(
+                cpu_peak <= budget.cpu_cache_bytes + budget.max_decoded_bytes,
+                "CPU 峰值缓存 {cpu_peak} 超出“512 MiB 常驻 + 单次解码最多 256 MiB”的文档口径"
+            );
+
+            for flip in &flips {
+                let outcome = match flip.presented_at {
+                    Some(at) => format!(
+                        "step_to_present_us={}",
+                        at.saturating_duration_since(flip.scheduled_at).as_micros()
+                    ),
+                    None => "superseded".to_owned(),
+                };
+                println!(
+                    "FLIP pass={} dir={:+} step={:02} file={} gen={} {outcome}",
+                    flip.pass,
+                    flip.direction,
+                    flip.step,
+                    file_name(&flip.path),
+                    flip.generation,
+                );
+            }
+            for pass in 1..=PASSES {
+                for direction in [1isize, -1] {
+                    let values = flip_step_us(&flips, |flip| {
+                        flip.pass == pass && flip.direction == direction
+                    });
+                    let mut sorted = values.clone();
+                    sorted.sort_unstable();
+                    println!(
+                        "PASS label={label} pass={pass} dir={direction:+} flips={} presented={} superseded={} p50_us={} p95_us={} max_us={}",
+                        STEPS - 1,
+                        values.len(),
+                        (STEPS - 1) - values.len(),
+                        flip_percentile_us(&sorted, 50),
+                        flip_percentile_us(&sorted, 95),
+                        sorted.last().copied().unwrap_or(0),
+                    );
+                }
+            }
+            let worker_service = samples(Metric::ImageWorkerService);
+            let release_us = samples(Metric::KeyReleaseToPresent);
+            emit(
+                &format!("flip_{label}_step_to_present"),
+                &step_us,
+                &format!(
+                    "presses={presses} flips={} presented={presented_flips} missed={missed_observations} presents_counted={hold_presents} superseded={superseded_flips} presented_late={presented_late}",
+                    flips.len()
+                ),
+            );
+            emit(
+                &format!("flip_{label}_superseded"),
+                &superseded_us,
+                &format!(
+                    "count={superseded_flips} unobserved={} flips={} note=scheduled_to_next_press",
+                    superseded_us.len(),
+                    flips.len()
+                ),
+            );
+            emit(
+                &format!("flip_{label}_decode_service"),
+                &worker_service,
+                &format!(
+                    "current_jobs={} cancelled={cancelled} preload_jobs={preload_jobs} preload_decoded={}",
+                    worker_service.len(),
+                    count(Counter::PreloadDecoded)
+                ),
+            );
+            emit(
+                &format!("flip_{label}_release_to_present"),
+                &release_us,
+                &format!(
+                    "releases={} pending_at_release={pending_at_release}",
+                    PASSES * 2
+                ),
+            );
+            emit(
+                &format!("flip_{label}_settle_after_release"),
+                &settle_us,
+                &format!(
+                    "releases={} pending_at_release={pending_at_release}",
+                    PASSES * 2
+                ),
+            );
+            emit(
+                &format!("flip_{label}_key_repeat_gap"),
+                &repeat_gap_us,
+                &format!("target_ms={}", KEY_REPEAT_GAP.as_millis()),
+            );
+            emit_counter(
+                &format!("flip_{label}_gpu_hit"),
+                count(Counter::GpuCurrentHit),
+                &format!(
+                    "gpu_hit={} gpu_miss={} cpu_hit={} cpu_miss={} cpu_cache_hit={} cpu_cache_miss={} preload_decoded={} decode_cancelled={} progress_presents={} fixtures={FIXTURES} decoded_fixtures={FIXTURES}",
+                    count(Counter::GpuCurrentHit),
+                    count(Counter::GpuCurrentMiss),
+                    count(Counter::CpuCurrentHit),
+                    count(Counter::CpuCurrentMiss),
+                    count(Counter::CpuCacheHit),
+                    count(Counter::CpuCacheMiss),
+                    count(Counter::PreloadDecoded),
+                    cancelled,
+                    count(Counter::NavigationProgressPresented),
+                ),
+            );
+            for pass in 1..=PASSES {
+                emit(
+                    &format!("flip_{label}_step_to_present_pass{pass}"),
+                    &flip_step_us(&flips, |flip| flip.pass == pass),
+                    "",
+                );
+            }
+            emit(
+                &format!("flip_{label}_step_to_present_jpeg"),
+                &flip_step_us(&flips, |flip| {
+                    flip.path.extension().is_some_and(|ext| ext == "jpg")
+                }),
+                "",
+            );
+            emit(
+                &format!("flip_{label}_step_to_present_png"),
+                &flip_step_us(&flips, |flip| {
+                    flip.path.extension().is_some_and(|ext| ext == "png")
+                }),
+                "",
+            );
+
+            // 复核扫描：逐张清空 GPU 缓存后重走缓存命中路径。任一夹具没在长按阶段真正解码过，
+            // 这里就会出现一次 CPU 未命中，从而把“30 张夹具都解码过”变成可失败的断言。
+            // 命中可能落在 CPU 缓存，也可能落在还没来得及清掉的 GPU 纹理；后者同样只能由一次
+            // 真实解码产生，因此两侧命中数之和也必须正好等于夹具数。
+            let sweep_misses_before = count(Counter::CpuCacheMiss);
+            let sweep_cpu_hits_before = count(Counter::CpuCurrentHit);
+            let sweep_gpu_hits_before = count(Counter::GpuCurrentHit);
+            for path in &files {
+                shared.pending().clear_gpu_cache = true;
+                super::schedule_selection(&mut context, &loader, path.clone());
+                let generation = context.navigation.generation;
+                let watch = Arc::clone(&shared);
+                pump_flip(
+                    &mut context,
+                    &loader,
+                    hwnd,
+                    &shared,
+                    &mut flips,
+                    Instant::now() + SETTLE_TIMEOUT,
+                    |_| presented_generation(&watch) == generation,
+                )?;
+                assert_eq!(
+                    shared.pending().view_image,
+                    Some((generation, (width, height))),
+                    "复核扫描在 {} 处留在旧画面",
+                    file_name(path)
+                );
+            }
+            let sweep_cpu_hits = count(Counter::CpuCurrentHit) - sweep_cpu_hits_before;
+            let sweep_gpu_hits = count(Counter::GpuCurrentHit) - sweep_gpu_hits_before;
+            assert_eq!(
+                count(Counter::CpuCacheMiss),
+                sweep_misses_before,
+                "30 个生成的夹具必须全部在长按阶段解码过一次"
+            );
+            assert_eq!(
+                sweep_cpu_hits + sweep_gpu_hits,
+                FIXTURES as u64,
+                "复核扫描的 30 次翻页都必须由已有缓存服务，不得重新解码"
+            );
+            println!(
+                "SWEEP fixtures={FIXTURES} cpu_hits={sweep_cpu_hits} gpu_hits={sweep_gpu_hits}"
+            );
+
+            let mut sorted = step_us.clone();
+            sorted.sort_unstable();
+            let mut service = worker_service;
+            service.sort_unstable();
+            let mut cold = flip_step_us(&flips, |flip| flip.pass == 1 && flip.direction == 1);
+            cold.sort_unstable();
+            Ok(FlipRunStats {
+                step_p50_us: flip_percentile_us(&sorted, 50),
+                step_p95_us: flip_percentile_us(&sorted, 95),
+                cold_step_p50_us: flip_percentile_us(&cold, 50),
+                decode_service_p50_us: flip_percentile_us(&service, 50),
+            })
+        })();
+        shared.request_shutdown();
+        loader.request_stop();
+        let render_result = render_thread
+            .join()
+            .map_err(|_| anyhow::anyhow!("翻图探针渲染线程 panic"))?;
+        loader.join()?;
+        // SAFETY: 渲染线程与两个 Worker 已 join，HWND 仍由当前测试线程持有，WindowContext 尚未释放。
+        unsafe {
+            DestroyWindow(hwnd)?;
+        }
+        // 窗口类是进程级资源，正式程序每个进程只注册一次；两档配置共用同一测试进程，
+        // 因此第一档收尾时注销它，第二档才能重新建窗。类名封装在 window 模块内。
+        anyhow::ensure!(
+            window::unregister_main_window_class()?,
+            "注销主窗口类失败，下一档配置无法重新建窗"
+        );
+        println!("{}", shared.metrics_report());
+        let stats = result?;
+        render_result?;
+        std::fs::remove_dir_all(&root)?;
+        Ok(stats)
+    }
+
+    /// 连续快速翻图的吞吐探针。仓库已有 2 邻居投机预加载，但长按时每次按键重复都会取消它，
+    /// 同一时刻只有一个解码在跑；在有界解码池与方向预读立项之前，先用本量具量出真实长按负载。
+    ///
+    /// 每档跑 3 趟"按住 → 松键 → 反向按住 → 松键"，输出四类 `PERF_METRIC` 行：
+    /// `step_to_present`（排入选择到该图 Present 返回）、`superseded`（被后续按键顶替、从未上图的
+    /// 次数与其可用服务窗口）、`decode_service`（Worker 服务一张图的耗时）、`release_to_present`
+    /// （沿用正式 `KeyReleaseToPresent` 指标，松键到最终正确上图）。另附缓存命中、键盘节奏、
+    /// 松键收尾与冷段落/分格式切片。30 张夹具下每个方向的第 30 次按键落在目录边界上，是真实
+    /// 长按到头后的空操作，因此每段记录 29 次翻页、60 次按键。
+    /// 只用自行生成的合成 JPEG/PNG 与真实 D3D11，不读取任何用户文件。
+    #[test]
+    #[ignore = "Release 连续长按翻图吞吐诊断，需要 HWND、D3D11 与仓库外 PIXSTRIDE_TEST_ROOT"]
+    fn release_flip_throughput_profile() -> Result<()> {
+        let full = flip_throughput_probe("1080p", 1920, 1080)?;
+        let tiny = flip_throughput_probe("tiny", 64, 64)?;
+        println!(
+            "SENSITIVITY step_to_present_p50_us 1080p={} tiny={} | step_to_present_p95_us 1080p={} tiny={} | cold_forward_p50_us 1080p={} tiny={} | decode_service_p50_us 1080p={} tiny={}",
+            full.step_p50_us,
+            tiny.step_p50_us,
+            full.step_p95_us,
+            tiny.step_p95_us,
+            full.cold_step_p50_us,
+            tiny.cold_step_p50_us,
+            full.decode_service_p50_us,
+            tiny.decode_service_p50_us
+        );
+        // 缓存被命中时两档的 step_to_present 中位数几乎相同，这不是量具失效：真正把两档分开的是
+        // 首次向右那段的冷解码。灵敏度断言因此盯住冷段落与 Worker 服务时间两个口径。
+        assert!(
+            full.decode_service_p50_us > tiny.decode_service_p50_us.saturating_mul(2),
+            "1920×1080 与 64×64 的解码服务时间没有拉开，说明本量具测的不是翻图工作量"
+        );
+        assert!(
+            full.cold_step_p50_us > tiny.cold_step_p50_us.saturating_mul(2),
+            "冷段落里 1920×1080 与 64×64 的翻图耗时没有拉开，说明本量具测的不是翻图工作量"
+        );
+        Ok(())
+    }
+
     /// C4 已发布缓存的真实 Viewer 路径；路径由本地环境传入，不触碰源图片内容。
     #[test]
     #[ignore = "C4 真实缓存 Viewer 验证，需要明确批准"]

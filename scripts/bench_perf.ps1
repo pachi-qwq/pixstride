@@ -133,6 +133,14 @@ try {
     }
     Parse-ViewSteps 'tile_pan_20ms' $pan20Out
 
+    $flipCache = Join-Path $run 'tiles-flip-throughput'
+    $null = New-Item -ItemType Directory -Path $flipCache
+    $flipOut = Run-BenchProbe 'flip-throughput' 'app::tests::release_flip_throughput_profile' @{
+        PIXSTRIDE_TILE_CACHE = $flipCache
+        PIXSTRIDE_TILE_TEST_READ_DELAY_MS = $null
+    }
+    Parse-PerfMetrics $flipOut
+
     $payload = [ordered]@{
         Commit = $commit
         Branch = $branch

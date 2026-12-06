@@ -203,6 +203,53 @@ fn exif_all_eight_pixel_maps_and_cpu_cache_revisions() -> Result<()> {
 
 use std::time::SystemTime;
 
+/// 确定性合成像素，BGR24 行优先。`seed` 只用于让多个夹具文件的内容互不相同；
+/// `seed = 0` 与 PR-02 解码基线探针原先内联的公式逐字节一致。
+pub(crate) fn synthetic_bgr(width: u32, height: u32, seed: u32) -> Vec<u8> {
+    let mut bgr = Vec::with_capacity((width * height * 3) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            bgr.push(((x * 7 + y * 3 + seed) & 0xff) as u8);
+            bgr.push(((x * 3 + y * 11 + seed) & 0xff) as u8);
+            bgr.push(((x ^ y ^ seed) & 0xff) as u8);
+        }
+    }
+    bgr
+}
+
+/// 用 WIC 把 BGR24 像素编码成指定容器格式的文件；调用线程必须已持有 `ComMta`。
+/// Release 性能探针共用这条编码路径，不再各自复制一遍 COM 流程。
+pub(crate) fn encode_wic_file(
+    path: &Path,
+    width: u32,
+    height: u32,
+    bgr: &[u8],
+    container: &windows::core::GUID,
+) -> Result<()> {
+    // SAFETY: 当前测试线程持有 ComMta，所有 COM 对象在函数返回前释放；`bgr` 由
+    // synthetic_bgr 生成为 width × height × 3 字节，WritePixels 的高度与跨度与之吻合。
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let stream = factory.CreateStream()?;
+        let wide = wide_nul(path);
+        stream.InitializeFromFilename(PCWSTR(wide.as_ptr()), GENERIC_WRITE.0)?;
+        let encoder = factory.CreateEncoder(container, std::ptr::null())?;
+        encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
+        let (mut frame, mut options) = (None, None);
+        encoder.CreateNewFrame(&mut frame, &mut options)?;
+        let frame = frame.context("缺少编码 Frame")?;
+        frame.Initialize(None)?;
+        frame.SetSize(width, height)?;
+        let mut format = GUID_WICPixelFormat24bppBGR;
+        frame.SetPixelFormat(&mut format)?;
+        frame.WritePixels(height, width * 3, bgr)?;
+        frame.Commit()?;
+        encoder.Commit()?;
+    }
+    Ok(())
+}
+
 /// 使用 WIC 生成 1920×1080 合成 JPEG、PNG 与 BMP，多轮测量 EXIF 与冷解码各阶段耗时。
 #[test]
 #[ignore = "PR-02 常规图片解码与 EXIF 多轮性能基线探针；使用仓库外 PIXSTRIDE_TEST_ROOT"]
@@ -221,37 +268,9 @@ fn release_perf_regular_decode_suite() -> Result<()> {
         ));
     fs::create_dir_all(&root)?;
     let (w, h) = (1920u32, 1080u32);
-    let mut bgr = Vec::with_capacity((w * h * 3) as usize);
-    for y in 0..h {
-        for x in 0..w {
-            bgr.push(((x * 7 + y * 3) & 0xff) as u8);
-            bgr.push(((x * 3 + y * 11) & 0xff) as u8);
-            bgr.push(((x ^ y) & 0xff) as u8);
-        }
-    }
-    let encode_wic = |path: &Path, container: &windows::core::GUID| -> Result<()> {
-        // SAFETY: 当前测试线程持有 ComMta，所有 COM 对象在闭包返回前释放。
-        unsafe {
-            let factory: IWICImagingFactory =
-                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-            let stream = factory.CreateStream()?;
-            let wide = wide_nul(path);
-            stream.InitializeFromFilename(PCWSTR(wide.as_ptr()), GENERIC_WRITE.0)?;
-            let encoder = factory.CreateEncoder(container, std::ptr::null())?;
-            encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
-            let (mut frame, mut options) = (None, None);
-            encoder.CreateNewFrame(&mut frame, &mut options)?;
-            let frame = frame.context("缺少编码 Frame")?;
-            frame.Initialize(None)?;
-            frame.SetSize(w, h)?;
-            let mut format = GUID_WICPixelFormat24bppBGR;
-            frame.SetPixelFormat(&mut format)?;
-            frame.WritePixels(h, w * 3, &bgr)?;
-            frame.Commit()?;
-            encoder.Commit()?;
-        }
-        Ok(())
-    };
+    let bgr = synthetic_bgr(w, h, 0);
+    let encode_wic =
+        |path: &Path, container: &windows::core::GUID| encode_wic_file(path, w, h, &bgr, container);
 
     let jpg_plain = root.join("sample-1080p.jpg");
     let png_path = root.join("sample-1080p.png");

@@ -84,6 +84,19 @@ pub(crate) fn create_main_window(context: &mut Box<WindowContext>) -> Result<HWN
     Ok(hwnd)
 }
 
+/// 注销主窗口类。正式进程每个进程只注册一次、退出时由系统连同类一起回收；只有需要在同一进程内
+/// 反复建窗的 Release 探针调用它，类名字面量因此继续留在本模块，不泄漏到调用方。
+#[cfg(test)]
+pub(crate) fn unregister_main_window_class() -> Result<bool> {
+    use windows::Win32::UI::WindowsAndMessaging::UnregisterClassW;
+    // SAFETY: 只查询当前模块句柄；类名与本模块 create_main_window 注册的字面量一致。
+    // 调用方保证该类下的窗口已全部销毁；仍有窗口时 UnregisterClassW 只返回失败，不产生副作用。
+    let module = unsafe { GetModuleHandleW(None) }.context("获取模块句柄失败")?;
+    let removed =
+        unsafe { UnregisterClassW(w!("PixstrideStageAWindow"), Some(HINSTANCE(module.0))) }.is_ok();
+    Ok(removed)
+}
+
 pub(crate) fn show_main_window(hwnd: HWND) {
     // 测试构建（含 Release 无人值守探针）显示窗口但不激活：探针在用户桌面上运行
     // 时不应抢占前台焦点；正式 exe 的启动行为保持 SW_SHOW 不变。

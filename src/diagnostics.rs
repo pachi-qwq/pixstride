@@ -745,6 +745,28 @@ impl Metrics {
         self.samples[metric.index()].values_us.back().copied()
     }
 
+    /// 供 Release 性能探针读取一条指标的完整样本分布。窗口有界（每条指标最多 4096 个样本），
+    /// 探针自身的样本数远低于该上界，因此读到的就是本次运行的全部记录。
+    #[cfg(test)]
+    pub(crate) fn samples_us(&self, metric: Metric) -> Vec<u64> {
+        self.samples[metric.index()]
+            .values_us
+            .iter()
+            .copied()
+            .collect()
+    }
+
+    /// 当前与峰值的 CPU/GPU 缓存驻留字节，供探针核对文档化的 512 MiB 预算口径。
+    #[cfg(test)]
+    pub(crate) fn cache_bytes(&self) -> (u64, u64, u64, u64) {
+        (
+            self.cpu_cache_bytes,
+            self.gpu_cache_bytes,
+            self.peak_cpu_cache_bytes,
+            self.peak_gpu_cache_bytes,
+        )
+    }
+
     pub(crate) fn increment(&mut self, counter: Counter) {
         self.counters[counter.index()] = self.counters[counter.index()].saturating_add(1);
     }
