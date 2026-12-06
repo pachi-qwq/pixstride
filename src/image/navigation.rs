@@ -17,8 +17,9 @@ pub(crate) struct ImageDirectory {
 }
 
 impl ImageDirectory {
-    /// 扫描目录，按 Unicode 小写文件名排序，并以原始 `OsString` 打破同名大小写平局。
-    pub(crate) fn scan(directory: &Path, current: &Path) -> Result<Self> {
+    /// 列出目录内受支持的图片并按浏览顺序排序。`scan` 与拖放取首张共用这条顺序，
+    /// 避免两处各写一遍过滤和排序而日后分叉。
+    fn collect(directory: &Path) -> Result<Vec<PathBuf>> {
         let entries = fs::read_dir(directory)
             .with_context(|| format!("无法扫描图片目录：{}", directory.display()))?;
         let mut files = Vec::new();
@@ -41,6 +42,20 @@ impl ImageDirectory {
             let name = path.file_name().unwrap_or_default();
             (name.to_string_lossy().to_lowercase(), name.to_os_string())
         });
+        Ok(files)
+    }
+
+    /// 返回目录里第一张可浏览图片，供拖放整个文件夹时使用。空目录给出可读中文错误。
+    pub(crate) fn first_image(directory: &Path) -> Result<PathBuf> {
+        Self::collect(directory)?
+            .into_iter()
+            .next()
+            .with_context(|| format!("目录里没有可浏览的图片：{}", directory.display()))
+    }
+
+    /// 扫描目录，按 Unicode 小写文件名排序，并以原始 `OsString` 打破同名大小写平局。
+    pub(crate) fn scan(directory: &Path, current: &Path) -> Result<Self> {
+        let files = Self::collect(directory)?;
 
         let current_key = path_key(current);
         let selected = files
@@ -64,6 +79,24 @@ impl ImageDirectory {
 
     pub(crate) fn current(&self) -> &Path {
         &self.files[self.selected]
+    }
+
+    /// 当前序号（从 1 开始）与总数，供标题栏显示。空目录返回 `None`，不编造 `0/0`。
+    pub(crate) fn position(&self) -> Option<(usize, usize)> {
+        (!self.files.is_empty()).then(|| (self.selected + 1, self.files.len()))
+    }
+
+    /// 直接跳到给定序号，越界钳制到首尾；选择没变时返回 `false`，调用方据此避免重复调度。
+    pub(crate) fn jump_to(&mut self, index: usize) -> bool {
+        if self.files.is_empty() {
+            return false;
+        }
+        let target = index.min(self.files.len() - 1);
+        if target == self.selected {
+            return false;
+        }
+        self.selected = target;
+        true
     }
 
     /// 返回至多两个相邻项，顺序固定为下一张、上一张。
@@ -162,6 +195,55 @@ mod tests {
         assert!(result.step(-1));
         assert_eq!(result.current(), a);
         assert!(!result.step(-1));
+    }
+
+    #[test]
+    fn position_and_jump_to_drive_home_end_and_page_moves() {
+        let directory = TestDirectory::new();
+        let names = ["n01.jpg", "n02.jpg", "n03.jpg", "n04.jpg", "n05.jpg"];
+        let files: Vec<PathBuf> = names.iter().map(|name| directory.file(name)).collect();
+        let mut result = ImageDirectory::scan(&directory.0, &files[2]).unwrap();
+        // 序号从 1 开始，标题栏直接可显示。
+        assert_eq!(result.position(), Some((3, 5)));
+        assert!(result.jump_to(0));
+        assert_eq!(
+            (result.current(), result.position()),
+            (files[0].as_path(), Some((1, 5)))
+        );
+        // End：越界钳制到最后一张，而不是失败或溢出。
+        assert!(result.jump_to(usize::MAX));
+        assert_eq!(result.position(), Some((5, 5)));
+        // 位置没变时返回 false，调用方据此不重复调度一次解码。
+        assert!(!result.jump_to(usize::MAX));
+        // 空目录既不 panic 也不给出假序号。
+        let empty = TestDirectory::new();
+        let lone = empty.file("only.png");
+        let mut single = ImageDirectory::scan(&empty.0, &lone).unwrap();
+        assert_eq!(single.position(), Some((1, 1)));
+        assert!(!single.jump_to(99));
+    }
+
+    #[test]
+    fn first_image_of_a_dropped_directory_follows_the_browsing_order() {
+        let directory = TestDirectory::new();
+        // 乱序创建，验证返回的是排序后的第一张而不是文件系统返回的第一条。
+        let second = directory.file("beta.png");
+        let third = directory.file("gamma.bmp");
+        directory.file("notes.txt"); // 不受支持，必须被过滤掉
+        let first = directory.file("alpha.jpg");
+        let picked = ImageDirectory::first_image(&directory.0).unwrap();
+        assert_eq!(picked, first);
+        // 与 scan 的顺序一致，避免拖放与键盘浏览给出两套顺序。
+        let result = ImageDirectory::scan(&directory.0, &second).unwrap();
+        assert_eq!(result.files, vec![first, second, third]);
+        // 没有图片的目录要给出可读中文错误，而不是 panic 或空路径。
+        let barren = TestDirectory::new();
+        barren.file("readme.txt");
+        let error = ImageDirectory::first_image(&barren.0).expect_err("空图片目录必须报错");
+        assert!(
+            format!("{error:#}").contains("没有可浏览的图片"),
+            "提示应说明目录里没有图片：{error:#}"
+        );
     }
 
     #[test]

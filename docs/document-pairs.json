@@ -98,7 +98,7 @@
       "id": "development",
       "en": "docs/en/development.md",
       "zh-CN": "docs/zh-CN/development.md",
-      "revision": 24,
+      "revision": 25,
       "shared_literals": [
         "3.11",
         "1.96.0",
@@ -122,6 +122,8 @@
         "WebP",
         "ICO",
         "TIFF",
+        "WM_DROPFILES",
+        "PageUp",
         "0.94"
       ]
     },

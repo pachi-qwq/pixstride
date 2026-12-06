@@ -1,6 +1,6 @@
 [English](development.md) | [简体中文](../zh-CN/development.md)
 
-<!-- doc-id: development; revision: 24; status: fullscreen-review -->
+<!-- doc-id: development; revision: 25; status: fullscreen-review -->
 
 # Development status and checks
 
@@ -50,9 +50,13 @@ cargo run --release
 ```
 
 With no argument, the program displays the Stage A generated test textures. Pass one image path to open
-JPEG, PNG, BMP, or GIF (multi-frame playback, Space to pause/resume); `Ctrl+O` opens the native file dialog, Left/Right navigate the current directory,
+JPEG, PNG, BMP, GIF (multi-frame playback, Space to pause/resume), WebP, ICO or TIFF; `Ctrl+O` opens the native file dialog, Left/Right navigate the current directory,
 `F` selects Fit, and `1` selects 1:1 physical pixels. This branch adds F11 fullscreen toggle and Esc
-fullscreen exit. Ordinary images, GIF and eligible
+fullscreen exit, and the everyday navigation and zoom controls: `Home`/`End` jump to the first and last
+image, `PageUp`/`PageDown` move ten, `+`/`-` step the zoom by 1.25x around the viewport centre, `0`
+resets to Fit, double-click toggles Fit against 1:1, and dropping one image or a folder opens it through
+`WM_DROPFILES` (a folder takes the first image in browsing order). The title bar shows
+`file | width×height | zoom% | index/total`, omitting any part that is not known yet. Ordinary images, GIF and eligible
 large-PNG Tiles share cursor-anchored wheel zoom and left-drag pan. New images retain the mode and
 reset extra Zoom/Pan; GIF frame changes retain the view. Resize keeps the image point under the client center. On exit, stdout prints bounded timing samples and cache
 counters. The Release executable is `target/release/pixstride.exe`. Feature details and limits are in

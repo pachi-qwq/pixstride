@@ -506,6 +506,23 @@ impl Shared {
         self.wake_render_thread();
     }
 
+    /// 键盘阶梯缩放：以视口中心为锚点，不依赖光标位置。与鼠标滚轮的锚点缩放共用同一条几何。
+    pub(crate) fn zoom_centered(&self, factor: f64) {
+        let snapshot = self.current_snapshot();
+        self.zoom_at(
+            factor,
+            (
+                f64::from(snapshot.width) * 0.5,
+                f64::from(snapshot.height) * 0.5,
+            ),
+        );
+    }
+
+    /// 当前视图正在显示的图片（世代与像素尺寸）。还没上图时返回 `None`，标题栏据此省略尺寸段。
+    pub(crate) fn viewed_image(&self) -> Option<(u64, (u32, u32))> {
+        self.pending().view_image
+    }
+
     /// 锚点使用客户区物理像素；只做数学和状态发布，不读取文件或重新解码。
     pub(crate) fn zoom_at(&self, factor: f64, point: (f64, f64)) {
         self.publish(RequestOrigin::Paint, |p| {
@@ -863,15 +880,30 @@ pub(crate) struct WindowContext {
     navigation: UiNavigation,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) enum WindowAction {
     ToggleAnimation,
     Open,
+    /// 拖放进来的单个路径：目录直接浏览，图片直接打开。
+    OpenPath(PathBuf),
     Previous,
     Next,
+    /// 目录首张与末张（Home / End）。
+    First,
+    Last,
+    /// 翻十张（PageUp / PageDown）。
+    PagePrevious,
+    PageNext,
     Fit,
     NativePixels,
-    NavigationReleased { direction: isize, at: Instant },
+    /// 阶梯缩放（+ / -）与视图重置（0）。
+    ZoomIn,
+    ZoomOut,
+    ResetView,
+    NavigationReleased {
+        direction: isize,
+        at: Instant,
+    },
     StopNavigation,
 }
 
@@ -1299,7 +1331,10 @@ fn request_open(
     path: PathBuf,
 ) -> Result<()> {
     if !crate::image::is_supported_path(&path) {
-        bail!("只支持 JPEG、PNG 和 BMP 图片：{}", path.display());
+        bail!(
+            "不支持该文件格式：{}（支持 JPEG、PNG、BMP、GIF、WebP、ICO、TIFF，以及依赖系统组件的 AVIF/HEIC）",
+            path.display()
+        );
     }
     let path = absolute_path(&path)?;
     window::cancel_drag(context);
@@ -1363,6 +1398,27 @@ fn process_window_action(
             window::cancel_drag(context);
             context.shared.set_view_mode(ViewMode::NativePixels);
         }
+        WindowAction::ZoomIn => {
+            window::cancel_drag(context);
+            context.shared.zoom_centered(1.25);
+        }
+        WindowAction::ZoomOut => {
+            window::cancel_drag(context);
+            context.shared.zoom_centered(0.8);
+        }
+        WindowAction::ResetView => {
+            window::cancel_drag(context);
+            context.shared.set_view_mode(ViewMode::Fit);
+        }
+        WindowAction::First => navigate_to(context, loader, 0),
+        WindowAction::Last => navigate_to(context, loader, usize::MAX),
+        WindowAction::PagePrevious => navigate(context, loader, -10),
+        WindowAction::PageNext => navigate(context, loader, 10),
+        WindowAction::OpenPath(path) => {
+            if let Err(error) = request_open_target(context, loader, hwnd, path) {
+                show_non_modal_error(hwnd, &format!("{error:#}"));
+            }
+        }
         WindowAction::NavigationReleased { direction, at } => {
             if context.navigation.direction == Some(direction) {
                 stop_navigation(context, loader);
@@ -1371,6 +1427,88 @@ fn process_window_action(
         }
         WindowAction::StopNavigation => stop_navigation(context, loader),
     }
+}
+
+/// 拖放目标：目录取浏览顺序里的第一张，文件走既有打开路径。
+fn request_open_target(
+    context: &mut WindowContext,
+    loader: &ImageLoader,
+    hwnd: windows::Win32::Foundation::HWND,
+    path: PathBuf,
+) -> Result<()> {
+    let path = if path.is_dir() {
+        ImageDirectory::first_image(&path)?
+    } else {
+        path
+    };
+    request_open(context, loader, hwnd, path)
+}
+
+/// 跳到目录内的绝对位置（Home / End）。越界由 `jump_to` 钳制；位置没变就不重复调度。
+fn navigate_to(context: &mut WindowContext, loader: &ImageLoader, index: usize) {
+    window::cancel_drag(context);
+    stop_navigation(context, loader);
+    let Some(directory) = context.navigation.directory.as_mut() else {
+        return;
+    };
+    if !directory.jump_to(index) {
+        return;
+    }
+    let path = directory.current().to_owned();
+    schedule_selection(context, loader, path);
+}
+
+/// 组装标题栏文本：文件名 | 宽x高 | 缩放% | 序号/总数 | 状态。
+///
+/// 纯函数是为了让这条格式有确定性测试；无边框全屏时标题不可见但照常写入，
+/// 这样退出全屏不需要额外重建状态。缺失的信息直接省略该段，不留空占位。
+fn window_title(
+    file_name: &str,
+    size: (u32, u32),
+    zoom: f64,
+    position: Option<(usize, usize)>,
+    state: Option<&str>,
+) -> String {
+    let mut parts = vec![file_name.to_string()];
+    // 还没上图（尺寸为 0）时不写假数据，只保留文件名与缩放。
+    if size.0 > 0 && size.1 > 0 {
+        parts.push(format!("{}×{}", size.0, size.1));
+    }
+    parts.push(format!("{:.0}%", zoom * 100.0));
+    if let Some((index, total)) = position {
+        parts.push(format!("{index}/{total}"));
+    }
+    if let Some(state) = state.filter(|text| !text.is_empty()) {
+        parts.push(state.to_string());
+    }
+    parts.join(" | ")
+}
+
+/// 用当前视图与导航状态刷新标题；拿不到尺寸或目录时退回文件名，不做假数据。
+fn refresh_image_title(
+    context: &WindowContext,
+    hwnd: windows::Win32::Foundation::HWND,
+    path: &std::path::Path,
+) {
+    let snapshot = context.shared.current_snapshot();
+    let size = context
+        .shared
+        .viewed_image()
+        .map(|(_, size)| size)
+        .unwrap_or((0, 0));
+    let position = context
+        .navigation
+        .directory
+        .as_ref()
+        .and_then(ImageDirectory::position);
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.display().to_string());
+    set_window_title(
+        hwnd,
+        &window_title(&file_name, size, snapshot.zoom, position, None),
+    );
 }
 
 fn navigate(context: &mut WindowContext, loader: &ImageLoader, delta: isize) {
@@ -1445,7 +1583,7 @@ fn process_large_progress(context: &mut WindowContext, hwnd: windows::Win32::Fou
         if !context.close_started && context.shared.is_image_generation_current(generation) {
             if let Some(path) = context.navigation.current_path.as_ref() {
                 if stage == crate::large::progress::Stage::Ready {
-                    set_window_title(hwnd, &path.display().to_string());
+                    refresh_image_title(context, hwnd, path.as_ref());
                 } else {
                     set_window_title(
                         hwnd,
@@ -1485,7 +1623,7 @@ fn process_gpu_probe_reply(
                 && context.navigation.current_path.as_deref() == Some(path.as_path())
             {
                 context.navigation.fallback = None;
-                set_window_title(hwnd, &path.display().to_string());
+                refresh_image_title(context, hwnd, path.as_ref());
                 loader.request_preloads(
                     generation,
                     context
@@ -1589,7 +1727,7 @@ fn process_loader_messages(
                             .shared
                             .set_image(generation, image, requested_at, cpu_cache_hit);
                         if target {
-                            set_window_title(hwnd, &path.display().to_string());
+                            refresh_image_title(context, hwnd, path.as_ref());
                         } else if let Some(target_path) = context.navigation.current_path.as_ref() {
                             set_window_title(
                                 hwnd,
@@ -1695,7 +1833,7 @@ fn restore_navigation(context: &mut WindowContext, hwnd: windows::Win32::Foundat
         context.navigation.pending_steps = 0;
         context.navigation.requested_at = None;
         if let Some(path) = path {
-            set_window_title(hwnd, &path.display().to_string());
+            refresh_image_title(context, hwnd, path.as_ref());
         } else {
             set_window_title(hwnd, "");
         }
@@ -1703,9 +1841,11 @@ fn restore_navigation(context: &mut WindowContext, hwnd: windows::Win32::Foundat
 }
 
 fn choose_image(hwnd: windows::Win32::Foundation::HWND) -> Result<Option<PathBuf>> {
-    let filter: Vec<u16> = "图片文件\0*.jpg;*.jpeg;*.png;*.bmp;*.gif\0所有文件\0*.*\0\0"
-        .encode_utf16()
-        .collect();
+    // 过滤器与 is_supported_path 保持一致；漏掉扩展名会让人以为功能没实现，而实际只是对话框没显示。
+    let filter: Vec<u16> =
+        "图片文件\0*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.webp;*.ico;*.cur;*.tif;*.tiff;*.avif;*.heic;*.heif\0所有文件\0*.*\0\0"
+            .encode_utf16()
+            .collect();
     let mut file = vec![0u16; 32_768];
     let title = w!("打开图片");
     let mut dialog = OPENFILENAMEW {
@@ -1763,7 +1903,7 @@ fn set_window_title(hwnd: windows::Win32::Foundation::HWND, title: &str) {
 pub(crate) mod tests {
     use super::{
         CompletionEvent, CompletionSignal, Metrics, PendingState, RenderSnapshot, Shared,
-        WakeEvent, run_render_worker,
+        WakeEvent, run_render_worker, window_title,
     };
     use anyhow::{Context, Result};
     use std::{
@@ -1775,6 +1915,34 @@ pub(crate) mod tests {
         Foundation::WAIT_OBJECT_0,
         System::Threading::{CreateEventW, GetCurrentThreadId, WaitForSingleObject},
     };
+
+    /// 标题栏是"文件名 | 宽x高 | 缩放% | 序号/总数 | 状态"的纯函数，格式必须稳定可测。
+    #[test]
+    fn window_title_composes_the_daily_useful_fields() {
+        assert_eq!(
+            window_title("cat.png", (2400, 1600), 1.0, Some((3, 42)), None),
+            "cat.png | 2400×1600 | 100% | 3/42"
+        );
+        // 非整倍缩放取整显示，不出现 33.33333% 这种噪声。
+        assert_eq!(
+            window_title("a.bmp", (800, 600), 0.3333, Some((1, 9)), None),
+            "a.bmp | 800×600 | 33% | 1/9"
+        );
+        // 状态段用于 GIF 暂停与大图构建进度。
+        assert_eq!(
+            window_title("x.gif", (10, 10), 2.0, None, Some("已暂停")),
+            "x.gif | 10×10 | 200% | 已暂停"
+        );
+        // 还没上图时不写假尺寸；空状态也不留孤立分隔符。
+        assert_eq!(
+            window_title(" loading.png", (0, 0), 1.0, None, Some("")),
+            " loading.png | 100%"
+        );
+        assert_eq!(
+            window_title("build.png", (0, 0), 1.0, None, Some("构建 42%")),
+            "build.png | 100% | 构建 42%"
+        );
+    }
 
     /// 专项窗口仍使用正式 WindowContext；调用方必须在 Box 释放前销毁 HWND。
     pub(crate) fn window_context(shared: Arc<Shared>) -> Box<super::WindowContext> {

@@ -2,7 +2,12 @@
 
 pub(crate) mod fullscreen;
 
-use std::{ffi::c_void, time::Instant};
+use std::{
+    ffi::{OsString, c_void},
+    os::windows::ffi::OsStringExt,
+    path::PathBuf,
+    time::Instant,
+};
 
 use anyhow::{Context, Result};
 use windows::{
@@ -12,18 +17,20 @@ use windows::{
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Input::KeyboardAndMouse::{
-                GetKeyState, ReleaseCapture, SetCapture, VK_1, VK_CONTROL, VK_F, VK_F4, VK_LEFT,
-                VK_O, VK_RIGHT,
+                GetKeyState, ReleaseCapture, SetCapture, VK_0, VK_1, VK_CONTROL, VK_END, VK_F,
+                VK_F4, VK_HOME, VK_LEFT, VK_NEXT, VK_O, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR,
+                VK_RIGHT,
             },
+            Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP},
             WindowsAndMessaging::{
                 CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW,
                 DefWindowProcW, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, IDC_ARROW,
                 LoadCursorW, PostMessageW, RegisterClassW, SIZE_MINIMIZED, SWP_NOACTIVATE,
                 SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CANCELMODE,
-                WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN,
-                WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-                WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SIZE, WM_SYSKEYDOWN, WNDCLASSW,
-                WS_OVERLAPPEDWINDOW,
+                WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES,
+                WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
+                WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
+                WM_NCDESTROY, WM_PAINT, WM_SIZE, WM_SYSKEYDOWN, WNDCLASSW, WS_OVERLAPPEDWINDOW,
             },
         },
     },
@@ -81,7 +88,43 @@ pub(crate) fn create_main_window(context: &mut Box<WindowContext>) -> Result<HWN
     }
     .context("CreateWindowExW 创建主窗口失败")?;
 
+    // 声明接收拖放，WM_DROPFILES 才会投递到本窗口。这一步失败不影响看图本身，
+    // 因此忽略返回值：不让拖放可用性变成启动失败条件。
+    // SAFETY: hwnd 刚由本线程创建且仍然有效，DragAcceptFiles 只设置窗口状态位。
+    unsafe { DragAcceptFiles(hwnd, true) };
+
     Ok(hwnd)
+}
+
+/// 从 shell 传入的 HDROP 中读出全部拖放路径。
+///
+/// 先问数量再逐条取，缓冲区长度始终按 `DragQueryFileW` 回报的字符数分配；
+/// 读不到条目就跳过，绝不臆造文件名。调用方负责 `DragFinish`。
+pub(crate) fn dropped_paths(wparam: WPARAM) -> Vec<PathBuf> {
+    if wparam.0 == 0 {
+        return Vec::new();
+    }
+    let hdrop = HDROP(wparam.0 as *mut c_void);
+    // SAFETY: hdrop 由 shell 分配并在调用方 DragFinish 之前保持有效；u32::MAX 表示只问数量。
+    let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) };
+    let mut paths = Vec::with_capacity(count as usize);
+    for index in 0..count {
+        // SAFETY: 同上；传 None 表示只要该条目的字符长度。
+        let length = unsafe { DragQueryFileW(hdrop, index, None) };
+        if length == 0 {
+            continue;
+        }
+        let mut buffer = vec![0u16; (length + 1) as usize];
+        // SAFETY: buffer 至少 length + 1 个 u16，写入字符数不会超过 length（不含终止符）。
+        let written = unsafe { DragQueryFileW(hdrop, index, Some(&mut buffer)) };
+        if written == 0 || written as usize > buffer.len() {
+            continue;
+        }
+        paths.push(PathBuf::from(OsString::from_wide(
+            &buffer[..written as usize],
+        )));
+    }
+    paths
 }
 
 /// 注销主窗口类。正式进程每个进程只注册一次、退出时由系统连同类一起回收；只有需要在同一进程内
@@ -216,11 +259,45 @@ unsafe extern "system" fn window_proc(
                 (key, _) if key == VK_RIGHT.0 as u32 => Some(WindowAction::Next),
                 (key, false) if key == VK_F.0 as u32 => Some(WindowAction::Fit),
                 (key, false) if key == VK_1.0 as u32 => Some(WindowAction::NativePixels),
+                // Home/End 与 PageUp/PageDown：长按目录时逐个按方向键太慢，这里给绝对与批量跳转。
+                (key, false) if key == VK_HOME.0 as u32 => Some(WindowAction::First),
+                (key, false) if key == VK_END.0 as u32 => Some(WindowAction::Last),
+                (key, false) if key == VK_PRIOR.0 as u32 => Some(WindowAction::PagePrevious),
+                (key, false) if key == VK_NEXT.0 as u32 => Some(WindowAction::PageNext),
+                // 数字键区与主键盘的 +/- 在 VK_OEM_PLUS/MINUS 上是同一个虚拟键，shift 状态不区分，
+                // 因此这里不加 control 条件也不至于吃掉 Ctrl+Plus。
+                (key, false) if key == VK_OEM_PLUS.0 as u32 => Some(WindowAction::ZoomIn),
+                (key, false) if key == VK_OEM_MINUS.0 as u32 => Some(WindowAction::ZoomOut),
+                // 0 重置为适应窗口；1 仍是既有的原始像素（100%），两条不互相覆盖。
+                (key, false) if key == VK_0.0 as u32 => Some(WindowAction::ResetView),
                 _ => None,
             };
             context
                 .shared
                 .record(Metric::InputHandling, input_started.elapsed());
+            LRESULT(0)
+        }
+        WM_DROPFILES if !context.close_started => {
+            // wparam 是 shell 持有的 HDROP，必须用 DragQueryFileW 读取并由 Shell 释放；
+            // 这里只取第一个路径，拖多个文件时不做队列，避免与"拖入即切换"的直觉冲突。
+            let paths = dropped_paths(wparam);
+            // SAFETY: hdrop 由 shell 分配并交给本窗口，读完必须 DragFinish 释放，否则句柄泄漏。
+            unsafe { DragFinish(HDROP(wparam.0 as *mut c_void)) };
+            if let Some(path) = paths.into_iter().next() {
+                context.action = Some(WindowAction::OpenPath(path));
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDBLCLK if !context.close_started => {
+            // 双击在"适应窗口"与"原始像素"之间切换，与 F / 1 两个键保持同一套语义。
+            let snapshot = context.shared.current_snapshot();
+            context.action = Some(
+                if snapshot.view_mode == crate::view_transform::ViewMode::Fit {
+                    WindowAction::NativePixels
+                } else {
+                    WindowAction::Fit
+                },
+            );
             LRESULT(0)
         }
         WM_KEYUP
@@ -331,5 +408,53 @@ mod tests {
     fn packed_mouse_coordinates_keep_both_signs() {
         let packed = u32::from((-1537i16) as u16) | (u32::from((-281i16) as u16) << 16);
         assert_eq!(mouse_position(LPARAM(packed as isize)), (-1537, -281));
+    }
+
+    /// 自己按 shell 的格式搭一个 HDROP 内存块，验证解析读回每一条路径。
+    /// 这覆盖的是真正会读错的地方（偏移、fWide、双 NUL 结尾），不是重测 shell。
+    #[test]
+    fn dropped_paths_reads_every_entry_of_a_shell_blob() {
+        use std::iter;
+        // windows 0.62 把 GlobalFree 放在 Foundation 里，其余全局内存接口在 System::Memory。
+        use windows::Win32::Foundation::GlobalFree;
+        use windows::Win32::System::Memory::{
+            GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
+        };
+        // 不写带盘符的绝对路径：文档与源码检查都禁止在仓库里出现本机路径，
+        // 而解析逻辑只关心 UTF-16、空格与非 ASCII，相对名同样覆盖这些分支。
+        let names = ["first.png", "目录 空格\\Ünicode.webp", "sub\\third.ico"];
+        let mut wide: Vec<u16> = Vec::new();
+        for name in names {
+            wide.extend(name.encode_utf16().chain(iter::once(0)));
+        }
+        wide.push(0); // 列表结尾的额外 NUL
+        const HEADER: usize = 20;
+        let total = HEADER + wide.len() * 2;
+        // SAFETY: GMEM_MOVEABLE 分配全局内存；长度覆盖头部与全部 UTF-16 数据。
+        let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE, total) }.expect("全局内存分配失败");
+        // SAFETY: 刚分配的块未被释放；写入范围不超过 total 字节。
+        unsafe {
+            let base = GlobalLock(hmem) as *mut u8;
+            assert!(!base.is_null(), "GlobalLock 返回空指针");
+            (base as *mut u32).write(HEADER as u32); // pFiles：文件列表相对结构起始的偏移
+            (base.add(4) as *mut i32).write(10); // pt.x
+            (base.add(8) as *mut i32).write(20); // pt.y
+            (base.add(12) as *mut i32).write(0); // fNC
+            (base.add(16) as *mut i32).write(1); // fWide = 使用 Unicode
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), base.add(HEADER) as *mut u16, wide.len());
+            // GlobalUnlock 返回 FALSE 有两种含义：真的失败，或块因其它持有者仍处于锁定计数中；
+            // windows-rs 把两者都映射成 Err。DragQueryFileW 内部也会锁/解同一块内存，
+            // 因此这里不拿它的返回值当判据——本用例要验的是路径解析，不是全局内存引用计数。
+            let _ = GlobalUnlock(hmem);
+        }
+        let paths = dropped_paths(WPARAM(hmem.0 as usize));
+        // SAFETY: 与上面的 GlobalAlloc 配对，读取已结束。释放失败只会在块仍被锁定时发生，
+        // 那是上面同一条引用计数语义，不是解析缺陷；这里不让它变成不稳定断言。
+        let _ = unsafe { GlobalFree(Some(hmem)) };
+        let expected: Vec<PathBuf> = names.iter().map(PathBuf::from).collect();
+        assert_eq!(paths, expected, "拖放路径解析与 shell 结构不一致");
+
+        // 空句柄必须安静地返回空列表，而不是解引用空指针。
+        assert!(dropped_paths(WPARAM(0)).is_empty());
     }
 }
