@@ -2,6 +2,8 @@
 
 pub(crate) mod animation;
 mod cache;
+#[cfg(test)]
+pub(crate) mod formats_tests;
 mod gif;
 #[cfg(test)]
 pub(crate) mod gif_tests;
@@ -30,8 +32,9 @@ use windows::{
     Win32::{
         Foundation::GENERIC_READ,
         Graphics::Imaging::{
-            CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
-            WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
+            CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapDecoder,
+            IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom,
+            WICDecodeMetadataCacheOnDemand,
         },
         System::Com::{
             CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
@@ -299,14 +302,85 @@ pub(crate) fn checked_layout(
     Ok((stride, allocation, bytes))
 }
 
-/// 返回首批支持的普通静态图片扩展名。
+/// 把 WIC 打不开文件的 HRESULT 翻译成用户能行动的中文提示。
+///
+/// 只映射已确认含义的错误码：找不到编解码组件与文件本身损坏是两件事，前者应装系统图像扩展，
+/// 后者重存或换文件。未知码保留原始 HRESULT 交给调用方显示，不做猜测性归因。
+fn wic_open_hint(code: windows::core::HRESULT) -> &'static str {
+    // WINCODEC_ERR_COMPONENTNOTFOUND 0x88982F50 / REGDB_E_CLASSNOTREG 0x80040154：容器没有注册解码器。
+    // WINCODEC_ERR_WRONGHEADER 0x88982F51 / WINCODEC_ERR_BADIMAGE 0x88982F60：文件头或数据本身有问题。
+    const WINCODEC_ERR_COMPONENTNOTFOUND: i32 = 0x8898_2F50u32 as i32;
+    const WINCODEC_ERR_WRONGHEADER: i32 = 0x8898_2F51u32 as i32;
+    const WINCODEC_ERR_BADIMAGE: i32 = 0x8898_2F60u32 as i32;
+    const REGDB_E_CLASSNOTREG: i32 = 0x8004_0154u32 as i32;
+    match code.0 {
+        WINCODEC_ERR_COMPONENTNOTFOUND | REGDB_E_CLASSNOTREG => {
+            "系统缺少解码该图片格式的组件，可在「设置 > 应用 > 可选功能」或 Microsoft Store 安装对应图像扩展"
+        }
+        WINCODEC_ERR_WRONGHEADER | WINCODEC_ERR_BADIMAGE => {
+            "图片文件头或数据损坏，无法按该格式解析"
+        }
+        _ => "WIC 无法打开图片",
+    }
+}
+
+/// 在 ICO 容器的多帧里挑像素面积最大的一帧作为主图。
+///
+/// 帧数、帧尺寸读不到时退回第 0 帧；这不改变解码语义，只是主帧选择的容错方向。
+/// 帧枚举上限 64：合法 ICO 远少于此，超限说明容器异常，不再为它继续读元数据。
+fn widest_ico_frame(decoder: &IWICBitmapDecoder) -> Result<u32> {
+    // SAFETY: decoder 由当前 MTA 线程持有；返回值是 COM 输出的 u32，不借用接口内存。
+    let Ok(count) = (unsafe { decoder.GetFrameCount() }) else {
+        return Ok(0);
+    };
+    if count == 0 {
+        return Ok(0);
+    }
+    let mut best = 0u32;
+    let mut best_area = 0u64;
+    for index in 0..count.min(64) {
+        // SAFETY: index 小于上面读到的 GetFrameCount。
+        let Ok(frame) = (unsafe { decoder.GetFrame(index) }) else {
+            continue;
+        };
+        let (mut width, mut height) = (0u32, 0u32);
+        // SAFETY: frame 在本轮循环内有效，两个输出槽是 u32。
+        if unsafe { frame.GetSize(&mut width, &mut height) }.is_err() {
+            continue;
+        }
+        let area = u64::from(width) * u64::from(height);
+        if area > best_area {
+            best_area = area;
+            best = index;
+        }
+    }
+    Ok(best)
+}
+
+/// 返回可以浏览与解码的图片扩展名：普通静态格式（jpg/jpeg/png/bmp/gif/webp/ico/cur/tif/tiff）
+/// 加上依赖系统扩展的 avif/heic/heif。后者在没有对应 WIC 组件的机器上会以可读中文提示失败，
+/// 但仍在目录里可见，避免"文件名看得见却整目录被过滤掉"。
 pub(crate) fn is_supported_path(path: &Path) -> bool {
     path.extension()
         .and_then(OsStr::to_str)
         .is_some_and(|extension| {
             matches!(
                 extension.to_ascii_lowercase().as_str(),
-                "jpg" | "jpeg" | "png" | "bmp" | "gif"
+                "jpg"
+                    | "jpeg"
+                    | "png"
+                    | "bmp"
+                    | "gif"
+                    | "webp"
+                    | "ico"
+                    | "cur"
+                    | "tif"
+                    | "tiff"
+                    // AVIF/HEIC 依赖系统已装的 WIC 扩展；没有扩展时走可读的失败提示而不是崩溃，
+                    // 所以仍然列入可浏览集合，否则目录里会出现"看得见文件名却完全无法打开"的黑洞。
+                    | "avif"
+                    | "heic"
+                    | "heif"
             )
         })
 }
@@ -404,15 +478,28 @@ pub(crate) fn decode_wic_reserved(
     check_decode_current(&is_current)?;
     let decoder_timer = timer(Metric::WicDecoderOpen);
     // SAFETY: UTF-16 路径以 NUL 结尾且在 WIC 调用期间保持有效；只读打开文件，元数据按需读取。
-    let decoder = unsafe {
+    let opened = unsafe {
         factory.CreateDecoderFromFilename(
             PCWSTR(wide_path.as_ptr()),
             None,
             GENERIC_READ,
             WICDecodeMetadataCacheOnDemand,
         )
-    }
-    .with_context(|| format!("WIC 无法打开图片：{}", identity.path.display()))?;
+    };
+    let decoder = match opened {
+        Ok(decoder) => decoder,
+        Err(error) => {
+            // 保留原始 HRESULT：缺组件、文件损坏与权限问题对用户是三件事，只有已知码才翻译成
+            // 中文建议，未知码不猜语义。错误链同时带上路径，便于状态栏与日志复用同一句文案。
+            let code = error.code();
+            return Err(anyhow::Error::new(error).context(format!(
+                "{}：{}（HRESULT 0x{:08X}）",
+                wic_open_hint(code),
+                identity.path.display(),
+                code.0 as u32
+            )));
+        }
+    };
     drop(decoder_timer);
     check_decode_current(&is_current)?;
     // SAFETY: 当前线程拥有 decoder，返回 GUID 不借用 COM 内存。
@@ -439,8 +526,16 @@ pub(crate) fn decode_wic_reserved(
     );
     let frame_timer = timer(Metric::WicFrameMetadata);
     let get_frame_timer = timer(Metric::WicGetFrame);
-    // SAFETY: 当前支持格式按单帧静态图处理；索引 0 从 Decoder 的有效帧范围读取。
-    let frame = unsafe { decoder.GetFrame(0) }.context("读取图片首帧失败")?;
+    // ICO/ANI 一个容器里带多种尺寸，WIC 的第 0 帧不保证是最大那张，直接取会用 16px 缩略图当主图。
+    // 因此只对 ICO 容器按实际像素面积挑主帧；TIFF 的多页按文档约定取第 0 页（首页即主图），
+    // 其余单帧格式仍取索引 0。索引始终落在 GetFrameCount 报出的有效范围内。
+    let primary = if container == windows::Win32::Graphics::Imaging::GUID_ContainerFormatIco {
+        widest_ico_frame(&decoder)?
+    } else {
+        0
+    };
+    // SAFETY: primary 由上面按 GetFrameCount 收敛，索引在 Decoder 的有效帧范围内。
+    let frame = unsafe { decoder.GetFrame(primary) }.context("读取图片首帧失败")?;
     drop(get_frame_timer);
     check_decode_current(&is_current)?;
     // 先检查原始尺寸；旋转不改变总像素字节，也不会改变两个边长均须合规的结论。

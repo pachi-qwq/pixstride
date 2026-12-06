@@ -1,6 +1,6 @@
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-<!-- doc-id: readme; revision: 17; status: fullscreen-review -->
+<!-- doc-id: readme; revision: 18; status: fullscreen-review -->
 
 # Pixstride
 
@@ -29,6 +29,13 @@ The [D1-b1 background animation worker](docs/en/stage-d1b1.md) is merged.
 [D1-b2 D3D11 GIF playback](docs/en/stage-d1b2.md) is merged through PR #9, including bounded frame
 handoff, Delay/Loop scheduling and Space pause/resume. The owner reports all eight Windows manual
 acceptance scenarios passed for D1-b2.
+
+This branch widens the everyday format set. WebP (static), ICO and TIFF decode through the same bounded
+WIC path and the same `Bgra8Premultiplied` contract: an ICO selects the largest frame it carries rather
+than the first directory entry, and a multi-page TIFF uses its first page. AVIF, HEIC and HEIF appear in
+the browser and, when the system image extension is missing, report a readable Chinese hint with the
+original HRESULT instead of crashing or silently filtering the file. Animated WebP shows its first frame;
+WebP playback is not implemented and is not claimed here.
 
 [D3-a1 shared view geometry](docs/en/stage-d3a1.md) is merged through PR #10: cursor-anchored wheel zoom,
 left-drag pan, and consistent Fit/100% for ordinary images, GIF frames and Tiles.

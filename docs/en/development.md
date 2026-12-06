@@ -1,6 +1,6 @@
 [English](development.md) | [简体中文](../zh-CN/development.md)
 
-<!-- doc-id: development; revision: 23; status: fullscreen-review -->
+<!-- doc-id: development; revision: 24; status: fullscreen-review -->
 
 # Development status and checks
 
@@ -16,6 +16,23 @@ There is no public release. Stage D has merged EXIF 1–8 correction, static GIF
 Windows manual checks passed. This local branch adds [D3-a2 borderless fullscreen](stage-d3a2.md).
 Its automated verification passes; owner Windows desktop acceptance and PR review remain pending.
 Further Stage D scope remains subject to approval.
+
+Format coverage on this branch goes past the Stage B list. `is_supported_path` accepts jpg, jpeg, png,
+bmp, gif, webp, ico, cur, tif, tiff, avif, heic and heif. WebP, ICO and TIFF decode through the existing
+WIC path and budgets: ICO takes the largest frame in the container because frame 0 is not reliably the
+biggest, and a multi-page TIFF uses page 0. AVIF, HEIC and HEIF depend on the system's optional image
+extensions; when no decoder is registered the viewer returns a Chinese hint naming the missing component
+or the corrupt header and keeps the original HRESULT, and it never panics or records a failure as a
+result. Measured on Windows 11 build 10.0.26300 with WebpImageExtension 1.2.47.0, HEIFImageExtension
+1.2.70.0 and AV1VideoExtension 2.0.35.0 installed, so this host is not evidence for machines without
+those packages. Animated WebP decodes its first frame only; playback is not implemented, and the GIF
+animation pipeline is not shared with it.
+
+Two synthetic WebP fixtures are committed under `tests/fixtures` (144 B lossy 32×32 and 288 B lossless
+16×16 with a transparent band), generated with Pillow 12.3.0 from a closed-form pixel formula, declared
+original and covered by the repository license. ICO and TIFF fixtures are written byte-wise inside the
+tests, so no other image format needs a committed binary. Real photographs and user files stay out of
+the repository.
 
 ## Build and run
 

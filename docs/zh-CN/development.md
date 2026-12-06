@@ -1,6 +1,6 @@
 [English](../en/development.md) | [简体中文](development.md)
 
-<!-- doc-id: development; revision: 23; status: fullscreen-review -->
+<!-- doc-id: development; revision: 24; status: fullscreen-review -->
 
 # 开发状态与检查
 
@@ -12,6 +12,17 @@ CPU/GPU 缓存。负责人已确认真实图片显示、缩放、键盘导航、
 [D3-a1 统一视口几何](stage-d3a1.md) 已通过 PR #10 合并，负责人报告十项 Windows 人工验收全部通过。
 本地分支增加 [D3-a2 无边框全屏](stage-d3a2.md)，自动化验证通过，负责人 Windows 桌面验收及 PR 审核待完成。
 后续阶段 D 范围仍需批准。
+
+本分支的格式覆盖已超出阶段 B 的清单。`is_supported_path` 接受 jpg、jpeg、png、bmp、gif、webp、ico、cur、
+tif、tiff、avif、heic、heif。WebP、ICO、TIFF 走既有 WIC 解码路径与预算：ICO 取容器内面积最大的帧，因为第 0 帧
+不保证是最大那张；多页 TIFF 取第 0 页。AVIF、HEIC、HEIF 依赖系统可选的图像扩展，没有注册解码器时返回中文提示，
+指明是缺组件还是文件头损坏并保留原始 HRESULT，不 panic，也不会把失败记成结果。实测环境为 Windows 11
+build 10.0.26300，已安装 WebpImageExtension 1.2.47.0、HEIFImageExtension 1.2.70.0 与 AV1VideoExtension 2.0.35.0，
+因此这台机器不能作为缺少这些组件的机器的证据。动图 WebP 只解码首帧，未实现播放，也不与 GIF 动画管线共用。
+
+`tests/fixtures` 下提交了两份合成 WebP 夹具（144 B 有损 32×32、288 B 无损 16×16 且含透明条），由 Pillow
+12.3.0 依闭式像素公式生成，声明为原创并随仓库许可证覆盖。ICO 与 TIFF 夹具在测试内逐字节生成，因此其余格式
+不需要提交任何二进制。真实照片与用户文件一律不入库。
 
 ## 构建和运行
 

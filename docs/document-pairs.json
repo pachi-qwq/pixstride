@@ -5,13 +5,15 @@
       "id": "readme",
       "en": "README.md",
       "zh-CN": "README.zh-CN.md",
-      "revision": 17,
+      "revision": 18,
       "shared_literals": [
         "Windows 10/11 x64",
         "LICENSE-MIT",
         "LICENSE-APACHE",
         "MIT OR Apache-2.0",
-        "MassiGra"
+        "MassiGra",
+        "WebP",
+        "Bgra8Premultiplied"
       ]
     },
     {
@@ -96,7 +98,7 @@
       "id": "development",
       "en": "docs/en/development.md",
       "zh-CN": "docs/zh-CN/development.md",
-      "revision": 23,
+      "revision": 24,
       "shared_literals": [
         "3.11",
         "1.96.0",
@@ -116,6 +118,10 @@
         "117c20e",
         "Draw(3)",
         "probe-checker-background-gpu-pixels",
+        "is_supported_path",
+        "WebP",
+        "ICO",
+        "TIFF",
         "0.94"
       ]
     },
