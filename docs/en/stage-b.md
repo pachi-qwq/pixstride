@@ -1,6 +1,6 @@
 [English](stage-b.md) | [简体中文](../zh-CN/stage-b.md)
 
-<!-- doc-id: stage-b; revision: 10; status: merged -->
+<!-- doc-id: stage-b; revision: 11; status: merged -->
 
 # Stage B: image browsing core
 
@@ -72,7 +72,11 @@ WIC call, metadata read, directory scan, or texture upload cannot be preempted. 
 miss may still wait for an active preload; a GPU hit now bypasses that decoder wait. This retains
 Latest Selection Wins: every valid navigation changes the target index, pending work can coalesce,
 and the final valid target must eventually reach `Present`. It does not promise every intermediate
-frame during key repeat, especially when storage or WIC is slower than the input rate.
+frame during key repeat, especially when storage or WIC is slower than the input rate. The promise is
+also bounded by visibility: a minimized window sets the viewport to 0 × 0, which gates drawing by
+design, so nothing presents until the window is shown again. Measured on 2026-12-06, an external
+minimize mid-hold freezes `Present` at its last generation while probes, claims and decode all keep
+advancing, and restoring the window presents the newest target immediately.
 
 Current-image read/decode failures and directory-scan errors update the title bar and stderr rather
 than opening a modal message box. Navigation can continue. Over-budget images are still safely
