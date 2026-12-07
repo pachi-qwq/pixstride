@@ -1,6 +1,6 @@
 [English](../en/development.md) | [简体中文](development.md)
 
-<!-- doc-id: development; revision: 31; status: fullscreen-review -->
+<!-- doc-id: development; revision: 32; status: fullscreen-review -->
 
 # 开发状态与检查
 
@@ -45,6 +45,14 @@ WebP、ICO 或 TIFF；按 `Ctrl+O` 打开原生文件对话框，按 Left/Right 
 `+`/`-` 以视口中心为锚点按 1.25 倍阶梯缩放，`0` 重置为 Fit，双击在 Fit 与 1:1 之间切换，拖入单张图片或整个文件夹
 会通过 `WM_DROPFILES` 直接打开（文件夹取浏览顺序里的第一张）。标题栏按 `file | width×height | zoom% | index/total` 的形式组合显示（文件名、宽×高、缩放百分比、序号/总数），
 暂时拿不到的段落直接省略。
+播放中的 GIF 用 Space 暂停后，`.` 前进一帧、`,` 后退一帧（`WindowAction::FrameStepForward` /
+`FrameStepBackward`）。UI 侧只放一个**最新意图单槽**（`PendingState.animation_step`）：不保存帧号、不排队、
+取走即清空，到底第几帧仍然只由 `image::animation` 的有界流水线决定，因此不存在第二套帧队列。
+恢复播放或切图都会作废未消费的意图，`take_animation_step` 本身还再判一次暂停态——这两处互为冗余，
+实测单独去掉任一处都测不出来，两处一起去掉才让 `frame_step_intent_is_a_single_slot_mailbox` 变红。
+前进复用当前 Session 只放行一帧（`allow_step` 已有额度时不再叠加，所以连按不会抬高在途帧数）；
+后退必须用新 Session 从目标帧重新合成（`worker.seek`），因此步进出来的帧与顺序播放同一帧**逐字节相同**
+（用例另开一条纯顺序 Session 作为独立参照来比像素）。端点夹住而不是取模绕回。
 `Delete` 把当前图片**移入回收站**（`WindowAction::DeleteImage`），不是永久删除：`SHFileOperationW` 带
 `FOF_ALLOWUNDO | FOF_SILENT | FOF_NOCONFIRMATION`（另加 `FOF_NOERRORUI`，因为失败由程序自己用中文提示，
 让系统再弹一个模态框会让用户看到两份并且卡住消息循环）。按键门槛是全分支最高的一档：必须无修饰且首次按下，

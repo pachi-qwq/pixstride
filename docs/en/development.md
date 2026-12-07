@@ -1,6 +1,6 @@
 [English](development.md) | [简体中文](../zh-CN/development.md)
 
-<!-- doc-id: development; revision: 31; status: fullscreen-review -->
+<!-- doc-id: development; revision: 32; status: fullscreen-review -->
 
 # Development status and checks
 
@@ -57,6 +57,17 @@ image, `PageUp`/`PageDown` move ten, `+`/`-` step the zoom by 1.25x around the v
 resets to Fit, double-click toggles Fit against 1:1, and dropping one image or a folder opens it through
 `WM_DROPFILES` (a folder takes the first image in browsing order). The title bar shows
 `file | width×height | zoom% | index/total`, omitting any part that is not known yet.
+While a GIF is playing, Space pauses it and then `.` steps one frame forward, `,` one frame back
+(`WindowAction::FrameStepForward` / `FrameStepBackward`). The UI holds only a **single-slot latest-intent** mailbox
+(`PendingState.animation_step`): it stores no frame number, queues nothing, and is cleared on take, so which frame we are on
+remains owned solely by the bounded `image::animation` pipeline — there is no second frame queue. Resuming playback or
+switching pictures discards an unconsumed intent, and `take_animation_step` also re-checks the paused state; these two
+mechanisms are deliberately redundant, and measurement showed that removing either one alone is invisible (the other covers
+it) while removing both turns `frame_step_intent_is_a_single_slot_mailbox` red. Forward reuses the current session and releases
+exactly one frame (`allow_step` refuses to stack when a credit is already out, so repeated presses cannot raise the in-flight
+count); backward must restart a session from the target frame (`worker.seek`), which is why a stepped frame is
+**byte-identical** to the same frame from sequential playback — the test starts a separate purely sequential session as the
+oracle rather than comparing against internal state. Endpoints clamp instead of wrapping.
 `Delete` moves the current picture **to the recycle bin** (`WindowAction::DeleteImage`); it is not a permanent delete.
 `SHFileOperationW` is called with `FOF_ALLOWUNDO | FOF_SILENT | FOF_NOCONFIRMATION` (plus `FOF_NOERRORUI`, because the
 program reports failures itself in Chinese and a second, modal system dialog would both duplicate the message and stall the

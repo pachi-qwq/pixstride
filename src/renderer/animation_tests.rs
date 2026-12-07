@@ -27,6 +27,143 @@ fn frame_order_rejects_duplicates_gaps_invalid_pass_and_overflow() {
     }
 }
 
+/// 暂停中的单帧步进：前进一格、后退一格，端点处夹住不绕回，且帧状态仍然只由 Worker 流水线持有。
+///
+/// 这里不调用 Renderer，而是驱动真实的有界流水线（WIC 解码 + 合成 + 两 Credit 队列），
+/// 断言"发布出来的帧号"逐次 +1 / -1，并且后退重新合成出来的像素与当初顺序经过那一帧逐字节相同。
+#[test]
+fn paused_stepping_moves_one_frame_each_way_and_clamps() -> Result<()> {
+    let dir = Directory::new()?;
+    let path = dir.0.join("step.gif");
+    fixture::write(&path, [4, 3], &fixture::sample(), Some(1))?;
+    let request = Request {
+        path: path.clone(),
+        selection_generation: 7,
+        passes: None,
+        background: RestoreBackground::Transparent,
+    };
+    let pool = CpuMemory::new(ImageBudget::default().cpu_cache_bytes);
+    let mut worker = AnimationWorker::new(pool.clone());
+    let key = worker.start(request.clone())?;
+
+    // 顺序播放时先记下每一帧的像素，作为"后退必须复原"的对照。
+    let mut seen: Vec<(u32, Vec<u8>)> = Vec::new();
+    for ordinal in 0..4 {
+        let frame = next(&worker, key)?;
+        assert_eq!(frame.ordinal, ordinal, "顺序输出的序号必须逐个推进");
+        seen.push((frame.frame_index, frame.pixels().to_vec()));
+    }
+    assert!(worker.pause(key, true), "Worker 必须接受暂停");
+    // 暂停后不再有输出：这不是 Sleep 猜测，而是给一次完整的 poll 窗口。
+    let quiet = std::time::Instant::now();
+    while quiet.elapsed() < Duration::from_millis(120) {
+        let (status, frame) = worker.poll(key);
+        assert!(
+            !matches!(status.phase, Phase::Failed | Phase::Stopped),
+            "暂停把 Session 判成了失败：{:?}",
+            status.error
+        );
+        assert!(frame.is_none(), "暂停后仍然发布了帧");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // 前进一帧：已经顺序给出 0..=3，那么步进出来的必须是**第 4 帧**，不是第 3 帧。
+    // （这一条原本写着 3，是半成品自带的用例——它从没跑过，所以off-by-one活到了今天。）
+    assert!(worker.allow_step(key), "第一次步进申请必须成功");
+    assert!(
+        !worker.allow_step(key),
+        "已有额度时不再叠加：暂停中的在途帧数不会因连按变高"
+    );
+    let forward = next(&worker, key)?;
+    assert_eq!(forward.frame_index, 4, "`.` 必须前进恰好一帧（3 之后是 4）");
+    assert_eq!(forward.ordinal, 4, "步进帧的序号也必须跟着走一格");
+    assert_eq!(forward.pass, 0);
+    // 像素对照不走"和 seen 里某一帧比"——seen 只到第 3 帧。这里另开一条**纯顺序**的
+    // 新 Session，把它自己经过的第 4 帧当作参照：步进出来的那一帧必须与顺序播放的同一帧
+    // 逐字节相同，这才证明步进复用的是同一条合成路径，而不是又造了一套近似实现。
+    let oracle_key = worker.start(Request {
+        path: path.clone(),
+        selection_generation: 11,
+        passes: None,
+        background: RestoreBackground::Transparent,
+    })?;
+    let mut oracle: Vec<(u32, Vec<u8>)> = Vec::new();
+    for ordinal in 0..5 {
+        let frame = next(&worker, oracle_key)?;
+        assert_eq!(frame.ordinal, ordinal, "参照 Session 的顺序输出被打破");
+        oracle.push((frame.frame_index, frame.pixels().to_vec()));
+    }
+    assert_eq!(
+        forward.pixels(),
+        &oracle[4].1,
+        "步进得到的第 4 帧与顺序播放的第 4 帧不是同一张图"
+    );
+    drop(oracle);
+    // 额度已被这一次发布取走：不再有新的输出。
+    let (status, frame) = worker.poll(key);
+    assert!(
+        frame.is_none(),
+        "一次步进只能放行一帧，status={:?}",
+        status.phase
+    );
+    drop(forward);
+
+    // 后退一帧：只能重启 Session 从目标帧重新合成。当前位置是第 4 帧，所以目标必须是第 3 帧。
+    let back_key = worker.seek(request.clone(), 3)?;
+    assert_ne!(back_key, key, "后退使用新的 Session 身份");
+    let backward = next(&worker, back_key)?;
+    assert_eq!(
+        backward.frame_index, 3,
+        "`,` 必须后退恰好一帧（4 之后是 3）"
+    );
+    assert_eq!(backward.ordinal, 3, "后退 Session 的首帧序号就是目标帧");
+    assert_eq!(backward.pass, 0);
+    assert_eq!(
+        backward.pixels(),
+        seen[3].1,
+        "后退重新合成的像素必须与顺序经过第 3 帧时逐字节相同"
+    );
+    assert!(worker.poll(back_key).1.is_none(), "后退同样只放行一帧");
+    let state = worker.snapshot();
+    assert!(
+        state.credits <= 2 && state.queued <= 1,
+        "步进不得抬高在途上限"
+    );
+    drop(backward);
+
+    // 端点判定：夹住而不是取模绕回；单帧图不给出目标。
+    assert_eq!(stepped_index(0, 5, crate::app::FrameStep::Backward), None);
+    assert_eq!(stepped_index(4, 5, crate::app::FrameStep::Forward), None);
+    assert_eq!(
+        stepped_index(4, 5, crate::app::FrameStep::Backward),
+        Some(3)
+    );
+    assert_eq!(stepped_index(0, 5, crate::app::FrameStep::Forward), Some(1));
+    assert_eq!(
+        stepped_index(2, 1, crate::app::FrameStep::Forward),
+        None,
+        "单帧动图没有可步进的帧"
+    );
+    assert!(valid_frame_order_from(None, 2, 2, 0, 5, 2));
+    assert!(
+        !valid_frame_order_from(None, 0, 0, 0, 5, 2),
+        "从第 2 帧起步的 Session 不能收到 0 号输出"
+    );
+    assert!(
+        !valid_frame_order_from(None, 5, 0, 1, 5, 5),
+        "start 必须小于帧数"
+    );
+
+    worker.shutdown();
+    stop(&mut worker)?;
+    assert_eq!(pool.usage().total, 0, "步进过后 Credit 必须全部归还");
+    println!(
+        "GIF stepping forward=1(3) backward=1(2) credits_peak={} queued={} frames=5 clamps=both_ends recompose_bytes_identical=true",
+        state.credit_peak, state.queued
+    );
+    Ok(())
+}
+
 #[test]
 fn selection_generation_and_session_id_are_independent() {
     let a = SessionKey {

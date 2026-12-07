@@ -94,8 +94,19 @@ pub(crate) enum RequestOrigin {
     ImageReady,
 }
 
+/// 暂停期间的单帧步进方向（`.` 前进、`,` 后退）。**只是意图，不带帧号**：
+/// 到底第几帧仍然只由 `image::animation` 的有界流水线决定，UI 不另存一份帧序号。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FrameStep {
+    Forward,
+    Backward,
+}
+
 struct PendingState {
     animation_control: AnimationControl,
+    // 单槽邮箱：只保留最新一次按键方向，Render Thread 取走即清空。
+    // 连按不会累积出无界待办，也不会让同一按键被后续帧重复消费。
+    animation_step: Option<FrameStep>,
     snapshot: RenderSnapshot,
     // 只描述已接受图片的显示尺寸，不是目标选择；GIF 换帧不改变它。
     view_image: Option<(u64, (u32, u32))>,
@@ -333,6 +344,9 @@ impl Shared {
         let mut pending = self.pending();
         if pending.image_generation == generation && !pending.shutdown {
             pending.animation_control.available = value;
+            if !value {
+                pending.animation_step = None;
+            }
         }
     }
     /// UI 只改变手动播放意图，Render Thread 决定何时暂停生产与计时。
@@ -340,6 +354,13 @@ impl Shared {
         let mut p = self.pending();
         if p.animation_control.available && !p.shutdown {
             p.animation_control.user_paused = !p.animation_control.user_paused;
+            // 恢复播放就作废还没消费的步进意图，否则它会在下一次暂停时突然跳一帧。
+            // 变异检验：这段清空与 `take_animation_step` 里的暂停判定**互为冗余**——
+            // 单独去掉任一处测不出来（另一处正好遮住），两处一起去掉才会让
+            // `frame_step_intent_is_a_single_slot_mailbox` 变红。已按此实测记录。
+            if !p.animation_control.user_paused {
+                p.animation_step = None;
+            }
             drop(p);
             self.wake_render_thread();
         }
@@ -394,6 +415,7 @@ impl Shared {
         pending.image_generation = generation;
         pending.animation_control.user_paused = false;
         pending.animation_control.available = false;
+        pending.animation_step = None;
         pending.progress_floor = progress_floor;
         if pending
             .image_update
@@ -609,6 +631,33 @@ impl Shared {
         };
         self.wake_render_thread();
         next
+    }
+
+    /// 暂停状态下的单帧步进：`.` 前进一帧，`,` 后退一帧。
+    ///
+    /// 未暂停时步进先把播放接管为暂停——Space 仍然只负责切换暂停，两条意图互不覆盖。
+    /// 这里只放一个"最新意图"单槽：不保存帧号、不排队、不新建线程。
+    pub(crate) fn step_frame(&self, step: FrameStep) {
+        {
+            let mut pending = self.pending();
+            if pending.shutdown || !pending.animation_control.available {
+                return;
+            }
+            pending.animation_control.user_paused = true;
+            // 单槽覆盖：连按只保留最新方向，不会累积出无界待办。
+            pending.animation_step = Some(step);
+        }
+        self.wake_render_thread();
+    }
+
+    /// Render Thread 取走本次步进意图；取走即清空。仍处于暂停才给出，
+    /// 恢复播放后残留意图自动作废。
+    pub(crate) fn take_animation_step(&self) -> Option<FrameStep> {
+        let mut pending = self.pending();
+        if pending.shutdown || !pending.animation_control.user_paused {
+            return None;
+        }
+        pending.animation_step.take()
     }
 
     /// 0：把视图整体复位到"适应窗口"，包含方向；最近邻是显示偏好，不在此列。
@@ -988,6 +1037,9 @@ pub(crate) enum WindowAction {
     CopyImage,
     /// N：切换放大取样模式（双线性 ↔ 最近邻）。
     ToggleSampling,
+    /// `.` / `,`：暂停时前进 / 后退一帧。
+    FrameStepForward,
+    FrameStepBackward,
     /// Delete：把当前图片**移入回收站**（不是永久删除），并把浏览位置交给下一张。
     DeleteImage,
     /// H：沿显示空间竖直轴镜像。只改视图，不写文件。
@@ -1127,6 +1179,7 @@ pub(crate) fn run() -> Result<()> {
     let shared = Arc::new(Shared {
         pending: Mutex::new(PendingState {
             animation_control: AnimationControl::default(),
+            animation_step: None,
             snapshot: initial_snapshot,
             view_image: None,
             displayed: None,
@@ -1523,6 +1576,16 @@ fn process_window_action(
         WindowAction::DeleteImage => {
             window::cancel_drag(context);
             delete_current_image(context, loader, hwnd);
+        }
+        WindowAction::FrameStepForward | WindowAction::FrameStepBackward => {
+            window::cancel_drag(context);
+            context
+                .shared
+                .step_frame(if matches!(action, WindowAction::FrameStepForward) {
+                    FrameStep::Forward
+                } else {
+                    FrameStep::Backward
+                });
         }
         WindowAction::ToggleSampling => {
             window::cancel_drag(context);
@@ -2228,6 +2291,7 @@ pub(crate) mod tests {
         let shared = Arc::new(Shared {
             pending: Mutex::new(PendingState {
                 animation_control: super::AnimationControl::default(),
+                animation_step: None,
                 snapshot: RenderSnapshot {
                     sequence: 0,
                     texture_index: 0,

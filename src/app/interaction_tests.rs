@@ -13,7 +13,7 @@ use windows::Win32::{
     UI::{
         Input::KeyboardAndMouse::{
             VK_0, VK_1, VK_C, VK_DELETE, VK_F, VK_H, VK_HOME, VK_LEFT, VK_N, VK_NEXT, VK_O,
-            VK_PRIOR, VK_R, VK_RIGHT, VK_TAB,
+            VK_OEM_COMMA, VK_OEM_PERIOD, VK_PRIOR, VK_R, VK_RIGHT, VK_TAB,
         },
         WindowsAndMessaging::{SendMessageW, WM_KEYDOWN},
     },
@@ -135,6 +135,25 @@ fn key_table_binds_orientation_keys_and_leaves_every_existing_key_alone() {
         window::action_for_command(15),
         window::key_action(vk(VK_DELETE.0), false, false, false),
         "菜单的移入回收站与 Delete 不是同一个动作"
+    );
+
+    // `.` / `,` 逐帧步进：不区分 Shift，但不吃 Ctrl，也不吃自动重复
+    //（单帧步进的用途是看清差异，连发只会让人看不清停在哪一帧）。
+    assert_eq!(
+        window::key_action(vk(VK_OEM_PERIOD.0), false, false, false),
+        Some(WindowAction::FrameStepForward)
+    );
+    assert_eq!(
+        window::key_action(vk(VK_OEM_COMMA.0), false, true, false),
+        Some(WindowAction::FrameStepBackward)
+    );
+    assert_eq!(
+        window::key_action(vk(VK_OEM_PERIOD.0), false, false, true),
+        None
+    );
+    assert_eq!(
+        window::key_action(vk(VK_OEM_COMMA.0), true, false, false),
+        None
     );
 
     // 三条"必须没有动作"：Ctrl 让给宿主、自动重复不反复镜像、未绑定键不生效。
@@ -358,6 +377,66 @@ fn clipboard_source_tracks_the_accepted_generation_and_dies_with_the_pixels() ->
         "像素已经被释放，却还能取到一份可复制的图，说明这里攥的是强引用"
     );
     std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// 步进意图是一个**单槽邮箱**：不排队、不累积、恢复播放或切图即作废，且只有暂停态才给出。
+/// 这几条共同保证"按住 . 不会在恢复播放后突然连跳 N 帧"，也不引入第二套帧队列。
+#[test]
+fn frame_step_intent_is_a_single_slot_mailbox() -> Result<()> {
+    let (shared, _event) = tests::test_shared()?;
+
+    // 动画不可用时步进完全不接管：不能凭空把一次按键变成一次暂停。
+    shared.step_frame(FrameStep::Forward);
+    assert!(shared.take_animation_step().is_none());
+    assert!(
+        !shared.animation_paused(),
+        "没有动画时步进不该把播放改成暂停"
+    );
+
+    // 声明动画可用之后，步进先接管为暂停，并留下一格意图。
+    shared.set_image_generation(3);
+    shared.animation_available(3, true);
+    shared.step_frame(FrameStep::Forward);
+    assert!(shared.animation_paused(), "步进必须把播放接管为暂停");
+    assert_eq!(
+        shared.take_animation_step(),
+        Some(FrameStep::Forward),
+        "刚按下的方向必须能被渲染线程取走"
+    );
+    assert!(
+        shared.take_animation_step().is_none(),
+        "取走即清空：同一按键不得被后续每一帧重复消费"
+    );
+
+    // 连按只保留最新方向（单槽覆盖，而不是排成无界队列）。
+    shared.step_frame(FrameStep::Forward);
+    shared.step_frame(FrameStep::Backward);
+    assert_eq!(shared.take_animation_step(), Some(FrameStep::Backward));
+
+    // 恢复播放作废未消费的意图。
+    shared.step_frame(FrameStep::Forward);
+    shared.toggle_animation_pause();
+    assert!(!shared.animation_paused());
+    assert!(
+        shared.take_animation_step().is_none(),
+        "恢复播放后残留意图必须作废，否则下一次暂停会突然跳一帧"
+    );
+
+    // 切图同样作废。
+    shared.animation_available(3, true);
+    shared.toggle_animation_pause();
+    shared.step_frame(FrameStep::Forward);
+    shared.set_image_generation(4);
+    assert!(
+        shared.take_animation_step().is_none(),
+        "换了一张图还留着上一张的步进意图"
+    );
+
+    // 非暂停态不给出意图（上面的 step_frame 已把状态改成暂停，这里显式回到播放）。
+    shared.toggle_animation_pause();
+    assert!(!shared.animation_paused());
+    assert!(shared.take_animation_step().is_none());
     Ok(())
 }
 

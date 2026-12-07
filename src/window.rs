@@ -21,8 +21,8 @@ use windows::{
         UI::{
             Input::KeyboardAndMouse::{
                 GetKeyState, ReleaseCapture, SetCapture, VK_0, VK_1, VK_C, VK_CONTROL, VK_DELETE,
-                VK_END, VK_F, VK_F4, VK_H, VK_HOME, VK_LEFT, VK_N, VK_NEXT, VK_O, VK_OEM_MINUS,
-                VK_OEM_PLUS, VK_PRIOR, VK_RIGHT, VK_SHIFT,
+                VK_END, VK_F, VK_F4, VK_H, VK_HOME, VK_LEFT, VK_N, VK_NEXT, VK_O, VK_OEM_COMMA,
+                VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PRIOR, VK_RIGHT, VK_SHIFT,
             },
             Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP},
             WindowsAndMessaging::{
@@ -725,6 +725,14 @@ pub(crate) fn key_action(
         // Delete：移入回收站。只认无修饰的首次按下——Ctrl+Delete / Shift+Delete 留给宿主，
         // 自动重复更不能让一次按住连着吃掉整叠照片。
         (key, false, false, false) if key == VK_DELETE.0 as u32 => Some(WindowAction::DeleteImage),
+        // `.` / `,`：暂停时逐帧步进。只认首次按下——按住本该是「往前翻很多帧」，
+        // 但单帧步进的用途是看清差异，连发只会让人看不清停在哪一帧。
+        (key, false, _, false) if key == VK_OEM_PERIOD.0 as u32 => {
+            Some(WindowAction::FrameStepForward)
+        }
+        (key, false, _, false) if key == VK_OEM_COMMA.0 as u32 => {
+            Some(WindowAction::FrameStepBackward)
+        }
         _ => None,
     }
 }

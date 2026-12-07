@@ -136,6 +136,10 @@ struct Target {
     key: SessionKey,
     request: Request,
     paused: bool,
+    /// 从第几帧开始发布输出。0 是既有行为；单帧后退用大于 0 的值重新合成到目标帧。
+    start: u32,
+    /// 暂停期间被放行帧数上限。只由 `allow_step`/`seek` 置 1，由 `publish` 取走，因此不会排队。
+    steps: u8,
 }
 struct State {
     target: Option<Target>,
@@ -217,11 +221,18 @@ impl Core {
                 !s.shutdown && s.target.as_ref().is_some_and(|t| t.key == key),
                 "动画 Session 已失效"
             );
-            let paused = s.target.as_ref().is_some_and(|t| t.paused);
-            if !paused && s.credits < 2 {
+            let (paused, stepping) = s
+                .target
+                .as_ref()
+                .map_or((false, false), |t| (t.paused, t.steps > 0));
+            // 暂停封住 Credit 申领；唯一例外是渲染线程放行的一帧步进额度。额度本身在 publish 里
+            // 取走，因此"暂停中最多走一帧"这条上限与播放时的两 Credit 约束一样是有界的。
+            if (!paused || stepping) && s.credits < 2 {
                 s.credits += 1;
                 s.peak = s.peak.max(s.credits);
-                s.phase = Phase::Running;
+                if !paused {
+                    s.phase = Phase::Running;
+                }
                 return Ok(Credit(Arc::clone(self)));
             }
             let phase = if paused {
@@ -246,13 +257,24 @@ impl Core {
             }
         }
     }
+    /// 发布一帧。暂停时默认封住发布，只有渲染线程给出的单帧步进额度可以放行恰好一帧，
+    /// 额度在真正入队这一刻扣掉，因此按住 `.` 也不会攒出第二条队列。
     fn publish(&self, frame: Arc<FrameOutput>) -> bool {
         let mut s = self.lock();
-        while !s.shutdown
-            && s.target
-                .as_ref()
-                .is_some_and(|t| t.key == frame.session && t.paused)
-        {
+        loop {
+            if s.shutdown {
+                break;
+            }
+            let Some(target) = s.target.as_mut().filter(|t| t.key == frame.session) else {
+                break;
+            };
+            if !target.paused {
+                break;
+            }
+            if target.steps > 0 {
+                target.steps -= 1;
+                break;
+            }
             if s.phase != Phase::Paused {
                 s.phase = Phase::Paused;
                 self.notify();
@@ -322,6 +344,12 @@ impl AnimationWorker {
     }
     /// 只发布文件路径，不在调用线程执行 I/O；COM 初始化失败通过状态通知，不创建替代线程。
     pub(crate) fn start(&mut self, request: Request) -> Result<SessionKey> {
+        self.start_at(request, 0)
+    }
+
+    /// 从第 `start` 帧开始发布的 Session。0 就是既有的顺序播放；暂停中后退一帧用大于 0 的值，
+    /// 由生产者把画布重新合成到该帧，帧状态仍然只在这条有界流水线里推进。
+    pub(crate) fn start_at(&mut self, request: Request, start: u32) -> Result<SessionKey> {
         if let Some(core) = &self.core {
             ensure!(!core.lock().shutdown, "动画 Worker 已停止，不能重新启动");
         }
@@ -366,6 +394,8 @@ impl AnimationWorker {
                 key,
                 request,
                 paused: false,
+                start,
+                steps: 0,
             });
             s.phase = Phase::Starting;
             s.metadata = None;
@@ -407,6 +437,39 @@ impl AnimationWorker {
         target.paused = paused;
         core.notify();
         true
+    }
+    /// 为暂停中的 Session 放行恰好一帧（`.` 前进一帧）。已有额度时不再叠加，
+    /// 因此连按不会把队列堆高：在途帧数的上限仍然是原来的两个 Credit。
+    pub(crate) fn allow_step(&self, key: SessionKey) -> bool {
+        let Some(core) = &self.core else {
+            return false;
+        };
+        let mut s = core.lock();
+        let Some(target) = s.target.as_mut().filter(|t| t.key == key) else {
+            return false;
+        };
+        if target.steps > 0 {
+            return false;
+        }
+        target.steps = 1;
+        core.notify();
+        true
+    }
+    /// 后退一帧用的重启式定位：GIF 画布是前向累积的，要回到第 `target` 帧只能重新合成，
+    /// 而"重新合成"必须留在持有画布与解码器的 Worker 里做，不能在渲染侧另建一套帧状态。
+    /// 新 Session 一出生就处于暂停并带一份步进额度，因此只会发布 `target` 这一帧。
+    pub(crate) fn seek(&mut self, request: Request, target: u32) -> Result<SessionKey> {
+        let key = self.start_at(request, target)?;
+        let core = self.core.as_ref().context("缺少动画控制器")?;
+        {
+            let mut s = core.lock();
+            if let Some(current) = s.target.as_mut().filter(|t| t.key == key) {
+                current.paused = true;
+                current.steps = 1;
+            }
+            core.notify();
+        }
+        Ok(key)
     }
     /// 立即使旧 Session 的输出失效；队列由 Worker 清理，消费者已有引用仍按最后引用计费。
     pub(crate) fn cancel(&self) {
@@ -561,9 +624,9 @@ fn run(core: &Arc<Core>) -> Result<()> {
     ensure!(!core.fail_init, "注入的 MTA 初始化失败");
     let _com = super::ComMta::initialize()?;
     let mut seen = 0;
-    while let Some((key, request)) = next_request(core, seen) {
+    while let Some((key, request, start)) = next_request(core, seen) {
         seen = key.id;
-        if let Err(error) = produce(core, key, &request) {
+        if let Err(error) = produce(core, key, &request, start) {
             let removed = {
                 let mut s = core.lock();
                 if !s.shutdown && s.target.as_ref().is_some_and(|t| t.key == key) {
@@ -582,7 +645,8 @@ fn run(core: &Arc<Core>) -> Result<()> {
     Ok(())
 }
 
-fn next_request(core: &Core, seen: u64) -> Option<(SessionKey, Request)> {
+/// 取下一个待生产的 Session，连同它的首帧序号（正常播放为 0，单帧后退时为后退目标）。
+fn next_request(core: &Core, seen: u64) -> Option<(SessionKey, Request, u32)> {
     loop {
         let mut s = core.lock();
         let stale = s.queue.front().is_some_and(|frame| {
@@ -603,7 +667,7 @@ fn next_request(core: &Core, seen: u64) -> Option<(SessionKey, Request)> {
         }
         if let Some(target) = &s.target {
             if target.key.id != seen {
-                return Some((target.key, target.request.clone()));
+                return Some((target.key, target.request.clone(), target.start));
             }
         } else if s.phase != Phase::Idle {
             s.phase = Phase::Idle;
@@ -639,7 +703,9 @@ fn thread_main(core: Arc<Core>) {
     drop(removed); // Frame 的 Credit 析构必须在控制锁外执行。
     core.done.set();
 }
-fn produce(core: &Arc<Core>, key: SessionKey, request: &Request) -> Result<()> {
+/// 生产一个 Session 的输出。`start` 为首个**发布**的帧号：0 是顺序播放，
+/// 大于 0 表示先静默合成到该帧再发布，用于暂停状态下的单帧后退。
+fn produce(core: &Arc<Core>, key: SessionKey, request: &Request, start: u32) -> Result<()> {
     use crate::diagnostics::Metric;
     let at = Instant::now();
     let initialized = decoder::Decoder::open(&request.path, &core.pool, &|| core.current(key));
@@ -669,9 +735,29 @@ fn produce(core: &Arc<Core>, key: SessionKey, request: &Request) -> Result<()> {
     };
     let mut composer =
         compose::Composer::new(&core.pool, metadata.width, metadata.height, background)?;
-    let (mut ordinal, mut pass) = (0u64, 0u32);
+    // 帧号上界在这里就夹住：越界的步进目标不可能变成越界的输出。
+    ensure!(start < metadata.frames, "步进目标帧号超出帧数");
+    // 起始帧之前的帧只参与合成、不申领 Credit 也不发布：画布按 GIF 的 disposal 规则必须逐帧累积，
+    // 但"在途两帧"的额度上限和队列长度都不因后退而改变，内存峰值与顺序播放一致。
+    for index in 0..start {
+        let current = || core.current(key);
+        let at = Instant::now();
+        let decoded = decoder.frame(index, &core.pool, &current);
+        core.record(Metric::AnimationDecode, at.elapsed());
+        let patch = decoded?;
+        ensure!(current(), "Session 已失效");
+        let at = Instant::now();
+        composer.apply(&patch, &core.pool, &current)?;
+        core.record(Metric::AnimationCompose, at.elapsed());
+    }
+    let (mut pass, mut next) = (0u32, start);
     loop {
-        for index in 0..metadata.frames {
+        while next < metadata.frames {
+            let index = next;
+            next += 1;
+            // ordinal 是帧在源序列里的绝对位置（第 pass 轮的第 index 帧），消费者据此拒绝重复、
+            // 跳号与轮次错乱；由 pass/index 直接算出，后退起点不会让它倒退。
+            let ordinal = u64::from(pass) * u64::from(metadata.frames) + u64::from(index);
             let credit = core.credit(key)?;
             let current = || core.current(key);
             let at = Instant::now();
@@ -707,12 +793,12 @@ fn produce(core: &Arc<Core>, key: SessionKey, request: &Request) -> Result<()> {
             if !core.publish(frame) {
                 return Ok(());
             }
-            ordinal = ordinal.checked_add(1).context("Frame Ordinal 已耗尽")?;
         }
         pass = pass.checked_add(1).context("动画扫描轮次溢出")?;
         if request.passes.is_some_and(|n| pass >= n.get()) {
             break;
         }
+        next = 0;
         composer.reset(); // 不跳过任何合成步骤；测试消费者可丢弃输出，但不能跳帧解码。
     }
     drop(composer);
