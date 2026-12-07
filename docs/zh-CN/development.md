@@ -1,6 +1,6 @@
 [English](../en/development.md) | [简体中文](development.md)
 
-<!-- doc-id: development; revision: 33; status: fullscreen-review -->
+<!-- doc-id: development; revision: 34; status: fullscreen-review -->
 
 # 开发状态与检查
 
@@ -80,12 +80,23 @@ ID 由表内位置决定且必须从 1 起连续，测试会钉住这一点（�
 自己合成出的画面不一致，代价是期望直通 alpha 的接收端在半透明边缘会偏暗。没有可复制的画面（还没上图、大图还在
 构建、或缓存已淘汰这份像素）与剪贴板被别的程序占着时，都会弹出可行动的中文提示，不会静默留下上一张。
 真实的剪贴板读写用例标记了 `#[ignore]`：**默认 `cargo test` 绝不碰宿主剪贴板**，只有显式运行才验证这条通路。
-显示方向按 `H` 触发水平镜像（`WindowAction::FlipHorizontal`）：这是纯显示变换——不写文件、不重新解码、不改纹理，只换 UV 的读法；
-`0` 会把镜像连同额外 Zoom/Pan 一起复位，切到另一张图也自动回到恒等方向。
-`R`/`Shift+R`（顺时针与逆时针 90°）**当前没有绑定**，原因不在交互层：`VSTile` 用同一个 `corner` 同时插值 position 与 uv，
-而 90°/270° 要求 uv 的两根轴跟着交换，两角矩形写不出来，硬接上去会把画面画成轴向转置的混合（实测期望 170 的位置读到 173）。
-方向的完整 D4 模型（带符号置换矩阵，与 EXIF Orientation 1..=8 同一个群）与几何换算已经在 `src/view_transform.rs` 落地并由测试钉住，
-接线只差给 quad 常量补一个 uv 轴基，那会改动 cbuffer 布局与既有 GPU 回读契约，因此单独一次收口。
+显示方向有三个键：`H` 沿屏幕竖直轴镜像（`WindowAction::FlipHorizontal`），`R`/`Shift+R` 顺时针与逆时针转 90°
+（`RotateClockwise` / `RotateCounterClockwise`）；右键菜单给的是同样三个动作，所以菜单行与按键是一个语义而不是两个。
+三者都是纯显示变换——不写文件、不重新解码、不改纹理，只换 UV 的读法。`0` 会把方向连同额外 Zoom/Pan 一起复位，
+切到另一张图也自动回到恒等方向，因为 `Shared::activate_view` 把新选择当作一次全新视图——所以大图还没激活完就先转，
+方向会被这条规则正当清掉，瓦片回读探针的时序就是照着这个排的。方向的完整 D4 模型（带符号置换矩阵，
+与 EXIF Orientation 1..=8 同一个群）在 `src/view_transform.rs`。90°/270° 光有"反向的矩形"不够：
+`VSTile` 与 `VSTileArray` 用同一个 `corner` 同时插值 position 与 uv，这两档还要求 uv 的两根轴跟着交换。
+于是两套常量缓冲各多出一个槽位——单图是 `QuadConstants::swap_uv`（缓冲从 32 字节变 48 字节），
+瓦片是 `TileInstance::swap_uv`（它落在 `slice` 之后本来就不用的对齐空位里，所以 48 字节的元素步长没有动），
+取值都来自 `ViewOrientation::swaps_axes()`，shader 在该槽非零时对 uv 改用 `corner.yx` 插值。
+没有这个槽位之前硬接键，画面会画成轴向转置的混合（实测期望 170 的位置读到 173），
+所以当时宁可不给这个键，也不给一个画错的键。现在
+`renderer::d3d11::interaction_tests::orientation_reaches_the_screen_as_reordered_pixels` 把六组按键序列
+（0/90/180/270/360，以及先镜像再转、先转再镜像——D4 非交换所以两者不同）逐通道钉住，
+并在旋转态下以最近邻取样复核 2 倍缩放的锚点；另有一条被 `#[ignore]` 的 Release 探针
+`renderer::d3d11::tests::release_tile_rotation_gpu_readback`，把客户区取成**旋转后的显示尺寸**，
+逐位回读瓦片路径的 34,833 个像素，期望值里因此不出现任何居中算术。该探针不在 13 步门禁之内，需要显式运行。
 窗口把位置与尺寸记在 `%LOCALAPPDATA%\Pixstride` 下的 `state.json`：四个整数（`x`、`y`、`width`、`height`）手写扁平
 JSON 而不是引入序列化依赖，这样写出端与解析端只有一条规则。退出时取 `GetWindowPlacement` 的正常态矩形，所以最大化
 状态下关掉程序不会记下一个铺满屏幕的坐标。启动时把记下的矩形按当前虚拟桌面钳制回来，并保留 48 像素的可见余量——

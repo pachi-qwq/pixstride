@@ -40,13 +40,12 @@ impl ViewOrientation {
         y: (0, 1),
     };
     /// 顺时针 90°（R 键）：显示 X 取原图 Y 的反向，显示 Y 取原图 X。
-    #[cfg(test)]
+    /// 这两行的非零分量落在不同轴上，即 `swaps_axes()` 为真——宽高互换与 uv 轴交换都由它决定。
     pub(crate) const ROTATE_90: Self = Self {
         x: (0, -1),
         y: (1, 0),
     };
     /// 逆时针 90°（Shift+R 键）。转 180° 没有独立按键，由两次顺时针得到，故不设常量。
-    #[cfg(test)]
     pub(crate) const ROTATE_270: Self = Self {
         x: (0, 1),
         y: (-1, 0),
@@ -74,19 +73,18 @@ impl ViewOrientation {
         next
     }
 
-    /// 顺时针旋转 90°。四次即回到恒等，因为旋转部分是 D4 的 4 阶子群。
+    /// 顺时针旋转 90°（R 键）。四次即回到恒等，因为旋转部分是 D4 的 4 阶子群。
     ///
-    /// 生产路径暂不绑定 R 键，原因不在 Rust 侧而在 HLSL：`VSTile` 用同一个 `corner` 同时插值
-    /// position 与 uv，而 90°/270° 要求 uv 的两根轴跟着交换——两角矩形表达不出来（恒等/180°/
-    /// 镜像都不交换轴，所以画得对）。接上 R 需要给 `TileTransform` 加一个 uv 转置标志并在
-    /// `VSTile` 里对 uv 取 `corner.yx`，那会改 cbuffer 布局与既有 GPU 契约，属另一次收口。
-    #[cfg(test)]
+    /// 几何层一直算得出这个方向，画不出来的是 GPU 那一侧：`VSTile`/`VSTileArray` 用同一个
+    /// `corner` 同时插值 position 与 uv，而 90°/270° 要求 uv 的两根轴跟着交换（恒等/180°/
+    /// 镜像都不交换轴，所以过去只有这三种画得对）。现在 cbuffer 多出一个交换标志，
+    /// shader 在该标志非零时对 uv 取 `corner.yx`——见 `renderer::d3d11::QuadConstants`
+    /// 与 `renderer::tiles::TileInstance::swap_uv`，两边都由 `swaps_axes()` 供值。
     pub(crate) fn rotated_cw(self) -> Self {
         Self::composed(Self::ROTATE_90, self)
     }
 
-    /// 逆时针旋转 90°，等价于顺时针三次。可见性与限制同 `rotated_cw`。
-    #[cfg(test)]
+    /// 逆时针旋转 90°（Shift+R 键），等价于顺时针三次。可见性与限制同 `rotated_cw`。
     pub(crate) fn rotated_ccw(self) -> Self {
         Self::composed(Self::ROTATE_270, self)
     }
@@ -315,7 +313,9 @@ impl ViewTransform {
     }
 
     /// 把原图矩形映射为 D3D NDC；两个角点各自换算，不做 min/max，因此瓦片的 destination 与
-    /// 槽内递增的 tile_uv 始终一一对应——旋转后的瓦片靠这个反向的 destination 显示成翻转内容。
+    /// 槽内递增的 tile_uv 始终一一对应。**这只解决符号**：镜像与 180° 靠反向的 destination
+    /// 就能画对，而 90°/270° 还要把 uv 的两根轴交换过来，那一步在 shader 的 `swap_uv` 里做，
+    /// 不在这里——所以调用方必须同时把 `swaps_axes()` 交给 GPU，缺了它 destination 对、内容轴向错。
     /// Y 轴由向下转为向上。
     pub(crate) fn ndc_rect(&self, rect: [f64; 4]) -> [f32; 4] {
         let a = self.image_to_client(self.source_to_view((rect[0], rect[1])));
@@ -331,7 +331,9 @@ impl ViewTransform {
     /// 普通图只提交可见 Quad 和对应 UV，避免巨大/负偏移成为非法 D3D11 Viewport。
     ///
     /// 两个数组共用同一对屏幕角点：destination 取显示矩形的左上/右下，UV 取这两个点换算回原图
-    /// 的位置。旋转因此不需要第二个矩形——UV 会自己反向，纹理内容按显示方向落到屏幕上。
+    /// 的位置。因此镜像与 180° 不需要第二个矩形——UV 会自己反向。90°/270° 还差一步：UV 的
+    /// **哪一根轴随屏幕 x 变**也要换，这不在矩形里，由调用方按 `swaps_axes()` 置 shader 的
+    /// `swap_uv`（见 `renderer::d3d11::QuadConstants`）。
     pub(crate) fn quad(&self) -> Option<[[f32; 4]; 2]> {
         let rect = self.visible_display_rect()?;
         let a = self.image_to_client((rect[0], rect[1]));

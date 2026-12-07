@@ -30,6 +30,10 @@ cbuffer TileTransform : register(b0)
 {
     float4 destination;
     float4 tile_uv;
+    // 90°/270° 要求 uv 的两根轴跟着交换（uv.x 随屏幕 y 变），只靠"两个对角点"的矩形写不出来：
+    // position 仍按 corner 插值，只有 uv 改用 corner.yx。flags.x 非零即交换。
+    // 这一整槽 16 字节是 cbuffer 对齐要求下的自然位置，与 Rust 侧 QuadConstants.swap_uv 一一对应。
+    uint4 flags;
 };
 
 VertexOutput VSTile(uint vertex_id : SV_VertexID)
@@ -41,7 +45,7 @@ VertexOutput VSTile(uint vertex_id : SV_VertexID)
     float2 corner = corners[vertex_id];
     VertexOutput output;
     output.position = float4(lerp(destination.xy, destination.zw, corner), 0, 1);
-    output.uv = lerp(tile_uv.xy, tile_uv.zw, corner);
+    output.uv = lerp(tile_uv.xy, tile_uv.zw, flags.x != 0 ? corner.yx : corner);
     return output;
 }
 
@@ -64,6 +68,9 @@ struct TileInstance
     float4 destination; // NDC 矩形：xy 左上、zw 右下
     float4 tile_uv;     // 槽位内的 UV 裁剪框：xy 左上、zw 右下（已按整槽尺寸归一化）
     uint slice;         // Texture2DArray 层号
+    // 与单图路径的 flags.x 同义：非零时 uv 改用 corner.yx。放在 slice 之后已有的
+    // 16 字节对齐空位里，所以元素步长仍是 48 字节，Rust 侧 TileInstance 同步这个字段。
+    uint swap_uv;
 };
 
 cbuffer TileInstances : register(b0)
@@ -89,7 +96,7 @@ TileArrayOutput VSTileArray(uint vertex_id : SV_VertexID, uint instance_id : SV_
 
     TileArrayOutput output;
     output.position = float4(lerp(tile.destination.xy, tile.destination.zw, corner), 0, 1);
-    output.uv = lerp(tile.tile_uv.xy, tile.tile_uv.zw, corner);
+    output.uv = lerp(tile.tile_uv.xy, tile.tile_uv.zw, tile.swap_uv != 0 ? corner.yx : corner);
     output.slice = tile.slice;
     return output;
 }

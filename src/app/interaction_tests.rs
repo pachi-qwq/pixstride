@@ -80,12 +80,23 @@ fn key_table_binds_orientation_keys_and_leaves_every_existing_key_alone() {
         Some(WindowAction::FlipHorizontal)
     );
 
-    // R 当前**故意**不绑定：GPU 的 uv 表示画不出需要交换 uv 轴的 90°/270°（理由与修法写在
-    // `view_transform::ViewOrientation::rotated_cw` 的注释上）。宁可没有这个键，也不给一个
-    // 把画面画成轴向转置的键。下面两条因此是那件事的台账：哪天 uv 轴基改好了，把它们改回
-    // Some(RotateClockwise / RotateCounterClockwise) 才是 R 真正接上的时刻。
-    assert_eq!(window::key_action(vk(VK_R.0), false, false, false), None);
-    assert_eq!(window::key_action(vk(VK_R.0), false, true, false), None);
+    // 旋转键：R 顺时针、Shift+R 逆时针。与 H 那条相反，这里 Shift **是**语义的一部分，
+    // 两个方向必须是两个不同动作（写成同一个，下面第二条照样绿而用户已经失灵）。
+    // 过去这里断言的是 None——因为 GPU 的 uv 表示画不出交换轴的旋转；`swap_uv` 接上之后
+    // 这两条翻成正向验收，配套的像素证据在 renderer::d3d11::interaction_tests。
+    assert_eq!(
+        window::key_action(vk(VK_R.0), false, false, false),
+        Some(WindowAction::RotateClockwise)
+    );
+    assert_eq!(
+        window::key_action(vk(VK_R.0), false, true, false),
+        Some(WindowAction::RotateCounterClockwise)
+    );
+    assert_ne!(
+        window::key_action(vk(VK_R.0), false, false, false),
+        window::key_action(vk(VK_R.0), false, true, false),
+        "Shift+R 与 R 落到了同一个动作上"
+    );
 
     // Ctrl+C 复制位图：只在按住 Ctrl 时成立，Shift 不参与，自动重复不触发。
     assert_eq!(
@@ -131,10 +142,22 @@ fn key_table_binds_orientation_keys_and_leaves_every_existing_key_alone() {
         None
     );
     // 菜单里的"移入回收站"必须与 Delete 是同一个动作（同一张语义表，不另造一套）。
+    // 按标签查而不是按数字 ID：ID 由表内位置推导，插一行就全体位移。
     assert_eq!(
-        window::action_for_command(15),
+        window::menu_action("移入回收站"),
         window::key_action(vk(VK_DELETE.0), false, false, false),
         "菜单的移入回收站与 Delete 不是同一个动作"
+    );
+    // 旋转的两个方向也各自与菜单同一，且互不相同（写成同一个动作，上面那条照样绿）。
+    assert_eq!(
+        window::menu_action("顺时针旋转 90°"),
+        window::key_action(vk(VK_R.0), false, false, false),
+        "菜单的顺时针旋转与 R 不是同一个动作"
+    );
+    assert_eq!(
+        window::menu_action("逆时针旋转 90°"),
+        window::key_action(vk(VK_R.0), false, true, false),
+        "菜单的逆时针旋转与 Shift+R 不是同一个动作"
     );
 
     // `.` / `,` 逐帧步进：不区分 Shift，但不吃 Ctrl，也不吃自动重复
@@ -157,9 +180,12 @@ fn key_table_binds_orientation_keys_and_leaves_every_existing_key_alone() {
     );
 
     // 三条"必须没有动作"：Ctrl 让给宿主、自动重复不反复镜像、未绑定键不生效。
+    // 旋转同样只认首次按下：按住 R 会在几秒内把画面转成幻灯片（键表上方的说明就是这条）。
     assert_eq!(window::key_action(vk(VK_R.0), true, false, false), None);
+    assert_eq!(window::key_action(vk(VK_R.0), true, true, false), None);
     assert_eq!(window::key_action(vk(VK_H.0), false, false, true), None);
     assert_eq!(window::key_action(vk(VK_R.0), false, false, true), None);
+    assert_eq!(window::key_action(vk(VK_R.0), false, true, true), None);
     for (control, shift, repeat) in [
         (false, false, false),
         (true, false, false),
@@ -467,9 +493,14 @@ fn real_key_presses_rotate_and_flip_through_the_production_path() -> Result<()> 
             ViewOrientation::IDENTITY
         );
 
-        // R 走真实消息通路必须**不**改变方向：这是对"键故意没接"的显式记录，不是漏测。
-        // 哪天 uv 轴基改好并把 R 接回来，这里要连同 key_table 与中英文档一起改。
-        for _ in 0..2 {
+        // R 走真实消息通路必须真的改方向：这里验的是"wparam → key_action → WindowAction →
+        // Shared 快照"这条链，像素级证据在 renderer::d3d11::interaction_tests。
+        // 期望写成 EXIF 编号（1 正常 / 6 顺时针 90° / 3 转 180°），因为 `exif_code` 是外部约定，
+        // 拿 rotated_cw() 的返回值当期望值就等于用被测函数自证。
+        // Shift+R 不在这里按：`WM_KEYDOWN` 的修饰键读的是 GetKeyState（线程键盘态），
+        // 合成消息改不动它，而真去注入 Shift 会打扰用户正在用的程序。逆时针那一支由上面的
+        // 键表用例（key_action 的 shift 分支）与像素用例（270° 那一步）分别钉住。
+        let mut press_r = || {
             // SAFETY: 只向本测试线程刚创建、仍存活的 HWND 同步发送值类型消息；
             // LPARAM 为 0 表示首次按下（无自动重复前缀）。
             unsafe {
@@ -481,12 +512,31 @@ fn real_key_presses_rotate_and_flip_through_the_production_path() -> Result<()> 
                 );
             }
             super::process_window_action(&mut context, &loader, hwnd);
+        };
+        for (press, expected_exif) in [(1, 6), (2, 3), (3, 8), (4, 1)] {
+            press_r();
             assert_eq!(
-                shared.current_snapshot().orientation,
-                ViewOrientation::IDENTITY,
-                "R 当前不该有动作；这条变红说明 uv 轴基已改好但没把键与文档一起接回来"
+                shared.current_snapshot().orientation.exif_code(),
+                expected_exif,
+                "第 {press} 次按下 R 之后显示方向不是 EXIF {expected_exif}"
             );
         }
+        // 按住不放的自动重复不得再转：四转回到恒等之后，重复消息必须什么都不做。
+        // SAFETY: 同上，只是把 lparam bit 30 置起来表示这是自动重复。
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_KEYDOWN,
+                Some(WPARAM(vk(VK_R.0) as usize)),
+                Some(LPARAM(1 << 30)),
+            );
+        }
+        super::process_window_action(&mut context, &loader, hwnd);
+        assert_eq!(
+            shared.current_snapshot().orientation.exif_code(),
+            1,
+            "自动重复的 R 仍然转了画面"
+        );
 
         // H 与 Shift 无关，两次一循环，同样走真实消息通路。
         for press in 1..=2 {

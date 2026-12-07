@@ -597,9 +597,8 @@ impl Shared {
     /// R / Shift+R：在显示空间再转 90°。这是纯显示变换——不写文件、不重新解码，
     /// 像素与 GPU 纹理原样不动，只换 UV 的读法；Fit/100% 的适配矩形由 ViewTransform 换宽高。
     ///
-    /// 只有测试在调用：GPU 侧的 uv 表示还画不出交换轴的旋转，R 键因此没接进生产分派，
-    /// 理由与修法写在 `view_transform::ViewOrientation::rotated_cw` 上。
-    #[cfg(test)]
+    /// 交换轴的那一步由渲染层把 `swaps_axes()` 交给 shader 的 `swap_uv` 完成；
+    /// 方向本身在这里唯一决定，菜单与快捷键共用同一个入口，不存在第二条旋转路径。
     pub(crate) fn rotate_view(&self, clockwise: bool) {
         self.publish(RequestOrigin::KeyInput, |pending| {
             pending.snapshot.orientation = if clockwise {
@@ -1043,9 +1042,11 @@ pub(crate) enum WindowAction {
     /// Delete：把当前图片**移入回收站**（不是永久删除），并把浏览位置交给下一张。
     DeleteImage,
     /// H：沿显示空间竖直轴镜像。只改视图，不写文件。
-    /// R / Shift+R 尚未绑定：quad 的 position 与 uv 共用同一个 corner，90 度这类
-    /// 需要交换 uv 轴的旋用在当前表示下写不出来（见 decision.tsv 的 P3-ORIENT-*）。
     FlipHorizontal,
+    /// R / Shift+R：在显示空间再转 90°。同样只改视图——文件、解码像素与 GPU 纹理都不动，
+    /// 换的是 UV 的读法（`swap_uv`）与 Fit/100% 矩形的宽高。
+    RotateClockwise,
+    RotateCounterClockwise,
     NavigationReleased {
         direction: isize,
         at: Instant,
@@ -1572,6 +1573,13 @@ fn process_window_action(
         WindowAction::FlipHorizontal => {
             window::cancel_drag(context);
             context.shared.flip_view();
+        }
+        WindowAction::RotateClockwise | WindowAction::RotateCounterClockwise => {
+            // 与镜像同处理：拖动中先取消拖动，转的是显示方向，不动解码与文件。
+            window::cancel_drag(context);
+            context
+                .shared
+                .rotate_view(matches!(action, WindowAction::RotateClockwise));
         }
         WindowAction::DeleteImage => {
             window::cancel_drag(context);

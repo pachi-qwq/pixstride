@@ -74,19 +74,24 @@ fn renderer_with_image(
     Ok((window, wake, shared, renderer))
 }
 
-/// 回读缓冲按 `target_pixels` 的保证紧密打包（每行取 desc.Width*4），这里按客户区宽度取像素。
-fn level_at(actual: &[u8], x: u32, y: u32) -> u8 {
+/// 回读一个像素的**完整四通道**（BGRA 存储）。这里返回整个 tuple 而不是某一个通道：
+/// 本分支出过"只比一个通道"的漏判（只坏 G 通道的旧版照样绿），所以判定单位就是 RGBA 全等。
+/// 灰阶源让 R/B 次序不参与判定，这是有意的——本用例要钉的是方向与轴向，不是色序。
+fn pixel_at(actual: &[u8], x: u32, y: u32) -> [u8; 4] {
     let pixel = &actual[(((y * CLIENT + x) * 4) as usize)..][..4];
+    let mut out = [0u8; 4];
+    out.copy_from_slice(pixel);
     assert_eq!(
-        pixel[0], pixel[2],
-        "灰阶回读被换了色序 pixel=({x},{y}) got={pixel:?}"
+        out[0], out[2],
+        "灰阶回读被换了色序 pixel=({x},{y}) got={out:?}"
     );
-    assert_eq!(
-        pixel[3], 255,
-        "不透明图的 alpha 不该是 {}/255 pixel=({x},{y})",
-        pixel[3]
-    );
-    pixel[0]
+    out
+}
+
+/// 某个源纹素应当显示成的完整 RGBA 值（不透明灰阶：三通道同值 + alpha 255）。
+fn rgba_of_texel(index: u8) -> [u8; 4] {
+    let level = source_level(index);
+    [level, level, level, 255]
 }
 
 /// 一步要施加的显示操作（作用在**当前**方向之上，与按键顺序一致）。
@@ -96,28 +101,38 @@ enum Key {
     Rotate,
     /// 水平镜像一次（对合运算）。
     Flip,
+    /// 视图复位（0 键），把方向放回恒等。D4 非交换，所以"先镜像再转"与"先转再镜像"
+    /// 必须各自从恒等起步比对；没有这一步，后一条用例测的就是前一条的残留状态。
+    Reset,
 }
 
-/// 标签、这一步新按的键、源纹素表（按行优先的显示顺序展开）。
-type OrientationStep = (&'static str, &'static [Key], Texels);
+/// 标签、这一步新按的键、旋转后的**显示**宽高、源纹素表（按行优先的显示顺序展开）。
+/// 显示宽重要显式给：90°/270° 之后块是 3×4 而不是 4×3，行跨度跟着变，
+/// 拿源图尺寸去索引期望表就会把两行读成一行。
+type OrientationStep = (&'static str, &'static [Key], (u32, u32), Texels);
 type Texels = [u8; SOURCE_TEXELS];
 
-/// 镜像与 180° 之后，屏幕上每个像素必须来自对应位置的源纹素。
+/// 八个显示方向里 D4 的这六种按键组合，屏幕上每个像素必须来自对应位置的源纹素。
 ///
-/// 源网格与期望表（行优先，数字是源纹素编号）：
+/// 源网格与期望表（行优先，数字是源纹素编号；90°/270° 的块是 3 宽 4 高）：
 /// ```text
-/// 源 4×3   0  1  2  3      恒等   [0,1,2,3,  4,5,6,7,  8,9,10,11]
-///          4  5  6  7      180°   [11,10,9,8, 7,6,5,4,  3,2,1,0]
-///          8  9 10 11      镜像H  [3,2,1,0,  7,6,5,4,  11,10,9,8]
-///                          H+180  [8,9,10,11, 4,5,6,7,  0,1,2,3]
+/// 源 4×3     0  1  2  3        恒等   [0,1,2,3,  4,5,6,7,  8,9,10,11]   4×3
+///            4  5  6  7        镜像H  [3,2,1,0,  7,6,5,4,  11,10,9,8]   4×3
+///            8  9 10 11        R 一次 [8,4,0,    9,5,1,    10,6,2,   11,7,3]  3×4
+///                               R 两次 [11,10,9,8, 7,6,5,4,  3,2,1,0]   4×3
+///                               R 三次 [3,7,11,   2,6,10,    1,5,9,    0,4,8]  3×4
+///                               H 再 R [11,7,3,   10,6,2,    9,5,1,    8,4,0]  3×4
+///                               R 再 H [0,4,8,    1,5,9,     2,6,10,   3,7,11] 3×4
 /// ```
-/// 读法：180° 是行列都反；水平镜像只反列；先镜像再转 180° 等于只反行（竖直镜像）。
+/// 读法：180° 是行列都反；水平镜像只反列；顺时针 90° 把源图左列自下而上抬成显示顶行
+/// （`new[r][c] = old[H-1-c][r]`）；先镜像再旋转与先旋转再镜像不同——D4 非交换，
+/// 这两行同时绿才证明按键顺序真的作用在"当前画面"上。
 ///
-/// 为什么没有 90°/270°：`VSTile` 用同一个 `corner` 同时插值 position 与 uv，而 90°/270° 要求
-/// uv 的两根轴跟着交换，两角矩形表达不出来。第一版把 90° 也写进来了，回读实测给出
+/// 这一支为什么值得逐位钉：`VSTile`/`VSTileArray` 用同一个 `corner` 同时插值 position 与 uv，
+/// 而 90°/270° 要求 uv 的两根轴跟着交换。上一轮没有交换开关时，接上 R 实测得到
 /// `173 200 227 / 123 150 177 / …`——整块画面被按轴转置混合（期望 170 的位置读到 173），
-/// 与"只是某个方向分支忘了接"完全不同。因此 R 键没接进生产分派，90°/270° 的正确性目前只在
-/// CPU 几何层钉着（`view_transform.rs` 的 quad 与 EXIF 等价性测试）。
+/// 那是表示上限而不是接线遗漏。现在 shader 按 `swap_uv` 对 uv 取 `corner.yx`，
+/// 所以这里读到的必须逐位等于上表，而不是"看起来转了"。
 #[test]
 fn orientation_reaches_the_screen_as_reordered_pixels() -> Result<()> {
     let dir = Directory::new()?;
@@ -142,40 +157,74 @@ fn orientation_reaches_the_screen_as_reordered_pixels() -> Result<()> {
     let image_levels: Vec<u8> = (0..SOURCE_TEXELS as u8).map(source_level).collect();
     let (_window, _wake, shared, renderer) = renderer_with_image(&image)?;
 
-    let steps: [OrientationStep; 6] = [
-        ("恒等", &[], [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]),
+    let steps: [OrientationStep; 9] = [
+        ("恒等", &[], (4, 3), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]),
         (
             "H 水平镜像",
             &[Key::Flip],
+            (4, 3),
             [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8],
         ),
         (
             "H 两次回到恒等",
             &[Key::Flip],
+            (4, 3),
             [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+        ),
+        // 顺时针 90°：源图左列自下而上变成显示顶行。这一支是 swap_uv 的直接证据。
+        (
+            "R 一次 90°",
+            &[Key::Rotate],
+            (3, 4),
+            [8, 4, 0, 9, 5, 1, 10, 6, 2, 11, 7, 3],
         ),
         (
             "R 两次 180°",
-            &[Key::Rotate, Key::Rotate],
+            &[Key::Rotate],
+            (4, 3),
             [11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0],
         ),
+        // 第三次按下 R 等于逆时针 90°：与 Shift+R 同一个方向，这里按顺序按键到达它。
         (
-            "R 再两次回到恒等",
-            &[Key::Rotate, Key::Rotate],
-            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+            "R 三次 270°",
+            &[Key::Rotate],
+            (3, 4),
+            [3, 7, 11, 2, 6, 10, 1, 5, 9, 0, 4, 8],
         ),
         (
-            "恒等下 H+180° 等于竖直镜像",
-            &[Key::Flip, Key::Rotate, Key::Rotate],
-            [8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3],
+            "R 四次回到恒等",
+            &[Key::Rotate],
+            (4, 3),
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+        ),
+        // D4 非交换：先镜像再转，与先转再镜像必须给出不同的画面。
+        (
+            "H 再 R",
+            &[Key::Reset, Key::Flip, Key::Rotate],
+            (3, 4),
+            [11, 7, 3, 10, 6, 2, 9, 5, 1, 8, 4, 0],
+        ),
+        (
+            "R 再 H",
+            &[Key::Reset, Key::Rotate, Key::Flip],
+            (3, 4),
+            [0, 4, 8, 1, 5, 9, 2, 6, 10, 3, 7, 11],
         ),
     ];
     let mut matched = 0usize;
-    for (label, keys, table) in steps {
+    for (label, keys, display, table) in steps {
         for key in keys {
             match key {
                 Key::Rotate => shared.rotate_view(true),
                 Key::Flip => shared.flip_view(),
+                // 复位会把模式一并带回"适应窗口"（0 键本来就这么定义），
+                // 而本用例的前提是 1:1 下每个显示像素对一个源纹素，所以复位后立刻设回原像素模式。
+                // 漏掉这一步的话画面会被 Fit 放大，读到的就是插值中间灰度而不是源纹素——
+                // 实测红在 "H 再 R 之后显示像素 (0,0) 应显示源纹素 11（亮度 230），实际 157"。
+                Key::Reset => {
+                    shared.reset_view();
+                    shared.set_view_mode(crate::app::ViewMode::NativePixels);
+                }
             }
         }
         let snapshot = shared.current_snapshot();
@@ -192,14 +241,20 @@ fn orientation_reaches_the_screen_as_reordered_pixels() -> Result<()> {
             "{label}：回读缓冲 {:#x} 字节与客户区尺寸不符，下面按 CLIENT 索引的假设不成立",
             actual.len(),
         );
-        for dy in 0..SOURCE_H {
-            for dx in 0..SOURCE_W {
-                let at = (dy * SOURCE_W + dx) as usize;
-                let want = source_level(table[at]);
-                let got = level_at(&actual, BLOCK_LEFT + dx, BLOCK_TOP + dy);
+        let (display_w, display_h) = display;
+        assert_eq!(
+            (display_w * display_h) as usize,
+            SOURCE_TEXELS,
+            "{label}：期望表的尺寸与源图不符"
+        );
+        for dy in 0..display_h {
+            for dx in 0..display_w {
+                let at = (dy * display_w + dx) as usize;
+                let want = rgba_of_texel(table[at]);
+                let got = pixel_at(&actual, BLOCK_LEFT + dx, BLOCK_TOP + dy);
                 assert_eq!(
                     got, want,
-                    "{label} 之后显示像素 ({dx},{dy}) 应显示源纹素 {}（亮度 {want}），实际 {got}",
+                    "{label} 之后显示像素 ({dx},{dy}) 应逐通道等于源纹素 {} 的 RGBA {want:?}，实际 {got:?}",
                     table[at],
                 );
                 matched += 1;
@@ -207,14 +262,55 @@ fn orientation_reaches_the_screen_as_reordered_pixels() -> Result<()> {
         }
         // 画面块左上一格必须是棋盘底色：证明上面读到的块确实落在手算的偏移上，
         // 而不是整幅都被图片盖住导致"读哪儿都对"。
-        let outside = level_at(&actual, BLOCK_LEFT - 1, BLOCK_TOP);
+        let outside = pixel_at(&actual, BLOCK_LEFT - 1, BLOCK_TOP);
         assert!(
-            !image_levels.contains(&outside),
-            "{label}：块外像素亮度 {outside} 落在源图亮度集合里，画面块的位置/尺寸假设不成立"
+            !image_levels.contains(&outside[0]),
+            "{label}：块外像素亮度 {} 落在源图亮度集合里，画面块的位置/尺寸假设不成立",
+            outside[0]
+        );
+        // 块外那一格必须**是不透明的棋盘**：alpha 为 0 意味着混合状态被动过，
+        // 那是方向改动不该触碰的东西。
+        assert_eq!(
+            outside[3], 255,
+            "{label}：块外像素 alpha={}，棋盘背景不该随方向改变混合状态",
+            outside[3]
         );
     }
+    // 缩放锚点在旋转态下也必须咬住同一个源纹素：先转到 90°，读出锚点那一格的纹素，
+    // 再切最近邻（消除插值，让"锚点没漂"成为可逐位判定的事）并以该格中心为锚放大 2 倍。
+    // 锚点漂了的话，这里读到的会是邻格纹素——而 CPU 几何层的
+    // `zoom_anchor_and_resize_hold_the_rotated_picture_still` 只看数字，看不到画上去的东西。
+    shared.reset_view();
+    shared.set_view_mode(crate::app::ViewMode::NativePixels);
+    shared.rotate_view(true);
+    let anchor_texel = 5; // 90° 表 row1 = [9,5,1] 的中格，屏幕坐标 (7,7)
+    let anchor_pixel = rgba_of_texel(anchor_texel);
+    let before = renderer.target_pixels()?;
+    assert_eq!(
+        pixel_at(&before, 7, 7),
+        anchor_pixel,
+        "旋转后放大前，锚点格就不是预期的纹素，下面那条锚点断言无从谈起"
+    );
+    drop(before);
+    shared.toggle_sampling();
+    shared.zoom_at(2.0, (7.5, 7.5));
+    let zoomed = shared.current_snapshot();
+    renderer.draw_content(&zoomed)?;
+    let actual = renderer.target_pixels()?;
+    assert_eq!(
+        actual.len(),
+        (CLIENT * CLIENT * 4) as usize,
+        "锚点复查时回读缓冲尺寸不符：{:#x}",
+        actual.len()
+    );
+    assert_eq!(
+        pixel_at(&actual, 7, 7),
+        anchor_pixel,
+        "以屏幕 (7.5,7.5) 为锚放大 2 倍之后，锚点格里已不是原来那个源纹素"
+    );
+    matched += 1;
     println!(
-        "VIEW orientation pixels={matched} cases={} orientations=\"identity,mirror,mirror^2,180,180^2,mirror+180\" source={SOURCE_W}x{SOURCE_H} client={CLIENT}x{CLIENT} block=({BLOCK_LEFT},{BLOCK_TOP}) (90/270 excluded: uv axes need a swap the current quad representation cannot express)",
+        "VIEW orientation pixels={matched} cases={} orientations=\"identity,mirror,mirror^2,90,180,270,360,mirror+90,90+mirror\" source={SOURCE_W}x{SOURCE_H} client={CLIENT}x{CLIENT} block=({BLOCK_LEFT},{BLOCK_TOP}) uv_axis_swap=shader rotated_zoom_anchor=texel{anchor_texel}",
         steps.len(),
     );
     drop(renderer);

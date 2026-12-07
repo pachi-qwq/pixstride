@@ -22,7 +22,7 @@ use windows::{
             Input::KeyboardAndMouse::{
                 GetKeyState, ReleaseCapture, SetCapture, VK_0, VK_1, VK_C, VK_CONTROL, VK_DELETE,
                 VK_END, VK_F, VK_F4, VK_H, VK_HOME, VK_LEFT, VK_N, VK_NEXT, VK_O, VK_OEM_COMMA,
-                VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PRIOR, VK_RIGHT, VK_SHIFT,
+                VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PRIOR, VK_R, VK_RIGHT, VK_SHIFT,
             },
             Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP},
             WindowsAndMessaging::{
@@ -715,8 +715,13 @@ pub(crate) fn key_action(
         // 0 重置为适应窗口；1 仍是既有的原始像素（100%），两条不互相覆盖。
         (key, false, _, _) if key == VK_0.0 as u32 => Some(WindowAction::ResetView),
         // 显示镜像：H。Shift+H 与 H 同义，避免为同一个动作编出第二条语义；自动重复不触发。
-        // R / Shift+R 暂时不绑定——见 WindowAction::FlipHorizontal 上的说明。
         (key, false, _, false) if key == VK_H.0 as u32 => Some(WindowAction::FlipHorizontal),
+        // 显示旋转：R 顺时针、Shift+R 逆时针。Shift 在这里**是**语义的一部分（两个方向），
+        // 与 H 那条"Shift 不参与"正好相反，所以两条不能图省事合并成同一条件。
+        (key, false, false, false) if key == VK_R.0 as u32 => Some(WindowAction::RotateClockwise),
+        (key, false, true, false) if key == VK_R.0 as u32 => {
+            Some(WindowAction::RotateCounterClockwise)
+        }
         // Ctrl+C 复制当前画面。Shift 不参与（Ctrl+Shift+C 是同一个意图）；自动重复不触发，
         // 否则按住不放会一遍遍重写剪贴板，也会让别的程序反复丢失剪贴板链上的位置。
         (key, true, _, false) if key == VK_C.0 as u32 => Some(WindowAction::CopyImage),
@@ -747,20 +752,23 @@ fn menu_commands() -> Vec<(u32, &'static str, WindowAction)> {
         (1, "打开图片…", WindowAction::Open),
         (2, "复制图片", WindowAction::CopyImage),
         (3, "水平镜像", WindowAction::FlipHorizontal),
-        (4, "上一张", WindowAction::Previous),
-        (5, "下一张", WindowAction::Next),
-        (6, "第一张", WindowAction::First),
-        (7, "最后一张", WindowAction::Last),
-        (8, "适应窗口", WindowAction::Fit),
-        (9, "原始像素 1:1", WindowAction::NativePixels),
-        (10, "放大", WindowAction::ZoomIn),
-        (11, "缩小", WindowAction::ZoomOut),
-        (12, "重置视图", WindowAction::ResetView),
-        (13, "切换取样：最近邻", WindowAction::ToggleSampling),
-        (14, "暂停 / 继续播放", WindowAction::ToggleAnimation),
+        // 旋转与镜像并排：三者都是"只改显示方向"，菜单里挨着放，用户能看出它们是一组。
+        (4, "顺时针旋转 90°", WindowAction::RotateClockwise),
+        (5, "逆时针旋转 90°", WindowAction::RotateCounterClockwise),
+        (6, "上一张", WindowAction::Previous),
+        (7, "下一张", WindowAction::Next),
+        (8, "第一张", WindowAction::First),
+        (9, "最后一张", WindowAction::Last),
+        (10, "适应窗口", WindowAction::Fit),
+        (11, "原始像素 1:1", WindowAction::NativePixels),
+        (12, "放大", WindowAction::ZoomIn),
+        (13, "缩小", WindowAction::ZoomOut),
+        (14, "重置视图", WindowAction::ResetView),
+        (15, "切换取样：最近邻", WindowAction::ToggleSampling),
+        (16, "暂停 / 继续播放", WindowAction::ToggleAnimation),
         // 破坏性动作排在分隔线之后、且写明去向：菜单里的这一行就是"进回收站"，
         // 不是"删除"。ID 仍然由表内位置决定，测试会钉住连续性。
-        (15, "移入回收站", WindowAction::DeleteImage),
+        (17, "移入回收站", WindowAction::DeleteImage),
     ]
 }
 
@@ -769,6 +777,17 @@ pub(crate) fn action_for_command(id: u32) -> Option<WindowAction> {
     menu_commands()
         .into_iter()
         .find(|(known, _, _)| *known == id)
+        .map(|(_, _, action)| action)
+}
+
+/// 按**菜单标签**取动作。只给测试用：ID 由表内位置推导，插一行就全体位移，
+/// 用字面 ID 断言"菜单某项 == 某按键"等于把行的位置当成契约。标签才是用户看见的东西，
+/// 所以键表/菜单一致这类断言应当按标签查（本轮接入 R 时正被这个坑咬到两次）。
+#[cfg(test)]
+pub(crate) fn menu_action(label: &str) -> Option<WindowAction> {
+    menu_commands()
+        .into_iter()
+        .find(|(_, known, _)| *known == label)
         .map(|(_, _, action)| action)
 }
 
@@ -891,39 +910,38 @@ mod tests {
     }
 
     /// 键表与菜单表必须给出**同一套**动作语义：同一个意图在两条入口上是同一个枚举值。
+    ///
+    /// 查行按**菜单标签**而不是数字 ID：ID 由表内位置推导，插一行就全体位移，
+    /// 拿字面 ID 断言等于把"这一行在第几位"当成了契约（本轮加旋转项时正踩在这个坑上）。
+    /// 标签才是用户看得见、也因此真正需要与按键保持一致的东西。
     #[test]
     fn menu_and_keyboard_agree_on_the_same_actions() {
         // H 与"水平镜像"、N 与"切换取样"、Ctrl+C 与"复制图片"必须落在同一个动作上。
-        let menu = |id| action_for_command(id);
-        assert_eq!(
-            menu(2),
-            key_action(VK_C.0 as u32, true, false, false),
-            "菜单的复制与 Ctrl+C 不是同一个动作"
-        );
-        assert_eq!(
-            menu(3),
-            key_action(VK_H.0 as u32, false, false, false),
-            "菜单的水平镜像与 H 不是同一个动作"
-        );
-        assert_eq!(
-            menu(13),
-            key_action(VK_N.0 as u32, false, false, false),
-            "菜单的取样切换与 N 不是同一个动作"
-        );
-        assert_eq!(
-            menu(12),
-            key_action(VK_0.0 as u32, false, false, false),
-            "菜单的重置视图与 0 不是同一个动作"
-        );
-        assert_eq!(
-            menu(8),
-            key_action(VK_F.0 as u32, false, false, false),
-            "菜单的适应窗口与 F 不是同一个动作"
-        );
-        assert_eq!(
-            menu(14),
-            key_action(0x20, false, false, false),
-            "菜单的暂停继续与 Space 不是同一个动作"
+        let action_of = |label: &str| -> Option<WindowAction> {
+            menu_action(label).or_else(|| panic!("菜单里没有 {label:?} 这一项"))
+        };
+        let pairs = [
+            ("复制图片", VK_C.0 as u32, true, false),
+            ("水平镜像", VK_H.0 as u32, false, false),
+            ("顺时针旋转 90°", VK_R.0 as u32, false, false),
+            ("逆时针旋转 90°", VK_R.0 as u32, false, true),
+            ("切换取样：最近邻", VK_N.0 as u32, false, false),
+            ("重置视图", VK_0.0 as u32, false, false),
+            ("适应窗口", VK_F.0 as u32, false, false),
+            ("暂停 / 继续播放", 0x20, false, false),
+        ];
+        for (label, vkey, control, shift) in pairs {
+            assert_eq!(
+                action_of(label),
+                key_action(vkey, control, shift, false),
+                "菜单的 {label:?} 与按键 (vkey={vkey:#X}, ctrl={control}, shift={shift}) 不是同一个动作"
+            );
+        }
+        // 旋转的两个方向必须是**不同**动作；写成同一个就等于 Shift+R 失灵而上面那条断言照样绿。
+        assert_ne!(
+            action_of("顺时针旋转 90°"),
+            action_of("逆时针旋转 90°"),
+            "两个旋转方向共用了一个动作"
         );
     }
 

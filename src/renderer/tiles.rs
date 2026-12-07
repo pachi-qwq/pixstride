@@ -68,8 +68,12 @@ struct TileInstance {
     destination: [f32; 4],
     tile_uv: [f32; 4],
     slice: u32,
-    /// 补齐 16 字节，对应 cbuffer 里 `uint` 之后的隐式填充。
-    _padding: [u32; 3],
+    /// 非零时 shader 对 uv 改用 `corner.yx`，即 90°/270° 需要的轴交换。
+    /// 它占的是 cbuffer 里 `uint` 之后本来就不参与使用的对齐空位，所以步长仍是 48 字节；
+    /// 与单图路径 `QuadConstants::swap_uv` 同义（见 `renderer::d3d11`）。
+    swap_uv: u32,
+    /// 补齐 16 字节，对应 cbuffer 里两个 `uint` 之后的隐式填充。
+    _padding: [u32; 2],
 }
 const _: () = assert!(std::mem::size_of::<TileInstance>() == 48);
 
@@ -1027,6 +1031,8 @@ impl Tiles {
             (preview.height + 2) as f32 / dim,
         ];
         let preview_slot = scene.atlas.slots.preview;
+        // 方向对所有实例相同：destination 已经是"方向之后"的矩形，剩下要交的只是 uv 的两根轴。
+        let swap_uv = u32::from(snapshot.orientation.swaps_axes());
         let mut instances = [TileInstance::default(); MAX_TILE_INSTANCES];
         let mut count = 0usize;
         for piece in &scene.pieces {
@@ -1052,7 +1058,8 @@ impl Tiles {
                 destination: piece.rect,
                 tile_uv: uv,
                 slice,
-                _padding: [0; 3],
+                swap_uv,
+                _padding: [0; 2],
             };
             count += 1;
         }
@@ -1230,7 +1237,9 @@ fn preview_instance(
         destination: view.ndc_rect([0.0, 0.0, f64::from(source.0), scanned]),
         tile_uv: [0.0, 0.0, 1.0, rows as f32 / total_rows as f32],
         slice: 0,
-        _padding: [0; 3],
+        // 生长中的粗览同样要跟着方向交换 uv，否则构建期间转 90° 会画出一个轴向混合的预览。
+        swap_uv: u32::from(snapshot.orientation.swaps_axes()),
+        _padding: [0; 2],
     })
 }
 
@@ -1288,6 +1297,13 @@ mod tests {
         assert!(source.contains("Texture2DArray tile_atlas : register(t0);"));
         assert!(source.contains("cbuffer TileInstances : register(b0)"));
         assert!(source.contains("nointerpolation uint slice : TEXCOORD1"));
+        // 90°/270° 靠交换 uv 轴画出来，两条路径各有一个开关，两边都必须还在：
+        // swap_uv 只有落在 slice 之后那段本来就不用的对齐空位里，元素步长才仍是 48；
+        // 把它挪到某个 float4 前面就会变 64，上面的 size_of 断言随之红。
+        assert!(source.contains("uint swap_uv;"));
+        assert!(source.contains("tile.swap_uv != 0 ? corner.yx : corner"));
+        assert!(source.contains("uint4 flags;"));
+        assert!(source.contains("flags.x != 0 ? corner.yx : corner"));
     }
 
     /// 小层瓦片的裁剪框必须留在自己的 (w+2)×(h+2) 区域内；满尺寸瓦片结果须与旧公式逐位相同。

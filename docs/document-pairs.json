@@ -98,7 +98,7 @@
       "id": "development",
       "en": "docs/en/development.md",
       "zh-CN": "docs/zh-CN/development.md",
-      "revision": 33,
+      "revision": 34,
       "shared_literals": [
         "3.11",
         "1.96.0",
@@ -143,7 +143,11 @@
         "FrameStepForward",
         "animation_step",
         "allow_step",
-        "fixture root"
+        "fixture root",
+        "RotateClockwise",
+        "QuadConstants::swap_uv",
+        "TileInstance::swap_uv",
+        "corner.yx"
       ]
     },
     {

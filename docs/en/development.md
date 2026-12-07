@@ -1,6 +1,6 @@
 [English](development.md) | [简体中文](../zh-CN/development.md)
 
-<!-- doc-id: development; revision: 33; status: fullscreen-review -->
+<!-- doc-id: development; revision: 34; status: fullscreen-review -->
 
 # Development status and checks
 
@@ -106,16 +106,27 @@ is that receivers expecting straight alpha see slightly dark translucent edges. 
 yet, a large picture still building, or the cache having dropped those pixels) or another program holds the clipboard, an
 actionable Chinese message appears instead of silently leaving the previous picture there. The test that really touches the
 clipboard is marked `#[ignore]`: **the default `cargo test` never writes to the host clipboard**.
-`H` mirrors the current picture along the screen's vertical axis (`WindowAction::FlipHorizontal`). It is a display-only
-transform: nothing is written to disk, nothing is re-decoded, the texture is untouched, and only how the UV is read
-changes. `0` resets the mirror together with any extra zoom and pan, and opening another image returns to the identity
-orientation on its own. `R`/`Shift+R` (90° clockwise and counter-clockwise) are **not bound yet**, and the reason is not
-in the input layer: `VSTile` interpolates position and uv from the same `corner`, so a 90° or 270° turn would have to
-swap the two uv axes, which a two-corner rectangle cannot express — wiring it up regardless would render an
-axis-transposed blend (a texel expected at level 170 measured 173). The full D4 model (signed permutation matrices, the
-same group as EXIF Orientation 1..=8) and its geometry already live in `src/view_transform.rs` and are pinned by tests;
-binding the key only needs a uv axis basis in the quad constants, which changes the constant-buffer layout and the
-existing GPU readback contracts and therefore gets its own pass.
+`H` mirrors the current picture along the screen's vertical axis (`WindowAction::FlipHorizontal`), and `R`/`Shift+R`
+turn it 90° clockwise / counter-clockwise (`RotateClockwise` / `RotateCounterClockwise`); the context menu offers the
+same three actions, so a menu row and its key are one meaning, not two. All three are display-only transforms: nothing
+is written to disk, nothing is re-decoded, the texture is untouched, and only how the UV is read changes. `0` resets the
+orientation together with any extra zoom and pan, and opening another image returns to the identity orientation on its
+own, because `Shared::activate_view` treats a new selection as a fresh view — so rotate before a large picture finishes
+activating and the rotation is legitimately cleared, which the tile readback probe has to sequence around.
+The full D4 model (signed permutation matrices, the same group as EXIF Orientation 1..=8) lives in
+`src/view_transform.rs`. A 90°/270° turn needs more than a reversed rectangle: `VSTile` and `VSTileArray` interpolate
+position and uv from the same `corner`, and for those two elements the uv axes must also swap. The constant buffers
+therefore carry one extra slot each — `QuadConstants::swap_uv` (48 bytes, up from 32) for a single picture and
+`TileInstance::swap_uv` for tiles, which sits in the alignment padding after `slice` so the 48-byte stride does not
+move — filled from `ViewOrientation::swaps_axes()`, with the shader interpolating uv from `corner.yx` when it is set.
+Before that slot existed, wiring the key up rendered an axis-transposed blend (a texel expected at level 170 measured
+173), which is why the key was withheld rather than shipped half-right. Now
+`renderer::d3d11::interaction_tests::orientation_reaches_the_screen_as_reordered_pixels` pins six key sequences
+(0/90/180/270/360 plus mirror-then-rotate and rotate-then-mirror, which differ because D4 is not abelian) bit-exactly on
+all four channels, including the zoom anchor re-checked at 2× with nearest sampling while rotated; and the ignored
+release probe `renderer::d3d11::tests::release_tile_rotation_gpu_readback` reads back 34,833 pixels of the tile path at
+90° with a client sized to the rotated display, so the expectation contains no centering arithmetic. That probe is not
+one of the 13 gate steps and runs explicitly.
 The window remembers its position and size in `state.json` under `%LOCALAPPDATA%\Pixstride`: four integers
 (`x`, `y`, `width`, `height`) written by hand instead of through a serialization dependency, so writer and parser stay
 one rule. On exit the rectangle comes from `GetWindowPlacement`'s normal-position field, so closing the program while
