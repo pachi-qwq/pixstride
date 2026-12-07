@@ -1,6 +1,6 @@
 [English](../en/development.md) | [简体中文](development.md)
 
-<!-- doc-id: development; revision: 26; status: fullscreen-review -->
+<!-- doc-id: development; revision: 27; status: fullscreen-review -->
 
 # 开发状态与检查
 
@@ -51,6 +51,11 @@ WebP、ICO 或 TIFF；按 `Ctrl+O` 打开原生文件对话框，按 Left/Right 
 而 90°/270° 要求 uv 的两根轴跟着交换，两角矩形写不出来，硬接上去会把画面画成轴向转置的混合（实测期望 170 的位置读到 173）。
 方向的完整 D4 模型（带符号置换矩阵，与 EXIF Orientation 1..=8 同一个群）与几何换算已经在 `src/view_transform.rs` 落地并由测试钉住，
 接线只差给 quad 常量补一个 uv 轴基，那会改动 cbuffer 布局与既有 GPU 回读契约，因此单独一次收口。
+窗口把位置与尺寸记在 `%LOCALAPPDATA%\Pixstride` 下的 `state.json`：四个整数（`x`、`y`、`width`、`height`）手写扁平
+JSON 而不是引入序列化依赖，这样写出端与解析端只有一条规则。退出时取 `GetWindowPlacement` 的正常态矩形，所以最大化
+状态下关掉程序不会记下一个铺满屏幕的坐标。启动时把记下的矩形按当前虚拟桌面钳制回来，并保留 48 像素的可见余量——
+拔掉副屏之后窗口还能被拖回来靠的就是这一步；尺寸为 0 或大于整个桌面则放弃恢复。文件缺失、被截断或字段不是数字都
+不算错误，直接退回默认窗口位置。测试构建既不读也不写这个文件，因此探针不会在宿主机上留下任何东西。
 普通图、GIF 及符合条件的超大 PNG Tile
 共用鼠标锚点缩放和左键拖动平移。切图保留模式、重置额外 Zoom/Pan；GIF 换帧保留视图。Resize 保持客户区中心下的图像位置。退出时，stdout 输出有界计时样本和缓存计数。
 Release 可执行文件为 `target/release/pixstride.exe`。功能范围和限制见 [阶段 B](stage-b.md) 与 [阶段 C](stage-c.md)。

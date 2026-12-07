@@ -1,6 +1,6 @@
 [English](development.md) | [简体中文](../zh-CN/development.md)
 
-<!-- doc-id: development; revision: 26; status: fullscreen-review -->
+<!-- doc-id: development; revision: 27; status: fullscreen-review -->
 
 # Development status and checks
 
@@ -66,7 +66,15 @@ swap the two uv axes, which a two-corner rectangle cannot express — wiring it 
 axis-transposed blend (a texel expected at level 170 measured 173). The full D4 model (signed permutation matrices, the
 same group as EXIF Orientation 1..=8) and its geometry already live in `src/view_transform.rs` and are pinned by tests;
 binding the key only needs a uv axis basis in the quad constants, which changes the constant-buffer layout and the
-existing GPU readback contracts and therefore gets its own pass. Ordinary images, GIF and eligible
+existing GPU readback contracts and therefore gets its own pass.
+The window remembers its position and size in `state.json` under `%LOCALAPPDATA%\Pixstride`: four integers
+(`x`, `y`, `width`, `height`) written by hand instead of through a serialization dependency, so writer and parser stay
+one rule. On exit the rectangle comes from `GetWindowPlacement`'s normal-position field, so closing the program while
+maximized does not store a fullscreen rectangle. On startup the stored rectangle is clamped back onto the current
+virtual desktop with 48 pixels kept visible, which is what makes a window left behind on a detached monitor reachable
+again; a size of zero, or one larger than the desktop, is discarded rather than restored. A missing, truncated or
+non-numeric file is not an error — startup falls back to the default window position. Test builds neither read nor
+write the file, so no probe leaves anything on the host. Ordinary images, GIF and eligible
 large-PNG Tiles share cursor-anchored wheel zoom and left-drag pan. New images retain the mode and
 reset extra Zoom/Pan; GIF frame changes retain the view. Resize keeps the image point under the client center. On exit, stdout prints bounded timing samples and cache
 counters. The Release executable is `target/release/pixstride.exe`. Feature details and limits are in
