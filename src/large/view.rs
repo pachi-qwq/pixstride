@@ -15,12 +15,13 @@ pub(crate) struct Piece {
 
 /// 使用已校验的预览索引计算可见区域；零窗口或图像完全移出视口时返回空列表。
 pub(crate) fn pieces(plan: &Plan, snapshot: &RenderSnapshot, preview: usize) -> Vec<Piece> {
-    let Some(view) = ViewTransform::new(
+    let Some(view) = ViewTransform::oriented(
         (plan.size.width, plan.size.height),
         (snapshot.width, snapshot.height),
         snapshot.view_mode,
         snapshot.zoom,
         snapshot.pan,
+        snapshot.orientation,
     ) else {
         return Vec::new();
     };
@@ -155,7 +156,7 @@ pub(crate) fn prefetch(
 mod tests {
     use super::*;
     use crate::{
-        app::{RequestOrigin, ViewMode},
+        app::{RequestOrigin, ViewMode, ViewOrientation},
         large::stream::PngSize,
     };
     #[test]
@@ -184,6 +185,7 @@ mod tests {
             view_mode: ViewMode::Fit,
             zoom: 1.0,
             pan: (0.0, 0.0),
+            orientation: ViewOrientation::IDENTITY,
         };
         let fit = pieces(&plan, &s, preview);
         assert!(!fit.is_empty() && fit.len() <= MAX_VISIBLE);
@@ -229,6 +231,7 @@ mod tests {
             view_mode: ViewMode::NativePixels,
             zoom: 1.0,
             pan: (0.0, 0.0),
+            orientation: ViewOrientation::IDENTITY,
         };
         // NativePixels 的独立公式：offset=(-824,-362)+pan；四角分别对齐客户区边缘。
         for (pan, corner) in [
@@ -300,6 +303,7 @@ mod tests {
             view_mode: ViewMode::NativePixels,
             zoom: 1.0,
             pan: (0.0, 0.0),
+            orientation: ViewOrientation::IDENTITY,
         };
         let parts = pieces(&plan, &s, preview);
         assert_eq!(parts.len(), 2);

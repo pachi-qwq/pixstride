@@ -1,6 +1,6 @@
 [English](../en/development.md) | [简体中文](development.md)
 
-<!-- doc-id: development; revision: 25; status: fullscreen-review -->
+<!-- doc-id: development; revision: 26; status: fullscreen-review -->
 
 # 开发状态与检查
 
@@ -45,6 +45,12 @@ WebP、ICO 或 TIFF；按 `Ctrl+O` 打开原生文件对话框，按 Left/Right 
 `+`/`-` 以视口中心为锚点按 1.25 倍阶梯缩放，`0` 重置为 Fit，双击在 Fit 与 1:1 之间切换，拖入单张图片或整个文件夹
 会通过 `WM_DROPFILES` 直接打开（文件夹取浏览顺序里的第一张）。标题栏按 `file | width×height | zoom% | index/total` 的形式组合显示（文件名、宽×高、缩放百分比、序号/总数），
 暂时拿不到的段落直接省略。
+显示方向按 `H` 触发水平镜像（`WindowAction::FlipHorizontal`）：这是纯显示变换——不写文件、不重新解码、不改纹理，只换 UV 的读法；
+`0` 会把镜像连同额外 Zoom/Pan 一起复位，切到另一张图也自动回到恒等方向。
+`R`/`Shift+R`（顺时针与逆时针 90°）**当前没有绑定**，原因不在交互层：`VSTile` 用同一个 `corner` 同时插值 position 与 uv，
+而 90°/270° 要求 uv 的两根轴跟着交换，两角矩形写不出来，硬接上去会把画面画成轴向转置的混合（实测期望 170 的位置读到 173）。
+方向的完整 D4 模型（带符号置换矩阵，与 EXIF Orientation 1..=8 同一个群）与几何换算已经在 `src/view_transform.rs` 落地并由测试钉住，
+接线只差给 quad 常量补一个 uv 轴基，那会改动 cbuffer 布局与既有 GPU 回读契约，因此单独一次收口。
 普通图、GIF 及符合条件的超大 PNG Tile
 共用鼠标锚点缩放和左键拖动平移。切图保留模式、重置额外 Zoom/Pan；GIF 换帧保留视图。Resize 保持客户区中心下的图像位置。退出时，stdout 输出有界计时样本和缓存计数。
 Release 可执行文件为 `target/release/pixstride.exe`。功能范围和限制见 [阶段 B](stage-b.md) 与 [阶段 C](stage-c.md)。

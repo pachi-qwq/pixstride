@@ -12,14 +12,17 @@ use std::{
 use anyhow::{Context, Result};
 use windows::{
     Win32::{
-        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        Foundation::{
+            ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT,
+            RECT, WPARAM,
+        },
         Graphics::Gdi::{BeginPaint, EndPaint, HBRUSH, PAINTSTRUCT, ScreenToClient},
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Input::KeyboardAndMouse::{
                 GetKeyState, ReleaseCapture, SetCapture, VK_0, VK_1, VK_CONTROL, VK_END, VK_F,
-                VK_F4, VK_HOME, VK_LEFT, VK_NEXT, VK_O, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR,
-                VK_RIGHT,
+                VK_F4, VK_H, VK_HOME, VK_LEFT, VK_NEXT, VK_O, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR,
+                VK_RIGHT, VK_SHIFT,
             },
             Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP},
             WindowsAndMessaging::{
@@ -188,7 +191,14 @@ pub(crate) fn create_main_window(context: &mut Box<WindowContext>) -> Result<HWN
 
     // SAFETY: `window_class` 及其回调指针在注册期间有效；引用的字符串均为静态 UTF-16 字面量。
     if unsafe { RegisterClassW(&window_class) } == 0 {
-        return Err(Error::from_thread()).context("注册 Win32 窗口类失败");
+        // 类名是进程级资源，重复注册返回 ERROR_CLASS_ALREADY_EXISTS 而不是失败：同一个类描述
+        // （同一个 window_proc、同一批样式）已经生效，复用即可。窗口销毁不会注销类，所以任何
+        // "再次建窗"的路径——包括同一进程里并行的窗口化测试——都会走到这一支。只有别的错误
+        // 才是真失败，此时保留 Win32 错误码向上报。
+        // SAFETY: GetLastError 读取紧随其后的线程最后一次失败码。
+        if unsafe { GetLastError() } != ERROR_CLASS_ALREADY_EXISTS {
+            return Err(Error::from_thread()).context("注册 Win32 窗口类失败");
+        }
     }
 
     let context_pointer = (&mut **context) as *mut WindowContext as *const c_void;
@@ -382,26 +392,15 @@ unsafe extern "system" fn window_proc(
             let input_started = Instant::now();
             // SAFETY: GetKeyState 查询当前 UI 线程键盘状态，不接收指针或外部缓冲区。
             let control_down = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
-            context.action = match (wparam.0 as u32, control_down) {
-                (0x20, false) if lparam.0 & (1 << 30) == 0 => Some(WindowAction::ToggleAnimation),
-                (key, true) if key == VK_O.0 as u32 => Some(WindowAction::Open),
-                (key, _) if key == VK_LEFT.0 as u32 => Some(WindowAction::Previous),
-                (key, _) if key == VK_RIGHT.0 as u32 => Some(WindowAction::Next),
-                (key, false) if key == VK_F.0 as u32 => Some(WindowAction::Fit),
-                (key, false) if key == VK_1.0 as u32 => Some(WindowAction::NativePixels),
-                // Home/End 与 PageUp/PageDown：长按目录时逐个按方向键太慢，这里给绝对与批量跳转。
-                (key, false) if key == VK_HOME.0 as u32 => Some(WindowAction::First),
-                (key, false) if key == VK_END.0 as u32 => Some(WindowAction::Last),
-                (key, false) if key == VK_PRIOR.0 as u32 => Some(WindowAction::PagePrevious),
-                (key, false) if key == VK_NEXT.0 as u32 => Some(WindowAction::PageNext),
-                // 数字键区与主键盘的 +/- 在 VK_OEM_PLUS/MINUS 上是同一个虚拟键，shift 状态不区分，
-                // 因此这里不加 control 条件也不至于吃掉 Ctrl+Plus。
-                (key, false) if key == VK_OEM_PLUS.0 as u32 => Some(WindowAction::ZoomIn),
-                (key, false) if key == VK_OEM_MINUS.0 as u32 => Some(WindowAction::ZoomOut),
-                // 0 重置为适应窗口；1 仍是既有的原始像素（100%），两条不互相覆盖。
-                (key, false) if key == VK_0.0 as u32 => Some(WindowAction::ResetView),
-                _ => None,
-            };
+            // SAFETY: 同上，Shift 也只读当前线程的键盘状态。
+            let shift_down = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+            context.action = key_action(
+                wparam.0 as u32,
+                control_down,
+                shift_down,
+                // lparam bit 30 = 自动重复前缀；按住不放时系统会连续投 WM_KEYDOWN。
+                lparam.0 & (1 << 30) != 0,
+            );
             context
                 .shared
                 .record(Metric::InputHandling, input_started.elapsed());
@@ -531,6 +530,43 @@ fn mouse_position(value: LPARAM) -> (i32, i32) {
         (value.0 as u16 as i16) as i32,
         ((value.0 >> 16) as u16 as i16) as i32,
     )
+}
+
+/// 虚拟键与修饰位 → 窗口动作。这张表单独成为函数，是为了让"哪个键触发什么"第一次可以在
+/// 不建窗口、不发消息的前提下被逐条判定（`src/app/interaction_tests.rs`）。
+///
+/// `key_repeat` 是 `WM_KEYDOWN` 的 lparam bit 30：按住不放时系统会连续投同一条消息。
+/// 翻图与缩放必须吃重复（长按连翻），而显示方向与取样模式必须**只认首次按下**——
+/// 否则按住 R 会在几秒内把画面转成幻灯片，按住 N 会让标题栏抖动。
+pub(crate) fn key_action(
+    vkey: u32,
+    control_down: bool,
+    shift_down: bool,
+    key_repeat: bool,
+) -> Option<WindowAction> {
+    match (vkey, control_down, shift_down, key_repeat) {
+        (0x20, false, _, false) => Some(WindowAction::ToggleAnimation),
+        (key, true, _, _) if key == VK_O.0 as u32 => Some(WindowAction::Open),
+        (key, _, _, _) if key == VK_LEFT.0 as u32 => Some(WindowAction::Previous),
+        (key, _, _, _) if key == VK_RIGHT.0 as u32 => Some(WindowAction::Next),
+        (key, false, _, _) if key == VK_F.0 as u32 => Some(WindowAction::Fit),
+        (key, false, _, _) if key == VK_1.0 as u32 => Some(WindowAction::NativePixels),
+        // Home/End 与 PageUp/PageDown：长按目录时逐个按方向键太慢，这里给绝对与批量跳转。
+        (key, false, _, _) if key == VK_HOME.0 as u32 => Some(WindowAction::First),
+        (key, false, _, _) if key == VK_END.0 as u32 => Some(WindowAction::Last),
+        (key, false, _, _) if key == VK_PRIOR.0 as u32 => Some(WindowAction::PagePrevious),
+        (key, false, _, _) if key == VK_NEXT.0 as u32 => Some(WindowAction::PageNext),
+        // 数字键区与主键盘的 +/- 在 VK_OEM_PLUS/MINUS 上是同一个虚拟键，shift 状态不区分，
+        // 因此这里不加 control 条件也不至于吃掉 Ctrl+Plus。
+        (key, false, _, _) if key == VK_OEM_PLUS.0 as u32 => Some(WindowAction::ZoomIn),
+        (key, false, _, _) if key == VK_OEM_MINUS.0 as u32 => Some(WindowAction::ZoomOut),
+        // 0 重置为适应窗口；1 仍是既有的原始像素（100%），两条不互相覆盖。
+        (key, false, _, _) if key == VK_0.0 as u32 => Some(WindowAction::ResetView),
+        // 显示镜像：H。Shift+H 与 H 同义，避免为同一个动作编出第二条语义；自动重复不触发。
+        // R / Shift+R 暂时不绑定——见 WindowAction::FlipHorizontal 上的说明。
+        (key, false, _, false) if key == VK_H.0 as u32 => Some(WindowAction::FlipHorizontal),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

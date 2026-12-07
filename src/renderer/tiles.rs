@@ -1204,12 +1204,13 @@ fn preview_instance(
     if rows == 0 || total_rows == 0 || factor == 0 || source.0 == 0 || source.1 == 0 {
         return None;
     }
-    let view = ViewTransform::new(
+    let view = ViewTransform::oriented(
         source,
         (snapshot.width, snapshot.height),
         snapshot.view_mode,
         snapshot.zoom,
         snapshot.pan,
+        snapshot.orientation,
     )?;
     let scanned = u64::from(rows)
         .checked_mul(u64::from(factor))?
@@ -1423,6 +1424,7 @@ mod tests {
             view_mode: mode,
             zoom: 1.0,
             pan: (0.0, 0.0),
+            orientation: crate::app::ViewOrientation::IDENTITY,
         }
     }
 

@@ -8,6 +8,10 @@ mod animation;
 mod gif_tests;
 
 #[cfg(test)]
+#[path = "interaction_tests.rs"]
+mod interaction_tests;
+
+#[cfg(test)]
 #[path = "orientation_tests.rs"]
 mod orientation_tests;
 
@@ -768,12 +772,13 @@ impl Renderer {
                 TEST_TEXTURE_SIZE,
             )
         };
-        let view = ViewTransform::new(
+        let view = ViewTransform::oriented(
             (image_width, image_height),
             (snapshot.width, snapshot.height),
             snapshot.view_mode,
             snapshot.zoom,
             snapshot.pan,
+            snapshot.orientation,
         );
         // 棋盘与视图无关：公式只读 SV_Position，所以这里既不取 offset 也不取 zoom，
         // 背景 quad 因此是无条件绘制——没有"几何非法所以画不出棋盘"这一条分支可走。

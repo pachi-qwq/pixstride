@@ -1,0 +1,325 @@
+//! 视图交互的输入契约：虚拟键 → 动作这张表，以及表之后的状态真的被键改到了没有。
+//!
+//! 分三层写，缺一不可：
+//! 1. 表本身是纯函数，逐条判定，含"哪些键**不该**有动作"；
+//! 2. 键落到 `Shared` 之后的方向语义（群的性质、切图复位、缩放锚点不变性）；
+//! 3. 真实 HWND 上走 `WM_KEYDOWN → WindowAction → Shared`，这样"键接上了"不是我读代码读出来的。
+//!
+//! 屏幕像素级的旋转证据在 `src/renderer/interaction_tests.rs`（回读正式绘制的 Render Target）。
+
+use super::*;
+use windows::Win32::{
+    Foundation::{LPARAM, WPARAM},
+    UI::{
+        Input::KeyboardAndMouse::{
+            VK_0, VK_1, VK_F, VK_H, VK_HOME, VK_LEFT, VK_NEXT, VK_O, VK_PRIOR, VK_R, VK_RIGHT,
+            VK_TAB,
+        },
+        WindowsAndMessaging::{SendMessageW, WM_KEYDOWN},
+    },
+};
+
+/// 虚拟键码取法与 `src/window.rs` 一致：`VK` 包装的是 u16，调用点写成 `VK_R.0`。
+fn vk(code: u16) -> u32 {
+    u32::from(code)
+}
+
+#[test]
+fn key_table_binds_orientation_keys_and_leaves_every_existing_key_alone() {
+    // 既有键的语义一字未改（这几条同时是"重构键分派为纯函数"的回归护栏）。
+    assert_eq!(
+        window::key_action(vk(VK_LEFT.0), false, false, false),
+        Some(WindowAction::Previous)
+    );
+    assert_eq!(
+        window::key_action(vk(VK_RIGHT.0), true, false, true),
+        Some(WindowAction::Next)
+    );
+    assert_eq!(
+        window::key_action(vk(VK_F.0), false, true, true),
+        Some(WindowAction::Fit)
+    );
+    assert_eq!(
+        window::key_action(vk(VK_1.0), false, false, false),
+        Some(WindowAction::NativePixels)
+    );
+    assert_eq!(
+        window::key_action(vk(VK_0.0), false, false, false),
+        Some(WindowAction::ResetView)
+    );
+    assert_eq!(
+        window::key_action(vk(VK_HOME.0), false, false, false),
+        Some(WindowAction::First)
+    );
+    assert_eq!(
+        window::key_action(vk(VK_PRIOR.0), false, false, false),
+        Some(WindowAction::PagePrevious)
+    );
+    assert_eq!(
+        window::key_action(vk(VK_NEXT.0), false, false, false),
+        Some(WindowAction::PageNext)
+    );
+    assert_eq!(
+        window::key_action(vk(VK_O.0), true, false, false),
+        Some(WindowAction::Open)
+    );
+    // Space 只在未按住 Ctrl 的首次按下时切换播放，自动重复不算。
+    assert_eq!(
+        window::key_action(0x20, false, false, false),
+        Some(WindowAction::ToggleAnimation)
+    );
+    assert_eq!(window::key_action(0x20, false, false, true), None);
+
+    // 新增的镜像键：H，且 Shift+H 与 H 同义（不给同一个动作编第二条语义）。
+    assert_eq!(
+        window::key_action(vk(VK_H.0), false, false, false),
+        Some(WindowAction::FlipHorizontal)
+    );
+    assert_eq!(
+        window::key_action(vk(VK_H.0), false, true, false),
+        Some(WindowAction::FlipHorizontal)
+    );
+
+    // R 当前**故意**不绑定：GPU 的 uv 表示画不出需要交换 uv 轴的 90°/270°（理由与修法写在
+    // `view_transform::ViewOrientation::rotated_cw` 的注释上）。宁可没有这个键，也不给一个
+    // 把画面画成轴向转置的键。下面两条因此是那件事的台账：哪天 uv 轴基改好了，把它们改回
+    // Some(RotateClockwise / RotateCounterClockwise) 才是 R 真正接上的时刻。
+    assert_eq!(window::key_action(vk(VK_R.0), false, false, false), None);
+    assert_eq!(window::key_action(vk(VK_R.0), false, true, false), None);
+
+    // 三条"必须没有动作"：Ctrl 让给宿主、自动重复不反复镜像、未绑定键不生效。
+    assert_eq!(window::key_action(vk(VK_R.0), true, false, false), None);
+    assert_eq!(window::key_action(vk(VK_H.0), false, false, true), None);
+    assert_eq!(window::key_action(vk(VK_R.0), false, false, true), None);
+    for (control, shift, repeat) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, true),
+    ] {
+        assert_eq!(
+            window::key_action(vk(VK_TAB.0), control, shift, repeat),
+            None
+        );
+    }
+}
+
+#[test]
+fn orientation_is_view_only_state_and_resets_with_a_new_selection() -> Result<()> {
+    let (shared, _wake) = tests::test_shared()?;
+    shared.resize(800, 600);
+    shared.set_image_generation(1);
+    assert!(shared.claim_image_generation(1));
+    assert!(shared.activate_view(1, (400, 200)).is_some());
+    assert_eq!(
+        shared.current_snapshot().orientation,
+        ViewOrientation::IDENTITY
+    );
+
+    // 四次顺时针回到恒等：R 的四阶性由键序列本身验证，而不是只验证常量表。
+    for _ in 0..3 {
+        shared.rotate_view(true);
+    }
+    assert_ne!(
+        shared.current_snapshot().orientation,
+        ViewOrientation::IDENTITY
+    );
+    shared.rotate_view(true);
+    assert_eq!(
+        shared.current_snapshot().orientation,
+        ViewOrientation::IDENTITY
+    );
+
+    // 两次镜像回到恒等（H 是自己逆元）。
+    shared.flip_view();
+    shared.flip_view();
+    assert_eq!(
+        shared.current_snapshot().orientation,
+        ViewOrientation::IDENTITY
+    );
+
+    // D4 不可交换：先转再翻 与 先翻再转 必须落在两个不同元素上。
+    // 顺序 A = H∘R；用"逆序撤销各自逆元"回到恒等（H 自逆、R 的逆是反转），再走顺序 B = R∘H。
+    shared.rotate_view(true);
+    shared.flip_view();
+    let rotated_then_flipped = shared.current_snapshot().orientation;
+    shared.flip_view();
+    shared.rotate_view(false);
+    assert_eq!(
+        shared.current_snapshot().orientation,
+        ViewOrientation::IDENTITY,
+        "按逆序撤销自己走过的两步应当回到恒等，回不去说明合成或逆元写错了"
+    );
+    shared.flip_view();
+    shared.rotate_view(true);
+    let flipped_then_rotated = shared.current_snapshot().orientation;
+    assert_ne!(
+        rotated_then_flipped, flipped_then_rotated,
+        "旋转与镜像可交换，说明 composed() 的外乘内被写反了"
+    );
+    // 每个元素都必须是合法的带符号置换：4 次转 + 2 次翻的任意组合都不能退化出零行或重复行。
+    assert_ne!(rotated_then_flipped, ViewOrientation::IDENTITY);
+    assert_ne!(flipped_then_rotated, ViewOrientation::IDENTITY);
+
+    // 方向不改已接受图片的尺寸记录：那是"图本身"的属性，不是显示属性。
+    assert_eq!(
+        shared.viewed_image().map(|(_, size)| size),
+        Some((400, 200))
+    );
+
+    // 新选择把方向连同额外 Zoom/Pan 一起复位。
+    shared.rotate_view(true);
+    assert_ne!(
+        shared.current_snapshot().orientation,
+        ViewOrientation::IDENTITY
+    );
+    shared.set_image_generation(2);
+    assert!(shared.claim_image_generation(2));
+    assert!(shared.activate_view(2, (300, 500)).is_some());
+    assert_eq!(
+        shared.current_snapshot().orientation,
+        ViewOrientation::IDENTITY
+    );
+    Ok(())
+}
+
+/// 旋转后的滚轮缩放仍以光标处那个**画面点**为不动点。
+///
+/// 判据不读任何内部字段：先在当前几何下算出某个源像素中心落在客户区哪里，把它当光标位置缩放，
+/// 再用缩放后的几何算同一个源像素中心——两点必须重合。恒等方向之外的每一档都必须成立，
+/// 否则锚点算的是"原图坐标"而不是"看到的画面"，旋转后一滚就飘。
+#[test]
+fn wheel_zoom_keeps_the_picture_point_under_the_cursor_for_every_orientation() -> Result<()> {
+    let (shared, _wake) = tests::test_shared()?;
+    let source = (400.0, 200.0);
+    let client = (800u32, 600u32);
+    for turns in 0..4usize {
+        for mirror in [false, true] {
+            shared.resize(client.0, client.1);
+            shared.set_image_generation(100 + turns as u64 * 2 + u64::from(mirror));
+            let generation = shared.image_generation();
+            assert!(shared.claim_image_generation(generation));
+            assert!(
+                shared
+                    .activate_view(generation, (source.0 as u32, source.1 as u32))
+                    .is_some()
+            );
+            for _ in 0..turns {
+                shared.rotate_view(true);
+            }
+            if mirror {
+                shared.flip_view();
+            }
+            let snapshot = shared.current_snapshot();
+            let before = crate::view_transform::ViewTransform::oriented(
+                (source.0 as u32, source.1 as u32),
+                client,
+                snapshot.view_mode,
+                snapshot.zoom,
+                snapshot.pan,
+                snapshot.orientation,
+            )
+            .map(|view| {
+                let center = (source.0 - 0.5, source.1 - 0.5);
+                view.image_to_client(view.source_to_view(center))
+            })
+            .context("恒等方向下几何构造失败，锚点判据无从谈起")?;
+            shared.zoom_at(1.37, before);
+            let snapshot = shared.current_snapshot();
+            let after = crate::view_transform::ViewTransform::oriented(
+                (source.0 as u32, source.1 as u32),
+                client,
+                snapshot.view_mode,
+                snapshot.zoom,
+                snapshot.pan,
+                snapshot.orientation,
+            )
+            .map(|view| {
+                let center = (source.0 - 0.5, source.1 - 0.5);
+                view.image_to_client(view.source_to_view(center))
+            })
+            .context("缩放后几何构造失败")?;
+            let drift = ((after.0 - before.0).hypot(after.1 - before.1)).abs();
+            assert!(
+                drift < 1e-6,
+                "转 {turns} 次再镜像 {mirror}：缩放把光标下的画面点带走了 {drift} 物理像素"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn real_key_presses_rotate_and_flip_through_the_production_path() -> Result<()> {
+    use crate::image::{ImageBudget, worker::ImageLoader};
+    let (shared, _wake) = tests::test_shared()?;
+    let mut loader = ImageLoader::start(ImageBudget::default(), Arc::clone(&shared))?;
+    shared.set_ui_ready_event(loader.ready_handle());
+    let mut context = Box::new(WindowContext {
+        shared: Arc::clone(&shared),
+        close_started: false,
+        drag_position: None,
+        fullscreen: Default::default(),
+        action: None,
+        navigation: UiNavigation::default(),
+    });
+    let hwnd = window::create_main_window(&mut context)?;
+    // 闭包存在的唯一理由是收尾（停 loader、销毁 HWND）必须在断言失败时也执行；
+    // 写成声明后立刻调用，是为了不把清理放进依赖正常路径的 Drop 里。
+    let mut run = || -> Result<()> {
+        shared.resize(800, 600);
+        shared.set_image_generation(1);
+        assert!(shared.claim_image_generation(1));
+        assert!(shared.activate_view(1, (640, 360)).is_some());
+        assert_eq!(
+            shared.current_snapshot().orientation,
+            ViewOrientation::IDENTITY
+        );
+
+        // R 走真实消息通路必须**不**改变方向：这是对"键故意没接"的显式记录，不是漏测。
+        // 哪天 uv 轴基改好并把 R 接回来，这里要连同 key_table 与中英文档一起改。
+        for _ in 0..2 {
+            // SAFETY: 只向本测试线程刚创建、仍存活的 HWND 同步发送值类型消息；
+            // LPARAM 为 0 表示首次按下（无自动重复前缀）。
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_KEYDOWN,
+                    Some(WPARAM(vk(VK_R.0) as usize)),
+                    Some(LPARAM(0)),
+                );
+            }
+            super::process_window_action(&mut context, &loader, hwnd);
+            assert_eq!(
+                shared.current_snapshot().orientation,
+                ViewOrientation::IDENTITY,
+                "R 当前不该有动作；这条变红说明 uv 轴基已改好但没把键与文档一起接回来"
+            );
+        }
+
+        // H 与 Shift 无关，两次一循环，同样走真实消息通路。
+        for press in 1..=2 {
+            // SAFETY: 同上。
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_KEYDOWN,
+                    Some(WPARAM(vk(VK_H.0) as usize)),
+                    Some(LPARAM(0)),
+                );
+            }
+            super::process_window_action(&mut context, &loader, hwnd);
+            let flipped = shared.current_snapshot().orientation != ViewOrientation::IDENTITY;
+            assert_eq!(flipped, press < 2, "第 {press} 次按下 H 之后镜像状态不符");
+        }
+        Ok(())
+    };
+    let result = run();
+    shared.request_shutdown();
+    loader.request_stop();
+    loader.join()?;
+    // SAFETY: 本线程拥有该 HWND，且所有使用者已退出。
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+    }
+    result
+}

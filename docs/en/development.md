@@ -1,6 +1,6 @@
 [English](development.md) | [简体中文](../zh-CN/development.md)
 
-<!-- doc-id: development; revision: 25; status: fullscreen-review -->
+<!-- doc-id: development; revision: 26; status: fullscreen-review -->
 
 # Development status and checks
 
@@ -56,7 +56,17 @@ fullscreen exit, and the everyday navigation and zoom controls: `Home`/`End` jum
 image, `PageUp`/`PageDown` move ten, `+`/`-` step the zoom by 1.25x around the viewport centre, `0`
 resets to Fit, double-click toggles Fit against 1:1, and dropping one image or a folder opens it through
 `WM_DROPFILES` (a folder takes the first image in browsing order). The title bar shows
-`file | width×height | zoom% | index/total`, omitting any part that is not known yet. Ordinary images, GIF and eligible
+`file | width×height | zoom% | index/total`, omitting any part that is not known yet.
+`H` mirrors the current picture along the screen's vertical axis (`WindowAction::FlipHorizontal`). It is a display-only
+transform: nothing is written to disk, nothing is re-decoded, the texture is untouched, and only how the UV is read
+changes. `0` resets the mirror together with any extra zoom and pan, and opening another image returns to the identity
+orientation on its own. `R`/`Shift+R` (90° clockwise and counter-clockwise) are **not bound yet**, and the reason is not
+in the input layer: `VSTile` interpolates position and uv from the same `corner`, so a 90° or 270° turn would have to
+swap the two uv axes, which a two-corner rectangle cannot express — wiring it up regardless would render an
+axis-transposed blend (a texel expected at level 170 measured 173). The full D4 model (signed permutation matrices, the
+same group as EXIF Orientation 1..=8) and its geometry already live in `src/view_transform.rs` and are pinned by tests;
+binding the key only needs a uv axis basis in the quad constants, which changes the constant-buffer layout and the
+existing GPU readback contracts and therefore gets its own pass. Ordinary images, GIF and eligible
 large-PNG Tiles share cursor-anchored wheel zoom and left-drag pan. New images retain the mode and
 reset extra Zoom/Pan; GIF frame changes retain the view. Resize keeps the image point under the client center. On exit, stdout prints bounded timing samples and cache
 counters. The Release executable is `target/release/pixstride.exe`. Feature details and limits are in

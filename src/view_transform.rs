@@ -16,23 +16,205 @@ pub(crate) enum ViewMode {
     NativePixels,
 }
 
+/// 显示方向：只在视图层旋转/翻转，绝不改写磁盘文件，也不重新解码像素。
+///
+/// 用两行带符号置换矩阵表示 D4 的 8 个元素：``x`` 行给出显示 X 轴取自原图的哪个轴及符号，
+/// ``y`` 行同理。平移量不必保存——它由符号和原图尺寸唯一确定（图像必须落在非负的显示框内）。
+/// 这套元素与 EXIF Orientation 1..=8、以及 ``image.rs`` 里 ``orientation_transform`` 使用的
+/// ``WICBitmapTransformOptions``（先翻转、后旋转）是同一个群：``exif_code`` 给出对应编号，
+/// 因此视图方向与解码方向的语义只有一处定义，不存在第二套变换表示。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ViewOrientation {
+    x: (i8, i8),
+    y: (i8, i8),
+}
+
+impl ViewOrientation {
+    pub(crate) const IDENTITY: Self = Self {
+        x: (1, 0),
+        y: (0, 1),
+    };
+    /// 水平镜像（H 键）：显示 X 轴取反，显示 Y 轴不变。
+    pub(crate) const FLIP_HORIZONTAL: Self = Self {
+        x: (-1, 0),
+        y: (0, 1),
+    };
+    /// 顺时针 90°（R 键）：显示 X 取原图 Y 的反向，显示 Y 取原图 X。
+    #[cfg(test)]
+    pub(crate) const ROTATE_90: Self = Self {
+        x: (0, -1),
+        y: (1, 0),
+    };
+    /// 逆时针 90°（Shift+R 键）。转 180° 没有独立按键，由两次顺时针得到，故不设常量。
+    #[cfg(test)]
+    pub(crate) const ROTATE_270: Self = Self {
+        x: (0, 1),
+        y: (-1, 0),
+    };
+
+    /// 在既有方向之上再施加一次显示空间操作，因此 ``R`` 与 ``H`` 的组合结果与用户看到的画面一致。
+    fn composed(outer: Self, inner: Self) -> Self {
+        let dot = |row: (i8, i8), column: (i8, i8)| row.0 * column.0 + row.1 * column.1;
+        // 矩阵乘法按"外乘内"：新矩阵的每一列取自 inner 的两行，不是 inner 的两列。
+        // 写反就变成 innerᵀ∘outer，R 两次会转回恒等，方向立刻错乱。
+        let first = (inner.x.0, inner.y.0);
+        let second = (inner.x.1, inner.y.1);
+        let next = Self {
+            x: (dot(outer.x, first), dot(outer.x, second)),
+            y: (dot(outer.y, first), dot(outer.y, second)),
+        };
+        // 两个带符号置换矩阵的乘积仍是带符号置换矩阵；这里把不变量显式查出来，
+        // 免得将来有人往矩阵里塞进真正的缩放而静默产生非法方向。
+        debug_assert!(
+            is_signed_permutation(next.x) && is_signed_permutation(next.y) && next.x != next.y,
+            "组合结果不再是 D4 元素：{:?} {:?}",
+            next.x,
+            next.y
+        );
+        next
+    }
+
+    /// 顺时针旋转 90°。四次即回到恒等，因为旋转部分是 D4 的 4 阶子群。
+    ///
+    /// 生产路径暂不绑定 R 键，原因不在 Rust 侧而在 HLSL：`VSTile` 用同一个 `corner` 同时插值
+    /// position 与 uv，而 90°/270° 要求 uv 的两根轴跟着交换——两角矩形表达不出来（恒等/180°/
+    /// 镜像都不交换轴，所以画得对）。接上 R 需要给 `TileTransform` 加一个 uv 转置标志并在
+    /// `VSTile` 里对 uv 取 `corner.yx`，那会改 cbuffer 布局与既有 GPU 契约，属另一次收口。
+    #[cfg(test)]
+    pub(crate) fn rotated_cw(self) -> Self {
+        Self::composed(Self::ROTATE_90, self)
+    }
+
+    /// 逆时针旋转 90°，等价于顺时针三次。可见性与限制同 `rotated_cw`。
+    #[cfg(test)]
+    pub(crate) fn rotated_ccw(self) -> Self {
+        Self::composed(Self::ROTATE_270, self)
+    }
+
+    /// 沿显示空间的竖直轴镜像：已经旋转过的画面按当前屏幕左右翻转。
+    pub(crate) fn flipped_horizontal(self) -> Self {
+        Self::composed(Self::FLIP_HORIZONTAL, self)
+    }
+
+    /// 显示 X 轴是否取自原图 Y 轴，即 90°/270° 时宽高互换。
+    pub(crate) fn swaps_axes(self) -> bool {
+        self.x.1 != 0
+    }
+
+    /// 原图尺寸 → 显示尺寸；Fit/100% 的基础倍率按显示尺寸求，因此 90° 时矩形自动换向。
+    pub(crate) fn display_size(self, source: (u32, u32)) -> (u32, u32) {
+        if self.swaps_axes() {
+            (source.1, source.0)
+        } else {
+            source
+        }
+    }
+
+    /// 显示空间点 → 原图点（连续坐标，边缘取 0 与宽高）。矩阵是带符号置换，逆即转置。
+    pub(crate) fn view_to_source(self, point: (f64, f64), source: (f64, f64)) -> (f64, f64) {
+        let (dx, dy) = point;
+        let shift_x = self.translation_x(source);
+        let shift_y = self.translation_y(source);
+        (
+            self.x.0 as f64 * (dx - shift_x) + self.y.0 as f64 * (dy - shift_y),
+            self.x.1 as f64 * (dx - shift_x) + self.y.1 as f64 * (dy - shift_y),
+        )
+    }
+
+    /// 原图点 → 显示空间点。
+    pub(crate) fn source_to_view(self, point: (f64, f64), source: (f64, f64)) -> (f64, f64) {
+        let (sx, sy) = point;
+        (
+            self.x.0 as f64 * sx + self.x.1 as f64 * sy + self.translation_x(source),
+            self.y.0 as f64 * sx + self.y.1 as f64 * sy + self.translation_y(source),
+        )
+    }
+
+    /// 显示 X 轴的跨度由该轴取自原图哪个轴决定；符号为负时把图像平移到该跨度的另一端。
+    fn translation_x(self, source: (f64, f64)) -> f64 {
+        if self.x.0 < 0 {
+            source.0
+        } else if self.x.1 < 0 {
+            source.1
+        } else {
+            0.0
+        }
+    }
+
+    fn translation_y(self, source: (f64, f64)) -> f64 {
+        if self.y.0 < 0 {
+            source.0
+        } else if self.y.1 < 0 {
+            source.1
+        } else {
+            0.0
+        }
+    }
+
+    /// 8 个元素各自对应的 EXIF Orientation 编号，与 ``image.rs`` 的 WIC 映射基准同序。
+    /// 只用于测试两侧共用同一套方向语义；正式绘制走矩阵，不需要这个编号。
+    #[cfg(test)]
+    pub(crate) fn exif_code(self) -> u16 {
+        match (self.x, self.y) {
+            ((1, 0), (0, 1)) => 1,
+            ((-1, 0), (0, 1)) => 2,
+            ((-1, 0), (0, -1)) => 3,
+            ((1, 0), (0, -1)) => 4,
+            ((0, 1), (1, 0)) => 5,
+            ((0, -1), (1, 0)) => 6,
+            ((0, -1), (-1, 0)) => 7,
+            ((0, 1), (-1, 0)) => 8,
+            // 矩阵只由 8 个常量与三个组合运算产生，取值恒在上面 8 项之内。
+            // 返回 0（不是合法 EXIF 编号）让越界情况在测试里直接失败，而不是伪装成"正常方向"。
+            _ => 0,
+        }
+    }
+}
+
+/// 是否为单轴的带符号单位向量，即带符号置换矩阵的一行。
+fn is_signed_permutation(row: (i8, i8)) -> bool {
+    matches!(row, (1, 0) | (-1, 0) | (0, 1) | (0, -1))
+}
+
 /// 经过有限值校验的一次几何快照。所有位置和偏移均以物理像素表示。
+///
+/// 分三层：原图（纹理与 UV 的坐标系）→ 显示（按 `orientation` 交换宽高后的图像框）→ 客户区
+/// （Fit/100% 的倍率与 Pan）。旋转只发生在中间这一层，因此文件、解码像素和 GPU 纹理都不动，
+/// 而 Fit/100% 的矩形、缩放锚点与 Resize 保持的仍是"看到的画面"。
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ViewTransform {
+    source: (f64, f64),
     image: (f64, f64),
+    orientation: ViewOrientation,
     client: (f64, f64),
     pub(crate) scale: f64,
     pub(crate) offset: (f64, f64),
 }
 
 impl ViewTransform {
-    /// 零尺寸、非法倍率或非有限 Pan 返回 None，调用方应跳过图像绘制。
+    /// 恒等方向的构造入口。仅供既有测试与探针复用；正式绘制路径一律走 `oriented`。
+    #[cfg(test)]
     pub(crate) fn new(
         image: (u32, u32),
         client: (u32, u32),
         mode: ViewMode,
         zoom: f64,
         pan: (f64, f64),
+    ) -> Option<Self> {
+        Self::oriented(image, client, mode, zoom, pan, ViewOrientation::IDENTITY)
+    }
+
+    /// 零尺寸、非法倍率或非有限 Pan 返回 None，调用方应跳过图像绘制。
+    ///
+    /// `image` 始终是原图（纹理）尺寸；`orientation` 决定显示宽高是否互换，Fit/100% 的基础倍率
+    /// 按显示尺寸求，因此 90°/270° 时适配矩形自动换成竖幅或横幅。
+    pub(crate) fn oriented(
+        image: (u32, u32),
+        client: (u32, u32),
+        mode: ViewMode,
+        zoom: f64,
+        pan: (f64, f64),
+        orientation: ViewOrientation,
     ) -> Option<Self> {
         if image.0 == 0
             || image.1 == 0
@@ -44,7 +226,12 @@ impl ViewTransform {
         {
             return None;
         }
-        let image = (f64::from(image.0), f64::from(image.1));
+        let source = (f64::from(image.0), f64::from(image.1));
+        let display = orientation.display_size(image);
+        if display.0 == 0 || display.1 == 0 {
+            return None;
+        }
+        let image = (f64::from(display.0), f64::from(display.1));
         let client = (f64::from(client.0), f64::from(client.1));
         let base = match mode {
             ViewMode::Fit => (client.0 / image.0).min(client.1 / image.1),
@@ -61,7 +248,9 @@ impl ViewTransform {
             ),
         };
         Some(Self {
+            source,
             image,
+            orientation,
             client,
             scale,
             offset: (
@@ -71,7 +260,8 @@ impl ViewTransform {
         })
     }
 
-    /// 原图边界坐标映射到客户区；允许图像外的点，用于留白处的缩放锚点。
+    /// 显示边界坐标映射到客户区；允许图像外的点，用于留白处的缩放锚点。
+    /// 恒等方向下显示坐标与原图坐标相同，因此该入口对既有调用方语义不变。
     pub(crate) fn image_to_client(&self, point: (f64, f64)) -> (f64, f64) {
         (
             self.offset.0 + point.0 * self.scale,
@@ -79,7 +269,7 @@ impl ViewTransform {
         )
     }
 
-    /// 客户区物理像素映射到原图；倍率已由构造函数保证为有限正数。
+    /// 客户区物理像素映射到显示坐标；倍率已由构造函数保证为有限正数。
     pub(crate) fn client_to_image(&self, point: (f64, f64)) -> (f64, f64) {
         (
             (point.0 - self.offset.0) / self.scale,
@@ -87,8 +277,32 @@ impl ViewTransform {
         )
     }
 
+    /// 显示坐标 → 原图坐标（纹理与 UV 用的那一套）。
+    pub(crate) fn view_to_source(&self, point: (f64, f64)) -> (f64, f64) {
+        self.orientation.view_to_source(point, self.source)
+    }
+
+    /// 原图坐标 → 显示坐标。
+    pub(crate) fn source_to_view(&self, point: (f64, f64)) -> (f64, f64) {
+        self.orientation.source_to_view(point, self.source)
+    }
+
     /// 返回与客户区相交的原图范围；图像完全移出视口时返回 None。
+    /// 带符号置换把轴对齐矩形换成轴对齐矩形，因此取两角映射后的包围盒就是原图范围。
     pub(crate) fn visible_image_rect(&self) -> Option<[f64; 4]> {
+        let [left, top, right, bottom] = self.visible_display_rect()?;
+        let a = self.view_to_source((left, top));
+        let b = self.view_to_source((right, bottom));
+        Some([
+            a.0.min(b.0).clamp(0.0, self.source.0),
+            a.1.min(b.1).clamp(0.0, self.source.1),
+            a.0.max(b.0).clamp(0.0, self.source.0),
+            a.1.max(b.1).clamp(0.0, self.source.1),
+        ])
+    }
+
+    /// 客户区与原图边界的交叠，用显示坐标表示；完全移出视口时返回 None。
+    fn visible_display_rect(&self) -> Option<[f64; 4]> {
         let a = self.client_to_image((0.0, 0.0));
         let b = self.client_to_image(self.client);
         let rect = [
@@ -100,10 +314,12 @@ impl ViewTransform {
         (rect[2] > rect[0] && rect[3] > rect[1]).then_some(rect)
     }
 
-    /// 将已校验的原图矩形映射为 D3D NDC；Y 轴由向下转为向上。
+    /// 把原图矩形映射为 D3D NDC；两个角点各自换算，不做 min/max，因此瓦片的 destination 与
+    /// 槽内递增的 tile_uv 始终一一对应——旋转后的瓦片靠这个反向的 destination 显示成翻转内容。
+    /// Y 轴由向下转为向上。
     pub(crate) fn ndc_rect(&self, rect: [f64; 4]) -> [f32; 4] {
-        let a = self.image_to_client((rect[0], rect[1]));
-        let b = self.image_to_client((rect[2], rect[3]));
+        let a = self.image_to_client(self.source_to_view((rect[0], rect[1])));
+        let b = self.image_to_client(self.source_to_view((rect[2], rect[3])));
         [
             (2.0 * a.0 / self.client.0 - 1.0) as f32,
             (1.0 - 2.0 * a.1 / self.client.1) as f32,
@@ -113,15 +329,28 @@ impl ViewTransform {
     }
 
     /// 普通图只提交可见 Quad 和对应 UV，避免巨大/负偏移成为非法 D3D11 Viewport。
+    ///
+    /// 两个数组共用同一对屏幕角点：destination 取显示矩形的左上/右下，UV 取这两个点换算回原图
+    /// 的位置。旋转因此不需要第二个矩形——UV 会自己反向，纹理内容按显示方向落到屏幕上。
     pub(crate) fn quad(&self) -> Option<[[f32; 4]; 2]> {
-        let r = self.visible_image_rect()?;
+        let rect = self.visible_display_rect()?;
+        let a = self.image_to_client((rect[0], rect[1]));
+        let b = self.image_to_client((rect[2], rect[3]));
+        let destination = [
+            (2.0 * a.0 / self.client.0 - 1.0) as f32,
+            (1.0 - 2.0 * a.1 / self.client.1) as f32,
+            (2.0 * b.0 / self.client.0 - 1.0) as f32,
+            (1.0 - 2.0 * b.1 / self.client.1) as f32,
+        ];
+        let a = self.view_to_source((rect[0], rect[1]));
+        let b = self.view_to_source((rect[2], rect[3]));
         Some([
-            self.ndc_rect(r),
+            destination,
             [
-                (r[0] / self.image.0) as f32,
-                (r[1] / self.image.1) as f32,
-                (r[2] / self.image.0) as f32,
-                (r[3] / self.image.1) as f32,
+                (a.0 / self.source.0) as f32,
+                (a.1 / self.source.1) as f32,
+                (b.0 / self.source.0) as f32,
+                (b.1 / self.source.1) as f32,
             ],
         ])
     }
@@ -142,8 +371,49 @@ pub(crate) fn translated_pan(pan: (f64, f64), delta: (f64, f64)) -> Option<(f64,
     ))
 }
 
-/// 先求锚点下的原图坐标 u=(p-offset)/scale，再令新偏移为 p-u*new_scale。
-/// 限幅使用实际新倍率；达到上/下限后不会继续移动 Pan。
+/// 求一次视图几何所需的固定输入：原图尺寸、客户区、模式与显示方向。
+///
+/// `zoom`/`pan` 不在这里——那是用户随时可改的视图状态，由调用方单独传入。合并这四元组
+/// 是为了让锚点缩放在加入显示方向后仍留在参数上限内，也让几何输入只有一种传法。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ViewGeometry {
+    image: (u32, u32),
+    client: (u32, u32),
+    mode: ViewMode,
+    orientation: ViewOrientation,
+}
+
+impl ViewGeometry {
+    pub(crate) fn new(
+        image: (u32, u32),
+        client: (u32, u32),
+        mode: ViewMode,
+        orientation: ViewOrientation,
+    ) -> Self {
+        Self {
+            image,
+            client,
+            mode,
+            orientation,
+        }
+    }
+
+    /// 按给定 zoom/pan 求几何快照；非法输入返回 None，调用方跳过绘制。
+    fn transform(&self, zoom: f64, pan: (f64, f64)) -> Option<ViewTransform> {
+        ViewTransform::oriented(
+            self.image,
+            self.client,
+            self.mode,
+            zoom,
+            pan,
+            self.orientation,
+        )
+    }
+}
+
+/// 恒等方向的锚点缩放。正式输入路径用 `zoom_at_oriented`；这里只让既有测试与探针保持五参数写法。
+/// 直接委托，避免出现两份会各自漂移的缩放实现。
+#[cfg(test)]
 pub(crate) fn zoom_at(
     image: (u32, u32),
     client: (u32, u32),
@@ -153,22 +423,36 @@ pub(crate) fn zoom_at(
     factor: f64,
     point: (f64, f64),
 ) -> Option<(f64, (f64, f64))> {
+    let geometry = ViewGeometry::new(image, client, mode, ViewOrientation::IDENTITY);
+    zoom_at_oriented(geometry, zoom, pan, factor, point)
+}
+
+/// 带显示方向的锚点缩放。锚点、偏移与限幅全在显示空间里做，因此旋转后的滚轮缩放
+/// 仍以光标处的画面为不动点；恒等方向与 `zoom_at` 结果逐位相同。
+pub(crate) fn zoom_at_oriented(
+    geometry: ViewGeometry,
+    zoom: f64,
+    pan: (f64, f64),
+    factor: f64,
+    point: (f64, f64),
+) -> Option<(f64, (f64, f64))> {
     if !factor.is_finite() || factor <= 0.0 || !point.0.is_finite() || !point.1.is_finite() {
         return None;
     }
-    let old = ViewTransform::new(image, client, mode, zoom, pan)?;
+    let old = geometry.transform(zoom, pan)?;
     let next = (zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
     if next == zoom {
         return Some((zoom, pan));
     }
-    let base = ViewTransform::new(image, client, mode, next, (0.0, 0.0))?;
+    let base = geometry.transform(next, (0.0, 0.0))?;
     let u = old.client_to_image(point);
     let mapped = base.image_to_client(u);
     let pan = translated_pan((0.0, 0.0), (point.0 - mapped.0, point.1 - mapped.1))?;
     Some((next, pan))
 }
 
-/// Resize 将原客户区中心下的图像位置保持在新中心；最小化由调用者保留最后非零尺寸。
+/// 恒等方向的 Resize 换算；正式 Resize 路径用 `resized_pan_oriented`。
+#[cfg(test)]
 pub(crate) fn resized_pan(
     image: (u32, u32),
     old: (u32, u32),
@@ -177,12 +461,26 @@ pub(crate) fn resized_pan(
     zoom: f64,
     pan: (f64, f64),
 ) -> Option<(f64, f64)> {
-    let from = ViewTransform::new(image, old, mode, zoom, pan)?;
+    resized_pan_oriented(image, old, new, mode, zoom, pan, ViewOrientation::IDENTITY)
+}
+
+/// Resize 将原客户区中心下的画面位置保持在新中心；最小化由调用者保留最后非零尺寸。
+/// 保持的是显示空间里的同一个画面点，所以旋转后的窗口改变大小也不会让画面跳回原图坐标。
+pub(crate) fn resized_pan_oriented(
+    image: (u32, u32),
+    old: (u32, u32),
+    new: (u32, u32),
+    mode: ViewMode,
+    zoom: f64,
+    pan: (f64, f64),
+    orientation: ViewOrientation,
+) -> Option<(f64, f64)> {
+    let from = ViewTransform::oriented(image, old, mode, zoom, pan, orientation)?;
     // 最小化后恢复到同一尺寸无需逆变换，避免重复恢复积累浮点舍入。
     if old == new {
         return Some(pan);
     }
-    let to = ViewTransform::new(image, new, mode, zoom, (0.0, 0.0))?;
+    let to = ViewTransform::oriented(image, new, mode, zoom, (0.0, 0.0), orientation)?;
     let point = from.client_to_image((f64::from(old.0) * 0.5, f64::from(old.1) * 0.5));
     let mapped = to.image_to_client(point);
     translated_pan(
@@ -327,5 +625,287 @@ mod tests {
         }
         let v = ViewTransform::new((4, 3), (100, 80), ViewMode::Fit, 1.0, (1e10, 1e10)).unwrap();
         assert!(v.quad().is_none());
+    }
+
+    /// 旋转/翻转后的显示方向必须换向 Fit 矩形，并且让 UV 角点反向。
+    ///
+    /// 这里断言的是真正交给 GPU 的那 32 字节（destination + tile_uv），不是"某个字段被改过"。
+    #[test]
+    fn display_rotation_swaps_fit_rect_and_reverses_quad_uv() {
+        // destination 是 NDC，浮点；UV 在整数倍方向上恰为 0/1，可以逐位比。
+        fn ndc(quad: [[f32; 4]; 2]) -> [f32; 4] {
+            quad[0]
+        }
+        fn near_rect(actual: [f32; 4], expected: [f32; 4]) {
+            for (index, (actual, expected)) in actual.into_iter().zip(expected).enumerate() {
+                assert!(
+                    (actual - expected).abs() < 1e-6,
+                    "corner={index} actual={actual} expected={expected} in {actual:?} vs {expected:?}"
+                );
+            }
+        }
+        // 横图 400×200 放进 1000×600 客户区：恒等方向按宽适配，倍率 2.5，画面高 500（上下各留 50）。
+        let flat = ViewTransform::oriented(
+            (400, 200),
+            (1000, 600),
+            ViewMode::Fit,
+            1.0,
+            (0.0, 0.0),
+            ViewOrientation::IDENTITY,
+        )
+        .unwrap();
+        assert_eq!(flat.scale, 2.5);
+        assert_eq!(flat.visible_image_rect().unwrap(), [0.0, 0.0, 400.0, 200.0]);
+        let flat_quad = flat.quad().unwrap();
+        near_rect(ndc(flat_quad), [-1.0, 0.8333333, 1.0, -0.8333333]);
+        assert_eq!(flat_quad[1], [0.0, 0.0, 1.0, 1.0]);
+
+        // 顺时针 90°：显示尺寸换成 200×400，于是改按高适配，倍率 1.5，画面宽 300 高 600。
+        let cw = ViewTransform::oriented(
+            (400, 200),
+            (1000, 600),
+            ViewMode::Fit,
+            1.0,
+            (0.0, 0.0),
+            ViewOrientation::IDENTITY.rotated_cw(),
+        )
+        .unwrap();
+        assert_eq!(cw.scale, 1.5);
+        assert_eq!(cw.offset, (350.0, 0.0));
+        // destination 变成竖幅（宽 300 居中在 1000 里、高 600 铺满），UV 换成"左下→右上"。
+        let cw_quad = cw.quad().unwrap();
+        near_rect(ndc(cw_quad), [-0.3, 1.0, 0.3, -1.0]);
+        assert_eq!(cw_quad[1], [0.0, 1.0, 1.0, 0.0]);
+        // 整幅可见时原图范围不随方向改变，Tile 选择仍然覆盖全图。
+        assert_eq!(cw.visible_image_rect().unwrap(), [0.0, 0.0, 400.0, 200.0]);
+
+        // 逆时针 90°：UV 反过来是"右上→左下"，与顺时针不会退化成同一个矩形。
+        let ccw = ViewTransform::oriented(
+            (400, 200),
+            (1000, 600),
+            ViewMode::Fit,
+            1.0,
+            (0.0, 0.0),
+            ViewOrientation::IDENTITY.rotated_ccw(),
+        )
+        .unwrap();
+        assert_eq!(ccw.scale, 1.5);
+        near_rect(ndc(ccw.quad().unwrap()), [-0.3, 1.0, 0.3, -1.0]);
+        assert_eq!(ccw.quad().unwrap()[1], [1.0, 0.0, 0.0, 1.0]);
+
+        // H：宽高不换向，倍率仍是 2.5，只有 UV 的 u 轴反向。
+        let flipped = ViewTransform::oriented(
+            (400, 200),
+            (1000, 600),
+            ViewMode::Fit,
+            1.0,
+            (0.0, 0.0),
+            ViewOrientation::IDENTITY.flipped_horizontal(),
+        )
+        .unwrap();
+        assert_eq!(flipped.scale, 2.5);
+        near_rect(ndc(flipped.quad().unwrap()), ndc(flat_quad));
+        assert_eq!(flipped.quad().unwrap()[1], [1.0, 0.0, 0.0, 1.0]);
+
+        // 旋转 180°（R 两次）：destination 与恒等相同，UV 两轴同时反向。
+        let half = ViewTransform::oriented(
+            (400, 200),
+            (1000, 600),
+            ViewMode::Fit,
+            1.0,
+            (0.0, 0.0),
+            ViewOrientation::IDENTITY.rotated_cw().rotated_cw(),
+        )
+        .unwrap();
+        assert_eq!(half.scale, 2.5);
+        near_rect(ndc(half.quad().unwrap()), ndc(flat_quad));
+        assert_eq!(half.quad().unwrap()[1], [1.0, 1.0, 0.0, 0.0]);
+    }
+
+    /// 每个屏幕像素中心读到哪个原图纹素，必须由显示方向唯一决定。
+    ///
+    /// 期望表是按 4×2 网格手写的旋转/翻转结果，不由被测换算生成：
+    ///
+    /// ```text
+    /// 0 1 2 3        1 正常  2 水平镜像  3 转 180  4 竖直镜像
+    /// 4 5 6 7        5 主对角转置  6 顺时针 90  7 副对角转置  8 逆时针 90
+    /// ```
+    #[test]
+    fn every_display_pixel_reads_the_texel_of_the_rotated_grid() {
+        let source = (4u32, 2u32);
+        // 按键能到达的全部 8 个方向，以及它对应的 EXIF Orientation 编号。
+        let keys: [(u16, ViewOrientation); 8] = [
+            (1, ViewOrientation::IDENTITY),
+            (2, ViewOrientation::IDENTITY.flipped_horizontal()),
+            (3, ViewOrientation::IDENTITY.rotated_cw().rotated_cw()),
+            (
+                4,
+                ViewOrientation::IDENTITY
+                    .rotated_cw()
+                    .rotated_cw()
+                    .flipped_horizontal(),
+            ),
+            (
+                5,
+                ViewOrientation::IDENTITY.rotated_cw().flipped_horizontal(),
+            ),
+            (6, ViewOrientation::IDENTITY.rotated_cw()),
+            (
+                7,
+                ViewOrientation::IDENTITY.rotated_ccw().flipped_horizontal(),
+            ),
+            (8, ViewOrientation::IDENTITY.rotated_ccw()),
+        ];
+        let expected: [[u32; 8]; 8] = [
+            [0, 1, 2, 3, 4, 5, 6, 7],
+            [3, 2, 1, 0, 7, 6, 5, 4],
+            [7, 6, 5, 4, 3, 2, 1, 0],
+            [4, 5, 6, 7, 0, 1, 2, 3],
+            [0, 4, 1, 5, 2, 6, 3, 7],
+            [4, 0, 5, 1, 6, 2, 7, 3],
+            [7, 3, 6, 2, 5, 1, 4, 0],
+            [3, 7, 2, 6, 1, 5, 0, 4],
+        ];
+        for (code, orientation) in keys {
+            assert_eq!(orientation.exif_code(), code, "EXIF 编号与方向矩阵不符");
+            let display = orientation.display_size(source);
+            // 客户区取显示尺寸，Fit 倍率因此恰为 1，画面左上角落在 (0,0)：屏幕像素与显示像素一一对应。
+            let view = ViewTransform::oriented(
+                source,
+                display,
+                ViewMode::Fit,
+                1.0,
+                (0.0, 0.0),
+                orientation,
+            )
+            .unwrap();
+            assert_eq!(view.scale, 1.0);
+            let mut actual = Vec::new();
+            for y in 0..display.1 {
+                for x in 0..display.0 {
+                    let point = view.view_to_source((f64::from(x) + 0.5, f64::from(y) + 0.5));
+                    let sx = point.0.floor().clamp(0.0, f64::from(source.0 - 1)) as u32;
+                    let sy = point.1.floor().clamp(0.0, f64::from(source.1 - 1)) as u32;
+                    actual.push(sy * source.0 + sx);
+                }
+            }
+            assert_eq!(
+                actual,
+                expected[code as usize - 1],
+                "orientation={code} 的逐像素取源不符"
+            );
+        }
+    }
+
+    /// 方向与 R/H 的组合律：四次转回恒等、两次镜像回到原状、旋转与镜像不可交换。
+    #[test]
+    fn rotation_group_laws_hold_for_the_keys() {
+        let mut four = ViewOrientation::IDENTITY;
+        for _ in 0..4 {
+            four = four.rotated_cw();
+        }
+        assert_eq!(four, ViewOrientation::IDENTITY);
+        assert_eq!(
+            ViewOrientation::IDENTITY.rotated_cw().rotated_ccw(),
+            ViewOrientation::IDENTITY
+        );
+        assert_eq!(
+            ViewOrientation::IDENTITY
+                .flipped_horizontal()
+                .flipped_horizontal(),
+            ViewOrientation::IDENTITY
+        );
+        // 先转再翻（EXIF 5）与先翻再转（EXIF 7）必须是两个不同结果，否则组合顺序就丢了。
+        let rotate_then_flip = ViewOrientation::IDENTITY.rotated_cw().flipped_horizontal();
+        let flip_then_rotate = ViewOrientation::IDENTITY.flipped_horizontal().rotated_cw();
+        assert_eq!(rotate_then_flip.exif_code(), 5);
+        assert_eq!(flip_then_rotate.exif_code(), 7);
+        assert_ne!(rotate_then_flip, flip_then_rotate);
+        // 三个方向常量的编号与解码侧 EXIF 表同名：6 顺时针、8 逆时针、3 转 180。
+        assert_eq!(ViewOrientation::ROTATE_90.exif_code(), 6);
+        assert_eq!(
+            ViewOrientation::IDENTITY
+                .rotated_cw()
+                .rotated_cw()
+                .exif_code(),
+            3
+        );
+        assert_eq!(ViewOrientation::ROTATE_270.exif_code(), 8);
+        assert_eq!(ViewOrientation::FLIP_HORIZONTAL.exif_code(), 2);
+    }
+
+    /// 缩放锚点与 Resize 保持的画面点都在显示空间，旋转后输入不会让画面跳回原图坐标。
+    #[test]
+    fn zoom_anchor_and_resize_hold_the_rotated_picture_still() {
+        for orientation in [
+            ViewOrientation::IDENTITY,
+            ViewOrientation::IDENTITY.rotated_cw(),
+            ViewOrientation::IDENTITY
+                .rotated_cw()
+                .rotated_cw()
+                .flipped_horizontal(),
+        ] {
+            let image = (701u32, 1400u32);
+            let display = orientation.display_size(image);
+            let anchor = (f64::from(display.0) * 0.4, f64::from(display.1) * 0.75);
+            let (zoom, pan) = zoom_at_oriented(
+                ViewGeometry::new(image, (1100, 760), ViewMode::Fit, orientation),
+                1.0,
+                (0.0, 0.0),
+                2.5,
+                anchor,
+            )
+            .unwrap();
+            let after =
+                ViewTransform::oriented(image, (1100, 760), ViewMode::Fit, zoom, pan, orientation)
+                    .unwrap();
+            let held = after.client_to_image(anchor);
+            let before = ViewTransform::oriented(
+                image,
+                (1100, 760),
+                ViewMode::Fit,
+                1.0,
+                (0.0, 0.0),
+                orientation,
+            )
+            .unwrap();
+            near(held, before.client_to_image(anchor));
+            assert_eq!(after.scale, before.scale * 2.5);
+
+            // Resize 之后同一个屏幕中心仍然指向刚才那个画面点。
+            let next = resized_pan_oriented(
+                image,
+                (1100, 760),
+                (1501, 900),
+                ViewMode::Fit,
+                zoom,
+                pan,
+                orientation,
+            )
+            .unwrap();
+            let moved =
+                ViewTransform::oriented(image, (1501, 900), ViewMode::Fit, zoom, next, orientation)
+                    .unwrap();
+            near(
+                moved.client_to_image((750.5, 450.0)),
+                after.client_to_image((550.0, 380.0)),
+            );
+            // 恒等方向的入口与带方向入口在 IDENTITY 上必须逐位一致，避免两套实现漂移。
+            assert_eq!(
+                ViewTransform::new(image, (1100, 760), ViewMode::Fit, zoom, pan)
+                    .unwrap()
+                    .offset,
+                ViewTransform::oriented(
+                    image,
+                    (1100, 760),
+                    ViewMode::Fit,
+                    zoom,
+                    pan,
+                    ViewOrientation::IDENTITY
+                )
+                .unwrap()
+                .offset
+            );
+        }
     }
 }

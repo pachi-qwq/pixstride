@@ -11,6 +11,9 @@ mod fullscreen_tests;
 #[path = "app/gif_tests.rs"]
 mod gif_tests;
 #[cfg(test)]
+#[path = "app/interaction_tests.rs"]
+mod interaction_tests;
+#[cfg(test)]
 #[path = "app/playback_tests.rs"]
 mod playback_tests;
 #[cfg(test)]
@@ -71,9 +74,11 @@ pub(crate) struct RenderSnapshot {
     pub(crate) view_mode: ViewMode,
     pub(crate) zoom: f64,
     pub(crate) pan: (f64, f64),
+    /// 显示方向（R / Shift+R / H）。只影响几何与 UV，不改文件、不改解码像素，切图即回到恒等。
+    pub(crate) orientation: ViewOrientation,
 }
 
-pub(crate) use crate::view_transform::ViewMode;
+pub(crate) use crate::view_transform::{ViewMode, ViewOrientation};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RequestOrigin {
@@ -456,6 +461,8 @@ impl Shared {
             p.view_image = Some((generation, size));
             p.snapshot.zoom = 1.0;
             p.snapshot.pan = (0.0, 0.0);
+            // 新选择一律回到不旋转、不镜像，和额外的 Zoom/Pan 复位同一条规则。
+            p.snapshot.orientation = ViewOrientation::IDENTITY;
         }
         Some(p.snapshot)
     }
@@ -529,13 +536,18 @@ impl Shared {
     }
 
     /// 锚点使用客户区物理像素；只做数学和状态发布，不读取文件或重新解码。
+    /// 传入当前显示方向，因此旋转后的滚轮缩放仍以光标处的画面为不动点。
     pub(crate) fn zoom_at(&self, factor: f64, point: (f64, f64)) {
         self.publish(RequestOrigin::Paint, |p| {
             if let Some((_, size)) = p.view_image {
-                if let Some((zoom, pan)) = crate::view_transform::zoom_at(
+                let geometry = crate::view_transform::ViewGeometry::new(
                     size,
                     (p.snapshot.width, p.snapshot.height),
                     p.snapshot.view_mode,
+                    p.snapshot.orientation,
+                );
+                if let Some((zoom, pan)) = crate::view_transform::zoom_at_oriented(
+                    geometry,
                     p.snapshot.zoom,
                     p.snapshot.pan,
                     factor,
@@ -547,6 +559,40 @@ impl Shared {
             }
         });
     }
+
+    /// R / Shift+R：在显示空间再转 90°。这是纯显示变换——不写文件、不重新解码，
+    /// 像素与 GPU 纹理原样不动，只换 UV 的读法；Fit/100% 的适配矩形由 ViewTransform 换宽高。
+    ///
+    /// 只有测试在调用：GPU 侧的 uv 表示还画不出交换轴的旋转，R 键因此没接进生产分派，
+    /// 理由与修法写在 `view_transform::ViewOrientation::rotated_cw` 上。
+    #[cfg(test)]
+    pub(crate) fn rotate_view(&self, clockwise: bool) {
+        self.publish(RequestOrigin::KeyInput, |pending| {
+            pending.snapshot.orientation = if clockwise {
+                pending.snapshot.orientation.rotated_cw()
+            } else {
+                pending.snapshot.orientation.rotated_ccw()
+            };
+        });
+    }
+
+    /// H：沿当前画面的竖直轴镜像。已经旋转过的画面按屏幕左右翻转，而不是按原图翻回一次。
+    pub(crate) fn flip_view(&self) {
+        self.publish(RequestOrigin::KeyInput, |pending| {
+            pending.snapshot.orientation = pending.snapshot.orientation.flipped_horizontal();
+        });
+    }
+
+    /// 0：把视图整体复位到"适应窗口"，包含方向；最近邻是显示偏好，不在此列。
+    pub(crate) fn reset_view(&self) {
+        self.publish(RequestOrigin::KeyInput, |pending| {
+            pending.snapshot.view_mode = ViewMode::Fit;
+            pending.snapshot.zoom = 1.0;
+            pending.snapshot.pan = (0.0, 0.0);
+            pending.snapshot.orientation = ViewOrientation::IDENTITY;
+        });
+    }
+
     #[cfg(test)]
     pub(crate) fn zoom_by(&self, factor: f64) {
         let s = self.current_snapshot();
@@ -673,13 +719,14 @@ impl Shared {
         self.publish(origin, |pending| {
             if width > 0 && height > 0 {
                 if let Some((_, size)) = pending.view_image {
-                    if let Some(pan) = crate::view_transform::resized_pan(
+                    if let Some(pan) = crate::view_transform::resized_pan_oriented(
                         size,
                         pending.last_viewport,
                         (width, height),
                         pending.snapshot.view_mode,
                         pending.snapshot.zoom,
                         pending.snapshot.pan,
+                        pending.snapshot.orientation,
                     ) {
                         pending.snapshot.pan = pan;
                     }
@@ -885,7 +932,8 @@ pub(crate) struct WindowContext {
     navigation: UiNavigation,
 }
 
-#[derive(Clone)]
+// Debug + PartialEq 是为了让"虚拟键 → 动作"这张表有确定性测试可写。
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum WindowAction {
     ToggleAnimation,
     Open,
@@ -905,6 +953,10 @@ pub(crate) enum WindowAction {
     ZoomIn,
     ZoomOut,
     ResetView,
+    /// H：沿显示空间竖直轴镜像。只改视图，不写文件。
+    /// R / Shift+R 尚未绑定：quad 的 position 与 uv 共用同一个 corner，90 度这类
+    /// 需要交换 uv 轴的旋用在当前表示下写不出来（见 decision.tsv 的 P3-ORIENT-*）。
+    FlipHorizontal,
     NavigationReleased {
         direction: isize,
         at: Instant,
@@ -1032,6 +1084,7 @@ pub(crate) fn run() -> Result<()> {
         view_mode: ViewMode::Fit,
         zoom: 1.0,
         pan: (0.0, 0.0),
+        orientation: ViewOrientation::IDENTITY,
     };
     let shared = Arc::new(Shared {
         pending: Mutex::new(PendingState {
@@ -1419,7 +1472,14 @@ fn process_window_action(
         }
         WindowAction::ResetView => {
             window::cancel_drag(context);
-            context.shared.set_view_mode(ViewMode::Fit);
+            context.shared.reset_view();
+            if let Some(path) = context.navigation.current_path.clone() {
+                refresh_image_title(context, hwnd, &path);
+            }
+        }
+        WindowAction::FlipHorizontal => {
+            window::cancel_drag(context);
+            context.shared.flip_view();
         }
         WindowAction::First => navigate_to(context, loader, 0),
         WindowAction::Last => navigate_to(context, loader, usize::MAX),
@@ -1495,30 +1555,33 @@ fn window_title(
     parts.join(" | ")
 }
 
-/// 标题栏的状态段：大图构建进度优先（它有时限且需要百分比），其次是 GIF 已暂停。
+/// 标题栏的状态段：只给有时限的瞬时状态（大图构建进度优先，其次 GIF 已暂停）。
 ///
 /// 只读现有状态，不新增计时或通知；构建完成（Ready）后不再占用标题。
 fn title_state(context: &WindowContext) -> Option<String> {
-    let progress = context
-        .shared
-        .large_progress
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let building = progress.as_ref().is_some_and(|(generation, stage, _)| {
-        *generation == context.navigation.generation
-            && !matches!(stage, crate::large::progress::Stage::Ready)
-    });
-    if building {
-        // SAFETY-free：只读锁内已有的阶段值，description 不触碰共享状态。
-        let stage = progress.as_ref().map(|(_, stage, _)| *stage);
-        drop(progress);
-        return stage.map(|stage| stage.description());
+    {
+        let progress = context
+            .shared
+            .large_progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let building = progress.as_ref().is_some_and(|(generation, stage, _)| {
+            *generation == context.navigation.generation
+                && !matches!(stage, crate::large::progress::Stage::Ready)
+        });
+        if building {
+            // 只读锁内已有的阶段值，description 不触碰共享状态。
+            let stage = progress.as_ref().map(|(_, stage, _)| *stage);
+            drop(progress);
+            stage.map(|stage| stage.description())
+        } else {
+            drop(progress);
+            context
+                .shared
+                .animation_paused()
+                .then(|| "已暂停".to_string())
+        }
     }
-    drop(progress);
-    context
-        .shared
-        .animation_paused()
-        .then(|| "已暂停".to_string())
 }
 
 /// 用当前视图与导航状态刷新标题；拿不到尺寸或目录时退回文件名，不做假数据。
@@ -2010,6 +2073,7 @@ pub(crate) mod tests {
                     view_mode: super::ViewMode::Fit,
                     zoom: 1.0,
                     pan: (0.0, 0.0),
+                    orientation: super::ViewOrientation::IDENTITY,
                 },
                 view_image: None,
                 last_viewport: (0, 0),
