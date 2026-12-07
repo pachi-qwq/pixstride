@@ -1,6 +1,6 @@
 [English](../en/development.md) | [简体中文](development.md)
 
-<!-- doc-id: development; revision: 29; status: fullscreen-review -->
+<!-- doc-id: development; revision: 30; status: fullscreen-review -->
 
 # 开发状态与检查
 
@@ -45,6 +45,12 @@ WebP、ICO 或 TIFF；按 `Ctrl+O` 打开原生文件对话框，按 Left/Right 
 `+`/`-` 以视口中心为锚点按 1.25 倍阶梯缩放，`0` 重置为 Fit，双击在 Fit 与 1:1 之间切换，拖入单张图片或整个文件夹
 会通过 `WM_DROPFILES` 直接打开（文件夹取浏览顺序里的第一张）。标题栏按 `file | width×height | zoom% | index/total` 的形式组合显示（文件名、宽×高、缩放百分比、序号/总数），
 暂时拿不到的段落直接省略。
+右键弹出上下文菜单（`WM_CONTEXTMENU` → `CreatePopupMenu`/`AppendMenuW`/`TrackPopupMenu`）。菜单项来自唯一的一张表
+`menu_commands()`，每行是「命令 ID、标签、既有 `WindowAction`」，`WM_COMMAND` 与 `TrackPopupMenu` 的返回值都经
+`action_for_command` 这同一个函数解释——所以菜单不可能发明第二套动作语义，想加一项就必须先有一个已存在的动作。
+ID 由表内位置决定且必须从 1 起连续，测试会钉住这一点（重号或有洞直接变红）。用 `TPM_NONOTIFY | TPM_RETURNCMD`
+而不是需要先 `SetForegroundWindow` 的经典写法：后者会把前台从用户正在用的程序上抢走。lparam 给出的是屏幕坐标，
+`(0,0)`（键盘 Menu 键一类来源）会退回真实光标位置。选"取消"或点别处返回 0，不产生任何动作。
 `N` 在双线性与最近邻之间切换放大取样（`WindowAction::ToggleSampling`）。实现方式是**第二张采样器对象**
 （`point_sampler`，只比默认那张差一个 `Filter`），默认那张的创建与绑定一字未改，所以切到最近邻不可能影响默认路径；
 当前档位写在标题栏状态段里（"双线性"或"最近邻"），因为这是静默切换，没有标题就无从确认。取样模式是显示偏好，

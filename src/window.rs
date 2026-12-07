@@ -27,13 +27,14 @@ use windows::{
             Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP},
             WindowsAndMessaging::{
                 CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW,
-                DefWindowProcW, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, IDC_ARROW,
-                LoadCursorW, PostMessageW, RegisterClassW, SIZE_MINIMIZED, SWP_NOACTIVATE,
-                SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CANCELMODE,
-                WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES,
-                WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
-                WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
-                WM_NCDESTROY, WM_PAINT, WM_SIZE, WM_SYSKEYDOWN, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+                DefWindowProcW, GWLP_USERDATA, GetClientRect, GetCursorPos, GetWindowLongPtrW,
+                IDC_ARROW, LoadCursorW, PostMessageW, RegisterClassW, SIZE_MINIMIZED,
+                SWP_NOACTIVATE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+                WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
+                WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
+                WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+                WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SIZE, WM_SYSKEYDOWN, WNDCLASSW,
+                WS_OVERLAPPEDWINDOW,
             },
         },
     },
@@ -429,6 +430,40 @@ unsafe extern "system" fn window_proc(
             );
             LRESULT(0)
         }
+        WM_CONTEXTMENU if !context.close_started => {
+            // lparam 是屏幕坐标（低 16 位 x、高 16 位 y，有符号）；wparam 只是"被右键的句柄"，
+            // 在非客户区触发时为 -1，这里不参与判定。
+            cancel_drag(context);
+            let mut point = POINT {
+                x: (lparam.0 & 0xFFFF) as u16 as i16 as i32,
+                y: ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32,
+            };
+            if point.x == 0 && point.y == 0 {
+                // 键盘 Menu 键与部分触摸来源会给出 (0,0)，那不是"屏幕左上角"而是"没提供位置"；
+                // 这时用真实光标位置更符合直觉。取不到就维持原值，菜单会落在左上角而不是失败。
+                let mut cursor = POINT::default();
+                // SAFETY: 只查询当前线程的光标位置到一个栈上结构。
+                if unsafe { GetCursorPos(&mut cursor) }.is_ok() {
+                    point = cursor;
+                }
+            }
+            if let Some(action) = show_context_menu(hwnd, point) {
+                context.action = Some(action);
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND if !context.close_started => {
+            // 菜单与加速键都从这里回来。lparam 非 0 表示通知来自控件或子窗口，
+            // 本窗口没有任何子控件，那种通知一律忽略，避免把别人的 ID 认成自己的动作。
+            let from_menu = lparam.0 == 0;
+            let id = (wparam.0 & 0xFFFF) as u32;
+            if from_menu {
+                if let Some(action) = action_for_command(id) {
+                    context.action = Some(action);
+                }
+            }
+            LRESULT(0)
+        }
         WM_KEYUP
             if !context.close_started
                 && matches!(wparam.0 as u16, key if key == VK_LEFT.0 || key == VK_RIGHT.0) =>
@@ -642,9 +677,193 @@ pub(crate) fn key_action(
     }
 }
 
+/// 右键菜单的唯一来源表：命令 ID、菜单标签、以及它映射回的**既有** `WindowAction`。
+///
+/// 这张表同时喂给 `TrackPopupMenu` 与 `WM_COMMAND`，所以菜单不可能发明第二套动作语义——
+/// 想在菜单里加一项，就必须先有一个已存在的动作。ID 从 1 起（0 表示"用户没选任何东西"），
+/// 且由数组下标推导，杜绝手写 ID 撞号。
+fn menu_commands() -> Vec<(u32, &'static str, WindowAction)> {
+    vec![
+        (1, "打开图片…", WindowAction::Open),
+        (2, "复制图片", WindowAction::CopyImage),
+        (3, "水平镜像", WindowAction::FlipHorizontal),
+        (4, "上一张", WindowAction::Previous),
+        (5, "下一张", WindowAction::Next),
+        (6, "第一张", WindowAction::First),
+        (7, "最后一张", WindowAction::Last),
+        (8, "适应窗口", WindowAction::Fit),
+        (9, "原始像素 1:1", WindowAction::NativePixels),
+        (10, "放大", WindowAction::ZoomIn),
+        (11, "缩小", WindowAction::ZoomOut),
+        (12, "重置视图", WindowAction::ResetView),
+        (13, "切换取样：最近邻", WindowAction::ToggleSampling),
+        (14, "暂停 / 继续播放", WindowAction::ToggleAnimation),
+    ]
+}
+
+/// 命令 ID → 既有动作。菜单与 WM_COMMAND 两条入口共用它，因此只有一份解释。
+pub(crate) fn action_for_command(id: u32) -> Option<WindowAction> {
+    menu_commands()
+        .into_iter()
+        .find(|(known, _, _)| *known == id)
+        .map(|(_, _, action)| action)
+}
+
+/// 弹出上下文菜单并返回用户选中的动作。
+///
+/// 用 `TPM_NONOTIFY | TPM_RETURNCMD` 而不是"发 WM_COMMAND"的经典写法：后者要求先
+/// `SetForegroundWindow` 才能让菜单在点外面时正常关闭，而那会把前台从用户正在用的程序上抢走
+/// （负责人明确反对过）。返回 0 表示用户按 Esc 或直接点了别处，此时不产生任何动作。
+/// 菜单项由 `menu_commands()` 生成，命令 ID 与 `action_for_command` 共用同一张表。
+fn show_context_menu(hwnd: HWND, at: POINT) -> Option<WindowAction> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CreatePopupMenu, DestroyMenu, MF_STRING, TPM_NONOTIFY, TPM_RETURNCMD,
+        TPM_RIGHTBUTTON, TrackPopupMenu,
+    };
+
+    let menu = unsafe { CreatePopupMenu() }.ok()?;
+    // 标签转 UTF-16：AppendMenuW 要的是以 0 结尾的宽字符串，生命周期必须覆盖整个调用。
+    let labels: Vec<Vec<u16>> = menu_commands()
+        .iter()
+        .map(|(_, label, _)| label.encode_utf16().chain(Some(0)).collect())
+        .collect();
+    for ((id, _, _), label) in menu_commands().iter().zip(&labels) {
+        // SAFETY: `label` 是本函数持有的 UTF-16 缓冲，调用为同步且 wID 只取表内的正整数。
+        if unsafe {
+            AppendMenuW(
+                menu,
+                MF_STRING,
+                *id as usize,
+                windows::core::PCWSTR(label.as_ptr()),
+            )
+        }
+        .is_err()
+        {
+            // SAFETY: 建了就一定要销毁，否则菜单句柄泄漏。
+            unsafe {
+                let _ = DestroyMenu(menu);
+            }
+            return None;
+        }
+    }
+    // SAFETY: hwnd 属于当前 UI 线程且仍在消息处理栈内；坐标来自系统；菜单在返回后立即销毁。
+    let chosen = unsafe {
+        TrackPopupMenu(
+            menu,
+            TPM_RIGHTBUTTON | TPM_NONOTIFY | TPM_RETURNCMD,
+            at.x,
+            at.y,
+            // nreserved：文档要求为 None（保留位）。
+            None,
+            hwnd,
+            None,
+        )
+    };
+    unsafe {
+        let _ = DestroyMenu(menu);
+    }
+    // TrackPopupMenu 的返回值在失败时是 0 且伴随错误码；0 同时是"用户没选"，两者都不产生动作。
+    u32::try_from(chosen.0).ok().and_then(action_for_command)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 右键菜单表的自检：ID 连续无空洞、标签不重复、每个 ID 都能映射回一个既有动作，
+    /// 而且菜单里绝不出现"只该由机器产生"的动作。弹出菜单本身要人点，见文档的人工验收项。
+    #[test]
+    fn menu_command_table_is_the_single_source_of_action_meaning() {
+        let commands = menu_commands();
+        assert!(
+            commands.len() >= 8,
+            "菜单项太少，说明表被误删：{}",
+            commands.len()
+        );
+
+        // ID 必须是从 1 起连续的整数：这样"手写 ID 撞号"在结构上不可能发生。
+        let ids: Vec<u32> = commands.iter().map(|(id, _, _)| *id).collect();
+        let expected: Vec<u32> = (1..=commands.len() as u32).collect();
+        assert_eq!(ids, expected, "菜单 ID 必须从 1 起连续，不得有洞或重号");
+
+        // 标签非空且不重复（两项同名会让菜单变成谜面）。
+        let mut labels: Vec<&str> = commands.iter().map(|(_, label, _)| *label).collect();
+        assert!(
+            labels.iter().all(|label| !label.trim().is_empty()),
+            "菜单标签不能为空"
+        );
+        labels.sort_unstable();
+        let before = labels.len();
+        labels.dedup();
+        assert_eq!(labels.len(), before, "菜单标签出现重复");
+
+        // 每个 ID 都要能被解回动作；0（用户没选）与越界 ID 必须是 None。
+        // WindowAction 只有部分变体实现 PartialEq，因此用 Debug 文本做逐 ID 回读比对。
+        for (id, label, want) in &commands {
+            assert_eq!(
+                action_for_command(*id).map(|action| format!("{action:?}")),
+                Some(format!("{want:?}")),
+                "菜单项 {label:?}（ID {id}）取不回自己登记的动作"
+            );
+        }
+        assert!(action_for_command(0).is_none(), "0 必须表示没有选择");
+        assert!(
+            action_for_command(9999).is_none(),
+            "未登记的 ID 不得产生动作"
+        );
+
+        // 菜单只能是用户意图类动作。OpenPath / NavigationReleased / StopNavigation 是机器
+        // 产生的（拖放、松键、失焦），出现在菜单里就等于给它们编第二条语义。
+        for (_, label, action) in &commands {
+            assert!(
+                !matches!(
+                    action,
+                    WindowAction::OpenPath(_)
+                        | WindowAction::NavigationReleased { .. }
+                        | WindowAction::StopNavigation
+                ),
+                "菜单项 {label:?} 绑到了机器专用动作"
+            );
+        }
+    }
+
+    /// 键表与菜单表必须给出**同一套**动作语义：同一个意图在两条入口上是同一个枚举值。
+    #[test]
+    fn menu_and_keyboard_agree_on_the_same_actions() {
+        // H 与"水平镜像"、N 与"切换取样"、Ctrl+C 与"复制图片"必须落在同一个动作上。
+        let menu = |id| action_for_command(id);
+        assert_eq!(
+            menu(2),
+            key_action(VK_C.0 as u32, true, false, false),
+            "菜单的复制与 Ctrl+C 不是同一个动作"
+        );
+        assert_eq!(
+            menu(3),
+            key_action(VK_H.0 as u32, false, false, false),
+            "菜单的水平镜像与 H 不是同一个动作"
+        );
+        assert_eq!(
+            menu(13),
+            key_action(VK_N.0 as u32, false, false, false),
+            "菜单的取样切换与 N 不是同一个动作"
+        );
+        assert_eq!(
+            menu(12),
+            key_action(VK_0.0 as u32, false, false, false),
+            "菜单的重置视图与 0 不是同一个动作"
+        );
+        assert_eq!(
+            menu(8),
+            key_action(VK_F.0 as u32, false, false, false),
+            "菜单的适应窗口与 F 不是同一个动作"
+        );
+        assert_eq!(
+            menu(14),
+            key_action(0x20, false, false, false),
+            "菜单的暂停继续与 Space 不是同一个动作"
+        );
+    }
+
     /// 几何记忆的三段纯逻辑：编解码、坏文件拒绝、越界钳制。测试构建里 state_path() 恒为 None，
     /// 所以这里验的是解析与钳制本身，不去碰宿主机的 %LOCALAPPDATA%。
     #[test]

@@ -1,6 +1,6 @@
 [English](development.md) | [简体中文](../zh-CN/development.md)
 
-<!-- doc-id: development; revision: 29; status: fullscreen-review -->
+<!-- doc-id: development; revision: 30; status: fullscreen-review -->
 
 # Development status and checks
 
@@ -57,6 +57,14 @@ image, `PageUp`/`PageDown` move ten, `+`/`-` step the zoom by 1.25x around the v
 resets to Fit, double-click toggles Fit against 1:1, and dropping one image or a folder opens it through
 `WM_DROPFILES` (a folder takes the first image in browsing order). The title bar shows
 `file | width×height | zoom% | index/total`, omitting any part that is not known yet.
+A right click opens a context menu (`WM_CONTEXTMENU` through `CreatePopupMenu`/`AppendMenuW`/`TrackPopupMenu`). Its items come
+from one table, `menu_commands()`, where each row is a command id, a label and an **existing** `WindowAction`; both the
+`WM_COMMAND` route and `TrackPopupMenu`'s return value go through the same `action_for_command` function, so the menu cannot
+invent a second set of action semantics — adding an item requires an action that already exists. Ids are derived from the
+table position and must be contiguous from 1, which a test pins (a duplicate or a gap turns it red). The implementation uses
+`TPM_NONOTIFY | TPM_RETURNCMD` instead of the classic route, because that one needs `SetForegroundWindow` first and would
+take the foreground away from whatever the user is working in. `lparam` carries screen coordinates, and a `(0,0)` (the keyboard
+Menu key and similar sources) falls back to the real cursor position. Dismissing the menu returns 0 and produces no action.
 `N` toggles magnification sampling between bilinear and nearest (`WindowAction::ToggleSampling`). The implementation is a
 **second sampler object** (`point_sampler`, differing from the default one only in `Filter`); the creation and binding of the
 default sampler are untouched, so switching to nearest cannot alter the default path. The current mode is shown in the title

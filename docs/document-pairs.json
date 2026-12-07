@@ -98,7 +98,7 @@
       "id": "development",
       "en": "docs/en/development.md",
       "zh-CN": "docs/zh-CN/development.md",
-      "revision": 29,
+      "revision": 30,
       "shared_literals": [
         "3.11",
         "1.96.0",
@@ -133,7 +133,10 @@
         "BITMAPINFOHEADER",
         "CopyImage",
         "ToggleSampling",
-        "point_sampler"
+        "point_sampler",
+        "WM_CONTEXTMENU",
+        "TPM_RETURNCMD",
+        "menu_commands"
       ]
     },
     {
