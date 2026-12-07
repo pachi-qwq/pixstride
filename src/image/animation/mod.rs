@@ -138,7 +138,9 @@ struct Target {
     paused: bool,
     /// 从第几帧开始发布输出。0 是既有行为；单帧后退用大于 0 的值重新合成到目标帧。
     start: u32,
-    /// 暂停期间被放行帧数上限。只由 `allow_step`/`seek` 置 1，由 `publish` 取走，因此不会排队。
+    /// 暂停期间还允许放行几帧。`allow_step`/`seek` 置 1，由 `publish` 入队时取走；
+    /// 若申领时队列里已有本 Session 的帧，`allow_step` 直接记为已花掉（置 0），
+    /// 于是额度始终对应"交付一帧"而不是"生产一帧"，暂停中不会因步进而叠加预取。
     steps: u8,
 }
 struct State {
@@ -422,7 +424,11 @@ impl AnimationWorker {
         }
         Ok(key)
     }
-    /// 请求暂停/恢复；已进入的同步调用可以完成，Worker 确认 Paused 后不再发布帧。
+    /// 请求暂停/恢复；已进入的同步调用可以完成，Worker 确认 Paused 后不再发布**新**帧。
+    ///
+    /// 暂停不回撤已经排队的帧：`poll` 仍可把 pause 之前就发布好的那一帧交出去。
+    /// 这不改变屏幕——渲染侧在暂停期间不向 Worker 取帧（`Player::pump` 的 paused 早退），
+    /// 已排队的那一帧要么被下一次步进结算掉（见 `allow_step`），要么在恢复后按原顺序播出。
     pub(crate) fn pause(&self, key: SessionKey, paused: bool) -> bool {
         let Some(core) = &self.core else {
             return false;
@@ -440,18 +446,27 @@ impl AnimationWorker {
     }
     /// 为暂停中的 Session 放行恰好一帧（`.` 前进一帧）。已有额度时不再叠加，
     /// 因此连按不会把队列堆高：在途帧数的上限仍然是原来的两个 Credit。
+    ///
+    /// 额度在**交付**这一刻结算，不是在申领这一刻：暂停前可能已经有一帧躺在队列里
+    /// （两 Credit 预取的正常结果），那一帧就是这次步进要交出去的帧。若仍把额度留成有效，
+    /// `credit()` 与 `publish()` 都会照 `steps > 0` 放行，于是队列里那一帧被取走的同时
+    /// 又新发布一帧——"一次步进一帧"就变成了"一次步进一帧外加一次预取"。
+    /// 所以队首属于本 Session 时额度当场花掉；队列为空时才留着，由 `publish` 入队时扣掉。
     pub(crate) fn allow_step(&self, key: SessionKey) -> bool {
         let Some(core) = &self.core else {
             return false;
         };
         let mut s = core.lock();
+        // 先判队首归属：这一步必须在可变借用 target 之前完成，否则同一份 State 被同时借两次。
+        let queued = s.queue.front().is_some_and(|frame| frame.session == key);
         let Some(target) = s.target.as_mut().filter(|t| t.key == key) else {
             return false;
         };
         if target.steps > 0 {
             return false;
         }
-        target.steps = 1;
+        // 队列里已有本 Session 的帧：额度当场结算给那一帧，不再放行第二次预取。
+        target.steps = u8::from(!queued);
         core.notify();
         true
     }

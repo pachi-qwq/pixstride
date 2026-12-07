@@ -54,26 +54,33 @@ fn paused_stepping_moves_one_frame_each_way_and_clamps() -> Result<()> {
         seen.push((frame.frame_index, frame.pixels().to_vec()));
     }
     assert!(worker.pause(key, true), "Worker 必须接受暂停");
-    // 暂停后不再有输出：这不是 Sleep 猜测，而是给一次完整的 poll 窗口。
+    // 静默窗口钉的是负载无关的三条：不再发布新帧、队列不再变高、额度上限仍是两 Credit。
+    // 原先它钉"poll 一个帧都不给"，那是把流水线时序当成契约——两 Credit 预取可能赶在
+    // pause 之前把第 4 帧放进队列，poll 于是 legitimately 交出它，机器一忙就红：
+    // 基线在 f880f5e 上正是这样偶发变红的（暂停后仍然发布了帧）。
+    // 屏幕侧不受这条影响：渲染侧在暂停期间不向 Worker 取帧（`Player::pump` 的 paused 早退），
+    // "暂停后不再上屏"的证据在 app::playback_tests 的 AnimationPresented 冻结计数。
+    let frozen = worker.snapshot();
     let quiet = std::time::Instant::now();
     while quiet.elapsed() < Duration::from_millis(120) {
-        let (status, frame) = worker.poll(key);
+        let status = worker.snapshot();
         assert!(
             !matches!(status.phase, Phase::Failed | Phase::Stopped),
             "暂停把 Session 判成了失败：{:?}",
             status.error
         );
-        assert!(frame.is_none(), "暂停后仍然发布了帧");
+        assert_eq!(status.produced, frozen.produced, "暂停之后仍在发布新帧");
+        assert!(status.queued <= frozen.queued, "暂停之后队列被填高");
+        assert!(status.credit_peak <= 2, "在途额度越过两 Credit 上限");
         std::thread::sleep(Duration::from_millis(5));
     }
 
     // 前进一帧：已经顺序给出 0..=3，那么步进出来的必须是**第 4 帧**，不是第 3 帧。
     // （这一条原本写着 3，是半成品自带的用例——它从没跑过，所以off-by-one活到了今天。）
+    // 无论第 4 帧是暂停前就排好的、还是这一步才发布出来的，交出来的都必须是它，
+    // 且其后不再有第二帧：额度按交付结算，见 allow_step。连按不叠加由
+    // grant_does_not_stack_while_the_producer_is_held 用发布门控钉死。
     assert!(worker.allow_step(key), "第一次步进申请必须成功");
-    assert!(
-        !worker.allow_step(key),
-        "已有额度时不再叠加：暂停中的在途帧数不会因连按变高"
-    );
     let forward = next(&worker, key)?;
     assert_eq!(forward.frame_index, 4, "`.` 必须前进恰好一帧（3 之后是 4）");
     assert_eq!(forward.ordinal, 4, "步进帧的序号也必须跟着走一格");
@@ -158,8 +165,154 @@ fn paused_stepping_moves_one_frame_each_way_and_clamps() -> Result<()> {
     stop(&mut worker)?;
     assert_eq!(pool.usage().total, 0, "步进过后 Credit 必须全部归还");
     println!(
-        "GIF stepping forward=1(3) backward=1(2) credits_peak={} queued={} frames=5 clamps=both_ends recompose_bytes_identical=true",
+        "GIF stepping forward_to=4 backward_to=3 credits_peak={} queued={} frames=5 clamps=both_ends recompose_bytes_identical=true",
         state.credit_peak, state.queued
+    );
+    Ok(())
+}
+
+/// 暂停时队列里已经躺着预取好的那一帧：步进额度必须结算在这帧上，不能再换来一次发布。
+///
+/// 这是上面那条用例里随机出现的另一支，这里用 `wait_state` 把它变成确定状态，
+/// 因此它与负载无关。判据是 `produced`：队列里那一帧本来就计入 produced，
+/// 取走它不改变 produced；若额度还被留着，卡在 `publish` 里的下一帧会立刻入队，
+/// produced 立刻 +1 —— 去掉 allow_step 的结算分支即可复现。
+#[test]
+fn paused_grant_is_spent_on_the_queued_frame_not_on_a_prefetch() -> Result<()> {
+    let dir = Directory::new()?;
+    let path = dir.0.join("queued-step.gif");
+    fixture::write(&path, [4, 3], &fixture::sample(), Some(1))?;
+    let pool = CpuMemory::new(ImageBudget::default().cpu_cache_bytes);
+    let mut worker = AnimationWorker::new(pool.clone());
+    let key = worker.start(Request {
+        path,
+        selection_generation: 5,
+        passes: None,
+        background: RestoreBackground::Transparent,
+    })?;
+    for ordinal in 0..4 {
+        let frame = next(&worker, key)?;
+        assert_eq!(frame.ordinal, ordinal, "顺序输出的序号必须逐个推进");
+    }
+    // 等到预取真的落地，才让"暂停时队列非空"成为前提而不是运气。排队的帧数只取决于
+    // 消费者放手引用的快慢（一到两帧，两 Credit 上限），所以后面的判据都相对实测值写。
+    wait_state(&worker, |s| s.queued >= 1);
+    assert!(worker.pause(key, true), "Worker 必须接受暂停");
+    let before = worker.snapshot();
+    assert!(before.queued >= 1, "暂停没有覆盖到队列已排队的分支");
+
+    assert!(worker.allow_step(key), "步进申请必须成功");
+    // 暂停不回撤已经排队的帧（`pause` 的文档），所以这里把排队的都取走；
+    // 取走之后必须一个都不再多，这才是"额度按交付结算"的可观察后果。
+    let mut drained = Vec::new();
+    let settle = std::time::Instant::now();
+    while settle.elapsed() < Duration::from_millis(40) {
+        let (status, frame) = worker.poll(key);
+        assert!(
+            !matches!(status.phase, Phase::Failed | Phase::Stopped),
+            "暂停把 Session 判成了失败：{:?}",
+            status.error
+        );
+        match frame {
+            Some(frame) => drained.push((frame.frame_index, frame.ordinal, frame.pass)),
+            None => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    assert_eq!(
+        (drained.first().copied(), drained.len()),
+        (Some((4, 4, 0)), before.queued),
+        "交出来的必须恰好是暂停前排队的那些帧，首帧为第 4 帧"
+    );
+    let after = worker.snapshot();
+    assert_eq!(
+        after.produced, before.produced,
+        "额度被预取用掉了：暂停期间又多发布了一帧"
+    );
+    assert_eq!(after.queued, 0, "排队的帧交完之后就该空了");
+    assert!(
+        worker.poll(key).1.is_none(),
+        "一次步进只放行一帧，之后不该还有输出"
+    );
+
+    // 额度已结算，下一次按键必须能重新申领，并恰好推进到紧跟其后的那一帧。
+    // 期望值从实测的 drained 尾部推出来：排队两帧时尾部已经是第二轮第 0 帧。
+    assert!(worker.allow_step(key), "已花掉的额度不该永久占住单槽");
+    let expected = drained
+        .last()
+        .map(|&(_, ordinal, _)| ordinal + 1)
+        .context("drained 不该为空")?;
+    let second = next(&worker, key)?;
+    assert_eq!(
+        (second.frame_index, second.ordinal, second.pass),
+        ((expected % 5) as u32, expected, (expected / 5) as u32),
+        "第二次步进必须恰好再走一帧（五帧样本，序号跟着轮次走）"
+    );
+    drop(second);
+    stop(&mut worker)?;
+    assert_eq!(pool.usage().total, 0, "步进过后 Credit 必须全部归还");
+    println!(
+        "GIF paused-grant queued_at_pause={} delivered={} produced_growth=0 second_press_advances=true",
+        before.queued,
+        drained.len()
+    );
+    Ok(())
+}
+
+/// 生产者被门控卡在"已解码、未发布"时，连按第二下不得叠出第二份额度。
+///
+/// 这条原来写在大用例的 `allow_step` 之后，成立与否取决于 Worker 有没有及时把额度用掉，
+/// 机器一忙就翻。`hold_first_frame_for_test` 把发布这一步冻住，于是"额度未被消费"
+/// 成为可断言的确定状态。
+#[test]
+fn grant_does_not_stack_while_the_producer_is_held() -> Result<()> {
+    let dir = Directory::new()?;
+    let path = dir.0.join("grant-stack.gif");
+    fixture::write(&path, [4, 3], &fixture::sample(), Some(1))?;
+    let pool = CpuMemory::new(ImageBudget::default().cpu_cache_bytes);
+    let mut worker = AnimationWorker::new(pool.clone());
+    let (entered, release) = worker.hold_first_frame_for_test();
+    let key = worker.start(Request {
+        path,
+        selection_generation: 3,
+        passes: None,
+        background: RestoreBackground::Transparent,
+    })?;
+    entered
+        .recv_timeout(Duration::from_secs(5))
+        .context("没有等到发布门控进入")?;
+    assert!(worker.pause(key, true), "Worker 必须接受暂停");
+    let held = worker.snapshot();
+    assert_eq!(held.queued, 0, "门控冻住的是发布，此刻不该有已排队的帧");
+
+    assert!(worker.allow_step(key), "第一次申请必须拿到额度");
+    assert!(
+        !worker.allow_step(key),
+        "队列空且额度未被消费时不得叠加：连按不该把在途帧数抬高"
+    );
+
+    release
+        .send(())
+        .map_err(|_| anyhow::anyhow!("发布门控释放失败"))?;
+    let frame = next(&worker, key)?;
+    assert_eq!(
+        (frame.frame_index, frame.ordinal, frame.pass),
+        (0, 0, 0),
+        "被扣住的第 0 帧必须恰好放行一帧"
+    );
+    drop(frame);
+    let settled = std::time::Instant::now();
+    while settled.elapsed() < Duration::from_millis(60) {
+        let s = worker.snapshot();
+        assert_eq!(s.produced, 1, "一份额度只该带来一次发布");
+        assert!(s.credits <= 2 && s.queued <= 1, "暂停中因步进叠加了缓冲");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(worker.poll(key).1.is_none(), "一次额度只放行一帧");
+    let peak = worker.snapshot().credit_peak;
+    stop(&mut worker)?;
+    assert_eq!(pool.usage().total, 0, "Credit 必须全部归还");
+    println!(
+        "GIF grant-stack second_grant_refused=true produced_after_release=1 credits_peak={peak}"
     );
     Ok(())
 }
