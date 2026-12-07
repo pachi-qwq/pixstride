@@ -1,6 +1,6 @@
 [English](../en/development.md) | [简体中文](development.md)
 
-<!-- doc-id: development; revision: 32; status: fullscreen-review -->
+<!-- doc-id: development; revision: 33; status: fullscreen-review -->
 
 # 开发状态与检查
 
@@ -111,7 +111,10 @@ cargo test --release --locked release_prepare_gui_samples -- --ignored --nocaptu
 ```
 
 几何探针输出 `pixels_checked=7869`，输入探针核对 120 次变换未新增解码/上传。生成器会输出保留样本的目录。
-人工检查时打开 `animation-fixtures/partial.gif`、Poster 目录的 JPEG/PNG/BMP，以及大图样本输出目录内的 `wide.png`，
+每个动画测量探针自己补齐所需夹具，所以 `release_animation_prepare` 只是报告而不再是前置条件，
+也没有哪一步会重写别的探针正在解码的文件；整套夹具放在 `animation-fixtures/<生成器摘要>/` 下，
+该目录由 `release_animation_prepare` 以 `fixture root` 一行打印出来。
+人工检查时打开该目录内的 `partial.gif`、Poster 目录的 JPEG/PNG/BMP，以及大图样本输出目录内的 `wide.png`，
 用 Ctrl+O 在这些目录间切换。保留独立 Tile 缓存，不要将探针指向既有私人缓存。
 验收标准见 [D3-a1](stage-d3a1.md#人工验收与限制)。
 

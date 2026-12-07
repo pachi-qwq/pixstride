@@ -1,6 +1,6 @@
 [English](stage-d1b2.md) | [简体中文](../zh-CN/stage-d1b2.md)
 
-<!-- doc-id: animation-playback; revision: 3; status: implemented -->
+<!-- doc-id: animation-playback; revision: 4; status: implemented -->
 
 # D1-b2: GIF playback on the D3D11 render thread
 
@@ -217,8 +217,9 @@ population-level performance guarantee. The metric ends at Present return, not d
 
 ## Reproduce and review
 
-Choose a dedicated local `PIXSTRIDE_TEST_ROOT` outside the repository. Prepare self-authored samples,
-then run probes in separate processes:
+Choose a dedicated local `PIXSTRIDE_TEST_ROOT` outside the repository. Preparation reports the
+self-authored sample set (every probe also completes what it lacks on its own), and probes still run
+in separate processes:
 
 ```powershell
 cargo test --release --locked release_animation_prepare -- --ignored --nocapture
@@ -228,7 +229,9 @@ cargo test --release --locked release_animation_stale_underflow -- --ignored --n
 $env:PIXSTRIDE_PLAYBACK_CASE = 'medium'
 cargo test --release --locked release_gif_playback_profile -- --ignored --nocapture
 cargo build --release --locked
-& '.\target\release\pixstride.exe' (Join-Path $env:PIXSTRIDE_TEST_ROOT 'animation-fixtures\medium.gif')
+$medium = Get-ChildItem (Join-Path $env:PIXSTRIDE_TEST_ROOT 'animation-fixtures') -Recurse -Filter medium.gif |
+    Select-Object -First 1
+& '.\target\release\pixstride.exe' $medium.FullName
 ```
 
 Other prepared profile cases are `small`, `large` and `partial`. The prepared `short` case sets generated GCE delays to 0/1/2/3/10 centiseconds; it is not an external

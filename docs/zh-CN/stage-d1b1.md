@@ -1,6 +1,6 @@
 [English](../en/stage-d1b1.md) | [简体中文](stage-d1b1.md)
 
-<!-- doc-id: animation-worker; revision: 3; status: merged-history -->
+<!-- doc-id: animation-worker; revision: 4; status: merged-history -->
 
 # D1-b1：GIF 后台帧生产流水线
 
@@ -176,7 +176,7 @@ $env:PIXSTRIDE_TEST_ROOT = Join-Path $env:TEMP 'pixstride-d1b1-validation'
 cargo test --locked
 ```
 
-然后准备样本，每个负载使用独立进程：
+然后每个负载使用独立进程：
 
 ```powershell
 cargo test --release --locked release_animation_prepare -- --ignored --nocapture
@@ -184,7 +184,10 @@ cargo test --release --locked release_animation_medium_slow -- --ignored --nocap
 cargo test --release --locked release_animation_cancel_copy_probe -- --ignored --nocapture
 ```
 
-先准备样本，再运行负载；准备过程不计入测量进程。其他负载筛选名为 `release_animation_small`、
+每个负载探针会自己补齐缺的样本，所以"准备"这一步只是把整套清单报告一遍，不再是运行负载的前置条件；
+也没有哪一步会重写别的探针正在解码的文件——这正是动画探针可以并发运行的前提。
+样本落在 `<PIXSTRIDE_TEST_ROOT>\animation-fixtures\<生成器摘要>\` 下，准备步骤会以 `fixture root`
+一行打印出该目录。准备过程仍不计入测量进程。其他负载筛选名为 `release_animation_small`、
 `release_animation_medium_fast`、`release_animation_large` 和 `release_animation_partial`。
 日志输出分布、进程计数、像素计费和 Credit。运行 `target/release/pixstride.exe` 打开 GIF 仍只显示静态首帧。
 

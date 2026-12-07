@@ -1,6 +1,6 @@
 [English](stage-d1b1.md) | [简体中文](../zh-CN/stage-d1b1.md)
 
-<!-- doc-id: animation-worker; revision: 3; status: merged-history -->
+<!-- doc-id: animation-worker; revision: 4; status: merged-history -->
 
 # D1-b1: background GIF frame production
 
@@ -215,7 +215,7 @@ $env:PIXSTRIDE_TEST_ROOT = Join-Path $env:TEMP 'pixstride-d1b1-validation'
 cargo test --locked
 ```
 
-Then prepare fixtures and run each workload in its own process:
+Then run each workload in its own process:
 
 ```powershell
 cargo test --release --locked release_animation_prepare -- --ignored --nocapture
@@ -223,7 +223,11 @@ cargo test --release --locked release_animation_medium_slow -- --ignored --nocap
 cargo test --release --locked release_animation_cancel_copy_probe -- --ignored --nocapture
 ```
 
-Preparation must precede a workload probe and is excluded from measured processes. Other workload
+Each workload probe completes any fixture it is missing, so preparation is a report of the set rather
+than a prerequisite, and no probe overwrites a file another probe is decoding; that is what lets the
+ignored animation probes run concurrently. The fixtures live under
+`<PIXSTRIDE_TEST_ROOT>\animation-fixtures\<generator digest>\`, printed by preparation as
+`fixture root`. Preparation is still excluded from measured processes. Other workload
 filters are `release_animation_small`, `release_animation_medium_fast`, `release_animation_large`
 and `release_animation_partial`. Logs print timing distributions, process counters, pixel charges and
 Credits. Starting `target/release/pixstride.exe` with a GIF still displays only its static first frame.

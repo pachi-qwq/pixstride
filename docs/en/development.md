@@ -1,6 +1,6 @@
 [English](development.md) | [简体中文](../zh-CN/development.md)
 
-<!-- doc-id: development; revision: 32; status: fullscreen-review -->
+<!-- doc-id: development; revision: 33; status: fullscreen-review -->
 
 # Development status and checks
 
@@ -146,8 +146,12 @@ cargo test --release --locked release_prepare_gui_samples -- --ignored --nocaptu
 ```
 
 The geometry probe reports `pixels_checked=7869`; the input probe reports 120 transform steps with
-no additional decode/upload. Generators print their retained output directories. For manual checks,
-open `animation-fixtures/partial.gif`, the poster directory's JPEG/PNG/BMP and `wide.png` under the
+no additional decode/upload. Generators print their retained output directories. Each animation
+measurement probe creates the fixture it needs on demand, so `release_animation_prepare` is a report
+rather than a prerequisite, and no probe rewrites a file another probe is decoding; the fixture set
+lives under `animation-fixtures/<generator digest>/`, which `release_animation_prepare` prints as
+`fixture root`. For manual checks,
+open that directory's `partial.gif`, the poster directory's JPEG/PNG/BMP and `wide.png` under the
 printed large-image sample directory. Use Ctrl+O to switch between those directories. Keep the dedicated
 Tile cache; never point these probes at an existing private cache. Acceptance criteria are in
 [D3-a1](stage-d3a1.md#manual-acceptance-and-remaining-limits).

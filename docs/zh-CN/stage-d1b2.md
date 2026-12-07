@@ -1,6 +1,6 @@
 [English](../en/stage-d1b2.md) | [简体中文](stage-d1b2.md)
 
-<!-- doc-id: animation-playback; revision: 3; status: implemented -->
+<!-- doc-id: animation-playback; revision: 4; status: implemented -->
 
 # D1-b2：在 D3D11 渲染线程播放 GIF
 
@@ -186,7 +186,7 @@ D1-b1 数据只提供背景，不能当作受控的前后对照。
 
 ## 复现与评审
 
-将 `PIXSTRIDE_TEST_ROOT` 设置为仓库外独立本地目录，准备自制样本，再分别运行诊断：
+将 `PIXSTRIDE_TEST_ROOT` 设置为仓库外独立本地目录；准备步骤报告整套自制样本（每个探针也会自己补齐缺的那一份），诊断仍分别用独立进程运行：
 
 ```powershell
 cargo test --release --locked release_animation_prepare -- --ignored --nocapture
@@ -196,7 +196,9 @@ cargo test --release --locked release_animation_stale_underflow -- --ignored --n
 $env:PIXSTRIDE_PLAYBACK_CASE = 'medium'
 cargo test --release --locked release_gif_playback_profile -- --ignored --nocapture
 cargo build --release --locked
-& '.\target\release\pixstride.exe' (Join-Path $env:PIXSTRIDE_TEST_ROOT 'animation-fixtures\medium.gif')
+$medium = Get-ChildItem (Join-Path $env:PIXSTRIDE_TEST_ROOT 'animation-fixtures') -Recurse -Filter medium.gif |
+    Select-Object -First 1
+& '.\target\release\pixstride.exe' $medium.FullName
 ```
 
 其他已准备的播放场景为 `small`、`large`、`partial`。已准备的 `short` 样本将自制 GCE Delay 设为 0/1/2/3/10 个百分之一秒，没有使用外部 GIF。
