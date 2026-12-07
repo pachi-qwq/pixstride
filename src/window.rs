@@ -21,8 +21,8 @@ use windows::{
         UI::{
             Input::KeyboardAndMouse::{
                 GetKeyState, ReleaseCapture, SetCapture, VK_0, VK_1, VK_C, VK_CONTROL, VK_END,
-                VK_F, VK_F4, VK_H, VK_HOME, VK_LEFT, VK_NEXT, VK_O, VK_OEM_MINUS, VK_OEM_PLUS,
-                VK_PRIOR, VK_RIGHT, VK_SHIFT,
+                VK_F, VK_F4, VK_H, VK_HOME, VK_LEFT, VK_N, VK_NEXT, VK_O, VK_OEM_MINUS,
+                VK_OEM_PLUS, VK_PRIOR, VK_RIGHT, VK_SHIFT,
             },
             Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP},
             WindowsAndMessaging::{
@@ -636,6 +636,8 @@ pub(crate) fn key_action(
         // Ctrl+C 复制当前画面。Shift 不参与（Ctrl+Shift+C 是同一个意图）；自动重复不触发，
         // 否则按住不放会一遍遍重写剪贴板，也会让别的程序反复丢失剪贴板链上的位置。
         (key, true, _, false) if key == VK_C.0 as u32 => Some(WindowAction::CopyImage),
+        // N：切换放大取样模式。只认首次按下——按住会让标题栏在两档之间抖动。
+        (key, false, _, false) if key == VK_N.0 as u32 => Some(WindowAction::ToggleSampling),
         _ => None,
     }
 }

@@ -14,7 +14,7 @@ use crate::{
         view::{self, Piece},
         worker::{Reply, Request, Worker},
     },
-    renderer::d3d11::create_sampler,
+    renderer::d3d11::{create_point_sampler, create_sampler},
     view_transform::ViewTransform,
 };
 use anyhow::{Context, Result};
@@ -589,7 +589,9 @@ pub(super) struct Tiles {
     vertex_shader: ID3D11VertexShader,
     pixel_shader: ID3D11PixelShader,
     instances: ID3D11Buffer,
+    /// 与 Renderer 一样是两张：默认双线性，N 键切到最近邻时才用第二张。
     sampler: ID3D11SamplerState,
+    point_sampler: ID3D11SamplerState,
     peak: u64,
     adapter: Option<IDXGIAdapter3>,
     video_peak: Option<u64>,
@@ -633,6 +635,7 @@ impl Tiles {
             pixel_shader: pixel_shader.context("缺少 Tile 图集 Pixel Shader")?,
             instances: instances.context("缺少 Tile 实例缓冲")?,
             sampler: create_sampler(device)?,
+            point_sampler: create_point_sampler(device)?,
             peak: 0,
             adapter,
             video_peak: None,
@@ -992,6 +995,14 @@ impl Tiles {
         preview.rows = frame.rows;
         Ok(true)
     }
+    /// 按快照的取样模式取采样器：默认（false）就是历史那张双线性，最近邻只在 N 之后被绑定。
+    fn sampler_for(&self, nearest: bool) -> &ID3D11SamplerState {
+        if nearest {
+            &self.point_sampler
+        } else {
+            &self.sampler
+        }
+    }
     pub(super) fn draw(&self, context: &ID3D11DeviceContext, snapshot: &RenderSnapshot) {
         let Some(scene) = &self.scene else {
             // 构建中：若已有粗览则画一个随扫描生长的 quad；否则维持今天的回退显示。
@@ -1065,7 +1076,7 @@ impl Tiles {
             context.PSSetShader(&self.pixel_shader, None);
             context.VSSetConstantBuffers(0, Some(&[Some(self.instances.clone())]));
             context.PSSetShaderResources(0, Some(&[Some(scene.atlas.srv.clone())]));
-            context.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            context.PSSetSamplers(0, Some(&[Some(self.sampler_for(snapshot.nearest).clone())]));
             context.UpdateSubresource(&self.instances, 0, None, instances.as_ptr().cast(), 0, 0);
             // 每块逻辑区域只提交一个实例：缺块改用预览槽自己的 UV，不在透明像素后重复混合另一幅图片。
             context.DrawInstanced(6, count as u32, 0, 0);
@@ -1104,7 +1115,7 @@ impl Tiles {
             context.PSSetShader(&self.pixel_shader, None);
             context.VSSetConstantBuffers(0, Some(&[Some(self.instances.clone())]));
             context.PSSetShaderResources(0, Some(&[Some(preview.srv.clone())]));
-            context.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            context.PSSetSamplers(0, Some(&[Some(self.sampler_for(snapshot.nearest).clone())]));
             context.UpdateSubresource(&self.instances, 0, None, instances.as_ptr().cast(), 0, 0);
             context.DrawInstanced(6, 1, 0, 0);
         }
@@ -1425,6 +1436,7 @@ mod tests {
             zoom: 1.0,
             pan: (0.0, 0.0),
             orientation: crate::app::ViewOrientation::IDENTITY,
+            nearest: false,
         }
     }
 

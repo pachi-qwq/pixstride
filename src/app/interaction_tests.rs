@@ -12,7 +12,7 @@ use windows::Win32::{
     Foundation::{LPARAM, WPARAM},
     UI::{
         Input::KeyboardAndMouse::{
-            VK_0, VK_1, VK_C, VK_F, VK_H, VK_HOME, VK_LEFT, VK_NEXT, VK_O, VK_PRIOR, VK_R,
+            VK_0, VK_1, VK_C, VK_F, VK_H, VK_HOME, VK_LEFT, VK_N, VK_NEXT, VK_O, VK_PRIOR, VK_R,
             VK_RIGHT, VK_TAB,
         },
         WindowsAndMessaging::{SendMessageW, WM_KEYDOWN},
@@ -99,6 +99,18 @@ fn key_table_binds_orientation_keys_and_leaves_every_existing_key_alone() {
     assert_eq!(window::key_action(vk(VK_C.0), true, false, true), None);
     // 没有 Ctrl 的裸 C 不得复制（那是文本框里的普通输入键）。
     assert_eq!(window::key_action(vk(VK_C.0), false, false, false), None);
+
+    // N 切换取样模式：不区分 Shift，但不吃 Ctrl，也不吃自动重复。
+    assert_eq!(
+        window::key_action(vk(VK_N.0), false, false, false),
+        Some(WindowAction::ToggleSampling)
+    );
+    assert_eq!(
+        window::key_action(vk(VK_N.0), false, true, false),
+        Some(WindowAction::ToggleSampling)
+    );
+    assert_eq!(window::key_action(vk(VK_N.0), true, false, false), None);
+    assert_eq!(window::key_action(vk(VK_N.0), false, false, true), None);
 
     // 三条"必须没有动作"：Ctrl 让给宿主、自动重复不反复镜像、未绑定键不生效。
     assert_eq!(window::key_action(vk(VK_R.0), true, false, false), None);

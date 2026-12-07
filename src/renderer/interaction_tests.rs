@@ -220,3 +220,122 @@ fn orientation_reaches_the_screen_as_reordered_pixels() -> Result<()> {
     drop(renderer);
     Ok(())
 }
+
+/// 回读缓冲里 `[left,top)` 到 `(right,bottom)` 的灰阶（三通道相同），按行优先展开。
+/// `width` 必须显式传入：这个用例要读的不是 `CLIENT`，把行宽写死就又犯第一版那个错。
+fn levels(actual: &[u8], width: u32, rect: (u32, u32, u32, u32)) -> Vec<u8> {
+    let mut out = Vec::new();
+    for y in rect.1..rect.3 {
+        for x in rect.0..rect.2 {
+            let pixel = &actual[(((y * width + x) * 4) as usize)..][..4];
+            assert_eq!(
+                pixel[0], pixel[2],
+                "灰阶回读被换了色序 pixel=({x},{y}) got={pixel:?}"
+            );
+            out.push(pixel[0]);
+        }
+    }
+    out
+}
+
+/// N 键的两端都要有证据：放大时两种取样**必须**画出不同像素（否则切换是空的），
+/// 1:1 时**必须**逐字节相同（否则切换动到了不该动的东西）。
+///
+/// 2×2 源图放大 4 倍后，双线性会在纹素边界算出源图里不存在的中间灰度，最近邻只会复制原纹素；
+/// 1:1 时屏幕像素中心正对纹素中心，两者读到同一个纹素。默认那张双线性采样器是历史对象本身，
+/// 因此第二条也就是"默认路径没被改动"的像素级证明。
+#[test]
+fn nearest_sampling_differs_when_magnified_and_matches_at_one_to_one() -> Result<()> {
+    let dir = Directory::new()?;
+    let path = dir.0.join("view-sampler.bmp");
+    std::fs::write(&path, b"view-sampler-fixture")?;
+    let source_levels = [20u8, 90, 160, 230];
+    let pixels: Vec<u8> = source_levels
+        .iter()
+        .flat_map(|level| [*level, *level, *level, 255])
+        .collect();
+    let image = Arc::new(DecodedImage {
+        source: SourceIdentity::read(&path)?,
+        width: 2,
+        height: 2,
+        stride: 8,
+        format: PixelFormat::Bgra8Premultiplied,
+        pixels,
+        gif_poster: None,
+        _charge: None,
+    });
+    let (_window, _wake, shared, mut renderer) = renderer_with_image(&image)?;
+    assert!(
+        !shared.current_snapshot().nearest,
+        "默认必须仍是双线性：取样模式只能由 N 改"
+    );
+
+    // 放大 4 倍：画面占客户区 [2,10)×[2,10)，四周是棋盘背景，只比内部 64 个像素。
+    shared.resize(12, 12);
+    shared.zoom_at(4.0, (6.0, 6.0));
+    renderer.resize_resources(12, 12, false, &shared)?;
+    renderer.draw_content(&shared.current_snapshot())?;
+    let bilinear = levels(&renderer.target_pixels()?, 12, (2, 2, 10, 10));
+    assert!(
+        shared.toggle_sampling(),
+        "第一次按 N 必须进入最近邻，返回值就是当前档"
+    );
+    renderer.draw_content(&shared.current_snapshot())?;
+    let nearest = levels(&renderer.target_pixels()?, 12, (2, 2, 10, 10));
+
+    let close = |a: u8, b: u8| (i32::from(a) - i32::from(b)).abs() <= 2;
+    let differing = bilinear
+        .iter()
+        .zip(&nearest)
+        .filter(|(a, b)| !close(**a, **b))
+        .count();
+    // 双线性里"源图不存在的灰度"数量：这就是它真在插值的证据。
+    let interpolated = bilinear
+        .iter()
+        .filter(|level| !source_levels.iter().any(|c| close(**level, *c)))
+        .count();
+    // 最近邻必须只产出源图里有的灰度，一个外来值都没有。
+    let foreign = nearest
+        .iter()
+        .filter(|level| !source_levels.iter().any(|c| close(**level, *c)))
+        .count();
+    assert_eq!(bilinear.len(), 64);
+    assert_eq!(nearest.len(), 64);
+    assert!(
+        differing >= 4,
+        "两种取样在 4× 放大下几乎重合，说明切换根本没生效：differing={differing}"
+    );
+    assert!(
+        interpolated > 0,
+        "双线性没产生源图里不存在的中间灰度，说明它没在插值：interpolated={interpolated}"
+    );
+    assert_eq!(
+        foreign, 0,
+        "最近邻产出了源图里不存在的灰度，说明绑上的不是点采样：foreign={foreign}"
+    );
+
+    // 1:1：屏幕像素中心正对纹素中心，不透明图的回读必须逐字节相同。
+    assert!(!shared.toggle_sampling(), "再按一次 N 回到双线性");
+    shared.set_view_mode(crate::app::ViewMode::NativePixels);
+    shared.resize(6, 6);
+    renderer.resize_resources(6, 6, false, &shared)?;
+    let plain = shared.current_snapshot();
+    assert!(!plain.nearest && (plain.width, plain.height) == (6, 6));
+    renderer.draw_content(&plain)?;
+    let at_one_to_one = renderer.target_pixels()?;
+    assert!(shared.toggle_sampling());
+    let turned = shared.current_snapshot();
+    assert!(turned.nearest, "标题栏之外还得能被读出来：切换要进快照");
+    renderer.draw_content(&turned)?;
+    let at_one_to_one_nearest = renderer.target_pixels()?;
+    assert_eq!(
+        at_one_to_one, at_one_to_one_nearest,
+        "不透明图 1:1 时两种取样出现像素差异，说明默认那张被动过了"
+    );
+    println!(
+        "VIEW sampler magnified_pixels=64 differing={differing} bilinear_interpolated={interpolated} nearest_foreign={foreign} one_to_one_identical_bytes={}",
+        at_one_to_one.len(),
+    );
+    drop(renderer);
+    Ok(())
+}

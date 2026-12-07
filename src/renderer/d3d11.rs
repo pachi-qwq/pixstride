@@ -41,9 +41,10 @@ use windows::{
                 D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BUFFER_DESC,
                 D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COMPARISON_NEVER,
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
-                D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC, D3D11_SDK_VERSION,
-                D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC,
-                D3D11_VIEWPORT, D3D11CreateDevice, ID3D11BlendState, ID3D11Buffer, ID3D11Device,
+                D3D11_FILTER_MIN_MAG_MIP_POINT, D3D11_RASTERIZER_DESC,
+                D3D11_RENDER_TARGET_BLEND_DESC, D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA,
+                D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_VIEWPORT,
+                D3D11CreateDevice, ID3D11BlendState, ID3D11Buffer, ID3D11Device,
                 ID3D11DeviceContext, ID3D11PixelShader, ID3D11RasterizerState,
                 ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
                 ID3D11Texture2D, ID3D11VertexShader,
@@ -143,7 +144,10 @@ struct Renderer {
     // 棋盘背景：一次全屏 Draw，无绑定、无常量、不碰 t0/s0，也不引入每帧分配。
     background_vertex_shader: ID3D11VertexShader,
     background_pixel_shader: ID3D11PixelShader,
+    /// 默认的双线性采样器，也是历史唯一的那张；`snapshot.nearest` 为假时只用它。
     sampler: ID3D11SamplerState,
+    /// N 键专用的最近邻采样器。独立对象，因此切换取样模式不可能改动默认路径的描述或绑定。
+    point_sampler: ID3D11SamplerState,
     blend: ID3D11BlendState,
     rasterizer: ID3D11RasterizerState,
     textures: [ID3D11ShaderResourceView; 2],
@@ -320,6 +324,8 @@ impl Renderer {
         let background_pixel_shader =
             background_pixel_shader.context("D3D11 未返回棋盘 Pixel Shader")?;
         let sampler = create_sampler(&device)?;
+        // 第二张采样器只为 N 键的最近邻模式存在：默认路径仍然只用上面那张，行为可证明没被动过。
+        let point_sampler = create_point_sampler(&device)?;
         let blend = create_alpha_blend(&device)?;
         let rasterizer = create_rasterizer(&device)?;
         shared.record(Metric::ShaderInitialization, shader_started.elapsed());
@@ -357,6 +363,7 @@ impl Renderer {
             background_vertex_shader,
             background_pixel_shader,
             sampler,
+            point_sampler,
             blend,
             rasterizer,
             textures,
@@ -815,8 +822,15 @@ impl Renderer {
             self.context.VSSetShader(&self.vertex_shader, None);
             self.context.PSSetShader(&self.pixel_shader, None);
             self.context.PSSetShaderResources(0, Some(&[Some(srv)]));
-            self.context
-                .PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            // 默认仍绑定那张双线性采样器；只有 N 切到最近邻才换第二张，两条路径互不影响。
+            self.context.PSSetSamplers(
+                0,
+                Some(&[Some(if snapshot.nearest {
+                    self.point_sampler.clone()
+                } else {
+                    self.sampler.clone()
+                })]),
+            );
             if !self.tiles.as_ref().is_some_and(|t| t.active()) {
                 if let Some(constants) = quad {
                     // SAFETY: 两组四个 f32 恰为 32 字节，调用返回前复制；
@@ -1297,6 +1311,28 @@ pub(super) fn create_sampler(device: &ID3D11Device) -> Result<ID3D11SamplerState
     unsafe { device.CreateSamplerState(&desc, Some(&mut sampler)) }
         .context("创建线性采样器失败")?;
     sampler.context("D3D11 未返回 Sampler State")
+}
+
+/// 最近邻采样器：与 `create_sampler` 只差 Filter 一项，寻址、Mip 与边框色全部保持一致，
+/// 因此 N 键切换出来的画面差异只可能来自取样方式，而不是别的采样参数。
+pub(super) fn create_point_sampler(device: &ID3D11Device) -> Result<ID3D11SamplerState> {
+    let desc = windows::Win32::Graphics::Direct3D11::D3D11_SAMPLER_DESC {
+        Filter: D3D11_FILTER_MIN_MAG_MIP_POINT,
+        AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+        AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+        AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+        MipLODBias: 0.0,
+        MaxAnisotropy: 1,
+        ComparisonFunc: D3D11_COMPARISON_NEVER,
+        BorderColor: [0.0; 4],
+        MinLOD: 0.0,
+        MaxLOD: f32::MAX,
+    };
+    let mut sampler = None;
+    // SAFETY: `desc` 已完整初始化，输出槽在调用期间有效；返回的 COM 引用转由 Renderer 持有。
+    unsafe { device.CreateSamplerState(&desc, Some(&mut sampler)) }
+        .context("创建最近邻采样器失败")?;
+    sampler.context("D3D11 未返回最近邻 Sampler State")
 }
 
 fn create_alpha_blend(device: &ID3D11Device) -> Result<ID3D11BlendState> {

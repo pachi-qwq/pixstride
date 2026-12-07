@@ -1,6 +1,6 @@
 [English](development.md) | [简体中文](../zh-CN/development.md)
 
-<!-- doc-id: development; revision: 28; status: fullscreen-review -->
+<!-- doc-id: development; revision: 29; status: fullscreen-review -->
 
 # Development status and checks
 
@@ -57,6 +57,13 @@ image, `PageUp`/`PageDown` move ten, `+`/`-` step the zoom by 1.25x around the v
 resets to Fit, double-click toggles Fit against 1:1, and dropping one image or a folder opens it through
 `WM_DROPFILES` (a folder takes the first image in browsing order). The title bar shows
 `file | width×height | zoom% | index/total`, omitting any part that is not known yet.
+`N` toggles magnification sampling between bilinear and nearest (`WindowAction::ToggleSampling`). The implementation is a
+**second sampler object** (`point_sampler`, differing from the default one only in `Filter`); the creation and binding of the
+default sampler are untouched, so switching to nearest cannot alter the default path. The current mode is shown in the title
+bar state segment (the Chinese labels 双线性 and 最近邻) because the switch is otherwise silent. Sampling is a display preference and does
+**not** reset when the image changes, so comparing pixels across several pictures is not interrupted. Pixel evidence: with a
+2×2 source magnified 4×, the two modes differ in 48 of 64 pixels, the bilinear side shows 48 grey levels that do not exist in
+the source, the nearest side has zero foreign levels, and at 1:1 the two readbacks are byte-identical across 144 bytes.
 `Ctrl+C` puts the currently displayed decoded image on the clipboard as a 32-bit `CF_DIB` (`WindowAction::CopyImage`).
 It copies the picture, not a screenshot: the checkerboard, the zoom and any display mirror are all excluded. The payload
 is a 40-byte BITMAPINFOHEADER followed by the pixels, with a negative `biHeight` meaning top-down rows, so the pixel bytes

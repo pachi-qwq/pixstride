@@ -186,6 +186,7 @@ mod tests {
             zoom: 1.0,
             pan: (0.0, 0.0),
             orientation: ViewOrientation::IDENTITY,
+            nearest: false,
         };
         let fit = pieces(&plan, &s, preview);
         assert!(!fit.is_empty() && fit.len() <= MAX_VISIBLE);
@@ -232,6 +233,7 @@ mod tests {
             zoom: 1.0,
             pan: (0.0, 0.0),
             orientation: ViewOrientation::IDENTITY,
+            nearest: false,
         };
         // NativePixels 的独立公式：offset=(-824,-362)+pan；四角分别对齐客户区边缘。
         for (pan, corner) in [
@@ -304,6 +306,7 @@ mod tests {
             zoom: 1.0,
             pan: (0.0, 0.0),
             orientation: ViewOrientation::IDENTITY,
+            nearest: false,
         };
         let parts = pieces(&plan, &s, preview);
         assert_eq!(parts.len(), 2);

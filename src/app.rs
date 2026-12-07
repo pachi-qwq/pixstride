@@ -76,6 +76,9 @@ pub(crate) struct RenderSnapshot {
     pub(crate) pan: (f64, f64),
     /// 显示方向（R / Shift+R / H）。只影响几何与 UV，不改文件、不改解码像素，切图即回到恒等。
     pub(crate) orientation: ViewOrientation,
+    /// 放大取样模式：false = 双线性（默认，与历史行为逐字节一致），true = 最近邻，用于逐像素查看。
+    /// 这是显示偏好，**不随切图复位**：连续对比多张图的像素时不该被切图打断。
+    pub(crate) nearest: bool,
 }
 
 pub(crate) use crate::view_transform::{ViewMode, ViewOrientation};
@@ -592,6 +595,22 @@ impl Shared {
         });
     }
 
+    /// N：在双线性与最近邻之间切换。默认仍是双线性，只有显式切换才换采样器对象。
+    /// 返回切换后的值，调用方用它刷新标题栏——N 是静默切换，没有画面差异可看。
+    pub(crate) fn toggle_sampling(&self) -> bool {
+        let next = {
+            let mut pending = self.pending();
+            pending.snapshot.nearest = !pending.snapshot.nearest;
+            pending.snapshot.sequence = pending.snapshot.sequence.wrapping_add(1);
+            pending.snapshot.requested_at = Instant::now();
+            pending.snapshot.request_origin = RequestOrigin::KeyInput;
+            pending.redraw = true;
+            pending.snapshot.nearest
+        };
+        self.wake_render_thread();
+        next
+    }
+
     /// 0：把视图整体复位到"适应窗口"，包含方向；最近邻是显示偏好，不在此列。
     pub(crate) fn reset_view(&self) {
         self.publish(RequestOrigin::KeyInput, |pending| {
@@ -967,6 +986,8 @@ pub(crate) enum WindowAction {
     ResetView,
     /// Ctrl+C：把当前显示的画面作为 32bpp CF_DIB 放进剪贴板。不写文件、不动缓存内容。
     CopyImage,
+    /// N：切换放大取样模式（双线性 ↔ 最近邻）。
+    ToggleSampling,
     /// H：沿显示空间竖直轴镜像。只改视图，不写文件。
     /// R / Shift+R 尚未绑定：quad 的 position 与 uv 共用同一个 corner，90 度这类
     /// 需要交换 uv 轴的旋用在当前表示下写不出来（见 decision.tsv 的 P3-ORIENT-*）。
@@ -1099,6 +1120,7 @@ pub(crate) fn run() -> Result<()> {
         zoom: 1.0,
         pan: (0.0, 0.0),
         orientation: ViewOrientation::IDENTITY,
+        nearest: false,
     };
     let shared = Arc::new(Shared {
         pending: Mutex::new(PendingState {
@@ -1496,6 +1518,14 @@ fn process_window_action(
             window::cancel_drag(context);
             context.shared.flip_view();
         }
+        WindowAction::ToggleSampling => {
+            window::cancel_drag(context);
+            context.shared.toggle_sampling();
+            // 模式只写在标题栏上：不重刷标题，用户就没法确认自己按到了哪一档。
+            if let Some(path) = context.navigation.current_path.clone() {
+                refresh_image_title(context, hwnd, &path);
+            }
+        }
         WindowAction::CopyImage => {
             window::cancel_drag(context);
             // 复制的是"当前显示的这张解码图"，不是屏幕像素：棋盘背景、缩放与镜像都不参与，
@@ -1587,11 +1617,13 @@ fn window_title(
     parts.join(" | ")
 }
 
-/// 标题栏的状态段：只给有时限的瞬时状态（大图构建进度优先，其次 GIF 已暂停）。
+/// 标题栏的状态段：先给有时限的瞬时状态（大图构建进度优先，其次 GIF 已暂停），
+/// 再固定附上当前放大取样模式，因为 N 是静默切换——没有画面差异可看，只能靠标题确认。
 ///
 /// 只读现有状态，不新增计时或通知；构建完成（Ready）后不再占用标题。
+/// 默认段是"双线性"，即历史行为；默认路径上那张采样器本身一点没被改过。
 fn title_state(context: &WindowContext) -> Option<String> {
-    {
+    let transient = {
         let progress = context
             .shared
             .large_progress
@@ -1613,7 +1645,16 @@ fn title_state(context: &WindowContext) -> Option<String> {
                 .animation_paused()
                 .then(|| "已暂停".to_string())
         }
-    }
+    };
+    let sampling = if context.shared.current_snapshot().nearest {
+        "最近邻"
+    } else {
+        "双线性"
+    };
+    Some(match transient {
+        Some(transient) => format!("{transient} · {sampling}"),
+        None => sampling.to_string(),
+    })
 }
 
 /// 用当前视图与导航状态刷新标题；拿不到尺寸或目录时退回文件名，不做假数据。
@@ -2106,6 +2147,7 @@ pub(crate) mod tests {
                     zoom: 1.0,
                     pan: (0.0, 0.0),
                     orientation: super::ViewOrientation::IDENTITY,
+                    nearest: false,
                 },
                 view_image: None,
                 displayed: None,

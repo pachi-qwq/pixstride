@@ -1,6 +1,6 @@
 [English](../en/development.md) | [简体中文](development.md)
 
-<!-- doc-id: development; revision: 28; status: fullscreen-review -->
+<!-- doc-id: development; revision: 29; status: fullscreen-review -->
 
 # 开发状态与检查
 
@@ -45,6 +45,11 @@ WebP、ICO 或 TIFF；按 `Ctrl+O` 打开原生文件对话框，按 Left/Right 
 `+`/`-` 以视口中心为锚点按 1.25 倍阶梯缩放，`0` 重置为 Fit，双击在 Fit 与 1:1 之间切换，拖入单张图片或整个文件夹
 会通过 `WM_DROPFILES` 直接打开（文件夹取浏览顺序里的第一张）。标题栏按 `file | width×height | zoom% | index/total` 的形式组合显示（文件名、宽×高、缩放百分比、序号/总数），
 暂时拿不到的段落直接省略。
+`N` 在双线性与最近邻之间切换放大取样（`WindowAction::ToggleSampling`）。实现方式是**第二张采样器对象**
+（`point_sampler`，只比默认那张差一个 `Filter`），默认那张的创建与绑定一字未改，所以切到最近邻不可能影响默认路径；
+当前档位写在标题栏状态段里（"双线性"或"最近邻"），因为这是静默切换，没有标题就无从确认。取样模式是显示偏好，
+**不随切图复位**——连续对比多张图的像素时不该被切图打断。像素级证据：2×2 源图放大 4 倍后两种模式有 48/64 个像素不同、
+双线性侧出现 48 个源图里不存在的中间灰度、最近邻侧外来灰度为 0；1:1 时两次回读的 144 字节逐位相同。
 `Ctrl+C` 把当前显示的那张解码图作为 32bpp `CF_DIB` 放进剪贴板（`WindowAction::CopyImage`）。复制的是图片本身，
 不是屏幕截图：棋盘背景、缩放与显示镜像都不参与。负载是 40 字节 BITMAPINFOHEADER 加像素，`biHeight` 取负值表示
 行序自上而下，因此像素逐字节原样搬运、不翻行；32bpp 下 `width*4` 天然 4 字节对齐，不需要补 pad。alpha 保留
