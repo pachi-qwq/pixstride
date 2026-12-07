@@ -1,6 +1,6 @@
 [English](../en/stage-c.md) | [简体中文](stage-c.md)
 
-<!-- doc-id: stage-c; revision: 17; status: merged -->
+<!-- doc-id: stage-c; revision: 18; status: merged -->
 
 # Stage C：超大图片流式路径
 
@@ -609,7 +609,13 @@ inflate 与反滤波绑成一次调用，行构建器没有可替换的 inflate 
 
 ```powershell
 cargo test --release --locked release_streaming_memory_probe -- --ignored --nocapture
+cargo test --release --locked large::stream::tests::release_wic_band_memory_probe -- --exact --ignored --nocapture
+cargo test --release --locked renderer::d3d11::tests::release_tile_jpeg_gpu_readback -- --exact --ignored --nocapture
+cargo test --release --locked image::tests::release_jpeg_native_scale_probe -- --exact --ignored --nocapture
 ```
+
+上面这三条 JPEG/TIFF 诊断**不是** 13 步自动门禁的步骤；本文引用的数字都来自显式运行。
+`--exact` 之前必须先 `cargo test -- --list --ignored` 核对全名，否则会拿到"0 个用例通过"这种看着发绿的假结果。
 
 C4 实验已在 C1、C2、C3 验证通过后完成。后续私人原图实验仍需检查驻留状态及可用空间；生成超过 2 GiB 临时缓存前，
 必须得到负责人明确批准。

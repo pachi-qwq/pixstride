@@ -276,7 +276,7 @@
       "id": "stage-c",
       "en": "docs/en/stage-c.md",
       "zh-CN": "docs/zh-CN/stage-c.md",
-      "revision": 17,
+      "revision": 18,
       "shared_literals": [
         "png 0.18.1",
         "StreamSize",

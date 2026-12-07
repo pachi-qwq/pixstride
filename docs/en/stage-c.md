@@ -1,6 +1,6 @@
 [English](stage-c.md) | [简体中文](../zh-CN/stage-c.md)
 
-<!-- doc-id: stage-c; revision: 17; status: merged -->
+<!-- doc-id: stage-c; revision: 18; status: merged -->
 
 # Stage C: large image streaming path
 
@@ -787,7 +787,14 @@ Run the explicit memory probe with `PIXSTRIDE_TEST_ROOT` pointing outside the re
 
 ```powershell
 cargo test --release --locked release_streaming_memory_probe -- --ignored --nocapture
+cargo test --release --locked large::stream::tests::release_wic_band_memory_probe -- --exact --ignored --nocapture
+cargo test --release --locked renderer::d3d11::tests::release_tile_jpeg_gpu_readback -- --exact --ignored --nocapture
+cargo test --release --locked image::tests::release_jpeg_native_scale_probe -- --exact --ignored --nocapture
 ```
+
+Those three JPEG/TIFF probes are **not** steps of the 13-step automated gate; the numbers quoted above come
+from running them explicitly, and `--exact` without a prior `cargo test -- --list --ignored` yields a zero-test
+pass that looks green.
 
 C1, C2, and C3 validation preceded the completed C4 experiment. Further private-source experiments still require
 residency/free-space checks and explicit owner approval before creating more than 2 GiB of temporary cache.
