@@ -71,6 +71,25 @@ fn valid_frame_order_from(
         && u64::from(pass) == ordinal / u64::from(frames)
 }
 
+/// Render Thread 愿意接受的动画内容标签。**只认容器自己的标签**：
+/// 一帧 WebP 绝不能顶着 `GifAnimationV1` 上屏（那等于让 WebP 帧冒充 GIF poster），
+/// 静态图标签更不行——静态 WebP 从不进入这条流水线。
+fn accepted_content(content: crate::image::ImageContent) -> bool {
+    matches!(
+        content,
+        crate::image::ImageContent::GifAnimationV1 | crate::image::ImageContent::WebPAnimationV1
+    )
+}
+
+/// 诊断行里的容器名。只用于打印，不参与任何判定。
+fn container_tag(content: crate::image::ImageContent) -> &'static str {
+    match content {
+        crate::image::ImageContent::GifAnimationV1 => "GIF",
+        crate::image::ImageContent::WebPAnimationV1 => "WebP",
+        _ => "unknown-container",
+    }
+}
+
 /// 步进目标帧号：前进一格或后退一格，越界返回 None 表示"已在端点，不动"。
 /// 这里绝不取模，因此末帧按 `.` 不会绕回首帧，首帧按 `,` 也不会跳到末帧。
 fn stepped_index(current: u32, frames: u32, step: crate::app::FrameStep) -> Option<u32> {
@@ -355,7 +374,7 @@ impl Renderer {
             && player.session.is_none()
         {
             if let Some((source, poster)) = self.current_image.as_ref().and_then(|key| {
-                self.gif_posters
+                self.animation_posters
                     .get(key)
                     .filter(|p| p.frames > 1)
                     .map(|p| (key.clone(), *p))
@@ -476,11 +495,11 @@ impl Renderer {
                     break;
                 };
                 if !player.worker.is_current(&frame)
-                    || frame.metadata.source.content != crate::image::ImageContent::GifAnimationV1
+                    || !accepted_content(frame.metadata.source.content)
                     || !s.source.same_revision(&frame.metadata.source)
                     || frame.session != s.key
                     || !shared.is_image_generation_current(generation)
-                    || frame.metadata.frames != self.gif_posters[&s.source].frames
+                    || frame.metadata.frames != self.animation_posters[&s.source].frames
                     || !valid_frame_order_from(
                         s.last_fetched,
                         frame.ordinal,
@@ -500,16 +519,32 @@ impl Renderer {
                     return Ok(false);
                 }
                 s.last_fetched = Some(frame.ordinal);
-                // 顺序 Session 的第 0 帧与 Poster 逐像素相同，直接复用屏幕上那一帧，不重复上传；
-                // 后退重启的 Session 不能走这条捷径，否则屏幕停在旧帧上不动。
-                if frame.ordinal == 0 && !s.seeked {
+                // 本 Session 的第一条输出：报告容器元数据、定下轮次上限。GIF 与 WebP 都走这里，
+                // 用 `first_output_at` 而不是 `limit` 当哨兵，因为无限循环的 `limit` 恒为 None。
+                if s.first_output_at.is_none() {
                     println!(
-                        "GIF animation metadata: frames={} raw_loop={:?} worst_owned_pixels={} bytes; screen timing not measured",
-                        frame.metadata.frames, frame.metadata.raw_loop, frame.metadata.worst_pixels
+                        "{} animation metadata: frames={} raw_loop={:?} worst_owned_pixels={} bytes; screen timing not measured",
+                        container_tag(frame.metadata.source.content),
+                        frame.metadata.frames,
+                        frame.metadata.raw_loop,
+                        frame.metadata.worst_pixels
                     );
                     s.limit = passes(frame.metadata.raw_loop);
                     s.first_output_at = Some(Instant::now());
                     shared.record(Metric::AnimationFirstOutput, s.selected_at.elapsed());
+                }
+                // 顺序 Session 的 GIF 第 0 帧与 Poster 逐像素相同（两者出自 `compose.rs` 同一套
+                // 合成语义），直接复用屏幕上那一帧，不重复上传；后退重启的 Session 不能走这条捷径，
+                // 否则屏幕停在旧帧上不动。
+                //
+                // WebP 不复用：屏幕上的 poster 来自 WIC 的静态解码，动画帧来自本仓库自己的
+                // `webp::Composer`，两个实现之间没有"逐位相同"的契约（本机 WIC 在 dispose 时
+                // 一律恢复透明、不读 ANIM 背景色，见 `image::animation::webp` 模块头的实测）。
+                // 少一次上传不值这个风险，所以 WebP 的第 0 帧照常上传。
+                if frame.ordinal == 0
+                    && !s.seeked
+                    && frame.metadata.source.content == crate::image::ImageContent::GifAnimationV1
+                {
                     shared.increment(crate::diagnostics::Counter::AnimationPosterReused);
                     continue;
                 }
@@ -582,8 +617,12 @@ impl Renderer {
     /// 消费一次单帧步进意图。
     ///
     /// 前进沿用当前 Session 的顺序输出，只向 Worker 申请"放行一帧"的额度；后退必须重启一个从目标
-    /// 帧起步的新 Session，由 Worker 把画布重新合成过去——GIF 的 disposal 累积只进不退。两条路径
-    /// 都不新建线程、不新增缓冲，帧状态始终只在 ``image::animation`` 那条有界流水线里。
+    /// 帧起步的新 Session，由 Worker 把画布重新合成过去。**GIF 与 WebP 在这里同一策略**：
+    /// 两者的画布都是前向累积的（GIF 按 disposal 累积局部帧，WebP 按 blending/disposal 累积帧矩形），
+    /// 回到第 n 帧只能从第 0 帧重新合成。WebP **不缓存历史画布**：每帧画布是 `width*height*4` 字节，
+    /// 留住它们会直接顶穿"在途两份 Credit"的额度上限（`webp.rs` 的额度模型），而后退一步的频率
+    /// 不值得拿内存上限去换。两条路径都不新建线程、不新增缓冲，帧状态始终只在
+    /// `image::animation` 那条有界流水线里。
     fn begin_step(
         &self,
         player: &mut Player,
@@ -593,7 +632,11 @@ impl Renderer {
         let Some(s) = player.session.as_mut() else {
             return Ok(false);
         };
-        let Some(frames) = self.gif_posters.get(&s.source).map(|poster| poster.frames) else {
+        let Some(frames) = self
+            .animation_posters
+            .get(&s.source)
+            .map(|poster| poster.frames)
+        else {
             return Ok(false);
         };
         let Some(target) = stepped_index(s.presented, frames, step) else {

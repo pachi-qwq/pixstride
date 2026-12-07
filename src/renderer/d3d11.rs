@@ -137,7 +137,7 @@ struct Renderer {
     animation_owner: Option<Arc<Shared>>,
     playback: Option<animation::Player>,
     animation_gpu: animation::GpuFrames,
-    gif_posters: HashMap<SourceIdentity, crate::image::GifPoster>,
+    animation_posters: HashMap<SourceIdentity, crate::image::AnimationPoster>,
     poster_presented_at: Option<Instant>,
     selection_started: Instant,
     device: ID3D11Device,
@@ -362,7 +362,7 @@ impl Renderer {
             animation_owner: None,
             playback: None,
             animation_gpu: animation::GpuFrames::default(),
-            gif_posters: HashMap::new(),
+            animation_posters: HashMap::new(),
             poster_presented_at: None,
             selection_started: render_thread_started,
             device,
@@ -1116,8 +1116,8 @@ impl Renderer {
             .insert(key.clone(), (view, byte_cost, image.width, image.height));
         // 缓存从此可能命中；UI 依据该单向标记决定是否还要为下一张图付一次探测往返。
         shared.mark_gpu_cache_warm();
-        if let Some(poster) = image.gif_poster {
-            self.gif_posters.insert(key.clone(), poster);
+        if let Some(poster) = image.animation_poster {
+            self.animation_posters.insert(key.clone(), poster);
         }
         self.image_lru.push_back(key.clone());
         self.gpu_cache_bytes = self.gpu_cache_bytes.saturating_add(byte_cost);
@@ -1178,7 +1178,7 @@ impl Renderer {
             }
             skipped_current = false;
             if let Some((_, cost, _, _)) = self.image_cache.remove(&key) {
-                self.gif_posters.remove(&key);
+                self.animation_posters.remove(&key);
                 self.gpu_cache_bytes = self.gpu_cache_bytes.saturating_sub(cost);
             }
         }

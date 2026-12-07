@@ -9,6 +9,9 @@ pub(crate) mod fixture;
 mod performance;
 #[cfg(test)]
 pub(crate) mod tests;
+mod webp;
+#[cfg(test)]
+pub(crate) mod webp_tests;
 
 use super::{
     SourceIdentity,
@@ -17,7 +20,7 @@ use super::{
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::VecDeque,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, MutexGuard},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -718,19 +721,168 @@ fn thread_main(core: Arc<Core>) {
     drop(removed); // Frame 的 Credit 析构必须在控制锁外执行。
     core.done.set();
 }
+/// 一条 Session 的生产后端。**容器决定"怎么读帧、怎么合成画布"**，Worker 只负责额度、
+/// 队列、暂停与发布这两件事，两者在这些环节上对 GIF 和 WebP 完全一致。
+///
+/// 之所以是枚举而不是 trait 对象：分支只有两个、都不需要跨线程传递（整条流水线独占一个
+/// MTA 线程），静态分发省掉一次装箱，也让"新容器必须同时给出 decode/apply/canvas"
+/// 在编译期就摊开。
+enum Producer {
+    /// GIF：局部 Patch + 三种 disposal，见 `compose.rs`。行为与本次改动前逐字一致。
+    Gif {
+        decoder: decoder::Decoder,
+        composer: compose::Composer,
+    },
+    /// WebP：整幅画布 + source-over/覆盖 + 恢复背景色，见 `webp.rs`。不复用 GIF 的
+    /// `Patch{rect,disposal,delay}` 语义。
+    WebP {
+        decoder: webp::Decoder,
+        composer: webp::Composer,
+    },
+}
+
+/// 一次"尚未合成"的帧输出。两种容器的帧描述形状不同，这里只做包装，不强行统一字段。
+enum Edit {
+    Patch(decoder::Patch),
+    Layer(webp::Layer),
+}
+
+impl Edit {
+    /// 该帧的显示时长，单位百分之一秒。GIF 直接来自 GCE，WebP 由 ANMF 毫秒向上取整换算。
+    fn delay(&self) -> u16 {
+        match self {
+            Self::Patch(patch) => patch.delay,
+            Self::Layer(layer) => layer.delay_cs,
+        }
+    }
+}
+
+/// 静态解码路径唯一需要知道的 WebP 事实：这是不是一个动画容器、多少帧、首帧多久。
+/// 返回 poster 元数据而不是 `webp::Info`，是为了不把容器解析细节漏到 `image` 层。
+/// 结构读不通（坏文件、非 WebP）返回 None：静态路径维持既有行为，坏字节由 WIC 解码自己报。
+pub(crate) fn webp_poster(path: &Path) -> Option<super::AnimationPoster> {
+    let info = webp::poster_info(path)?;
+    Some(super::AnimationPoster {
+        frames: info.frames,
+        delay_cs: info.poster_delay_cs.unwrap_or(0),
+    })
+}
+
+fn path_has_extension(path: &Path, name: &str) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case(name))
+}
+
+impl Producer {
+    /// 按入口扩展名选择容器后端，返回该 Session 的元数据与已分配好画布的生产者。
+    /// 扩展名与 `SourceIdentity::read` 的内容标签在这里合流：`.gif` 必须是 GifPosterV1 入口，
+    /// `.webp` 必须是 Static 入口且容器带 Animation 标记，两边都在各自的 `identity()` 里核对。
+    fn open(
+        request: &Request,
+        pool: &CpuMemory,
+        current: &impl Fn() -> bool,
+    ) -> Result<(Metadata, Self)> {
+        let background = |metadata: &Metadata| match request.background {
+            RestoreBackground::Transparent => compose::CanvasBackground::Viewer,
+            RestoreBackground::LogicalScreen => {
+                compose::CanvasBackground::Solid(metadata.logical_background.unwrap_or([0; 4]))
+            }
+        };
+        if path_has_extension(&request.path, "gif") {
+            let decoder = decoder::Decoder::open(&request.path, pool, current)?;
+            let metadata = decoder.metadata.clone();
+            let composer = compose::Composer::new(
+                pool,
+                metadata.width,
+                metadata.height,
+                background(&metadata),
+            )?;
+            return Ok((metadata, Self::Gif { decoder, composer }));
+        }
+        ensure!(
+            path_has_extension(&request.path, "webp"),
+            "动画 Session 只接受 .gif 或 .webp 入口，当前是 {}",
+            request.path.display()
+        );
+        let decoder = webp::Decoder::open(&request.path, pool, current)?;
+        let metadata = decoder.metadata.clone();
+        let composer =
+            webp::Composer::new(pool, metadata.width, metadata.height, background(&metadata))?;
+        Ok((metadata, Self::WebP { decoder, composer }))
+    }
+    /// 取第 `index` 帧的像素，不做合成。
+    fn decode(
+        &mut self,
+        index: u32,
+        pool: &CpuMemory,
+        current: &impl Fn() -> bool,
+    ) -> Result<Edit> {
+        match self {
+            Self::Gif { decoder, .. } => decoder.frame(index, pool, current).map(Edit::Patch),
+            Self::WebP { decoder, .. } => decoder.frame(index, pool, current).map(Edit::Layer),
+        }
+    }
+    fn apply(&mut self, edit: &Edit, pool: &CpuMemory, current: &impl Fn() -> bool) -> Result<()> {
+        match (self, edit) {
+            (Self::Gif { composer, .. }, Edit::Patch(patch)) => {
+                composer.apply(patch, pool, current)
+            }
+            (Self::WebP { composer, .. }, Edit::Layer(layer)) => composer.apply(layer, current),
+            // 上面对已经由 `open` 绑定好容器，正常流程走不到这两条；真到了就是流水线内部错配。
+            (Self::Gif { .. }, Edit::Layer(_)) => Err(anyhow::anyhow!("GIF 后端收到 WebP 帧")),
+            (Self::WebP { .. }, Edit::Patch(_)) => Err(anyhow::anyhow!("WebP 后端收到 GIF 帧")),
+        }
+    }
+    /// 当前整幅画布的只读借用，长度恒为 `width * height * 4`。
+    fn canvas(&self) -> &[u8] {
+        match self {
+            Self::Gif { composer, .. } => &composer.pixels.data,
+            Self::WebP { composer, .. } => composer.pixels(),
+        }
+    }
+    /// 新一轮扫描开始：画布回到初始状态。两种容器都必须重置累积状态，
+    /// 否则第二遍的像素会把第一遍的残留算进来。
+    fn reset(&mut self) {
+        match self {
+            Self::Gif { composer, .. } => composer.reset(),
+            Self::WebP { composer, .. } => composer.reset(),
+        }
+    }
+    /// 仅诊断：GIF 后端在 WIC 局部帧调用返回后门控发布。WebP 没有对应的钩子，
+    /// 现有那条探针（`release_animation_cancel_copy_probe`）跑的是 GIF 夹具，行为不变。
+    #[cfg(test)]
+    fn set_copy_probe(
+        &mut self,
+        probe: Option<(
+            std::sync::Arc<std::sync::atomic::AtomicBool>,
+            std::sync::mpsc::SyncSender<()>,
+        )>,
+    ) {
+        match self {
+            Self::Gif { decoder, .. } => decoder.copy_probe = probe,
+            Self::WebP { .. } => {
+                if probe.is_some() {
+                    println!("WebP 后端没有 CopyPixels 门控；该探针只覆盖 GIF");
+                }
+            }
+        }
+    }
+}
+
 /// 生产一个 Session 的输出。`start` 为首个**发布**的帧号：0 是顺序播放，
 /// 大于 0 表示先静默合成到该帧再发布，用于暂停状态下的单帧后退。
+/// 容器后端由 `Producer::open` 按入口扩展名选定；本函数只管额度、发布、轮次与取消。
 fn produce(core: &Arc<Core>, key: SessionKey, request: &Request, start: u32) -> Result<()> {
     use crate::diagnostics::Metric;
     let at = Instant::now();
-    let initialized = decoder::Decoder::open(&request.path, &core.pool, &|| core.current(key));
+    // AnimationInit 现在含画布分配（GIF 也分配画布，只是原先记在别的计时段之外）；
+    // 这条指标只做诊断，没有测试断言它的数值。
+    let initialized = Producer::open(request, &core.pool, &|| core.current(key));
     core.record(Metric::AnimationInit, at.elapsed());
-    let mut decoder = initialized?;
+    let (metadata, mut producer) = initialized?;
     #[cfg(test)]
-    {
-        decoder.copy_probe = core.lock().copy_probe.clone();
-    }
-    let metadata = Arc::new(decoder.metadata.clone());
+    producer.set_copy_probe(core.lock().copy_probe.clone());
+    let metadata = Arc::new(metadata);
     {
         let mut s = core.lock();
         ensure!(
@@ -740,29 +892,20 @@ fn produce(core: &Arc<Core>, key: SessionKey, request: &Request, start: u32) -> 
         s.metadata = Some(Arc::clone(&metadata));
         core.notify();
     }
-    // 透明画布不再携带任何观看器底色：可见背景是渲染层那张屏幕空间棋盘（`checker.rs` 的常量
-    // 与 HLSL 双向对齐），CPU 侧只写 alpha 0，避免同一背景出现两套算法。
-    let background = match request.background {
-        RestoreBackground::Transparent => compose::CanvasBackground::Viewer,
-        RestoreBackground::LogicalScreen => {
-            compose::CanvasBackground::Solid(metadata.logical_background.unwrap_or([0; 4]))
-        }
-    };
-    let mut composer =
-        compose::Composer::new(&core.pool, metadata.width, metadata.height, background)?;
     // 帧号上界在这里就夹住：越界的步进目标不可能变成越界的输出。
     ensure!(start < metadata.frames, "步进目标帧号超出帧数");
-    // 起始帧之前的帧只参与合成、不申领 Credit 也不发布：画布按 GIF 的 disposal 规则必须逐帧累积，
-    // 但"在途两帧"的额度上限和队列长度都不因后退而改变，内存峰值与顺序播放一致。
+    // 起始帧之前的帧只参与合成、不申领 Credit 也不发布：画布必须逐帧累积（GIF 按 disposal
+    // 规则累积局部帧，WebP 按 blending/disposal 累积帧矩形），但"在途两帧"的额度上限和队列
+    // 长度都不因后退而改变，内存峰值与顺序播放一致。
     for index in 0..start {
         let current = || core.current(key);
         let at = Instant::now();
-        let decoded = decoder.frame(index, &core.pool, &current);
+        let decoded = producer.decode(index, &core.pool, &current);
         core.record(Metric::AnimationDecode, at.elapsed());
-        let patch = decoded?;
+        let edit = decoded?;
         ensure!(current(), "Session 已失效");
         let at = Instant::now();
-        composer.apply(&patch, &core.pool, &current)?;
+        producer.apply(&edit, &core.pool, &current)?;
         core.record(Metric::AnimationCompose, at.elapsed());
     }
     let (mut pass, mut next) = (0u32, start);
@@ -776,9 +919,9 @@ fn produce(core: &Arc<Core>, key: SessionKey, request: &Request, start: u32) -> 
             let credit = core.credit(key)?;
             let current = || core.current(key);
             let at = Instant::now();
-            let decoded = decoder.frame(index, &core.pool, &current);
+            let decoded = producer.decode(index, &core.pool, &current);
             core.record(Metric::AnimationDecode, at.elapsed());
-            let patch = decoded?;
+            let edit = decoded?;
             #[cfg(test)]
             {
                 let gate = core.lock().gate.take();
@@ -789,18 +932,21 @@ fn produce(core: &Arc<Core>, key: SessionKey, request: &Request, start: u32) -> 
             }
             ensure!(current(), "Session 已失效");
             let at = Instant::now();
-            composer.apply(&patch, &core.pool, &current)?;
+            producer.apply(&edit, &core.pool, &current)?;
             core.record(Metric::AnimationCompose, at.elapsed());
             let at = Instant::now();
-            let mut pixels = Pixels::new(&core.pool, composer.pixels.data.len())?;
-            pixels.data.copy_from_slice(&composer.pixels.data);
+            let canvas = producer.canvas();
+            let mut pixels = Pixels::new(&core.pool, canvas.len())?;
+            pixels.data.copy_from_slice(canvas);
             let frame = Arc::new(FrameOutput {
                 session: key,
                 metadata: Arc::clone(&metadata),
                 ordinal,
                 frame_index: index,
                 pass,
-                delay_cs: patch.delay,
+                // `edit` 在这一轮结束前一直保持存活，与重构前的 GIF 峰值口径逐字节一致：
+                // 帧缓冲和输出缓冲确有一段时间同时计费，`animation_peak` 的基线数字就来自这里。
+                delay_cs: edit.delay(),
                 pixels,
                 _credit: credit,
             });
@@ -814,10 +960,9 @@ fn produce(core: &Arc<Core>, key: SessionKey, request: &Request, start: u32) -> 
             break;
         }
         next = 0;
-        composer.reset(); // 不跳过任何合成步骤；测试消费者可丢弃输出，但不能跳帧解码。
+        producer.reset(); // 不跳过任何合成步骤；测试消费者可丢弃输出，但不能跳帧解码。
     }
-    drop(composer);
-    drop(decoder);
+    drop(producer);
     core.phase(key, Phase::Completed);
     Ok(())
 }

@@ -206,7 +206,7 @@ fn release_view_transform_gpu_pixels() -> Result<()> {
         stride: 32,
         format: PixelFormat::Bgra8Premultiplied,
         pixels,
-        gif_poster: None,
+        animation_poster: None,
         _charge: None,
     });
     let (shared, _wake) = crate::app::tests::test_shared()?;
@@ -390,7 +390,7 @@ fn release_fullscreen_gpu_pixels() -> Result<()> {
         stride: 8,
         format: PixelFormat::Bgra8Premultiplied,
         pixels,
-        gif_poster: None,
+        animation_poster: None,
         _charge: None,
     });
     let (shared, _wake) = crate::app::tests::test_shared()?;
@@ -534,7 +534,7 @@ fn release_checker_background_gpu_pixels() -> Result<()> {
         format: PixelFormat::Bgra8Premultiplied,
         // 预乘全透明：图像矩形之内也必须露出棋盘，透明像素下面不是纯色这一点在这里逐位验证。
         pixels: vec![0u8; 16],
-        gif_poster: None,
+        animation_poster: None,
         _charge: None,
     });
     let (shared, _wake) = crate::app::tests::test_shared()?;

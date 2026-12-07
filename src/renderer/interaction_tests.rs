@@ -151,7 +151,7 @@ fn orientation_reaches_the_screen_as_reordered_pixels() -> Result<()> {
         stride: SOURCE_W * 4,
         format: PixelFormat::Bgra8Premultiplied,
         pixels,
-        gif_poster: None,
+        animation_poster: None,
         _charge: None,
     });
     let image_levels: Vec<u8> = (0..SOURCE_TEXELS as u8).map(source_level).collect();
@@ -357,7 +357,7 @@ fn nearest_sampling_differs_when_magnified_and_matches_at_one_to_one() -> Result
         stride: 8,
         format: PixelFormat::Bgra8Premultiplied,
         pixels,
-        gif_poster: None,
+        animation_poster: None,
         _charge: None,
     });
     let (_window, _wake, shared, mut renderer) = renderer_with_image(&image)?;

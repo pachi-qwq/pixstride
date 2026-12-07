@@ -1,6 +1,6 @@
 [English](stage-d1b2.md) | [简体中文](../zh-CN/stage-d1b2.md)
 
-<!-- doc-id: animation-playback; revision: 4; status: implemented -->
+<!-- doc-id: animation-playback; revision: 5; status: implemented -->
 
 # D1-b2: GIF playback on the D3D11 render thread
 
@@ -262,7 +262,9 @@ Code review and PR merge are still pending.
 Broad GIF encoder compatibility, User Input Flag semantics, blocked storage/codecs, Device Lost,
 actual allocation failures, long-duration stability and Input-to-Photon remain incomplete. There is
 no seek, speed control, reverse playback, APNG/WebP animation, HDR/ICC work or Stage C cache change.
-The GIF file admission limit remains 64 MiB. Structural preflight cannot guarantee LZW correctness.
+That last item is a record of this stage only: animated WebP playback landed on this branch in a later round
+with its own whole-canvas compositor, and GIF behaviour, credits and peaks were left exactly as recorded here.
+See [Development](development.md#animated-webp-playback). The GIF file admission limit remains 64 MiB. Structural preflight cannot guarantee LZW correctness.
 Poster/animation canvas and Disposal 2 use the explicitly tested transparent-clearing policy; global
 background and Viewer background remain distinct. Manual acceptance does not establish identical
 background or timing behavior for every real-world GIF encoder.

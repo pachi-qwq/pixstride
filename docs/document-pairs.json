@@ -5,7 +5,7 @@
       "id": "readme",
       "en": "README.md",
       "zh-CN": "README.zh-CN.md",
-      "revision": 19,
+      "revision": 20,
       "shared_literals": [
         "Windows 10/11 x64",
         "LICENSE-MIT",
@@ -15,7 +15,8 @@
         "WebP",
         "Bgra8Premultiplied",
         "TIFF",
-        "Tile Pyramid"
+        "Tile Pyramid",
+        "WebPAnimationV1"
       ]
     },
     {
@@ -81,7 +82,7 @@
       "id": "architecture",
       "en": "docs/en/architecture.md",
       "zh-CN": "docs/zh-CN/architecture.md",
-      "revision": 20,
+      "revision": 21,
       "shared_literals": [
         "CopyPixels",
         "16384",
@@ -94,14 +95,15 @@
         "gpu_cache_ever_warm",
         "Texture2DArray",
         "DXGI_FEATURE_PRESENT_ALLOW_TEARING",
-        "WS_SYSMENU"
+        "WS_SYSMENU",
+        "WebPAnimationV1"
       ]
     },
     {
       "id": "development",
       "en": "docs/en/development.md",
       "zh-CN": "docs/zh-CN/development.md",
-      "revision": 35,
+      "revision": 36,
       "shared_literals": [
         "3.11",
         "1.96.0",
@@ -152,7 +154,13 @@
         "RotateClockwise",
         "QuadConstants::swap_uv",
         "TileInstance::swap_uv",
-        "corner.yx"
+        "corner.yx",
+        "WebPAnimationV1",
+        "make_webp_anim.py",
+        "ANMF",
+        "MAX_FRAMES",
+        "release_webp_wic_frame_shape",
+        "release_webp_animation_memory"
       ]
     },
     {
@@ -336,9 +344,10 @@
       "id": "animation-worker",
       "en": "docs/en/stage-d1b1.md",
       "zh-CN": "docs/zh-CN/stage-d1b1.md",
-      "revision": 4,
+      "revision": 5,
       "shared_literals": [
         "ImageContent::GifAnimationV1",
+        "ImageContent::WebPAnimationV1",
         "512 MiB",
         "256 MiB",
         "128 MiB",
@@ -357,7 +366,7 @@
       "id": "animation-playback",
       "en": "docs/en/stage-d1b2.md",
       "zh-CN": "docs/zh-CN/stage-d1b2.md",
-      "revision": 4,
+      "revision": 5,
       "shared_literals": [
         "512 MiB",
         "256 MiB",

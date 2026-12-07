@@ -103,11 +103,15 @@ pub(crate) enum PixelFormat {
 }
 
 /// 缓存内容的固定语义；GIF poster 不与原始局部帧或未来动画帧共用身份。
+///
+/// WebP 动画帧同样有独立语义：`WebPAnimationV1` 只描述动画流水线输出的整幅合成画布，
+/// 与静态单帧 WebP 的 `Static` 互不冒充——一帧 WebP 绝不能顶着 GIF 的标签进缓存或被渲染侧接受。
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum ImageContent {
     Static,
     GifPosterV1,
     GifAnimationV1,
+    WebPAnimationV1,
 }
 
 /// 由路径、长度、修改时间和固定输出语义组成的内存缓存键。
@@ -186,14 +190,18 @@ pub(crate) struct DecodedImage {
     pub(crate) format: PixelFormat,
     pub(crate) stride: u32,
     pub(crate) pixels: Vec<u8>,
-    pub(crate) gif_poster: Option<GifPoster>,
+    pub(crate) animation_poster: Option<AnimationPoster>,
     // 正式解码始终持有票据；None 只供 cfg(test) 手工构造的极小像素 Fixture。
     pub(crate) _charge: Option<memory::Charge>,
 }
 
-/// 随 Poster 缓存保留固定元数据，避免单帧 GIF 启动动画线程或在 UI 重新读文件。
+/// 随 Poster 缓存保留的动画元数据，避免单帧图启动动画线程或在 UI 重新读文件。
+///
+/// 容器中立：GIF 从 `gif.rs` 的结构预检填充，动画 WebP 从
+/// `animation::webp::poster_info` 填充。渲染侧只用 `frames > 1` 决定是否起播，
+/// 不再假设这是 GIF 专属。
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct GifPoster {
+pub(crate) struct AnimationPoster {
     pub(crate) frames: u32,
     pub(crate) delay_cs: u16,
 }
@@ -568,6 +576,15 @@ pub(crate) fn decode_wic_reserved(
         container != windows::Win32::Graphics::Imaging::GUID_ContainerFormatGif,
         "GIF 内容需要使用 .gif 入口，已拒绝未预检的局部帧"
     );
+    // 动画 WebP 仍然走这条静态单帧路径（WIC 的第 0 帧就是合成好的首帧，与改动前显示的内容相同），
+    // 只是额外把"多少帧、首帧多久"作为 poster 元数据带下去，渲染侧才知道要不要起动画 Session。
+    // 探测只看容器头，不建帧表、不改 `SourceIdentity` 的 `Static` 标签，因此缓存身份不变。
+    let animation_poster =
+        if container == windows::Win32::Graphics::Imaging::GUID_ContainerFormatWebp {
+            animation::webp_poster(&identity.path)
+        } else {
+            None
+        };
     let frame_timer = timer(Metric::WicFrameMetadata);
     let get_frame_timer = timer(Metric::WicGetFrame);
     // ICO/ANI 一个容器里带多种尺寸，WIC 的第 0 帧不保证是最大那张，直接取会用 16px 缩略图当主图。
@@ -668,7 +685,7 @@ pub(crate) fn decode_wic_reserved(
         format: PixelFormat::Bgra8Premultiplied,
         stride,
         pixels,
-        gif_poster: None,
+        animation_poster,
         _charge: Some(charge),
     })
 }
@@ -1047,7 +1064,7 @@ fn try_decode_bmp_fast(
         format: PixelFormat::Bgra8Premultiplied,
         stride,
         pixels,
-        gif_poster: None,
+        animation_poster: None,
         _charge: Some(charge),
     }))
 }

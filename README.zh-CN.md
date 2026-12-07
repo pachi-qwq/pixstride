@@ -1,6 +1,6 @@
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-<!-- doc-id: readme; revision: 19; status: fullscreen-review -->
+<!-- doc-id: readme; revision: 20; status: fullscreen-review -->
 
 # Pixstride
 
@@ -29,7 +29,9 @@ Pixstride 是一个 Windows 原生图片查看器项目，目标是快速启动�
 本分支补齐了日常主力格式：WebP（静态）、ICO 与 TIFF 走同一条有界 WIC 解码路径与同一
 `Bgra8Premultiplied` 契约——ICO 取文件内面积最大的帧而不是目录首项，多页 TIFF 取第 0 页。
 AVIF、HEIC、HEIF 会出现在目录里，系统缺少对应图像扩展时给出可读中文提示并保留原始 HRESULT，
-不崩溃也不静默过滤。动图 WebP 只显示首帧，未实现播放，此处不作支持声明。
+不崩溃也不静默过滤。动图 WebP 现在能播：走 GIF 同一条有界动画管线，支持自动播放、`Space` 暂停/恢复和
+`.`/`,` 逐帧，但用自己的整幅画布合成器与独立的 `WebPAnimationV1` 内容标签；静态 WebP 仍走单帧路径。
+这部分只有像素、内存与窗口自动化探针的证据，负责人尚未做过 Windows 人工验收，因此此处不作人工验证声明。
 
 [D3-a1 统一视口几何](docs/zh-CN/stage-d3a1.md) 已通过 PR #10 合并：鼠标锚点滚轮缩放、左键拖动，以及普通图、GIF 帧和 Tile 一致的
 Fit/100% 行为。负责人报告 D3-a1 Windows 人工验收 10/10 项通过。

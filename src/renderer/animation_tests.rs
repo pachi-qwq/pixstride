@@ -575,3 +575,152 @@ fn release_stale_progress_keeps_latest_gpu_probe() -> Result<()> {
     );
     Ok(())
 }
+
+/// 渲染线程的内容闸门：只接受容器自己的动画标签。静态 WebP 的 `Static`、
+/// GIF poster 的 `GifPosterV1` 都不允许当成动画帧上屏——WebP 帧绝不能冒充 GIF poster。
+#[test]
+fn webp_render_gate_accepts_only_animation_tags() {
+    use crate::image::ImageContent;
+    assert!(accepted_content(ImageContent::WebPAnimationV1));
+    assert!(accepted_content(ImageContent::GifAnimationV1));
+    assert!(
+        !accepted_content(ImageContent::Static),
+        "静态 WebP 的内容标签不能过动画闸门"
+    );
+    assert!(
+        !accepted_content(ImageContent::GifPosterV1),
+        "poster 标签不能当动画帧上屏"
+    );
+    assert_eq!(container_tag(ImageContent::WebPAnimationV1), "WebP");
+    assert_eq!(container_tag(ImageContent::GifAnimationV1), "GIF");
+    assert_eq!(container_tag(ImageContent::Static), "unknown-container");
+}
+
+/// 动画 WebP 帧走生产上传函数进 D3D11，回读像素必须与手工期望表逐字节相同。
+#[test]
+#[ignore = "Windows Release 动画 WebP 的 GPU 上传、RGBA 回读与 Credit 诊断"]
+fn release_webp_gpu_frames() -> Result<()> {
+    memory("webp-gpu-before")?;
+    let (device, _, context, _) = create_device()?;
+    // (夹具, 扫描轮数, 每帧手写期望表, 单帧纹理字节 = 画布宽×高×4)。
+    // 期望表与 `image::animation::webp_tests` 同源，避免第二真相源。
+    let cases: Vec<(&str, u32, Vec<Vec<&str>>, u64)> = vec![
+        (
+            "webp-anim-basic.webp",
+            2,
+            vec![
+                vec!["RRRR", "RRRR", "RRRR", "RRRR"],
+                vec!["RRGG", "RRGG", "RRRR", "RRRR"],
+                vec!["RRGG", "RRGG", "BBRR", "BBRR"],
+            ],
+            64,
+        ),
+        (
+            "webp-anim-dispose.webp",
+            1,
+            vec![
+                vec!["RRRR", "RRRR"],
+                vec!["GGRR", "GGRR"],
+                vec!["kkBB", "kkBB"],
+            ],
+            32,
+        ),
+    ];
+    for (name, passes, rows, frame_bytes) in cases {
+        let mut uploads = 0usize;
+        let mut exact_pixels = 0usize;
+        let mut transparent_pixels = 0usize;
+        let oracle: Vec<Vec<u8>> = rows
+            .iter()
+            .map(|r| crate::image::animation::webp_tests::oracle(r))
+            .collect();
+        let pool = CpuMemory::new(ImageBudget::default().cpu_cache_bytes);
+        let mut worker = AnimationWorker::new(pool.clone());
+        let key = worker.start(Request {
+            path: std::path::PathBuf::from("tests/fixtures").join(name),
+            selection_generation: 1,
+            passes: std::num::NonZeroU32::new(passes),
+            background: RestoreBackground::Transparent,
+        })?;
+        let mut gpu = GpuFrames::default();
+        let mut texture_id = None;
+        let total = oracle.len() * passes as usize;
+        for ordinal in 0..total {
+            let frame = next(&worker, key)?;
+            assert_eq!(
+                frame.metadata.source.content,
+                crate::image::ImageContent::WebPAnimationV1,
+                "{name} 帧不能顶 GIF 标签上屏"
+            );
+            let expected = &oracle[ordinal % oracle.len()];
+            assert_eq!(
+                frame.pixels(),
+                &expected[..],
+                "{name} ordinal={ordinal} CPU 画布"
+            );
+            let source = frame.metadata.source.clone();
+            gpu.upload(&device, &context, &frame, &source, 0, 512 * 1024 * 1024)?;
+            assert!(gpu.view(&source, Some(1)).is_some());
+            assert!(
+                gpu.view(&source, Some(2)).is_none(),
+                "同一源的新 Generation 不能复用旧 Session 画面"
+            );
+            let texture = gpu.active.as_ref().unwrap().texture.clone();
+            let id = texture.as_raw();
+            if let Some(old) = texture_id {
+                assert_eq!(id, old, "{name} 同尺寸所有帧应复用同一纹理");
+            } else {
+                texture_id = Some(id);
+            }
+            drop(frame);
+            let actual = readback(&device, &context, &texture)?;
+            assert_eq!(
+                &actual[..],
+                &expected[..],
+                "{name} ordinal={ordinal} GPU 回读与本模块画布不符"
+            );
+            uploads += 1;
+            exact_pixels += actual.len() / 4;
+            for pixel in actual.chunks_exact(4) {
+                if pixel[3] == 0 {
+                    assert_eq!(
+                        pixel,
+                        &[0, 0, 0, 0][..],
+                        "{name} ordinal={ordinal} 残留了 CPU 底色"
+                    );
+                    transparent_pixels += 1;
+                }
+            }
+        }
+        wait_state(&worker, |s| s.phase == Phase::Completed);
+        assert_eq!(worker.snapshot().credit_peak, 2, "{name} credit_peak");
+        assert_eq!(worker.snapshot().credits, 0, "{name} final_credits");
+        assert_eq!(pool.usage().total, 0, "{name} 输出释放后不留像素");
+        gpu.retire(&device, &context)?;
+        assert_eq!(gpu.bytes(), frame_bytes, "{name} 退役 Query 完成前仍须计费");
+        let texture = gpu.retired[0].slot.texture.clone();
+        readback(&device, &context, &texture)?;
+        gpu.collect(&context)?;
+        assert_eq!(gpu.bytes(), 0, "{name} 退役完成后 GPU 计费归零");
+        stop(&mut worker)?;
+        // dispose 样本的恢复区必须留下 alpha 0（棋盘由 GPU 画，CPU 不压底色）；
+        // basic 样本每张画布都被第 0 帧整幅盖住，本来就没有透明像素，不能拿它做这条判据。
+        if name.contains("dispose") {
+            assert!(
+                transparent_pixels > 0,
+                "{name} 的恢复区没有出现 alpha 0 像素，透明语义走偏"
+            );
+        }
+        println!(
+            "WEBP GPU case={name} uploads={uploads} exact_pixels={exact_pixels} \
+             transparent_pixels={transparent_pixels} gpu_payload_peak={} credit_peak={} \
+             final_credits={} cpu_bytes={}",
+            gpu.peak,
+            worker.snapshot().credit_peak,
+            worker.snapshot().credits,
+            pool.usage().total,
+        );
+    }
+    memory("webp-gpu-after")?;
+    Ok(())
+}

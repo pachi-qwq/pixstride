@@ -1,6 +1,6 @@
 [English](../en/stage-d1b1.md) | [简体中文](stage-d1b1.md)
 
-<!-- doc-id: animation-worker; revision: 4; status: merged-history -->
+<!-- doc-id: animation-worker; revision: 5; status: merged-history -->
 
 # D1-b1：GIF 后台帧生产流水线
 
@@ -35,7 +35,7 @@ Decoder 明确不实现 `Send`。合成画布和保存的局部区域由 Worker 
 | 文件选择 Generation | 既有文件选择状态维护；动画推进不递增它。 |
 | Session ID | 控制器内单调递增，每次 `start` 变化；Session Key 同时包含它和选择 Generation。 |
 | 帧序号（Frame Ordinal） | 生产者维护，在同一 Session 的扫描轮次之间持续递增；另有帧索引和轮次。 |
-| 源修订（Source Revision） | 已校验的路径、长度、修改时间与 `ImageContent::GifAnimationV1`，区别于 `GifPosterV1`。 |
+| 源修订（Source Revision） | 已校验的路径、长度、修改时间与 `ImageContent::GifAnimationV1`，区别于 `GifPosterV1`。本分支后续一轮为动图 WebP 增加了 `ImageContent::WebPAnimationV1`：这个标签说的是容器，绝不能拿去做别种格式的 poster。 |
 | 输出凭证（Credit） | 一个输出许可；从解码前申请，到输出最后一个引用释放时归还。 |
 
 `start` 只发布路径和请求，不在调用线程做文件 I/O。请求必须明确指定扫描轮数（或持续生产至取消）

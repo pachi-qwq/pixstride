@@ -1,6 +1,6 @@
 [English](../en/development.md) | [简体中文](development.md)
 
-<!-- doc-id: development; revision: 35; status: fullscreen-review -->
+<!-- doc-id: development; revision: 36; status: fullscreen-review -->
 
 # 开发状态与检查
 
@@ -21,11 +21,45 @@ tif、tiff、avif、heic、heif；这份清单决定目录里能看到什么、�
 不保证是最大那张；多页 TIFF 取第 0 页。AVIF、HEIC、HEIF 依赖系统可选的图像扩展，没有注册解码器时返回中文提示，
 指明是缺组件还是文件头损坏并保留原始 HRESULT，不 panic，也不会把失败记成结果。实测环境为 Windows 11
 build 10.0.26300，已安装 WebpImageExtension 1.2.47.0、HEIFImageExtension 1.2.70.0 与 AV1VideoExtension 2.0.35.0，
-因此这台机器不能作为缺少这些组件的机器的证据。动图 WebP 只解码首帧，未实现播放，也不与 GIF 动画管线共用。
+因此这台机器不能作为缺少这些组件的机器的证据。动图 WebP 已经能播：它走 GIF 同一条有界动画管线，但用
+自己的整幅画布合成器，不借用 GIF 的局部 Patch 语义。静态 WebP 仍然只走普通单帧解码路径，绝不进动画管线，
+见[动图 WebP 播放](#动图-webp-播放)。
 
-`tests/fixtures` 下提交了两份合成 WebP 夹具（144 B 有损 32×32、288 B 无损 16×16 且含透明条），由 Pillow
-12.3.0 依闭式像素公式生成，声明为原创并随仓库许可证覆盖。ICO 与 TIFF 夹具在测试内逐字节生成，因此其余格式
-不需要提交任何二进制。真实照片与用户文件一律不入库。
+`tests/fixtures` 下提交的 WebP 夹具全部是本仓库自行构造的合成图，声明原创并随仓库许可证覆盖：两份静态图
+（144 B 有损 32×32、288 B 无损 16×16 且含透明条）加八份动图，92 B 到 6,124 B。每份动图都由
+`tests/fixtures/make_webp_anim.py` 生成（帧位流交给 Pillow 12.3.0 的 libwebp 编码，`RIFF`/`VP8X`/`ANIM`/`ANMF`
+容器由脚本自己逐字节拼装），因此 `python -B tests/fixtures/make_webp_anim.py --check` 能重新生成并报告漂移，
+`image::animation::webp_tests` 也钉住了每个文件的字节数与 SHA-256。ICO 与 TIFF 夹具在测试内逐字节生成，
+因此其余格式不需要提交任何二进制。真实照片与用户文件一律不入库。
+
+## 动图 WebP 播放
+
+`src/image/animation/` 对每个动画容器只有一个有界生产者。`Metadata`、`FrameOutput`、`Request`、`Snapshot`、
+`Phase` 都不带容器专属字段；`Producer` 按入口扩展名选定实现，额度、队列、暂停与发布仍由 Worker 独占，
+两种容器一视同仁。GIF 继续用 `decoder.rs` 与 `compose.rs`，行为不变。WebP 用 `webp.rs`：容器由本模块自己解析，
+每个 `ANMF` 的帧位流被单独包成一个 still-WebP 解出帧自己的矩形，再按整幅画布合成——source-over 混合、
+不混合直接覆盖、恢复背景三种处置都按容器位走，逐帧时长与 Loop 分别取自 `ANMF` 与 `ANIM`。
+`ImageContent::WebPAnimationV1` 是独立的内容标签，WebP 帧不可能冒充 GIF 动画帧被接受。
+
+这个形状由两条实测决定。在 Windows 11 build 10.0.26300 上，WIC 的 WebP 解码器确实按 `ANMF` 个数报帧，
+但它交回的每一帧都是**已经合成好的整幅画布**，而不是帧自己的矩形；而且标了"恢复背景"的帧一律被填成透明，
+即使 `ANIM` 块带着不透明的背景色。`image::animation::webp_tests::release_webp_wic_frame_shape` 把这几点
+逐条打印出来。改读原始帧位流之后，合成、背景策略与内存归属都留在本仓库里，而不是藏在编解码器里。
+
+额度上界写在 `webp.rs`：`MAX_FILE_BYTES`（结构扫描最多 64 MiB）、`MAX_FRAMES`（10000 帧，超出直接报错，
+绝不静默截断）、`MAX_FRAME_BYTES`（单帧解码像素最多 64 MiB）、`MAX_FRAME_DATA_BYTES`（单帧压缩位流最多
+16 MiB）。在途上限仍是原来的两个 Credit，准入的最坏工作集是 `3 * canvas + max_patch`，与 GIF 同一形状。
+提交夹具上的实测：`webp-anim-medium.webp`（512×256、128 帧）`animation_peak=2097152`，
+`webp-anim-large.webp`（2048×1024、4 帧）`animation_peak=33554432`，两条都是 `credit_peak=2`、
+`final_credits=0`，与 GIF 的 medium/large 记录值逐字节相同。跑
+`image::animation::webp_tests::release_webp_animation_memory`。
+
+播放沿用既有交互：自动播放、`Space` 暂停/继续、`.` 与 `,` 逐帧、Loop 处理、标题栏状态段（提示说"已暂停"，
+不区分容器）。前进沿用当前 Session；后退新起一个 Session，由生产者静默合成到目标帧。WebP 刻意**不**缓存
+历史画布用于后退：一张画布就是 `width * height * 4` 字节，留着它必然顶穿内存契约依赖的两 Credit 上限。
+`app::webp_tests::release_webp_playback_viewer` 用 `webp-anim-slow.webp`（每帧至少一秒、无限循环）驱动真实
+窗口；`renderer::d3d11::animation::tests::release_webp_gpu_frames` 让 WebP 帧走生产上传函数进 D3D11，
+再回读纹理与手写像素表逐字节比对。
 
 ## 构建和运行
 
@@ -42,8 +76,9 @@ cargo doc --no-deps --locked
 cargo run --release
 ```
 
-不带参数时，程序显示阶段 A 生成的测试纹理。传入一个图片路径可打开 JPEG、PNG、BMP、GIF（支持多帧播放，Space 暂停/恢复）、
-WebP、ICO 或 TIFF；按 `Ctrl+O` 打开原生文件对话框，按 Left/Right 浏览当前目录，按 `F` 选择 Fit，按 `1` 选择 1:1 物理像素。
+不带参数时，程序显示阶段 A 生成的测试纹理。传入一个图片路径可打开 JPEG、PNG、BMP、GIF 或动图 WebP
+（支持多帧播放、Space 暂停/恢复、`.`/`,` 逐帧）、静态 WebP、ICO 或 TIFF；按 `Ctrl+O` 打开原生文件对话框，
+按 Left/Right 浏览当前目录，按 `F` 选择 Fit，按 `1` 选择 1:1 物理像素。
 本分支新增 F11 全屏切换和 Esc 退出全屏，以及日常翻图与缩放控件：`Home`/`End` 跳到首张与末张，`PageUp`/`PageDown` 每次翻十张，
 `+`/`-` 以视口中心为锚点按 1.25 倍阶梯缩放，`0` 重置为 Fit，双击在 Fit 与 1:1 之间切换，拖入单张图片或整个文件夹
 会通过 `WM_DROPFILES` 直接打开（文件夹取浏览顺序里的第一张）。标题栏按 `file | width×height | zoom% | index/total` 的形式组合显示（文件名、宽×高、缩放百分比、序号/总数），

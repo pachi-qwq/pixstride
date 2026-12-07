@@ -1,6 +1,6 @@
 [English](stage-d1b1.md) | [简体中文](../zh-CN/stage-d1b1.md)
 
-<!-- doc-id: animation-worker; revision: 4; status: merged-history -->
+<!-- doc-id: animation-worker; revision: 5; status: merged-history -->
 
 # D1-b1: background GIF frame production
 
@@ -39,7 +39,7 @@ crosses this interface.
 | Selection Generation | Existing file-selection state; animation frames do not advance it. |
 | Session ID | Controller-local monotonically increasing ID; changes on every `start`. A session key contains both identifiers. |
 | Frame Ordinal | Producer; increases across requested passes within one session. Frame index and pass are also carried. |
-| Source Revision | Validated path, length, modification time and `ImageContent::GifAnimationV1`; distinct from `GifPosterV1`. |
+| Source Revision | Validated path, length, modification time and `ImageContent::GifAnimationV1`; distinct from `GifPosterV1`. A later round on this branch added `ImageContent::WebPAnimationV1` for animated WebP, so the tag names the container, never the other one's poster. |
 | Credit | One output permit; held from before decoding through the last reference to its output. |
 
 `start` only publishes a path and request; it performs no file I/O on the caller. A request explicitly

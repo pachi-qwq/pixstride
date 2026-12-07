@@ -19,6 +19,9 @@ mod playback_tests;
 #[cfg(test)]
 #[path = "app/view_tests.rs"]
 mod view_tests;
+#[cfg(test)]
+#[path = "app/webp_tests.rs"]
+mod webp_tests;
 
 use std::{
     collections::VecDeque,
@@ -2519,7 +2522,7 @@ pub(crate) mod tests {
             format: crate::image::PixelFormat::Bgra8Premultiplied,
             stride: 4,
             pixels: vec![0; 4],
-            gif_poster: None,
+            animation_poster: None,
             _charge: None,
         });
         shared.set_navigation_generation(8, Some(3));
@@ -2549,7 +2552,7 @@ pub(crate) mod tests {
             format: crate::image::PixelFormat::Bgra8Premultiplied,
             stride: 256,
             pixels: vec![0; 64 * 256],
-            gif_poster: None,
+            animation_poster: None,
             _charge: None,
         });
         // 与窗口过程处理最小化时完全相同的一次发布：客户区归零。
@@ -2748,7 +2751,7 @@ pub(crate) mod tests {
             format: crate::image::PixelFormat::Bgra8Premultiplied,
             stride: 4,
             pixels: vec![0; 4],
-            gif_poster: None,
+            animation_poster: None,
             _charge: None,
         });
         shared.set_image(1, Arc::clone(&image), Instant::now(), false);
@@ -2783,7 +2786,7 @@ pub(crate) mod tests {
             format: crate::image::PixelFormat::Bgra8Premultiplied,
             stride: 4,
             pixels: vec![0; 4],
-            gif_poster: None,
+            animation_poster: None,
             _charge: None,
         });
         // 正向：按生产节奏推进代际，并交替走两条会写 accepted 的路径（探测认领 / 解码发布）。

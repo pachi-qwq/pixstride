@@ -360,7 +360,7 @@ fn clipboard_source_tracks_the_accepted_generation_and_dies_with_the_pixels() ->
             format: crate::image::PixelFormat::Bgra8Premultiplied,
             stride: 4,
             pixels: vec![marker; 4],
-            gif_poster: None,
+            animation_poster: None,
             _charge: None,
         }))
     };

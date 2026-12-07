@@ -1,6 +1,6 @@
 [English](development.md) | [简体中文](../zh-CN/development.md)
 
-<!-- doc-id: development; revision: 35; status: fullscreen-review -->
+<!-- doc-id: development; revision: 36; status: fullscreen-review -->
 
 # Development status and checks
 
@@ -29,14 +29,55 @@ extensions; when no decoder is registered the viewer returns a Chinese hint nami
 or the corrupt header and keeps the original HRESULT, and it never panics or records a failure as a
 result. Measured on Windows 11 build 10.0.26300 with WebpImageExtension 1.2.47.0, HEIFImageExtension
 1.2.70.0 and AV1VideoExtension 2.0.35.0 installed, so this host is not evidence for machines without
-those packages. Animated WebP decodes its first frame only; playback is not implemented, and the GIF
-animation pipeline is not shared with it.
+those packages. Animated WebP now plays: it goes through the same bounded animation pipeline as GIF but with
+its own whole-canvas compositor, and it does not reuse GIF's local-patch semantics. A static WebP still decodes
+through the ordinary single-frame path and never enters the animation pipeline. See
+[Animated WebP playback](#animated-webp-playback).
 
-Two synthetic WebP fixtures are committed under `tests/fixtures` (144 B lossy 32×32 and 288 B lossless
-16×16 with a transparent band), generated with Pillow 12.3.0 from a closed-form pixel formula, declared
-original and covered by the repository license. ICO and TIFF fixtures are written byte-wise inside the
-tests, so no other image format needs a committed binary. Real photographs and user files stay out of
-the repository.
+WebP fixtures are committed under `tests/fixtures` and are all synthetic and original to this repository,
+covered by its license: two static ones (144 B lossy 32×32 and 288 B lossless 16×16 with a transparent band)
+and eight animated ones from 92 B to 6,124 B. Every animated fixture is produced by
+`tests/fixtures/make_webp_anim.py` (Pillow 12.3.0 encodes the frame bit streams; the script writes the
+`RIFF`/`VP8X`/`ANIM`/`ANMF` container itself), so `python -B tests/fixtures/make_webp_anim.py --check`
+regenerates them and reports any drift, and `image::animation::webp_tests` pins each file's byte size and
+SHA-256. ICO and TIFF fixtures are written byte-wise inside the tests, so no other image format needs a
+committed binary. Real photographs and user files stay out of the repository.
+
+## Animated WebP playback
+
+`src/image/animation/` is one bounded producer per animated container. `Metadata`, `FrameOutput`, `Request`,
+`Snapshot` and `Phase` carry no container-specific field; `Producer` picks the implementation from the entry
+extension, and the Worker keeps owning Credits, queueing, pause and publication for both. GIF keeps
+`decoder.rs` plus `compose.rs` with unchanged behaviour. WebP has `webp.rs`: it parses the container itself,
+decodes each `ANMF` frame's own bit stream as a standalone still image, and composites whole-canvas rectangles
+using source-over alpha, plain overwrite, or restore-to-background disposal, with the per-frame duration and
+loop count read from `ANMF`/`ANIM`. `ImageContent::WebPAnimationV1` is a distinct content tag, so a WebP frame
+can never be admitted in GIF's place.
+
+Two measured facts set that shape. On Windows 11 build 10.0.26300 WIC's WebP decoder does report one frame per
+`ANMF`, but each frame it hands back is an already-composited bitmap of the whole canvas rather than the
+frame's own rectangle, and a frame marked restore-to-background is cleared to transparent even when the `ANIM`
+chunk carries an opaque background colour. `image::animation::webp_tests::release_webp_wic_frame_shape` prints
+all of this. Reading the raw frame bit stream keeps composition, background policy and memory ownership inside
+this repository instead of inside the codec.
+
+Named bounds live in `webp.rs`: `MAX_FILE_BYTES` (64 MiB of container scan), `MAX_FRAMES` (10000, rejected
+outright rather than truncated), `MAX_FRAME_BYTES` (64 MiB of decoded pixels for one frame) and
+`MAX_FRAME_DATA_BYTES` (16 MiB of compressed frame payload). The in-flight limit is the existing one — two
+Credits — and the admitted worst case is `3 × canvas + largest frame`, the same shape GIF checks. Measured on
+the committed fixtures, `webp-anim-medium.webp` (512×256, 128 frames) reaches `animation_peak=2097152` and
+`webp-anim-large.webp` (2048×1024, 4 frames) reaches `animation_peak=33554432`, each with `credit_peak=2` and
+`final_credits=0`, identical to the peaks the GIF `medium` and `large` cases record. Run
+`image::animation::webp_tests::release_webp_animation_memory`.
+
+Playback reuses the existing controls: autoplay, `Space` pause and resume, `.` and `,` single-frame stepping,
+loop handling and the title-bar state (the paused segment names the animation, not the container). Forward
+stepping keeps the session; backward starts a fresh session that silently composes up to the target frame.
+WebP deliberately does **not** cache previous canvases for backward steps: one canvas is `width × height × 4`
+bytes, and holding them would break the two-Credit bound the memory contract rests on.
+`app::webp_tests::release_webp_playback_viewer` drives the real window with `webp-anim-slow.webp` (at least one
+second per frame, infinite loop), and `renderer::d3d11::animation::tests::release_webp_gpu_frames` uploads a
+WebP frame through the production uploader and reads the texture back against the hand-written pixel table.
 
 ## Build and run
 
@@ -54,7 +95,7 @@ cargo run --release
 ```
 
 With no argument, the program displays the Stage A generated test textures. Pass one image path to open
-JPEG, PNG, BMP, GIF (multi-frame playback, Space to pause/resume), WebP, ICO or TIFF; `Ctrl+O` opens the native file dialog, Left/Right navigate the current directory,
+JPEG, PNG, BMP, GIF or animated WebP (multi-frame playback, Space to pause/resume, `.`/`,` single-frame stepping), static WebP, ICO or TIFF; `Ctrl+O` opens the native file dialog, Left/Right navigate the current directory,
 `F` selects Fit, and `1` selects 1:1 physical pixels. This branch adds F11 fullscreen toggle and Esc
 fullscreen exit, and the everyday navigation and zoom controls: `Home`/`End` jump to the first and last
 image, `PageUp`/`PageDown` move ten, `+`/`-` step the zoom by 1.25x around the viewport centre, `0`

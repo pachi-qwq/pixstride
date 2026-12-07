@@ -1,6 +1,6 @@
 [English](../en/stage-d1b2.md) | [简体中文](stage-d1b2.md)
 
-<!-- doc-id: animation-playback; revision: 4; status: implemented -->
+<!-- doc-id: animation-playback; revision: 5; status: implemented -->
 
 # D1-b2：在 D3D11 渲染线程播放 GIF
 
@@ -225,6 +225,8 @@ $medium = Get-ChildItem (Join-Path $env:PIXSTRIDE_TEST_ROOT 'animation-fixtures'
 
 广泛编码器兼容性、User Input Flag 语义、阻塞存储/codec、Device Lost、真实分配失败、长期稳定性及 Input-to-Photon
 仍未全面验证。不支持 Seek、调速、倒放、APNG/WebP 动画，本轮没有 HDR/ICC 或 Stage C 缓存改动。
+最后一句只记录本阶段：动图 WebP 播放在本分支后续一轮落地，用的是自己的整幅画布合成器；GIF 的行为、
+Credit 与实测峰值与本文记录完全一致，没有改动。见[开发状态与检查](development.md#动图-webp-播放)。
 GIF 文件准入仍为 64 MiB，结构预检不能保证 LZW 正确性。
 Poster/动画画布和 Disposal 2 使用已显式测试的透明清除策略，全局背景与查看器背景仍是不同概念。
 人工验收不能证明所有真实 GIF 编码器的背景或时序行为均一致。

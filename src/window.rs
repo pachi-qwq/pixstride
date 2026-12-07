@@ -1167,7 +1167,7 @@ mod tests {
             format: crate::image::PixelFormat::Bgra8Premultiplied,
             stride: width * 4,
             pixels,
-            gif_poster: None,
+            animation_poster: None,
             _charge: None,
         };
         let expected = crate::image::build_dib(&image);

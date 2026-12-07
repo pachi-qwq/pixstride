@@ -14,13 +14,15 @@ use anyhow::{Result, ensure};
 pub(super) enum CanvasBackground {
     /// 观看器背景：完全透明，透出屏幕空间棋盘；不写入任何纯色。
     Viewer,
-    /// GIF 自带 Logical Screen 背景色，属于文件内容而非观看器背景。
+    /// 文件自带的背景色：GIF 的 Logical Screen Background，或 WebP ANIM 块的 Background Color。
+    /// 属于文件内容而非观看器背景。
     Solid([u8; 4]),
 }
 
 impl CanvasBackground {
-    /// 恢复像素时写入的值。
-    fn pixel(self) -> [u8; 4] {
+    /// 恢复像素时写入的值。WebP 合成器（`webp.rs`）用同一个枚举处理 disposal，
+    /// 所以这里的可见性是整个 animation 模块共享的。
+    pub(super) fn pixel(self) -> [u8; 4] {
         match self {
             Self::Viewer => [0; 4],
             Self::Solid(color) => color,

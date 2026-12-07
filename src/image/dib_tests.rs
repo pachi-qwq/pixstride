@@ -15,7 +15,7 @@ fn image(width: u32, height: u32, stride: u32, pixels: Vec<u8>) -> Result<Decode
         format: PixelFormat::Bgra8Premultiplied,
         stride,
         pixels,
-        gif_poster: None,
+        animation_poster: None,
         _charge: None,
     })
 }

@@ -1,6 +1,6 @@
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-<!-- doc-id: readme; revision: 19; status: fullscreen-review -->
+<!-- doc-id: readme; revision: 20; status: fullscreen-review -->
 
 # Pixstride
 
@@ -35,8 +35,11 @@ This branch widens the everyday format set. WebP (static), ICO and TIFF decode t
 WIC path and the same `Bgra8Premultiplied` contract: an ICO selects the largest frame it carries rather
 than the first directory entry, and a multi-page TIFF uses its first page. AVIF, HEIC and HEIF appear in
 the browser and, when the system image extension is missing, report a readable Chinese hint with the
-original HRESULT instead of crashing or silently filtering the file. Animated WebP shows its first frame;
-WebP playback is not implemented and is not claimed here.
+original HRESULT instead of crashing or silently filtering the file. Animated WebP now plays through the same
+bounded animation pipeline as GIF — autoplay, `Space` pause/resume and `.`/`,` frame stepping — with its own
+whole-canvas compositor and its own `WebPAnimationV1` content tag, while static WebP stays on the single-frame
+path. That playback is covered by automated pixel, memory and window probes only; the owner has not run a
+Windows manual acceptance pass for it, so no human-verified claim is made here.
 
 [D3-a1 shared view geometry](docs/en/stage-d3a1.md) is merged through PR #10: cursor-anchored wheel zoom,
 left-drag pan, and consistent Fit/100% for ordinary images, GIF frames and Tiles.
