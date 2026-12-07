@@ -98,7 +98,7 @@
       "id": "development",
       "en": "docs/en/development.md",
       "zh-CN": "docs/zh-CN/development.md",
-      "revision": 30,
+      "revision": 31,
       "shared_literals": [
         "3.11",
         "1.96.0",
@@ -136,7 +136,10 @@
         "point_sampler",
         "WM_CONTEXTMENU",
         "TPM_RETURNCMD",
-        "menu_commands"
+        "menu_commands",
+        "DeleteImage",
+        "SHFileOperationW",
+        "FOF_ALLOWUNDO"
       ]
     },
     {

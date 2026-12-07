@@ -1,6 +1,6 @@
 [English](development.md) | [简体中文](../zh-CN/development.md)
 
-<!-- doc-id: development; revision: 30; status: fullscreen-review -->
+<!-- doc-id: development; revision: 31; status: fullscreen-review -->
 
 # Development status and checks
 
@@ -57,6 +57,19 @@ image, `PageUp`/`PageDown` move ten, `+`/`-` step the zoom by 1.25x around the v
 resets to Fit, double-click toggles Fit against 1:1, and dropping one image or a folder opens it through
 `WM_DROPFILES` (a folder takes the first image in browsing order). The title bar shows
 `file | width×height | zoom% | index/total`, omitting any part that is not known yet.
+`Delete` moves the current picture **to the recycle bin** (`WindowAction::DeleteImage`); it is not a permanent delete.
+`SHFileOperationW` is called with `FOF_ALLOWUNDO | FOF_SILENT | FOF_NOCONFIRMATION` (plus `FOF_NOERRORUI`, because the
+program reports failures itself in Chinese and a second, modal system dialog would both duplicate the message and stall the
+message loop). This key has the strictest gate in the branch: no modifiers and first press only — Ctrl and Shift are left to
+the host and auto-repeat is ignored, so holding the key cannot walk a stack of photos into the bin. The order is fixed as
+**remove from the listing → delete the file → schedule the new target**; inverting it would make any rescan mid-flight report
+"the current image was deleted externally", which is misleading. After a delete the viewer lands on the **next** picture, or on
+the previous one if the last was deleted (never back to the start), and deleting the only picture enters an explicit
+empty-directory state. A failed recycle restores the entry in place so the listing cannot silently lose a file. The context
+menu's 移入回收站 item is the same action as the key. The real-shell test
+`window::tests::release_recycle_removes_a_synthetic_file_without_abort` is marked `#[ignore]`: **the default `cargo test`
+never touches a real file and never writes to the host recycle bin**, and when run explicitly it only handles a synthetic
+file that the test itself created.
 A right click opens a context menu (`WM_CONTEXTMENU` through `CreatePopupMenu`/`AppendMenuW`/`TrackPopupMenu`). Its items come
 from one table, `menu_commands()`, where each row is a command id, a label and an **existing** `WindowAction`; both the
 `WM_COMMAND` route and `TrackPopupMenu`'s return value go through the same `action_for_command` function, so the menu cannot

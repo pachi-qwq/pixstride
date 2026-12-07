@@ -988,6 +988,8 @@ pub(crate) enum WindowAction {
     CopyImage,
     /// N：切换放大取样模式（双线性 ↔ 最近邻）。
     ToggleSampling,
+    /// Delete：把当前图片**移入回收站**（不是永久删除），并把浏览位置交给下一张。
+    DeleteImage,
     /// H：沿显示空间竖直轴镜像。只改视图，不写文件。
     /// R / Shift+R 尚未绑定：quad 的 position 与 uv 共用同一个 corner，90 度这类
     /// 需要交换 uv 轴的旋用在当前表示下写不出来（见 decision.tsv 的 P3-ORIENT-*）。
@@ -1518,6 +1520,10 @@ fn process_window_action(
             window::cancel_drag(context);
             context.shared.flip_view();
         }
+        WindowAction::DeleteImage => {
+            window::cancel_drag(context);
+            delete_current_image(context, loader, hwnd);
+        }
         WindowAction::ToggleSampling => {
             window::cancel_drag(context);
             context.shared.toggle_sampling();
@@ -1683,6 +1689,92 @@ fn refresh_image_title(
         hwnd,
         &window_title(&file_name, size, snapshot.zoom, position, state.as_deref()),
     );
+}
+
+/// Delete：把当前图片**移入回收站**，然后把浏览位置交给下一张（删的是最后一张就交给上一张）。
+///
+/// 顺序很关键，写死在这里：**先摘列表 → 再删文件 → 最后调度新目标**。
+/// 反过来做（先删文件）的话，中途任何一次目录重扫都会因为"当前图片不见了"而报成
+/// "图片已被删除、改名" —— 那是用户自己按下的 Delete，报成外部删除是误导。
+///
+/// 删除失败时把条目**放回原位**：内存里的列表不能凭空少一张，否则用户会看到一张
+/// 既不在磁盘上也不在目录里的图。回收站语义由 `window::recycle_file` 里的
+/// `FOF_ALLOWUNDO` 保证，这里不追求"撤销"由本程序实现。
+fn delete_current_image(
+    context: &mut WindowContext,
+    loader: &ImageLoader,
+    hwnd: windows::Win32::Foundation::HWND,
+) {
+    // 先只在目录上做决定，避免后续对 context 的可变借用与目录借用打架。
+    enum Outcome {
+        NothingToDelete,
+        Failed {
+            path: std::path::PathBuf,
+            message: String,
+        },
+        Deleted {
+            next: Option<std::path::PathBuf>,
+        },
+    }
+    let outcome = match context.navigation.directory.as_mut() {
+        None => Outcome::NothingToDelete,
+        Some(directory) => {
+            let index = directory.selected;
+            let Some(removed) = directory.remove_selected() else {
+                return show_error(
+                    hwnd,
+                    "没有正在浏览的目录项：先打开一张图片或一个文件夹，再按 Delete",
+                );
+            };
+            match window::recycle_file(&removed.path) {
+                Ok(()) => Outcome::Deleted {
+                    next: (!removed.became_empty).then(|| directory.current().to_owned()),
+                },
+                Err(error) => {
+                    // 放回原位并恢复选中，列表与磁盘保持一致。
+                    directory.files.insert(index, removed.path.clone());
+                    directory.selected = index;
+                    Outcome::Failed {
+                        path: removed.path,
+                        message: format!("{error:#}"),
+                    }
+                }
+            }
+        }
+    };
+    match outcome {
+        Outcome::NothingToDelete => {
+            show_error(
+                hwnd,
+                "没有正在浏览的目录：先打开一张图片或一个文件夹，再按 Delete",
+            );
+        }
+        Outcome::Failed { path, message } => {
+            // 带上 shell 的真实错误码：只说"失败"用户没法行动（文件在不在？是不是被占用？）。
+            show_error(
+                hwnd,
+                &format!(
+                    "移入回收站失败，文件仍在原处：{}（{message}）",
+                    path.display()
+                ),
+            );
+        }
+        Outcome::Deleted { next } => {
+            // 目标已经换了，长按进度与旧目标的待办必须一并作废。
+            stop_navigation(context, loader);
+            context.navigation.pending_steps = 0;
+            match next {
+                Some(path) => schedule_selection(context, loader, path),
+                None => {
+                    // 目录被删空：明确停在"没有图片"的状态，而不是留着旧目标继续调度。
+                    context.navigation.directory = None;
+                    context.navigation.current_path = None;
+                    context.navigation.requested_at = None;
+                    set_window_title(hwnd, "目录已空：最后一张图片已移入回收站");
+                }
+            }
+        }
+    }
 }
 
 fn navigate(context: &mut WindowContext, loader: &ImageLoader, delta: isize) {

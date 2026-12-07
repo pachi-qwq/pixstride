@@ -5,11 +5,11 @@ pub(crate) mod fullscreen;
 use std::{
     ffi::{OsString, c_void},
     os::windows::ffi::OsStringExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::Instant,
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use windows::{
     Win32::{
         Foundation::{
@@ -20,8 +20,8 @@ use windows::{
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Input::KeyboardAndMouse::{
-                GetKeyState, ReleaseCapture, SetCapture, VK_0, VK_1, VK_C, VK_CONTROL, VK_END,
-                VK_F, VK_F4, VK_H, VK_HOME, VK_LEFT, VK_N, VK_NEXT, VK_O, VK_OEM_MINUS,
+                GetKeyState, ReleaseCapture, SetCapture, VK_0, VK_1, VK_C, VK_CONTROL, VK_DELETE,
+                VK_END, VK_F, VK_F4, VK_H, VK_HOME, VK_LEFT, VK_N, VK_NEXT, VK_O, VK_OEM_MINUS,
                 VK_OEM_PLUS, VK_PRIOR, VK_RIGHT, VK_SHIFT,
             },
             Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP},
@@ -635,6 +635,55 @@ pub(crate) fn copy_dib_to_clipboard(hwnd: HWND, dib: &[u8]) -> Result<()> {
     result
 }
 
+/// 把一个文件送进回收站。`FOF_ALLOWUNDO` 是这条路径存在的**前提**：
+/// 用户按 Delete 期待的是"能撤回"，不是"永久销毁"，所以任何改动都不许把它降级成直删。
+///
+/// `pFrom` 要求"双个 NUL 结尾"的路径串（列表以空串收尾），这是 shell 的旧约定，
+/// 少一个 NUL 会读到越界内存——下面构造时显式补了两个 0。
+///
+/// 标志取 `FOF_ALLOWUNDO | FOF_SILENT | FOF_NOCONFIRMATION`，再加 `FOF_NOERRORUI`：
+/// 失败由本函数返回错误码，交给上层用中文提示呈现。不 suppress 系统错误框的话用户会同时看到
+/// 两份提示，而且那个框是模态的，会把消息循环卡在原地。
+pub(crate) fn recycle_file(path: &Path) -> Result<()> {
+    use windows::Win32::UI::Shell::{
+        FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW,
+        SHFileOperationW,
+    };
+
+    // 路径本身带 NUL 会被 shell 误判成列表结束，先拒绝掉。
+    let file = path.to_string_lossy();
+    if file.contains('\0') {
+        bail!("文件名里含有非法的空字符，已拒绝删除：{file}");
+    }
+    let buffer: Vec<u16> = file.encode_utf16().chain([0, 0]).collect();
+    let mut operation = SHFILEOPSTRUCTW {
+        hwnd: HWND::default(),
+        wFunc: FO_DELETE,
+        pFrom: windows::core::PCWSTR(buffer.as_ptr()),
+        pTo: windows::core::PCWSTR::null(),
+        // 结构里的 fFlags 是裸 u16（这个结构跟随旧 Win32 头文件，不是 newtype），
+        // 所以标志取出来再降位宽；四个标志都在 u16 范围内，越界会在这里 panic 而不是静默截断。
+        fFlags: u16::try_from((FOF_ALLOWUNDO | FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOERRORUI).0)
+            .expect("shell 操作标志超出 u16 范围"),
+        fAnyOperationsAborted: false.into(),
+        hNameMappings: std::ptr::null_mut(),
+        lpszProgressTitle: windows::core::PCWSTR::null(),
+    };
+    // SAFETY: `buffer` 与 `operation` 都在本次同步调用期间存活，且 buffer 以双 NUL 收尾；
+    // hwnd 取默认值（无拥有窗口），因此不会与正在处理的消息重入。
+    let code = unsafe { SHFileOperationW(&mut operation) };
+    if code != 0 {
+        return Err(anyhow::anyhow!(
+            "移入回收站失败（shell 错误码 0x{code:08X}）：{}",
+            path.display()
+        ));
+    }
+    if operation.fAnyOperationsAborted.as_bool() {
+        bail!("移入回收站被取消：{}", path.display());
+    }
+    Ok(())
+}
+
 /// 虚拟键与修饰位 → 窗口动作。这张表单独成为函数，是为了让"哪个键触发什么"第一次可以在
 /// 不建窗口、不发消息的前提下被逐条判定（`src/app/interaction_tests.rs`）。
 ///
@@ -673,6 +722,9 @@ pub(crate) fn key_action(
         (key, true, _, false) if key == VK_C.0 as u32 => Some(WindowAction::CopyImage),
         // N：切换放大取样模式。只认首次按下——按住会让标题栏在两档之间抖动。
         (key, false, _, false) if key == VK_N.0 as u32 => Some(WindowAction::ToggleSampling),
+        // Delete：移入回收站。只认无修饰的首次按下——Ctrl+Delete / Shift+Delete 留给宿主，
+        // 自动重复更不能让一次按住连着吃掉整叠照片。
+        (key, false, false, false) if key == VK_DELETE.0 as u32 => Some(WindowAction::DeleteImage),
         _ => None,
     }
 }
@@ -698,6 +750,9 @@ fn menu_commands() -> Vec<(u32, &'static str, WindowAction)> {
         (12, "重置视图", WindowAction::ResetView),
         (13, "切换取样：最近邻", WindowAction::ToggleSampling),
         (14, "暂停 / 继续播放", WindowAction::ToggleAnimation),
+        // 破坏性动作排在分隔线之后、且写明去向：菜单里的这一行就是"进回收站"，
+        // 不是"删除"。ID 仍然由表内位置决定，测试会钉住连续性。
+        (15, "移入回收站", WindowAction::DeleteImage),
     ]
 }
 
@@ -1007,6 +1062,52 @@ mod tests {
 
         // 空句柄必须安静地返回空列表，而不是解引用空指针。
         assert!(dropped_paths(WPARAM(0)).is_empty());
+    }
+
+    /// Delete 的真实通路：把一个**本用例自己创建的合成文件**送进回收站。
+    ///
+    /// 标 `#[ignore]` 是硬要求：它会动宿主的回收站，默认 `cargo test` 绝不许碰任何真实文件，
+    /// 更不许往回收站里塞东西。判据分两半：
+    /// - 自动可证的：调用返回成功、未 abort、原路径之后不再存在，且对同一路径再删一次会失败
+    ///   （否则"静默没删成"也会一路绿灯）。
+    /// - 只能人工确认的：文件确实出现在回收站里且可以被还原。回收站内容列举要走上层 shell 的
+    ///   文件夹枚举，本用例不去抓那个，因此**这一条写在这里当作已知边界**，不当成已验证。
+    #[test]
+    #[ignore = "会真的写入宿主回收站；只在显式要求时运行，且只碰本用例自建的合成文件"]
+    fn release_recycle_removes_a_synthetic_file_without_abort() -> Result<()> {
+        use std::fs;
+        let root = std::env::var_os("PIXSTRIDE_TEST_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join(format!("pixstride-recycle-{}", std::process::id()));
+        fs::create_dir_all(&root)?;
+        let file = root.join("synthetic-delete-me.png");
+        fs::write(&file, b"synthetic fixture, not a user file")?;
+        assert!(file.exists(), "前置条件：合成文件必须先存在");
+
+        let result = (|| -> Result<()> {
+            recycle_file(&file)?;
+            assert!(
+                !file.exists(),
+                "调用报告成功，但文件还在原处：说明删除其实没发生"
+            );
+            // 再删一次必须失败：路径已经不在了，shell 会返回非 0。
+            // 这一条防的是"任何返回值都被当成成功"。
+            let again = recycle_file(&file);
+            assert!(
+                again.is_err(),
+                "对不存在的路径重复删除也报成功，说明返回值判定是空的"
+            );
+            println!(
+                "RECYCLE synthetic_file_removed=true second_call_refused=true path={:?}",
+                file.file_name().unwrap(),
+            );
+            println!("RECYCLE bin_membership=manual-acceptance (回收站内可还原需人工确认)");
+            Ok(())
+        })();
+        // 收尾：真删除用例已经把文件移进回收站，这里只清目录本身。
+        let _ = fs::remove_dir_all(&root);
+        result
     }
 
     /// Ctrl+C 的真实通路：把 `build_dib` 的负载交给剪贴板，再从剪贴板读回来逐字节比较。

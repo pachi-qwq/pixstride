@@ -12,8 +12,8 @@ use windows::Win32::{
     Foundation::{LPARAM, WPARAM},
     UI::{
         Input::KeyboardAndMouse::{
-            VK_0, VK_1, VK_C, VK_F, VK_H, VK_HOME, VK_LEFT, VK_N, VK_NEXT, VK_O, VK_PRIOR, VK_R,
-            VK_RIGHT, VK_TAB,
+            VK_0, VK_1, VK_C, VK_DELETE, VK_F, VK_H, VK_HOME, VK_LEFT, VK_N, VK_NEXT, VK_O,
+            VK_PRIOR, VK_R, VK_RIGHT, VK_TAB,
         },
         WindowsAndMessaging::{SendMessageW, WM_KEYDOWN},
     },
@@ -111,6 +111,31 @@ fn key_table_binds_orientation_keys_and_leaves_every_existing_key_alone() {
     );
     assert_eq!(window::key_action(vk(VK_N.0), true, false, false), None);
     assert_eq!(window::key_action(vk(VK_N.0), false, false, true), None);
+
+    // Delete 只在"无修饰 + 首次按下"时成立：Ctrl/Shift 让给宿主，自动重复绝不允许
+    // 按住一次就连着一串文件进回收站——这是本分支唯一有破坏性的按键，门槛必须最高。
+    assert_eq!(
+        window::key_action(vk(VK_DELETE.0), false, false, false),
+        Some(WindowAction::DeleteImage)
+    );
+    assert_eq!(
+        window::key_action(vk(VK_DELETE.0), true, false, false),
+        None
+    );
+    assert_eq!(
+        window::key_action(vk(VK_DELETE.0), false, true, false),
+        None
+    );
+    assert_eq!(
+        window::key_action(vk(VK_DELETE.0), false, false, true),
+        None
+    );
+    // 菜单里的"移入回收站"必须与 Delete 是同一个动作（同一张语义表，不另造一套）。
+    assert_eq!(
+        window::action_for_command(15),
+        window::key_action(vk(VK_DELETE.0), false, false, false),
+        "菜单的移入回收站与 Delete 不是同一个动作"
+    );
 
     // 三条"必须没有动作"：Ctrl 让给宿主、自动重复不反复镜像、未绑定键不生效。
     assert_eq!(window::key_action(vk(VK_R.0), true, false, false), None);

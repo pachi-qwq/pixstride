@@ -1,6 +1,6 @@
 [English](../en/development.md) | [简体中文](development.md)
 
-<!-- doc-id: development; revision: 30; status: fullscreen-review -->
+<!-- doc-id: development; revision: 31; status: fullscreen-review -->
 
 # 开发状态与检查
 
@@ -45,6 +45,15 @@ WebP、ICO 或 TIFF；按 `Ctrl+O` 打开原生文件对话框，按 Left/Right 
 `+`/`-` 以视口中心为锚点按 1.25 倍阶梯缩放，`0` 重置为 Fit，双击在 Fit 与 1:1 之间切换，拖入单张图片或整个文件夹
 会通过 `WM_DROPFILES` 直接打开（文件夹取浏览顺序里的第一张）。标题栏按 `file | width×height | zoom% | index/total` 的形式组合显示（文件名、宽×高、缩放百分比、序号/总数），
 暂时拿不到的段落直接省略。
+`Delete` 把当前图片**移入回收站**（`WindowAction::DeleteImage`），不是永久删除：`SHFileOperationW` 带
+`FOF_ALLOWUNDO | FOF_SILENT | FOF_NOCONFIRMATION`（另加 `FOF_NOERRORUI`，因为失败由程序自己用中文提示，
+让系统再弹一个模态框会让用户看到两份并且卡住消息循环）。按键门槛是全分支最高的一档：必须无修饰且首次按下，
+Ctrl/Shift 让给宿主，自动重复一律忽略——按住不该连着把一整叠照片送进回收站。顺序固定为**先摘目录列表、
+再删文件、最后调度新目标**：反过来做的话中途任何一次重扫都会因为"当前图片不见了"而报成外部删除，那是误导。
+删除后停在**下一张**，删的是最后一张就停在上一张（不是跳回开头）；删掉唯一一张则明确进入"目录已空"状态。
+移入失败时条目**放回原位**，列表不会凭空少一张。菜单里对应"移入回收站"一项，与 Delete 是同一个动作。
+真实回收站通路 `window::tests::release_recycle_removes_a_synthetic_file_without_abort` 标记了 `#[ignore]`，
+**默认 `cargo test` 绝不碰任何真实文件、也绝不往宿主回收站里塞东西**；显式运行时只操作该用例自己创建的合成文件。
 右键弹出上下文菜单（`WM_CONTEXTMENU` → `CreatePopupMenu`/`AppendMenuW`/`TrackPopupMenu`）。菜单项来自唯一的一张表
 `menu_commands()`，每行是「命令 ID、标签、既有 `WindowAction`」，`WM_COMMAND` 与 `TrackPopupMenu` 的返回值都经
 `action_for_command` 这同一个函数解释——所以菜单不可能发明第二套动作语义，想加一项就必须先有一个已存在的动作。
