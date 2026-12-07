@@ -1,7 +1,8 @@
-//! 顺序扫描一次 PNG，构建带边框的原始 PBGRA8 分块金字塔；只有完整校验并原子发布的缓存可复用。
+//! 顺序扫描一次超大图片（PNG / JPEG / TIFF 首页），构建带边框的原始 PBGRA8 分块金字塔；
+//! 只有完整校验并原子发布的缓存可复用。
 
 use super::overview::{self, OverviewSink};
-use super::stream::{self, PngSize, StreamBudget};
+use super::stream::{self, StreamBudget, StreamSize};
 use anyhow::{Context, Result, ensure};
 use std::{
     fs::{self, File, OpenOptions},
@@ -88,7 +89,7 @@ pub(crate) struct Tile {
 /// 只含有界索引与几何信息，不含整层像素。
 #[derive(Clone, Debug)]
 pub(crate) struct Plan {
-    pub(crate) size: PngSize,
+    pub(crate) size: StreamSize,
     pub(crate) edge: u32,
     pub(crate) levels: Vec<Level>,
     pub(crate) tiles: Vec<Tile>,
@@ -97,9 +98,11 @@ pub(crate) struct Plan {
 }
 impl Plan {
     /// 只生成有界索引与几何，检查尺寸、Tile 数和 u64 总长度；不分配图片像素，也不预先决定文件偏移。
-    pub(crate) fn new(size: PngSize, edge: u32) -> Result<Self> {
+    pub(crate) fn new(size: StreamSize, edge: u32) -> Result<Self> {
         ensure!([512, 1024, 2048].contains(&edge), "不支持的 Tile 尺寸");
-        stream::row_layout(size, StreamBudget::default())?;
+        // 索引只保存几何，不保存容器种类，所以这里的越界提示只能说"大图"：真正的容器文案在
+        // `stream::inspect` 里给出，那条一定先于本函数运行（构建路径先 inspect 再建 Plan）。
+        stream::layout_any(size, StreamBudget::default())?;
         let mut levels = Vec::new();
         let mut tiles = Vec::new();
         let mut bytes = 0u64;
@@ -222,12 +225,25 @@ pub(crate) fn ensure_local(path: &Path) -> Result<()> {
 }
 
 /// 属性预检不打开像素流，供源身份检查在 canonicalize 之前共用。
+///
+/// 文案不再写 PNG：超大图流式路径现在同时接 PNG、JPEG 与 TIFF，同一句门槛提示对三种容器
+/// 都必须是真的。
 pub(crate) fn check_local_attributes(attrs: u32) -> Result<()> {
     ensure!(
         attrs & (0x1000 | 0x40000 | 0x400000) == 0,
-        "PNG 不在本地或需要云端取回；请先自行确认下载，不会自动读取"
+        "大图不在本地或需要云端取回；请先自行确认下载，不会自动读取"
     );
     Ok(())
+}
+
+/// 只回答"文件是否已经驻留在本地"，不产生错误。
+///
+/// 路由预检用它来决定要不要读容器头：云端占位文件的句柄访问会触发按需取回，`ensure_local`
+/// 的硬门槛对本来就能被 WIC 正常打开的普通 JPEG/TIFF 是新增加的限制，所以那些文件继续走
+/// 普通路径，这里只做布尔判断。
+pub(crate) fn resides_local(path: &Path) -> bool {
+    fs::metadata(path)
+        .is_ok_and(|metadata| metadata.file_attributes() & (0x1000 | 0x40000 | 0x400000) == 0)
 }
 
 /// 已发布缓存持有只读 File，拒绝其他实例删除该数据文件；通过 Windows `seek_read` 支持无锁并发读取。
@@ -888,7 +904,7 @@ fn open_cache(directory: &Path, expected: &Stamp) -> Result<DiskCache> {
         "缓存格式版本不兼容"
     );
     let edge = c.u32()?;
-    let size = PngSize {
+    let size = StreamSize {
         width: c.u32()?,
         height: c.u32()?,
     };
@@ -1759,8 +1775,9 @@ mod recovery_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::super::stream::tests::{generate, root};
+    use super::super::stream::tests::{generate, generate_jpeg, generate_tiff, root};
     use super::*;
+    use crate::image::decode_wic;
 
     /// P08-C 渐进粗览探针（合成小图、无私人样本）：f=1 下发布次数 ≥2、行号单调递增到全高、
     /// 每帧字节 ≤ 预算常量，末帧与源行转换结果逐字节一致；builder 预算必须含概览缓冲。
@@ -1831,6 +1848,78 @@ mod tests {
         )?;
         assert_eq!(frames.last().unwrap().1, expected);
         drop(cache);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// 超大 JPEG/TIFF 与 PNG 共用同一条磁盘金字塔：冷构建 → 暖命中 → 瓦片像素等于 WIC 全幅 →
+    /// 换掉源修订后必须重建。顺带钉住 `CacheReport::scan` 报出的容器不是 PNG。
+    #[test]
+    fn jpeg_and_tiff_pyramids_build_reuse_and_invalidate() -> Result<()> {
+        use crate::image::{ComMta, SourceIdentity};
+        let _com = ComMta::initialize()?;
+        let root = root("container-cache");
+        for (file, container, build) in [
+            (
+                "own.jpg",
+                super::super::stream::Container::Jpeg,
+                Box::new(|path: &Path| generate_jpeg(path, 513, 311))
+                    as Box<dyn Fn(&Path) -> Result<()>>,
+            ),
+            (
+                "own.tif",
+                super::super::stream::Container::Tiff,
+                Box::new(|path: &Path| generate_tiff(path, &[(401, 301), (151, 97)])),
+            ),
+        ] {
+            let image = root.join(file);
+            let cache_root = root.join(format!("tiles-{file}"));
+            build(&image)?;
+            let reference = {
+                let source = SourceIdentity::read(&image)?;
+                decode_wic(
+                    &image,
+                    &source,
+                    crate::image::ImageBudget::default(),
+                    |_, _| {},
+                    || true,
+                )?
+            };
+            let (cache, report) =
+                build_or_open(&image, &cache_root, CacheBudget::default(), || true)?;
+            assert!(!report.cache_hit, "{file} 首次构建不应命中缓存");
+            let scan = report.scan.expect("{file} 冷构建应带回扫描诊断");
+            assert_eq!(scan.container, container, "{file} 的行来源容器判定不符");
+            assert_eq!(scan.rows, reference.height);
+            // `TilePixels::width` 已经把 1 像素边框算进去，所以内侧 (1,1) 的偏移是
+            // `(width + 1) * 4`，那正是源图 (0,0)。瓦片读的是磁盘字节，这条断言因此覆盖
+            // "WIC 条带 → 磁盘 → 回读"整条链路，不只是解码那一段。
+            let tile = cache.read_tile(cache.plan.levels[0].first)?;
+            let at = (tile.width as usize + 1) * 4;
+            let inner = &tile.bytes[at..at + 4];
+            anyhow::ensure!(
+                inner[..4]
+                    .iter()
+                    .zip(&reference.pixels[..4])
+                    .all(|(a, b)| a.abs_diff(*b) <= 1),
+                "{file} 的瓦片像素与 WIC 全幅不符：{:?} vs {:?}",
+                &inner[..4],
+                &reference.pixels[..4]
+            );
+            let bytes = cache.plan.bytes;
+            drop(cache);
+            let (cache, report) =
+                build_or_open(&image, &cache_root, CacheBudget::default(), || true)?;
+            assert!(report.cache_hit, "{file} 重开应命中已发布缓存");
+            assert_eq!(cache.plan.bytes, bytes);
+            assert!(report.scan.is_none(), "暖命中不应重新扫描");
+            drop(cache);
+            // 同一扩展名换成另一份源修订：缓存键变了，必须冷构建，不能把旧金字塔当命中端出来。
+            std::fs::remove_dir_all(&cache_root)?;
+            build(&image)?;
+            let (_, report) = build_or_open(&image, &cache_root, CacheBudget::default(), || true)?;
+            assert!(!report.cache_hit, "{file} 重建不应命中被清掉的缓存");
+        }
         std::fs::remove_dir_all(root)?;
         Ok(())
     }
@@ -1969,7 +2058,7 @@ mod tests {
         fs::create_dir(&temporary)?;
         fs::write(temporary.join("owner"), MAGIC)?;
         let plan = Plan::new(
-            PngSize {
+            StreamSize {
                 width: 3,
                 height: 3,
             },
@@ -2009,7 +2098,7 @@ mod tests {
         for (width, height) in [(1025, 769), (4097, 2049)] {
             let source = root.join(format!("{width}.png"));
             generate(&source, width, height)?;
-            let plan = Plan::new(PngSize { width, height }, 1024)?;
+            let plan = Plan::new(StreamSize { width, height }, 1024)?;
             for round in 0..3 {
                 // 交替顺序，减少顺序造成的缓存/调度偏差；不声称清除了 OS 缓存。
                 for disk in if round % 2 == 0 {
@@ -2250,7 +2339,7 @@ mod tests {
         drop(cache);
         assert!(
             Plan::new(
-                PngSize {
+                StreamSize {
                     width: u32::MAX,
                     height: u32::MAX
                 },

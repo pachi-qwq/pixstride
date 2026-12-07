@@ -157,12 +157,12 @@ mod tests {
     use super::*;
     use crate::{
         app::{RequestOrigin, ViewMode, ViewOrientation},
-        large::stream::PngSize,
+        large::stream::StreamSize,
     };
     #[test]
     fn viewport_is_bounded_and_native_pan_reaches_edges() {
         let plan = Plan::new(
-            PngSize {
+            StreamSize {
                 width: 48000,
                 height: 32000,
             },
@@ -209,7 +209,7 @@ mod tests {
     #[test]
     fn shared_geometry_matches_tile_rects_and_reaches_all_four_corners() {
         let plan = Plan::new(
-            PngSize {
+            StreamSize {
                 width: 2049,
                 height: 1025,
             },
@@ -282,7 +282,7 @@ mod tests {
     /// 用 48000×32000 的原生像素视口做预取断言：网格框固定为列 [22,24)、行 [15,16)。
     fn native_grid() -> (Plan, Vec<Piece>, usize) {
         let plan = Plan::new(
-            PngSize {
+            StreamSize {
                 width: 48000,
                 height: 32000,
             },

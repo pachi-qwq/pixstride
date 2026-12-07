@@ -61,7 +61,7 @@ thread_local! {
     static WIC_FACTORY: RefCell<Option<IWICImagingFactory>> = const { RefCell::new(None) };
 }
 
-fn wic_factory() -> Result<IWICImagingFactory> {
+pub(crate) fn wic_factory() -> Result<IWICImagingFactory> {
     WIC_FACTORY.with(|slot| {
         if let Some(factory) = slot.borrow().as_ref() {
             return Ok(factory.clone());
@@ -350,7 +350,7 @@ pub(crate) fn checked_layout(
 ///
 /// 只映射已确认含义的错误码：找不到编解码组件与文件本身损坏是两件事，前者应装系统图像扩展，
 /// 后者重存或换文件。未知码保留原始 HRESULT 交给调用方显示，不做猜测性归因。
-fn wic_open_hint(code: windows::core::HRESULT) -> &'static str {
+pub(crate) fn wic_open_hint(code: windows::core::HRESULT) -> &'static str {
     // WINCODEC_ERR_COMPONENTNOTFOUND 0x88982F50 / REGDB_E_CLASSNOTREG 0x80040154：容器没有注册解码器。
     // WINCODEC_ERR_WRONGHEADER 0x88982F51 / WINCODEC_ERR_BADIMAGE 0x88982F60：文件头或数据本身有问题。
     const WINCODEC_ERR_COMPONENTNOTFOUND: i32 = 0x8898_2F50u32 as i32;
@@ -673,12 +673,12 @@ pub(crate) fn decode_wic_reserved(
     })
 }
 
-fn wide_nul(path: &Path) -> Vec<u16> {
+pub(crate) fn wide_nul(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain(Some(0)).collect()
 }
 
 /// 纯 Rust 有界解析 JPEG APP1 EXIF 方向（Tag 274），避免 WIC COM 元数据查询长尾。
-fn parse_jpeg_exif_orientation(path: &Path) -> u16 {
+pub(crate) fn parse_jpeg_exif_orientation(path: &Path) -> u16 {
     let Ok(mut file) = OpenOptions::new()
         .read(true)
         .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)

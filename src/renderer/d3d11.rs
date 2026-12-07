@@ -1765,6 +1765,298 @@ mod tests {
         );
         Ok(())
     }
+    /// 超大 **JPEG** 走完整个瓦片路径后的 GPU 回读：恒等、最近邻(N)、水平镜像(H)、90°(R) 四档。
+    ///
+    /// 判据的参照物是 `decode_wic` 的全幅像素（仓库既定的 oracle），不是测试自己写的像素公式：
+    /// JPEG 是有损容器，拿合成公式当期望值会把编解码误差算进瓦片路径的账上。这里的对照问题是
+    /// "WIC 条带 → 磁盘金字塔 → 图集 → shader"这条链有没有改变或错位任何一个像素。
+    ///
+    /// 四档的客户区都**恰好等于该方向下的显示尺寸**（2049×17 原图 ↔ 17×2049 旋转后），所以
+    /// NativePixels 的居中结果恒为 offset=(0,0)，期望里不出现任何居中算术；平移一次都不做。
+    /// 瓦片边界仍然被覆盖：edge=1024 下原图分成 1024/1024/1 三列，第 1024 与 2048 列各跨一次边界。
+    ///
+    /// 顺序是刻意的：先构建并落定，再切方向。`Shared::activate_view` 对新选择一律把方向复位成
+    /// 恒等（产品规则），先转再激活会把旋转吃掉——`release_tile_rotation_gpu_readback` 记过这个坑。
+    #[test]
+    #[ignore = "C3 Release GPU 回读：超大 JPEG 瓦片路径 + R/H/N，需要硬件或 WARP"]
+    fn release_tile_jpeg_gpu_readback() -> anyhow::Result<()> {
+        use super::*;
+        use crate::image::{ComMta, SourceIdentity, decode_wic};
+        use crate::large::{
+            stream::tests::{generate_jpeg, root},
+            worker::Request,
+        };
+        use windows::Win32::Graphics::Direct3D11::*;
+        const SOURCE_W: usize = 2049;
+        const SOURCE_H: usize = 17;
+        let root = root("jpeg-readback");
+        let source = root.join("own.jpg");
+        generate_jpeg(&source, SOURCE_W as u32, SOURCE_H as u32)?;
+        let _com = ComMta::initialize()?;
+        let identity = SourceIdentity::read(&source)?;
+        let reference = decode_wic(
+            &source,
+            &identity,
+            crate::image::ImageBudget::default(),
+            |_, _| {},
+            || true,
+        )?;
+        anyhow::ensure!(
+            (reference.width as usize, reference.height as usize) == (SOURCE_W, SOURCE_H),
+            "对照解码的几何与夹具不符"
+        );
+        // JPEG 没有 alpha 通道，解码后恒为 255；这条容差是给 8-bit 混合与纹理往返留的，
+        // 不是给编解码误差留的——参照物本身就是解码结果。
+        let reference_pixel = |col: usize, row: usize| -> [u8; 4] {
+            let at = row * reference.stride as usize + col * 4;
+            reference.pixels[at..at + 4].try_into().unwrap()
+        };
+        let (shared, _event) = crate::app::tests::test_shared()?;
+        shared.set_image_generation(1);
+        shared.set_view_mode(ViewMode::NativePixels);
+        let (device, _, context, _) = create_device()?;
+        let mut tiles = crate::renderer::tiles::Tiles::new(&device, &shared)?;
+        tiles.request(Request {
+            generation: 1,
+            path: source,
+            started: Instant::now(),
+        })?;
+        let sampler = create_sampler(&device)?;
+        let blend = create_alpha_blend(&device)?;
+        let rasterizer = create_rasterizer(&device)?;
+        let mut background_vs = None;
+        let mut background_ps = None;
+        // SAFETY: 两个 shader 由本测试线程创建，并在整个探针期间保持存活。
+        unsafe {
+            device.CreateVertexShader(FULLSCREEN_VERTEX_SHADER, None, Some(&mut background_vs))?;
+            device.CreatePixelShader(CHECKER_PIXEL_SHADER, None, Some(&mut background_ps))?;
+        }
+        let background_vs = background_vs.context("缺少全屏背景 Vertex Shader")?;
+        let background_ps = background_ps.context("缺少棋盘 Pixel Shader")?;
+        // 每档方向画一次并回读；`map` 给出"屏幕 (x,y) 取自参照图的哪个像素"，全部是定义式，
+        // 不调用被测的换算函数，也不含居中偏移。
+        let mut probe = |client_w: usize,
+                         client_h: usize,
+                         label: &str,
+                         map: &dyn Fn(usize, usize) -> (usize, usize)|
+         -> anyhow::Result<usize> {
+            shared.resize(client_w as u32, client_h as u32);
+            let view = shared.current_snapshot();
+            let deadline = Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                tiles.pump(&device, &context, &shared, &view)?;
+                if tiles.complete() {
+                    break;
+                }
+                anyhow::ensure!(Instant::now() < deadline, "JPEG 瓦片回读等待{label}超时");
+                // SAFETY: 测试持有 wake event 到 Tiles 退出；短超时仅用于测试期限，不是正式渲染循环。
+                unsafe {
+                    windows::Win32::System::Threading::WaitForSingleObject(
+                        HANDLE(shared.wake_event() as _),
+                        10,
+                    );
+                }
+            }
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: client_w as u32,
+                Height: client_h as u32,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                ..Default::default()
+            };
+            let mut output = None;
+            let mut target = None;
+            let mut staging = None;
+            // SAFETY: 描述完整；三个输出槽都是当前栈帧上的有效 Option，尺寸与后续 Map 一致。
+            unsafe {
+                device.CreateTexture2D(&desc, None, Some(&mut output))?;
+                device.CreateRenderTargetView(
+                    output.as_ref().context("缺少输出纹理")?,
+                    None,
+                    Some(&mut target),
+                )?;
+                device.CreateTexture2D(
+                    &D3D11_TEXTURE2D_DESC {
+                        Usage: D3D11_USAGE_STAGING,
+                        BindFlags: 0,
+                        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                        ..desc
+                    },
+                    None,
+                    Some(&mut staging),
+                )?;
+            }
+            let output: ID3D11Texture2D = output.context("缺少输出纹理")?;
+            let target: ID3D11RenderTargetView = target.context("缺少渲染目标")?;
+            let staging: ID3D11Texture2D = staging.context("缺少回读纹理")?;
+            let viewport = D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: client_w as f32,
+                Height: client_h as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            // SAFETY: 绑定资源与 Viewport 由测试线程独占且在调用期间有效；Draw 在返回前提交。
+            unsafe {
+                context.OMSetRenderTargets(Some(&[Some(target.clone())]), None);
+                context.ClearRenderTargetView(&target, &CHECKER_CLEAR);
+                context.OMSetBlendState(&blend, None, u32::MAX);
+                context.RSSetState(&rasterizer);
+                context.RSSetViewports(Some(&[viewport]));
+                context.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                context.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
+                context.VSSetShader(&background_vs, None);
+                context.PSSetShader(&background_ps, None);
+                context.Draw(3, 0);
+                tiles.draw(&context, &view);
+            }
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            // SAFETY: CopyResource 提交后 Map(READ) 等待 GPU 完成，返回的内存活到配对 Unmap。
+            unsafe {
+                context.CopyResource(&staging, &output);
+                context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            }
+            let result = (|| -> anyhow::Result<usize> {
+                let mut light = 0usize;
+                let mut edges = 0usize;
+                let mut mismatches = Vec::new();
+                let mut worst = 0i16;
+                let mut bad = 0usize;
+                for y in 0..client_h {
+                    for x in 0..client_w {
+                        let (col, row) = map(x, y);
+                        anyhow::ensure!(
+                            col < SOURCE_W && row < SOURCE_H,
+                            "{label} 的屏幕 ({x},{y}) 映射到画面外的源像素 ({col},{row})"
+                        );
+                        // 跨瓦片边界的列单独计数，防止"只验了第一块瓦片"也算过。
+                        edges += usize::from(col == 1024 || col == 2048 || x == 1024 || x == 2048);
+                        let expect = reference_pixel(col, row);
+                        // SAFETY: x/y 严格小于已映射尺寸，RowPitch 由 D3D11 返回，读 4 字节不越行。
+                        let actual = unsafe {
+                            std::slice::from_raw_parts(
+                                (mapped.pData as *const u8)
+                                    .add(y * mapped.RowPitch as usize + x * 4),
+                                4,
+                            )
+                        };
+                        let cell = crate::checker::byte_at(x as f32 + 0.5, y as f32 + 0.5);
+                        light += usize::from(cell == crate::checker::CHECKER_LIGHT_BYTE);
+                        // 通道顺序：回读纹理是 `DXGI_FORMAT_R8G8B8A8_UNORM`，内存字节序是 R,G,B,A；
+                        // 参照的 `decode_wic` 缓冲是 BGRA8。这里显式换一次序，而不是假设两者同为
+                        // BGRA ——写错时症状是"红蓝整列对调"，与本像素的差值恰好等于 |R-B|。
+                        let want = [expect[2], expect[1], expect[0]];
+                        // 参照像素不透明，所以混合式退化为源像素本身；仍按正式路径的公式算，
+                        // 免得探针自己造一套"应当等于"的口径。
+                        let background = f32::from(cell);
+                        for channel in 0..3 {
+                            let expected = (f32::from(want[channel])
+                                + background * (1.0 - f32::from(expect[3]) / 255.0))
+                                .round() as i16;
+                            let delta = (i16::from(actual[channel]) - expected).abs();
+                            worst = worst.max(delta);
+                            if delta > 2 {
+                                bad += 1;
+                                if mismatches.len() < 10 {
+                                    mismatches.push(format!(
+                                        "x={x},y={y},c={channel}: 实读={} 应为={expected} 差={delta}（源 {col},{row}）实读={actual:?} 参照={expect:?}",
+                                        actual[channel]
+                                    ));
+                                }
+                            }
+                        }
+                        if actual[3] != 255 {
+                            bad += 1;
+                            if mismatches.len() < 10 {
+                                mismatches.push(format!("x={x},y={y}: alpha={}", actual[3]));
+                            }
+                        }
+                    }
+                }
+                println!(
+                    "{label}: pixels={} light={light} edge_hits={edges} worst_delta={worst} bad_channels={bad}",
+                    client_w * client_h,
+                );
+                anyhow::ensure!(
+                    light > 0 && light < client_w * client_h,
+                    "{label} 里没有画上棋盘背景: {light}"
+                );
+                anyhow::ensure!(edges > 0, "{label} 没有覆盖到任何瓦片边界列");
+                anyhow::ensure!(
+                    mismatches.is_empty(),
+                    "{label} 有 {bad} 个通道分量不符，最多列 10 条：\n{}",
+                    mismatches.join("\n")
+                );
+                Ok(edges)
+            })();
+            // SAFETY: Map 已成功，以上读取已结束；无论断言结果如何均配对 Unmap。
+            unsafe {
+                context.Unmap(&staging, 0);
+            }
+            // SAFETY: 本档绑定读取全部结束，ClearState 只释放测试线程自己的绑定。
+            unsafe {
+                context.ClearState();
+            }
+            let edges = result?;
+            println!(
+                "JPEG tile readback {label}: client={client_w}x{client_h} edge_columns={edges} \
+                 nearest={} orientation_swaps={}",
+                view.nearest,
+                view.orientation.swaps_axes()
+            );
+            Ok(edges)
+        };
+        // N 档要覆盖"最近邻"这条采样分支：NativePixels 下两种采样落到同一组纹素中心，
+        // 所以判据是"切到最近邻后仍逐像素等于参照"，并用 snapshot.nearest 钉住开关确实生效。
+        let identity_map = |x: usize, y: usize| (x, y);
+        probe(SOURCE_W, SOURCE_H, "identity/bilinear", &identity_map)?;
+        anyhow::ensure!(
+            shared.toggle_sampling(),
+            "toggle_sampling 没有切到最近邻，下面的 N 档判据不成立"
+        );
+        let view = shared.current_snapshot();
+        anyhow::ensure!(view.nearest, "快照里的采样状态不是最近邻");
+        let edges_nearest = probe(SOURCE_W, SOURCE_H, "identity/nearest(N)", &identity_map)?;
+        shared.toggle_sampling();
+        // 方向必须先切再画：H 档的期望是"屏幕 (x,y) 读源图 (W-1-x, y)"，只有镜像已经生效后才成立。
+        // `probe` 内部自己 resize 并 settle，所以 `flip_view` 只能放在它前面，不能放在后面。
+        shared.flip_view();
+        let edges_h = probe(SOURCE_W, SOURCE_H, "mirror(H)", &|x, y| {
+            (SOURCE_W - 1 - x, y)
+        })?;
+        shared.flip_view();
+        anyhow::ensure!(
+            shared.current_snapshot().orientation
+                == crate::view_transform::ViewOrientation::IDENTITY,
+            "H 两次应回到恒等，镜像的合成语义变了"
+        );
+        shared.rotate_view(true);
+        let rotated = shared.current_snapshot();
+        anyhow::ensure!(
+            rotated.orientation.swaps_axes(),
+            "rotate_view 没有把方向置成交换轴的那一档，R 档期望不成立"
+        );
+        let edges_r = probe(SOURCE_H, SOURCE_W, "rotate 90CW(R)", &|x, y| {
+            (y, SOURCE_H - 1 - x)
+        })?;
+        drop(tiles);
+        std::fs::remove_dir_all(root)?;
+        println!(
+            "GPU readback (JPEG tiles): 4 views over {SOURCE_W}x{SOURCE_H} source, tile boundaries \
+             at columns 1024/2048, edges = identity-nearest {edges_nearest}, mirror {edges_h}, \
+             rotate {edges_r}; reference = decode_wic full frame, tolerance +/-2"
+        );
+        Ok(())
+    }
+
     /// 大图瓦片路径在 90° 方向下的逐像素回读：证明实例上的 `swap_uv` 真的把 uv 轴换对了。
     ///
     /// 客户区取 17×2049，**恰好等于旋转后的显示尺寸**（原图 2049×17）。于是 NativePixels 的

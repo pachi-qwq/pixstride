@@ -1,11 +1,11 @@
 [English](../en/architecture.md) | [简体中文](architecture.md)
 
-<!-- doc-id: architecture; revision: 19; status: fullscreen-review -->
+<!-- doc-id: architecture; revision: 20; status: fullscreen-review -->
 
 # 架构与实现范围
 
 Pixstride 面向 Windows 10/11 x64，采用 Rust Stable、Win32/windows-rs、D3D11 和 DXGI Flip Model。
-阶段 A–C 已合并，阶段 C 静态 PNG 分块路径的六项 Windows 人工验收已由负责人确认通过。
+阶段 A–C 已合并，阶段 C 超大图片分块路径（PNG，本次起还含 JPEG 与 TIFF）的六项 Windows 人工验收已由负责人确认通过。
 D1-a GIF 静态首帧和 EXIF 5/7 修复也已合并，其他格式扩展仍属提案，
 本页不复述早期内部设计草稿。
 
@@ -83,7 +83,7 @@ EXIF 前检查；Worker 按已校验的源修订最多保留 32 条预算拒绝�
 
 ## 阶段 C 决策：有界行缓冲与视口分块
 
-阶段 C 使用 `png 0.18.1`、原始 PBGRA8 磁盘 Tile、向上取整减半的金字塔和渲染线程 Tile Shader，建立独立静态 PNG
+阶段 C 使用 `png 0.18.1` 行批（PNG）与 WIC 条带 `CopyPixels`（JPEG/TIFF，容器按魔术字节判定）、原始 PBGRA8 磁盘 Tile、向上取整减半的金字塔和渲染线程 Tile Shader，建立独立超大图片
 路径。普通图片保留阶段 B。行缓冲实验后，早期 512 MiB Builder 提案调整为 128 MiB，1024 仍属实验 Tile 边长。
 Tile CPU/GPU 驻留预算分别为 64/128 MiB，独立于普通图片各 512 MiB 缓存；有界答复会额外持有暂存缓冲。
 [阶段 C 说明](stage-c.md)记录测试、限制与测量。
@@ -92,7 +92,7 @@ Tile CPU/GPU 驻留预算分别为 64/128 MiB，独立于普通图片各 512 MiB
 已有源选择 Generation 和 Render Snapshot 序号拒绝过期工作。取消采用协作方式，阻塞读取可能超过两秒关闭宽限期，
 但之后不能使用 HWND/GPU/UI 句柄。渲染器不读取 Tile 文件。
 
-构建本身在这一个 Worker 内跨两个线程。`large::stream::scan` 把 inflate 与 PNG 反滤波放到 `thread::scope`
+PNG 这一路的构建本身在这一个 Worker 内跨两个线程。`large::stream::scan` 把 inflate 与 PNG 反滤波放到 `thread::scope`
 启动的工作线程上，通过有界队列交回已经展开的行批；预乘、下采样、逐行 CRC 与像素文件写入仍留在持有缓存文件的
 Tile Worker 上。行批缓冲池计入原有 64 MiB 解码额度，这份额度又在 128 MiB Builder 预算之内；除此之外，
 缓存格式、预算、发布顺序和答复上限都不变，也没有新增工作进程、IPC 或句柄跨线程。两段耗时分别在不同线程测量，
@@ -159,7 +159,7 @@ ViewTransform 保持观察中心，GIF Session/Loop 及 GPU 资源继续由原�
 |---|---|---|
 | A | Win32 生命周期、单一渲染维护线程、最新快照、按需使用的简单快照序号和设备代际、内嵌测试纹理、QPC 事件、尺寸变化/关闭/恢复测试。 | 不加入文件导航、解码池、CPU/GPU 图片缓存、IPC、Job Object、Color Cache 或分块调度器。 |
 | B | 已合并 WIC JPEG/PNG/BMP 解码、检查过的像素布局、源身份、一个 WIC Worker 和一个源校验线程、CPU/GPU LRU 缓存、目录导航、相邻预加载和过期 Generation 丢弃；图形界面和快速导航复测已通过。 | 保持单个 WIC Worker、有界源校验和两个相邻预加载；通用优先级框架和纹理池待测量后再评估；已合并的 D3-a1 增加普通图片平移。 |
-| C | 已合并超大 PNG 顺序流式处理、预览、追加式 v2 磁盘 Tile Cache/Pyramid、单图集一次实例化绘制的可见区域渲染、构建期粗览、缩放/平移和资源失败回归；负责人六项 GUI 验收通过。 | 提前给出完整预览仍是未完成工作（粗览只是概览，不等于完整预览），全面 Device Lost、资源耗尽和稳定性验证同样未完成；工作进程 IPC 与 Job Object 隔离需有实测依据，暂不固定插件或 IPC ABI。 |
+| C | 已合并超大图片（PNG/JPEG/TIFF）顺序流式处理、预览、追加式 v2 磁盘 Tile Cache/Pyramid、单图集一次实例化绘制的可见区域渲染、构建期粗览、缩放/平移和资源失败回归；负责人六项 GUI 验收通过。 | 提前给出完整预览仍是未完成工作（粗览只是概览，不等于完整预览），全面 Device Lost、资源耗尽和稳定性验证同样未完成；工作进程 IPC 与 Job Object 隔离需有实测依据，暂不固定插件或 IPC ABI。 |
 | D（部分完成） | EXIF 5/7 修复、GIF 静态首帧和后台生产已合并；D1-b2 播放已合并，通过自动化测试，负责人报告八项 Windows 人工验收全部通过。D3-a1 统一几何已通过 PR #10 合并，负责人报告十项 Windows 人工验收全部通过。D3-a2 功能分支增加无边框全屏和构建进度，自动化验证通过；负责人反馈已执行全屏场景正常，五项进度检查通过。未覆盖的显示器/DPI 场景仍未验证，PR 审核/合并待完成。 | 更多格式、基本 ICC、可配置输入及漫画阅读需单独批准；有可验证的颜色路径后再加派生颜色缓存，HDR 继续延后。 |
 
 阶段 A–C 已完成，后续阶段 D 工作需单独批准。现有像素布局、取消、预算不足和解码能力边界不代表可以新增
@@ -171,8 +171,10 @@ ViewTransform 保持观察中心，GIF Session/Loop 及 GPU 资源继续由原�
 图像键和设备代际都有效的 GPU 缓存命中应直接复用纹理，不重新读源文件、解码、扫描目录或上传像素。
 文件或颜色策略变化属于有效的失效原因；只凭大小和时间等弱元数据，不能保证内容不变。
 
-超大 PNG 使用独立路径。连续 IDAT 负载组成同一个压缩流，无法仅凭独立文件偏移定位任意矩形。
-阶段 C 构建器逐行读取、生成较低分辨率并写出可独立读取的磁盘分块。
+超大 PNG、JPEG 与 TIFF 使用独立路径，但理由不同。PNG 的连续 IDAT 负载组成同一个压缩流，
+无法仅凭独立文件偏移定位任意矩形。阶段 C 构建器逐行读取、生成较低分辨率并写出可独立读取的磁盘分块。
+JPEG 与 TIFF 可以由 WIC 按矩形寻址，但在超大尺寸下物化整帧会突破单图 CPU 预算，因此它们共用这条
+行流式构建与金字塔，而不是另开第二条路径。
 首次完整预览可能需要扫描整个图像数据流；现在扫描期间会持续生长一张最近邻粗览，窗口不再空白，
 但它既不缩短扫描，也不是完整预览。Tile 从追加写入的 `pixels.bin` 和 `index.bin` 里的 run 表读取，
 兼容性只由索引头部的 `VERSION` 判断，与缓存目录名无关。依据见 [PNG 规范](https://www.w3.org/TR/png-3/)

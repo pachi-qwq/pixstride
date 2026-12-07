@@ -1,11 +1,12 @@
 [English](architecture.md) | [简体中文](../zh-CN/architecture.md)
 
-<!-- doc-id: architecture; revision: 19; status: fullscreen-review -->
+<!-- doc-id: architecture; revision: 20; status: fullscreen-review -->
 
 # Architecture and implementation scope
 
 Pixstride targets Windows 10/11 x64 with Rust Stable, Win32/windows-rs, D3D11, and DXGI Flip Model
-presentation. Stages A–C are merged. Stage C's static-PNG Tile path passed the owner's six Windows
+presentation. Stages A–C are merged. Stage C's large-image Tile path (PNG, and now also JPEG and TIFF)
+passed the owner's six Windows
 manual acceptance scenarios. D1-a static GIF posters and the EXIF 5/7 fix are also merged; other
 format extensions remain proposals. This page does not reproduce the early internal design drafts.
 
@@ -99,7 +100,8 @@ their latency benefit must be measured on an interactive target system.
 
 ## Stage C decision: bounded rows and viewport Tiles
 
-Stage C implements a separate static PNG path using `png 0.18.1`, raw PBGRA8 disk Tiles, a ceil-half
+Stage C implements a separate large-image path: `png 0.18.1` row batches for PNG and WIC band `CopyPixels`
+for JPEG and TIFF, with the container read from magic bytes, plus raw PBGRA8 disk Tiles, a ceil-half
 pyramid, and a render-thread Tile shader. Ordinary images keep Stage B. The initial 512 MiB Builder
 proposal was replaced with a 128 MiB budget after row-buffer experiments; 1024 remains experimental.
 Tile CPU/GPU resident budgets are 64/128 MiB, separate from ordinary 512 MiB caches. Bounded replies
@@ -110,8 +112,8 @@ one latest viewport request, and two replies bound work. Existing source Generat
 sequence reject stale work. Cancellation is cooperative; a blocked read can outlive the two-second
 shutdown grace but cannot use HWND/GPU/UI handles afterwards. The renderer never reads Tile files.
 
-Construction itself now spans two threads inside that one worker. `large::stream::scan` runs inflate and PNG
-unfiltering on a `thread::scope` worker thread and hands completed row batches back through a bounded queue,
+Construction on the PNG path spans two threads inside that one worker. `large::stream::scan` runs inflate and
+PNG unfiltering on a `thread::scope` worker thread and hands completed row batches back through a bounded queue,
 while premultiplication, downsampling, per-row CRC, and the pixel-file writer stay on the Tile worker that
 owns the files. The batch pool is charged inside the existing 64 MiB decoder allowance, which is inside the
 128 MiB Builder budget; the cache format, budgets, publication order, and reply limits are otherwise
@@ -201,7 +203,7 @@ failure semantics, measured evidence and pending desktop acceptance.
 |---|---|---|
 | A | Win32 lifecycle, one render owner, latest snapshot, simple sequence/Device Epoch if needed, embedded test texture, QPC events, resize/shutdown/recovery tests. | No file navigation, decoder pool, CPU/GPU image cache, IPC, Job Object, Color Cache, or Tile scheduler. |
 | B | Merged WIC JPEG/PNG/BMP decoding, checked pixel layout, source identity, one WIC worker plus one source-validation thread, CPU/GPU LRU caches, directory navigation, adjacent preloads, and stale-generation rejection. GUI acceptance and rapid-navigation retesting passed. | Keep one WIC worker, bounded source validation, and a two-image preload window; defer a general priority framework and pooled Texture allocator until measured. Merged D3-a1 adds ordinary-image pan. |
-| C | Merged sequential large-PNG streaming, preview, append-only v2 disk Tile Cache/Pyramid, visible-region rendering through one atlas and one instanced draw, build-time coarse overview, zoom/pan, and resource-failure regressions; six owner-run GUI scenarios passed. | An early complete preview (the overview is coarse, not complete) and comprehensive Device Lost/resource-exhaustion/stability validation remain open; worker IPC and Job Object isolation require evidence, with no stable plugin or IPC ABI. |
+| C | Merged sequential large-image (PNG/JPEG/TIFF) streaming, preview, append-only v2 disk Tile Cache/Pyramid, visible-region rendering through one atlas and one instanced draw, build-time coarse overview, zoom/pan, and resource-failure regressions; six owner-run GUI scenarios passed. | An early complete preview (the overview is coarse, not complete) and comprehensive Device Lost/resource-exhaustion/stability validation remain open; worker IPC and Job Object isolation require evidence, with no stable plugin or IPC ABI. |
 | D (partial) | Merged EXIF 5/7 correction, static GIF posters and background production; merged D1-b2 playback passed automated tests and all eight owner-reported Windows manual scenarios. D3-a1 shared view geometry is merged through PR #10; all ten owner-reported Windows manual checks passed. The D3-a2 feature branch adds borderless fullscreen and build progress, with automated verification passed; the owner reports normal exercised fullscreen cases and five progress checks passed. Uncovered monitor/DPI scenarios remain unverified; PR review/merge are pending. | Further formats, basic ICC, configurable input and comic reading require separate approval. Add derived color caches only with a tested color path; HDR remains deferred. |
 
 Stages A–C are complete; further Stage D work requires separate approval. Existing
@@ -216,9 +218,12 @@ Image Key and Device Epoch, a GPU cache hit reuses the Texture without reading t
 decoding, scanning the directory, or uploading pixels. File/colour-policy changes are real invalidation
 events; weak size/time metadata alone cannot guarantee immutable contents.
 
-Large PNGs need a separate path. Their concatenated IDAT payloads form a continuous compressed
+Very large PNG, JPEG, and TIFF files need a separate path, for two different reasons. A PNG's
+concatenated IDAT payloads form a continuous compressed
 stream; arbitrary rectangles cannot be located by an independent file offset. The Stage C builder
-reads rows, creates lower resolutions, and writes independently readable disk Tiles. A complete first
+reads rows, creates lower resolutions, and writes independently readable disk Tiles. JPEG and TIFF can be
+addressed by rectangle through WIC, but materialising one frame at very large sizes breaks the per-image
+CPU budget, so they share this row-streaming builder and its pyramid instead of taking a second path. A complete first
 preview may require scanning the entire image stream; a nearest-neighbor coarse overview now grows during
 that scan so the window is not empty, but it does not shorten the scan and is not a complete preview. Tiles
 are served from the append-only `pixels.bin` log plus its `index.bin` run tables, whose compatibility is

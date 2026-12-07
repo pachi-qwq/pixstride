@@ -5,7 +5,7 @@
       "id": "readme",
       "en": "README.md",
       "zh-CN": "README.zh-CN.md",
-      "revision": 18,
+      "revision": 19,
       "shared_literals": [
         "Windows 10/11 x64",
         "LICENSE-MIT",
@@ -13,14 +13,16 @@
         "MIT OR Apache-2.0",
         "MassiGra",
         "WebP",
-        "Bgra8Premultiplied"
+        "Bgra8Premultiplied",
+        "TIFF",
+        "Tile Pyramid"
       ]
     },
     {
       "id": "agents",
       "en": "AGENTS.md",
       "zh-CN": "AGENTS.zh-CN.md",
-      "revision": 6,
+      "revision": 7,
       "shared_literals": [
         "PIXSTRIDE_STRESS_IMAGE",
         "PIXSTRIDE_TEST_ROOT",
@@ -79,8 +81,9 @@
       "id": "architecture",
       "en": "docs/en/architecture.md",
       "zh-CN": "docs/zh-CN/architecture.md",
-      "revision": 19,
+      "revision": 20,
       "shared_literals": [
+        "CopyPixels",
         "16384",
         "1024",
         "512 MiB",
@@ -98,7 +101,7 @@
       "id": "development",
       "en": "docs/en/development.md",
       "zh-CN": "docs/zh-CN/development.md",
-      "revision": 34,
+      "revision": 35,
       "shared_literals": [
         "3.11",
         "1.96.0",
@@ -119,6 +122,8 @@
         "Draw(3)",
         "probe-checker-background-gpu-pixels",
         "is_supported_path",
+        "large::stream",
+        "Tile Pyramid",
         "WebP",
         "ICO",
         "TIFF",
@@ -263,9 +268,13 @@
       "id": "stage-c",
       "en": "docs/en/stage-c.md",
       "zh-CN": "docs/zh-CN/stage-c.md",
-      "revision": 16,
+      "revision": 17,
       "shared_literals": [
         "png 0.18.1",
+        "StreamSize",
+        "BigTIFF",
+        "GUID_WICPixelFormat32bppPBGRA",
+        "route-to-tiles",
         "64 MiB",
         "4 MiB",
         "10,022,912",

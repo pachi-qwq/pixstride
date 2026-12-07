@@ -1,13 +1,14 @@
 [English](development.md) | [简体中文](../zh-CN/development.md)
 
-<!-- doc-id: development; revision: 34; status: fullscreen-review -->
+<!-- doc-id: development; revision: 35; status: fullscreen-review -->
 
 # Development status and checks
 
 The repository contains a single Cargo package for a Win32/D3D11 viewer. Merged Stage B provides WIC decoding for
 JPEG, PNG, and BMP, directory navigation, and bounded CPU/GPU caches. The project owner has confirmed
 real-image display, zoom, keyboard navigation, the native file dialog, and window resizing.
-Stages A–C are merged. Stage C provides separately budgeted PNG streaming, disk Tile Pyramid construction,
+Stages A–C are merged. Stage C provides separately budgeted streaming for very large PNG, JPEG, and TIFF —
+the container is taken from the file's magic bytes — plus disk Tile Pyramid construction,
 and viewport rendering with zoom/pan. Its six owner-run Windows manual acceptance scenarios passed.
 See [Stage C](stage-c.md) for cache variables, build measurements, supported encodings, and manual checks.
 There is no public release. Stage D has merged EXIF 1–8 correction, static GIF posters and
@@ -18,7 +19,10 @@ Its automated verification passes; owner Windows desktop acceptance and PR revie
 Further Stage D scope remains subject to approval.
 
 Format coverage on this branch goes past the Stage B list. `is_supported_path` accepts jpg, jpeg, png,
-bmp, gif, webp, ico, cur, tif, tiff, avif, heic and heif. WebP, ICO and TIFF decode through the existing
+bmp, gif, webp, ico, cur, tif, tiff, avif, heic and heif; that list controls what the directory shows and
+what the ordinary decoder may open. It is not the large-image gate: `large::stream` routes png, jpg, jpeg,
+tif and tiff by extension, then decides the actual container from magic bytes, so a file whose extension
+disagrees with its content is streamed as its content and not as its name. WebP, ICO and TIFF decode through the existing
 WIC path and budgets: ICO takes the largest frame in the container because frame 0 is not reliably the
 biggest, and a multi-page TIFF uses page 0. AVIF, HEIC and HEIF depend on the system's optional image
 extensions; when no decoder is registered the viewer returns a Chinese hint naming the missing component
@@ -135,7 +139,7 @@ virtual desktop with 48 pixels kept visible, which is what makes a window left b
 again; a size of zero, or one larger than the desktop, is discarded rather than restored. A missing, truncated or
 non-numeric file is not an error — startup falls back to the default window position. Test builds neither read nor
 write the file, so no probe leaves anything on the host. Ordinary images, GIF and eligible
-large-PNG Tiles share cursor-anchored wheel zoom and left-drag pan. New images retain the mode and
+large-image Tiles (PNG, JPEG, TIFF) share cursor-anchored wheel zoom and left-drag pan. New images retain the mode and
 reset extra Zoom/Pan; GIF frame changes retain the view. Resize keeps the image point under the client center. On exit, stdout prints bounded timing samples and cache
 counters. The Release executable is `target/release/pixstride.exe`. Feature details and limits are in
 [Stage B](stage-b.md) and [Stage C](stage-c.md).

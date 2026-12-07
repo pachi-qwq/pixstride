@@ -1,8 +1,8 @@
 [English](stage-c.md) | [简体中文](../zh-CN/stage-c.md)
 
-<!-- doc-id: stage-c; revision: 16; status: merged -->
+<!-- doc-id: stage-c; revision: 17; status: merged -->
 
-# Stage C: large PNG path
+# Stage C: large image streaming path
 
 Stages A–C are merged. [Stage C PR #4](https://github.com/pachi-qwq/pixstride/pull/4) was squashed as
 `3a1b6b251bf70a07d5c9906bcfd3da13980b18c8`. Its main
@@ -62,6 +62,26 @@ and merge; this acceptance does not change the original Stage C performance evid
 grayscale inputs to 8-bit channels, converts each borrowed row to premultiplied BGRA8, and does not
 allocate a complete bitmap. Adam7, APNG, 16-bit channels, ICC, and HDR are outside this initial path.
 The CPU conversion rounds encoded channel values; it does not perform linear-light color processing.
+
+The same module also streams very large JPEG and very large TIFF, and the container is chosen from the
+file's magic bytes rather than from its extension: `89 50 4E 47` selects the PNG row pipeline,
+`FF D8 FF` selects JPEG, and `II`/`MM` with version 42 selects TIFF. BigTIFF (version 43) is refused with
+an explicit message instead of being parsed as a version-42 directory. The geometry type is `StreamSize`,
+not `PngSize`, because it now describes a JPEG frame or a TIFF page as readily as a PNG image.
+
+JPEG and TIFF use a WIC band source: one `IWICFormatConverter` to `GUID_WICPixelFormat32bppPBGRA`, the
+same target format the ordinary path in `src/image.rs` requests, read `CopyPixels` band by band so a
+multi-page TIFF yields page 0 and the full frame is never materialised. A band buffer is sized from
+`StreamBudget::row_bytes`, so it cannot exceed the row budget, and cancellation is checked between bands.
+A multi-page TIFF uses frame 0, matching the ordinary path; the frame count appears in the failure text
+when frame 0 itself cannot be read. WIC failures keep the repository's single format, a Chinese sentence
+followed by `（HRESULT 0x……）`.
+
+Two limits are deliberate refusals rather than gaps. A JPEG whose EXIF orientation is not 1 is rejected
+before allocation: the ordinary path bakes that orientation into its pixels, and a band source that can
+only deliver rows top to bottom would hand the pyramid a differently oriented image for the same file.
+CMYK containers (4-component JPEG, `PhotometricInterpretation` 5 TIFF) and bit depths other than 8 or 16
+are rejected for the same reason — the row contract here is 8-bit BGRA.
 
 The decoder has a 64 MiB best-effort limit, with a separate 4 MiB row limit. Chunk-header preflight
 uses checked 64-bit offsets, caps ancillary chunks at 1 MiB each and 8 MiB combined, and caps chunk
@@ -216,10 +236,19 @@ cargo test --release --locked release_tile_sizes_probe -- --ignored --nocapture
 
 ## C3 viewer integration
 
-Over-budget PNGs route to the row builder before WIC pixel allocation. Ordinary JPEG/PNG/BMP retain
-WIC, CPU/GPU caches, and Generation. Uncached PNGs add a small header read; cloud placeholder attributes
-are checked first, and those PNGs require manual download. Large JPEG/BMP and unsupported PNG encodings
-still report errors. Ordinary budgets remain 256 MiB per image and 512 MiB per CPU/GPU cache.
+Over-budget PNG, JPEG, and TIFF files route to the row builder before WIC pixel allocation. The route is
+gated by extension, and the container is then confirmed from magic bytes inside `stream::inspect`, so a
+JPEG renamed to `.png` is streamed as the JPEG it is instead of being fed to the PNG decoder. Ordinary
+JPEG/PNG/BMP retain WIC, CPU/GPU caches, and Generation. Uncached PNGs add a small header read; cloud
+placeholder attributes are checked first, and those PNGs require manual download.
+
+That hard residency gate is kept for PNG only. For JPEG and TIFF the pre-check runs when the file already
+resides locally, because refusing every cloud placeholder JPEG would take away an ordinary photo's ability
+to open on demand, which is existing behaviour. A very large placeholder JPEG is still not hydrated for
+free: the builder entry applies the same residency check and reports it in Chinese before any download.
+Large BMP, other formats, and unsupported encodings — interlaced or 16-bit PNG, Adam7, APNG, a non-1 EXIF
+orientation on a large JPEG, CMYK, BigTIFF, or a bit depth outside 8/16 on a large TIFF — still report
+errors. Ordinary budgets remain 256 MiB per image and 512 MiB per CPU/GPU cache.
 
 A lazily started Tile worker owns construction and reads: one latest build slot, one latest viewport
 slot, at most two replies, and a 64 MiB CPU Tile LRU. Replies, active upload, and preview retain extra
@@ -227,8 +256,11 @@ bounded Tile buffers. The render thread owns a separate 128 MiB Tile GPU cache. 
 Tiles are requested; unusually large viewports use a coarser layer. The Builder's 128 MiB budget
 includes its decoder allowance. OS file cache and allocator overhead are separate. No IPC is introduced.
 
-Construction now uses two threads. `large::stream::scan` runs inflate and PNG unfiltering on a scoped
-decoder thread and hands completed row batches back through a bounded queue with one batch in flight.
+Construction now uses two threads on the PNG path. `large::stream::scan` runs inflate and PNG unfiltering
+on a scoped decoder thread and hands completed row batches back through a bounded queue with one batch in
+flight. The JPEG/TIFF band source is single-threaded on purpose: `CopyPixels` is a synchronous COM call, so
+moving it to another thread would not overlap anything the calling thread is not already able to do, and it
+would add a second row buffer to the Builder's memory without buying any concurrency.
 Premultiplication, downsampling, per-row CRC, and the `RowWriter` stay on the Tile worker thread that
 owns the cache files. A batch targets 16 MiB, is capped at 128 rows, and is drawn from a three-buffer
 pool: 48 MiB charged inside the 64 MiB decoder allowance, which is itself inside the 128 MiB Builder
@@ -244,7 +276,12 @@ exceeding the reported scan `elapsed` is the expected result of a pipelined buil
 error, and the three segments must never be summed to compare against wall time. The console line
 `PNG phases us: read_rows=... convert_rows=... pyramid_visitor=...` reports the same three overlapping
 counters and is not an additive breakdown; `visitor` already contains the row writes it performs.
-Nested timing scopes remain non-additive, as stated above.
+Nested timing scopes remain non-additive, as stated above. The prefix comes from the container that was
+actually detected, so a JPEG prints `JPEG phases us:` and a TIFF prints `TIFF phases us:`. The WIC band
+path measures these counters differently and its numbers are not comparable with the PNG three:
+`read_rows` is time inside band `CopyPixels` (WIC fuses decoding and per-pixel conversion into that one
+call, so it cannot be split per row), and `convert_rows` is only the one-time decoder open plus format
+converter setup.
 
 A cache Tile read no longer zero-fills its pixel buffer first. `DiskCache::read_tile_profiled` reserves
 exact capacity, fills the spare region run by run with lock-free `seek_read`, and sets the length only
@@ -442,7 +479,10 @@ or input-to-photon latency. First build n=1 and the small reopen/viewport sample
 stable P95/P99. Controlled cold/warm startup, Device Lost injection/recovery, disk exhaustion, forced
 allocation failure, driver-stalled shutdown, and long-duration stability remain
 unverified. EXIF Orientation, ICC/HDR, APNG, Adam7, and 16-bit large-PNG handling are outside this path;
-large PNG orientation metadata is not applied.
+large PNG orientation metadata is not applied. For the newer containers the boundary is stated the same
+way: a large JPEG whose EXIF orientation is not 1 is refused rather than shown unrotated, and a large
+TIFF is limited to 8/16-bit RGB(A) with CMYK and BigTIFF refused. What has been measured is that streamed
+JPEG and TIFF rows equal `decode_wic` for the same file, not that every encoder in the wild round-trips.
 
 The initial C4 checkpoint had 58 passing Rust tests and 10 explicit diagnostics omitted by default; document
 tool regression has 41 passing tests. Formatting, Clippy, Release build, Rustdoc, document checks and
@@ -624,6 +664,35 @@ readback. The private image was not accessed during this review.
 
 Large-PNG routing now reports `route-to-tiles`; large preloads report `skip-large-preload`. Actual
 missing/corrupt-file errors retain `error`. The successful routing decision is no longer a load failure.
+Very large JPEG and TIFF share those same two labels, because the route and the budget rejection they
+come from are shared.
+
+## JPEG and TIFF container extension
+
+The streaming pyramid was PNG-only. It now covers very large JPEG and very large TIFF as well, chosen from
+magic bytes, while the PNG scanner keeps its own batches, its three-buffer pool, its `owned_row_bytes`
+accounting, and its error text unchanged. Both new sources deliver the same contract: rows in ascending
+order, `width * 4` bytes each, premultiplied BGRA8, exactly `height` rows.
+
+Evidence for this extension, all measured on generated fixtures under a dedicated test root — no user
+file was read. Small and mid-size generated JPEG and TIFF streams equal `decode_wic` of the same file:
+the worst channel difference was 0 in both cases, inside the ±1 tolerance the PNG oracle already used.
+A two-page TIFF reports page 0 geometry and page 0 pixels. Cancelling a JPEG scan part-way returns a
+message containing 取消 after 9 of 769 rows, and with that 64 KiB row budget the path's own row memory
+measured 61,500 bytes against a 3,152,900-byte full bitmap; on the default 4 MiB budget the same scan
+owns 524,800 bytes of band buffer, still one buffer and never the frame. A child-process peak-working-set probe scanned a generated 3072 × 3072
+JPEG, whose full frame is 37,748,736 bytes, at 13,336,576 bytes peak — 1,105,920 bytes above the 1024 × 1024
+run, so growth tracks the band buffer, not the pixel count. Rejected inputs each produce Chinese text and
+no panic: truncated JPEG, header-only JPEG, a JPEG renamed to `.png` (streamed as JPEG), zero-size file,
+bogus magic, BigTIFF, 12-bit TIFF, CMYK TIFF, EXIF-oriented JPEG, and a TIFF whose declared pixel data is
+missing; the last reports `HRESULT 0x88982F60`. A GPU readback probe drew a 2049 × 17 JPEG through the
+tile path across the 1024 and 2048 tile boundaries in four views — identity, nearest, horizontal mirror,
+and 90° — and every pixel matched the reference decode with a worst channel delta of 0.
+
+Not claimed: no real-world camera JPEG, no progressive JPEG, no CMYK image that WIC could otherwise
+decode, and no tiled TIFF with unusual strip geometry was exercised, so those remain WIC's behaviour on
+demand rather than verified here. The pyramid's on-disk index still stores geometry only, so the cache
+format and its version are unchanged and existing PNG caches stay valid.
 
 Generate owned GUI inputs with `PIXSTRIDE_TEST_ROOT` set to a dedicated directory outside Git:
 

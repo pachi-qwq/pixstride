@@ -1,12 +1,12 @@
 [English](AGENTS.md) | [简体中文](AGENTS.zh-CN.md)
 
-<!-- doc-id: agents; revision: 6; status: active -->
+<!-- doc-id: agents; revision: 7; status: active -->
 
 # Agent instructions
 
 ## Current scope
 
-Pixstride has merged Stages A–C, including static large-PNG streaming and Tile rendering. Stay within
+Pixstride has merged Stages A–C, including large-image streaming (PNG, JPEG, TIFF) and Tile rendering. Stay within
 the scope approved for the current task. Stage D is planned; do not add its features without
 approval. Before each task,
 inspect Git status, the current branch, history, and upstream. Preserve untracked work before

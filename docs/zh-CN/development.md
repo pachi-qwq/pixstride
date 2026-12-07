@@ -1,12 +1,13 @@
 [English](../en/development.md) | [简体中文](development.md)
 
-<!-- doc-id: development; revision: 34; status: fullscreen-review -->
+<!-- doc-id: development; revision: 35; status: fullscreen-review -->
 
 # 开发状态与检查
 
 仓库包含一个 Win32/D3D11 查看器 Cargo Package。阶段 B 加入 JPEG、PNG、BMP 的 WIC 解码、目录导航和有界
 CPU/GPU 缓存。负责人已确认真实图片显示、缩放、键盘导航、原生文件对话框和窗口 Resize 正常。阶段 A–C 均已合并，
-阶段 C 提供独立预算的 PNG 流式处理、磁盘 Tile Pyramid 构建及支持缩放/平移的视口渲染，六项 Windows 人工验收全部通过。
+阶段 C 提供独立预算的超大图片流式处理（PNG、JPEG、TIFF，容器按魔术字节判定）、磁盘 Tile Pyramid 构建及支持缩放/平移的
+视口渲染，六项 Windows 人工验收全部通过。
 缓存变量、构建测量、支持的编码和人工检查见[阶段 C](stage-c.md)。项目尚无公开发行版；阶段 D 已合并 EXIF 1–8
 修正、GIF 静态首帧、后台 Worker 和 [D1-b2 GIF 播放](stage-d1b2.md)，负责人报告其八项 Windows 人工验收全部通过。
 [D3-a1 统一视口几何](stage-d3a1.md) 已通过 PR #10 合并，负责人报告十项 Windows 人工验收全部通过。
@@ -14,7 +15,9 @@ CPU/GPU 缓存。负责人已确认真实图片显示、缩放、键盘导航、
 后续阶段 D 范围仍需批准。
 
 本分支的格式覆盖已超出阶段 B 的清单。`is_supported_path` 接受 jpg、jpeg、png、bmp、gif、webp、ico、cur、
-tif、tiff、avif、heic、heif。WebP、ICO、TIFF 走既有 WIC 解码路径与预算：ICO 取容器内面积最大的帧，因为第 0 帧
+tif、tiff、avif、heic、heif；这份清单决定目录里能看到什么、普通解码器可以打开什么，但它不是大图门槛：
+`large::stream` 按扩展名把 png、jpg、jpeg、tif、tiff 路由过来，再按魔术字节判定真正的容器，
+所以扩展名与内容不符的文件会按内容被流式处理，而不是按名字。WebP、ICO、TIFF 走既有 WIC 解码路径与预算：ICO 取容器内面积最大的帧，因为第 0 帧
 不保证是最大那张；多页 TIFF 取第 0 页。AVIF、HEIC、HEIF 依赖系统可选的图像扩展，没有注册解码器时返回中文提示，
 指明是缺组件还是文件头损坏并保留原始 HRESULT，不 panic，也不会把失败记成结果。实测环境为 Windows 11
 build 10.0.26300，已安装 WebpImageExtension 1.2.47.0、HEIFImageExtension 1.2.70.0 与 AV1VideoExtension 2.0.35.0，
@@ -102,7 +105,7 @@ JSON 而不是引入序列化依赖，这样写出端与解析端只有一条规
 状态下关掉程序不会记下一个铺满屏幕的坐标。启动时把记下的矩形按当前虚拟桌面钳制回来，并保留 48 像素的可见余量——
 拔掉副屏之后窗口还能被拖回来靠的就是这一步；尺寸为 0 或大于整个桌面则放弃恢复。文件缺失、被截断或字段不是数字都
 不算错误，直接退回默认窗口位置。测试构建既不读也不写这个文件，因此探针不会在宿主机上留下任何东西。
-普通图、GIF 及符合条件的超大 PNG Tile
+普通图、GIF 及符合条件的超大图片 Tile（PNG、JPEG、TIFF）
 共用鼠标锚点缩放和左键拖动平移。切图保留模式、重置额外 Zoom/Pan；GIF 换帧保留视图。Resize 保持客户区中心下的图像位置。退出时，stdout 输出有界计时样本和缓存计数。
 Release 可执行文件为 `target/release/pixstride.exe`。功能范围和限制见 [阶段 B](stage-b.md) 与 [阶段 C](stage-c.md)。
 

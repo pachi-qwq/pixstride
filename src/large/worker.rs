@@ -329,12 +329,19 @@ fn run(control: &Control) {
                     sink,
                 )?;
                 if let Some(scan) = &r.scan {
+                    // 容器名取自实际判定的行来源，不是扩展名：`convert_rows` 在 PNG 上是逐行
+                    // 预乘累计，在 JPEG/TIFF 上是一次性的 WIC 打开+转换器初始化，两侧口径不同。
                     println!(
-                        "PNG scan: {}x{}, rows={}, owned_row_bytes={}",
-                        scan.size.width, scan.size.height, scan.rows, scan.owned_row_bytes
+                        "{} scan: {}x{}, rows={}, owned_row_bytes={}",
+                        scan.container.label(),
+                        scan.size.width,
+                        scan.size.height,
+                        scan.rows,
+                        scan.owned_row_bytes
                     );
                     println!(
-                        "PNG phases us: read_rows={} convert_rows={} pyramid_visitor={} (visitor includes writes); build phases={:?}",
+                        "{} phases us: read_rows={} convert_rows={} pyramid_visitor={} (visitor includes writes); build phases={:?}",
+                        scan.container.label(),
                         scan.decode_rows.as_micros(),
                         scan.convert_rows.as_micros(),
                         scan.visitor.as_micros(),
@@ -623,7 +630,7 @@ mod tests {
         });
         let frame = |rows: u32| {
             Arc::new(super::super::overview::OverviewFrame {
-                source: super::super::stream::PngSize {
+                source: super::super::stream::StreamSize {
                     width: 4,
                     height: 8,
                 },

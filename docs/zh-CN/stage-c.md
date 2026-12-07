@@ -1,8 +1,8 @@
 [English](../en/stage-c.md) | [简体中文](stage-c.md)
 
-<!-- doc-id: stage-c; revision: 16; status: merged -->
+<!-- doc-id: stage-c; revision: 17; status: merged -->
 
-# Stage C：超大 PNG 路径
+# Stage C：超大图片流式路径
 
 阶段 A–C 已合并。[阶段 C PR #4](https://github.com/pachi-qwq/pixstride/pull/4) 的 Squash 提交为
 `3a1b6b251bf70a07d5c9906bcfd3da13980b18c8`，该 main 提交的
@@ -50,6 +50,20 @@ Device Lost 恢复、资源耗尽/长期稳定性缺口及显示计时限制继�
 `large::stream` 用 `png 0.18.1` 逐行读取非隔行静态 PNG，将 RGB、调色板和灰度输入展开为 8-bit 通道，再把借用的行
 转换成预乘 BGRA8，不分配完整位图。初始路径不支持 Adam7、APNG、16-bit 通道、ICC 和 HDR。
 CPU 转换对编码值四舍五入，不做线性光颜色处理。
+
+同一模块现在也流式读取超大 JPEG 与超大 TIFF。容器一律按文件的魔术字节判定，不看扩展名：`89 50 4E 47` 走上面的
+PNG 行批流水线，`FF D8 FF` 判为 JPEG，`II`/`MM` 加版本号 42 判为 TIFF；版本 43 的 BigTIFF 直接给出明确提示拒绝，
+不会按 42 的目录宽度硬解。几何类型叫 `StreamSize` 而不是 `PngSize`，因为它同样在描述一个 JPEG 帧或一页 TIFF。
+
+JPEG 与 TIFF 走 WIC 条带来源：用一个 `IWICFormatConverter` 转成 `GUID_WICPixelFormat32bppPBGRA`，与
+`src/image.rs` 普通路径请求的目标格式完全一致，然后按条带 `CopyPixels` 读取，因此多页 TIFF 交付的是第 0 页，
+整幅帧不会被物化。条带缓冲由 `StreamBudget::row_bytes` 反推，不会超过行预算；取消在条带之间检查。
+多页 TIFF 取第 0 帧，与普通路径一致；连第 0 帧都读不出来时，失败文案会给出总帧数。WIC 失败沿用仓库唯一的
+格式：中文说明加 `（HRESULT 0x……）`。
+
+有两类拒绝是刻意为之，不是漏做。EXIF 方向不是 1 的 JPEG 会在分配前被拒：普通路径会把该方向烘焙进像素，
+而只能自上而下交付行的条带来源会就同一个文件交出一张方向不同的图。CMYK 容器（4 分量 JPEG、
+`PhotometricInterpretation` 为 5 的 TIFF）与 8/16-bit 之外的位深同理被拒——本路径的行契约是 8-bit BGRA。
 
 解码器有 64 MiB 尽力限制，调用方另设 4 MiB 行限制。块头预检使用检查过的 64 位偏移，限制单个附加块 1 MiB、合计
 8 MiB，并限制块数。PNG 解码验证 CRC 和 Adler 校验，不解释忽略的文本和 ICC 内容。取消在块头与行之间检查，无法抢占
@@ -162,26 +176,38 @@ cargo test --release --locked release_tile_sizes_probe -- --ignored --nocapture
 
 ## C3 查看器集成
 
-超预算 PNG 在 WIC 分配像素前路由到行构建器。普通 JPEG/PNG/BMP 保留 WIC、CPU/GPU 缓存及 Generation。
-未缓存 PNG 增加小型块头读取，先检查云占位属性；此类 PNG 需用户先下载到本地。超大 JPEG/BMP 和新路径不支持的 PNG
-编码仍返回错误。普通预算保持单图 256 MiB、CPU/GPU 缓存各 512 MiB。
+超预算的 PNG、JPEG 和 TIFF 都会在 WIC 分配像素前路由到行构建器。路由按扩展名筛，容器随后在 `stream::inspect`
+里按魔术字节确认，所以改名成 `.png` 的 JPEG 会按它真实的容器被流式处理，而不是被塞进 PNG 解码器。
+普通 JPEG/PNG/BMP 保留 WIC、CPU/GPU 缓存及 Generation。未缓存 PNG 增加小型块头读取，先检查云占位属性；
+此类 PNG 需用户先下载到本地。
+
+这条硬性驻留门槛只对 PNG 保留。JPEG 与 TIFF 只在文件已经本地驻留时做几何前筛：若一律拒绝云端占位 JPEG，
+就会夺走普通照片按需取回后打开的既有能力。超大占位 JPEG 仍然不会被免费取回——构建入口用同一道驻留检查
+在下载之前给出中文提示。超大 BMP、其他格式，以及新路径不支持的编码——隔行或 16-bit PNG、Adam7、APNG、
+超大 JPEG 的非 1 EXIF 方向、CMYK、BigTIFF、超大 TIFF 中 8/16-bit 之外的位深——仍返回错误。
+普通预算保持单图 256 MiB、CPU/GPU 缓存各 512 MiB。
 
 首次大图请求才启动单个 Tile Worker：一个最新构建槽、一个最新视口槽、最多两项答复和 64 MiB CPU Tile LRU。
 答复、活动上传和预览可额外持有有界 Tile 缓冲。渲染线程独占独立的 128 MiB Tile GPU 缓存。最多请求 24 个可见 Tile，
 特别大的视口会降到更粗层。Builder 的 128 MiB 额度含解码器预算，OS 文件缓存和分配器开销另计，没有引入 IPC。
 
-构建现在使用两个线程。`large::stream::scan` 把 inflate 与 PNG 反滤波放到 `thread::scope` 启动的工作线程上，
+PNG 这一路的构建现在使用两个线程。`large::stream::scan` 把 inflate 与 PNG 反滤波放到 `thread::scope` 启动的工作线程上，
 通过有界队列把已经展开的行批交给调用方，且队列中只保留一批在飞；预乘、下采样、逐行 CRC 和 `RowWriter` 仍留在
 持有缓存文件的大图 Worker 线程上。行批目标为 16 MiB、上限 128 行，取自三个缓冲组成的池：48 MiB 计入 64 MiB 解码额度，
 这份额度本身又在 128 MiB Builder 预算之内。首批限制为 4 行，让下文的构建期粗览不必等满一整批。
 池里少于两个缓冲时两线程会在批次边界重新串行化，两个因此是流水线下限。解码线程只借用解码器和队列，
 不携带文件句柄、`HWND` 或 D3D11 接口，也没有新增工作进程或 IPC。
+JPEG/TIFF 的条带来源刻意只用一个线程：`CopyPixels` 是同步 COM 调用，把它搬到别的线程不会与调用方本来
+就能做的事重叠，反而多给 Builder 加一份行缓冲，换不到任何并发收益。
 
 **测量边界。** inflate/反滤波在解码线程计时，预乘与回调在 Worker 线程计时，两段时间本来就是重叠的。
 `decode_us` 现在度量的是解码线程，不再是调用线程内部的串行阶段，所以 `decode + convert + visitor` 大于扫描
 报告的 `elapsed` 是流水线构建的正常结果，不是统计错误。三段耗时不得相加去和墙钟比较；控制台里的
 `PNG phases us: read_rows=... convert_rows=... pyramid_visitor=...` 给出的是同样这三个重叠计数，
 不是可相加的分解，其中 `visitor` 已经包含它自己执行的行写入。前文关于嵌套计时不可全部相加的说明同样适用。
+这一行的前缀取自实际判定的容器，所以 JPEG 打印 `JPEG phases us:`、TIFF 打印 `TIFF phases us:`。
+WIC 条带路径的口径不同，不能与 PNG 的三段直接对比：`read_rows` 是条带 `CopyPixels` 的累计（WIC 把解码与
+逐像素转换合并在同一次调用里，无法按行拆开），`convert_rows` 只是一次性的打开解码器与建立转换器耗时。
 
 读取缓存 Tile 时不再先整块清零。`DiskCache::read_tile_profiled` 只预留精确容量，用无锁 `seek_read` 按 run
 逐段填满这段备用容量，等全部字节到位后才设置长度。任一读取失败都在此之前返回，未初始化容量不会交给调用方，
@@ -336,7 +362,9 @@ Hardware Device，Feature Level 11.1。以下数据来自负责人提供的退�
 以上计时结束于应用/API 边界，不是屏幕显示完成或 Input-to-Photon 延迟。首建 n=1，重开/视口样本较少，不能得出稳定
 P95/P99。受控冷/热启动、Device Lost 注入/恢复、真实磁盘耗尽、强制分配失败、驱动阻塞时关闭和长期稳定性尚未验证。
 EXIF Orientation、ICC/HDR、APNG、Adam7 和 16-bit 超大 PNG 不在当前路径范围内；大 PNG 的
-方向元数据不会应用。
+方向元数据不会应用。新接的两个容器用同样的方式写清边界：EXIF 方向不是 1 的超大 JPEG 会被拒绝，
+而不是被转成没旋过的画面；超大 TIFF 限定 8/16-bit 的 RGB(A)，CMYK 与 BigTIFF 拒绝。
+已经量到的是 JPEG/TIFF 的流式行与同一文件的 `decode_wic` 一致，不是任何编码器产出的文件都能原样往返。
 
 首次 C4 检查点为 58 项 Rust 测试通过，10 项显式诊断默认不运行；文档工具回归 41 项通过。格式、Clippy、Release 构建、
 Rustdoc、文档检查和 diff 空白检查已通过。这些是当时的本地检查点结果，合并提交的 CI 记录见页首。
@@ -478,7 +506,29 @@ Windows 磁盘写满错误后的半成品清理、100 次源/视口替换、路�
 正常/慢速视口、普通导航、长按、大图构建中切换/关闭和像素回读诊断通过。本轮未访问私人图片。
 
 大 PNG 路由现在报告 `route-to-tiles`，大图预加载报告 `skip-large-preload`。真正的丢失/损坏文件继续使用 `error`，
-正常路由决定不再被标为加载失败。
+正常路由决定不再被标为加载失败。超大 JPEG 与 TIFF 共用这两个标签，因为它们走的是同一条路由、同一份预算拒绝。
+
+## JPEG 与 TIFF 容器扩展
+
+流式金字塔原本只支持 PNG，现在同时覆盖超大 JPEG 与超大 TIFF，容器由魔术字节判定；PNG 扫描器自身的行批、
+三缓冲池、`owned_row_bytes` 口径和错误文案都保持原样。两条新行来源交付同一份契约：行号升序、每行
+`width * 4` 字节、预乘 BGRA8、恰好 `height` 行。
+
+本节全部证据来自专用测试根目录下自己生成的夹具，没有读取任何用户文件。生成的 JPEG 与 TIFF 流式结果
+与同一文件的 `decode_wic` 对比，两个通道的最大差值都是 0，落在 PNG 判据早已使用的 ±1 之内。
+双页 TIFF 报出第 0 页的几何与第 0 页的像素。JPEG 扫到一半取消会在交付 769 行中的 9 行后返回含「取消」的
+提示；那份 64 KiB 行预算下本路径自持的行内存实测 61,500 字节，而整幅位图是 3,152,900 字节；
+默认 4 MiB 行预算下同一次扫描持有一份 524,800 字节的条带缓冲，仍然只有一份缓冲，绝不是整帧。
+独立子进程峰值工作集探针扫描一张生成的 3072 × 3072 JPEG（整幅 37,748,736 字节）时峰值为 13,336,576 字节，
+只比 1024 × 1024 那次高 1,105,920 字节，增长跟着条带缓冲而不是像素总量。
+被拒绝的输入每种都给出中文提示且不 panic：截断 JPEG、只剩头的 JPEG、改名成 `.png` 的 JPEG（按 JPEG 流式处理）、
+零字节文件、假魔术字节、BigTIFF、12-bit TIFF、CMYK TIFF、带 EXIF 方向的 JPEG，以及声明了像素却没有数据的 TIFF；
+最后一条报出 `HRESULT 0x88982F60`。GPU 回读探针把一张 2049 × 17 的 JPEG 送进瓦片路径，跨过 1024 与 2048
+两条瓦片边界，在恒等、最近邻、水平镜像和 90° 四个方向下逐像素回读，最大通道差值为 0。
+
+没有声称的部分：没有用真实相机的 JPEG、没有渐进式 JPEG、没有 WIC 本可解码的 CMYK 图片，也没有条带布局
+古怪的分块 TIFF，所以这些情形属于 WIC 按需给出的行为，而不是此处验证过的结论。金字塔的磁盘索引仍然只存
+几何，因此缓存格式与版本号都没变，已有的 PNG 缓存继续有效。
 
 先将 `PIXSTRIDE_TEST_ROOT` 设为 Git 外的专用目录，再生成自己拥有的 GUI 输入：
 

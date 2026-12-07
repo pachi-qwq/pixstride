@@ -4,7 +4,7 @@
 //! 该模块不做任何文件、GPU 或线程操作，纯数据可单测；滤波（2x2 均值）属于金字塔路径，
 //! 这里刻意不用——预览只要求快，不要求与瓦片逐像素一致。
 
-use super::stream::PngSize;
+use super::stream::StreamSize;
 use anyhow::Result;
 use std::sync::Arc;
 
@@ -17,7 +17,7 @@ pub(crate) const OVERVIEW_BUDGET_BYTES: usize = OVERVIEW_EDGE as usize * OVERVIE
 pub(crate) const OVERVIEW_PUBLISH_ROWS: u32 = 32;
 
 /// 最近邻采样因子 f = max(1, ceil(max(w,h)/1024).next_power_of_two())；48k 图得 64。
-pub(crate) fn sampling_factor(size: PngSize) -> u32 {
+pub(crate) fn sampling_factor(size: StreamSize) -> u32 {
     size.width
         .max(size.height)
         .div_ceil(OVERVIEW_EDGE)
@@ -27,13 +27,13 @@ pub(crate) fn sampling_factor(size: PngSize) -> u32 {
 
 /// 当前几何下概览缓冲的字节上界；与 `OverviewAccumulator::new` 的实际分配一致，供定价计费。
 /// 公式上 ceil(长边/f) ≤ 1024，`min(OVERVIEW_BUDGET_BYTES)` 只是防御性硬顶。
-pub(crate) fn budget_bytes(size: PngSize) -> usize {
+pub(crate) fn budget_bytes(size: StreamSize) -> usize {
     let factor = sampling_factor(size);
     let (width, height) = overview_size(size, factor);
     (width as usize * height as usize * 4).min(OVERVIEW_BUDGET_BYTES)
 }
 
-fn overview_size(size: PngSize, factor: u32) -> (u32, u32) {
+fn overview_size(size: StreamSize, factor: u32) -> (u32, u32) {
     (size.width.div_ceil(factor), size.height.div_ceil(factor))
 }
 
@@ -41,7 +41,7 @@ fn overview_size(size: PngSize, factor: u32) -> (u32, u32) {
 /// Arc 跨线程只读传递，渲染线程据 `rows` 与上一帧的差集做增量上传。
 #[derive(Debug)]
 pub(crate) struct OverviewFrame {
-    pub(crate) source: PngSize,
+    pub(crate) source: StreamSize,
     pub(crate) factor: u32,
     /// 概览列数，恒为 ceil(source.width / factor)。
     pub(crate) width: u32,
@@ -57,7 +57,7 @@ pub(crate) type OverviewSink<'a> = Box<dyn FnMut(Arc<OverviewFrame>) -> bool + S
 
 /// 扫描 visitor 的行入口：写入采样点、判定发布阈值、代际过期后自动停用。
 pub(crate) struct OverviewCollector<'a> {
-    source: PngSize,
+    source: StreamSize,
     factor: u32,
     width: u32,
     height: u32,
@@ -72,7 +72,7 @@ pub(crate) struct OverviewCollector<'a> {
 
 impl<'a> OverviewCollector<'a> {
     /// 分配固定缓冲并接管 sink；分配失败返回 Err，调用方应降级为"无预览"而不是失败整个构建。
-    pub(crate) fn new(size: PngSize, sink: OverviewSink<'a>) -> Result<Self> {
+    pub(crate) fn new(size: StreamSize, sink: OverviewSink<'a>) -> Result<Self> {
         let factor = sampling_factor(size);
         let (width, height) = overview_size(size, factor);
         Ok(Self {
@@ -143,8 +143,8 @@ impl<'a> OverviewCollector<'a> {
 mod tests {
     use super::*;
 
-    fn size(width: u32, height: u32) -> PngSize {
-        PngSize { width, height }
+    fn size(width: u32, height: u32) -> StreamSize {
+        StreamSize { width, height }
     }
 
     /// 采样因子公式与缓冲上界：48k 得 64 → 750×500 → 1.5 MiB；任何几何不得越过 4 MiB 预算。

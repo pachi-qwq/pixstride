@@ -1,6 +1,6 @@
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-<!-- doc-id: readme; revision: 18; status: fullscreen-review -->
+<!-- doc-id: readme; revision: 19; status: fullscreen-review -->
 
 # Pixstride
 
@@ -19,7 +19,8 @@ Swap Chain. The target is Windows 10/11 x64. The merged implementation includes:
 - Native Win32 UI and D3D11 hardware rendering.
 - JPEG/PNG/BMP browsing with background WIC decoding, directory navigation, CPU/GPU caches, adjacent
   preloading, and a GPU-cache-hit fast path.
-- Large-PNG row streaming, a disk Tile Pyramid, viewport Tile rendering, zoom, and pan.
+- Large-image row streaming for very large PNG, JPEG, and TIFF, a disk Tile Pyramid, viewport Tile
+  rendering, zoom, and pan.
 - Generation-based stale-work protection and bounded CPU/GPU cache residency with separate large-image budgets.
 
 [D1-a GIF posters](docs/en/stage-d1a.md) are merged through
@@ -49,16 +50,16 @@ The architecture keeps GPU resource ownership on a render thread and decodes ima
 bounded background work. Large images have a separate path. Threading, cache budgets, and Tile sizes
 remain subject to experiments; format names in the test plan are not a support claim.
 
-First full large-PNG cache construction is slow and has no progressive preview. Historical viewport
+First full large-image cache construction is slow and has no progressive preview. Historical viewport
 tails are not fully attributed. Device Lost, actual disk exhaustion, allocation failure, and
-long-duration stability still need broader testing. Some PNG encodings and ICC/HDR are unsupported;
-see [Stage C limits](docs/en/stage-c.md). Present return does not mean a frame has reached the screen.
+long-duration stability still need broader testing. Some PNG, JPEG, and TIFF encodings and ICC/HDR are
+unsupported; see [Stage C limits](docs/en/stage-c.md). Present return does not mean a frame has reached the screen.
 
 ## Read and contribute
 
 - [Stage A implementation and verification](docs/en/stage-a.md)
 - [Stage B image browsing implementation and limits](docs/en/stage-b.md)
-- [Stage C large PNG implementation and verification](docs/en/stage-c.md)
+- [Stage C large image streaming implementation and verification](docs/en/stage-c.md)
 - [Architecture scope and review actions](docs/en/architecture.md)
 - [Development status and documentation checks](docs/en/development.md)
 - [Cross-format stress test plan](docs/en/stress-testing.md)
