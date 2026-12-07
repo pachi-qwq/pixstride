@@ -1,6 +1,6 @@
 [English](../en/development.md) | [简体中文](development.md)
 
-<!-- doc-id: development; revision: 27; status: fullscreen-review -->
+<!-- doc-id: development; revision: 28; status: fullscreen-review -->
 
 # 开发状态与检查
 
@@ -45,6 +45,13 @@ WebP、ICO 或 TIFF；按 `Ctrl+O` 打开原生文件对话框，按 Left/Right 
 `+`/`-` 以视口中心为锚点按 1.25 倍阶梯缩放，`0` 重置为 Fit，双击在 Fit 与 1:1 之间切换，拖入单张图片或整个文件夹
 会通过 `WM_DROPFILES` 直接打开（文件夹取浏览顺序里的第一张）。标题栏按 `file | width×height | zoom% | index/total` 的形式组合显示（文件名、宽×高、缩放百分比、序号/总数），
 暂时拿不到的段落直接省略。
+`Ctrl+C` 把当前显示的那张解码图作为 32bpp `CF_DIB` 放进剪贴板（`WindowAction::CopyImage`）。复制的是图片本身，
+不是屏幕截图：棋盘背景、缩放与显示镜像都不参与。负载是 40 字节 BITMAPINFOHEADER 加像素，`biHeight` 取负值表示
+行序自上而下，因此像素逐字节原样搬运、不翻行；32bpp 下 `width*4` 天然 4 字节对齐，不需要补 pad。alpha 保留
+解码端的**预乘**语义——Windows 没有规定 CF_DIB 的 32bpp alpha 该怎么解释，反预乘要引入有损除法，还会与查看器
+自己合成出的画面不一致，代价是期望直通 alpha 的接收端在半透明边缘会偏暗。没有可复制的画面（还没上图、大图还在
+构建、或缓存已淘汰这份像素）与剪贴板被别的程序占着时，都会弹出可行动的中文提示，不会静默留下上一张。
+真实的剪贴板读写用例标记了 `#[ignore]`：**默认 `cargo test` 绝不碰宿主剪贴板**，只有显式运行才验证这条通路。
 显示方向按 `H` 触发水平镜像（`WindowAction::FlipHorizontal`）：这是纯显示变换——不写文件、不重新解码、不改纹理，只换 UV 的读法；
 `0` 会把镜像连同额外 Zoom/Pan 一起复位，切到另一张图也自动回到恒等方向。
 `R`/`Shift+R`（顺时针与逆时针 90°）**当前没有绑定**，原因不在交互层：`VSTile` 用同一个 `corner` 同时插值 position 与 uv，

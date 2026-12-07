@@ -98,7 +98,7 @@
       "id": "development",
       "en": "docs/en/development.md",
       "zh-CN": "docs/zh-CN/development.md",
-      "revision": 27,
+      "revision": 28,
       "shared_literals": [
         "3.11",
         "1.96.0",
@@ -128,7 +128,10 @@
         "FlipHorizontal",
         "VSTile",
         "state.json",
-        "GetWindowPlacement"
+        "GetWindowPlacement",
+        "CF_DIB",
+        "BITMAPINFOHEADER",
+        "CopyImage"
       ]
     },
     {

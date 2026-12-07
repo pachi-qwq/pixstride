@@ -3,6 +3,8 @@
 pub(crate) mod animation;
 mod cache;
 #[cfg(test)]
+pub(crate) mod dib_tests;
+#[cfg(test)]
 pub(crate) mod formats_tests;
 mod gif;
 #[cfg(test)]
@@ -194,6 +196,48 @@ pub(crate) struct DecodedImage {
 pub(crate) struct GifPoster {
     pub(crate) frames: u32,
     pub(crate) delay_cs: u16,
+}
+
+/// CF_DIB 负载开头 `BITMAPINFOHEADER` 的固定长度。DIB 没有 BMP 文件头，也没有文件偏移字段。
+pub(crate) const DIB_HEADER_BYTES: usize = 40;
+
+/// 把已解码画面打包成剪贴板 `CF_DIB` 负载：40 字节头 + 像素，无调色板、无 AND 掩码。
+///
+/// 三个决定都有代价，写清楚：
+///
+/// - `biHeight` 取**负值**，即"行序自上而下"。解码缓冲本来就是自上而下，所以像素逐字节
+///   原样搬运；若写成正高度就得翻行，漏翻一次贴出去的就是上下颠倒的图。
+/// - 行宽 `width * 4` 天然 4 字节对齐，因此不需要补 pad（`checked_layout` 保证 stride 就是这个值）。
+/// - alpha 保留解码端的**预乘**语义。Windows 并未规定 32bpp CF_DIB 的 alpha 该怎么解释，
+///   反预乘要引入有损除法，而且会和查看器自己合成出的画面不一致；这里选择与屏幕显示一致，
+///   代价是"期望直通 alpha"的接收端在半透明边缘会偏暗。完全透明的像素就是 `[0,0,0,0]`。
+///
+/// 缓冲长度与表头不符时（只可能来自 cfg(test) 手工构造的极小 Fixture）按表头补齐或截断，
+/// 让返回值永远自洽，而不是叫接收端读到半张图。
+pub(crate) fn build_dib(image: &DecodedImage) -> Vec<u8> {
+    let row_bytes = image.stride as usize;
+    let payload_bytes = row_bytes.saturating_mul(image.height as usize);
+    let mut out = Vec::with_capacity(DIB_HEADER_BYTES + payload_bytes);
+    out.extend_from_slice(&40u32.to_le_bytes()); // biSize
+    out.extend_from_slice(&(image.width as i32).to_le_bytes()); // biWidth
+    out.extend_from_slice(&(-(image.height as i32)).to_le_bytes()); // biHeight：负 = 自上而下
+    out.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+    out.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+    out.extend_from_slice(&windows::Win32::Graphics::Gdi::BI_RGB.0.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // biSizeImage：BI_RGB 允许为 0
+    out.extend_from_slice(&0u32.to_le_bytes()); // biXPelsPerMeter（没有物理分辨率承诺）
+    out.extend_from_slice(&0u32.to_le_bytes()); // biYPelsPerMeter
+    out.extend_from_slice(&0u32.to_le_bytes()); // biClrUsed
+    out.extend_from_slice(&0u32.to_le_bytes()); // biClrImportant
+    debug_assert_eq!(
+        row_bytes,
+        usize::try_from(image.width).unwrap_or(usize::MAX) * 4,
+        "CF_DIB 假定行宽就是 width*4；stride 变了就要逐行补 pad"
+    );
+    out.extend_from_slice(&image.pixels);
+    out.truncate(DIB_HEADER_BYTES + payload_bytes);
+    out.resize(DIB_HEADER_BYTES + payload_bytes, 0);
+    out
 }
 
 /// 离开一个阶段时立即记录耗时；`?` 提前返回也保留失败路径的样本。

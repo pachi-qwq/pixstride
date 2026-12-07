@@ -1,6 +1,6 @@
 [English](development.md) | [简体中文](../zh-CN/development.md)
 
-<!-- doc-id: development; revision: 27; status: fullscreen-review -->
+<!-- doc-id: development; revision: 28; status: fullscreen-review -->
 
 # Development status and checks
 
@@ -57,6 +57,16 @@ image, `PageUp`/`PageDown` move ten, `+`/`-` step the zoom by 1.25x around the v
 resets to Fit, double-click toggles Fit against 1:1, and dropping one image or a folder opens it through
 `WM_DROPFILES` (a folder takes the first image in browsing order). The title bar shows
 `file | width×height | zoom% | index/total`, omitting any part that is not known yet.
+`Ctrl+C` puts the currently displayed decoded image on the clipboard as a 32-bit `CF_DIB` (`WindowAction::CopyImage`).
+It copies the picture, not a screenshot: the checkerboard, the zoom and any display mirror are all excluded. The payload
+is a 40-byte BITMAPINFOHEADER followed by the pixels, with a negative `biHeight` meaning top-down rows, so the pixel bytes
+travel unchanged and no row flipping happens; at 32 bits a `width*4` row is already 4-byte aligned, so no padding is added.
+Alpha keeps the decoder's **premultiplied** semantics — Windows never defined how a 32-bit CF_DIB alpha should be read,
+un-premultiplying needs a lossy division, and it would disagree with what the viewer itself composites on screen; the price
+is that receivers expecting straight alpha see slightly dark translucent edges. When there is nothing to copy (no image up
+yet, a large picture still building, or the cache having dropped those pixels) or another program holds the clipboard, an
+actionable Chinese message appears instead of silently leaving the previous picture there. The test that really touches the
+clipboard is marked `#[ignore]`: **the default `cargo test` never writes to the host clipboard**.
 `H` mirrors the current picture along the screen's vertical axis (`WindowAction::FlipHorizontal`). It is a display-only
 transform: nothing is written to disk, nothing is re-decoded, the texture is untouched, and only how the UV is read
 changes. `0` resets the mirror together with any extra zoom and pan, and opening another image returns to the identity

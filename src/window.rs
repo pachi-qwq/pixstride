@@ -13,16 +13,16 @@ use anyhow::{Context, Result};
 use windows::{
     Win32::{
         Foundation::{
-            ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT,
-            RECT, WPARAM,
+            ERROR_CLASS_ALREADY_EXISTS, GetLastError, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT,
+            POINT, RECT, WPARAM,
         },
         Graphics::Gdi::{BeginPaint, EndPaint, HBRUSH, PAINTSTRUCT, ScreenToClient},
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Input::KeyboardAndMouse::{
-                GetKeyState, ReleaseCapture, SetCapture, VK_0, VK_1, VK_CONTROL, VK_END, VK_F,
-                VK_F4, VK_H, VK_HOME, VK_LEFT, VK_NEXT, VK_O, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR,
-                VK_RIGHT, VK_SHIFT,
+                GetKeyState, ReleaseCapture, SetCapture, VK_0, VK_1, VK_C, VK_CONTROL, VK_END,
+                VK_F, VK_F4, VK_H, VK_HOME, VK_LEFT, VK_NEXT, VK_O, VK_OEM_MINUS, VK_OEM_PLUS,
+                VK_PRIOR, VK_RIGHT, VK_SHIFT,
             },
             Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP},
             WindowsAndMessaging::{
@@ -532,6 +532,74 @@ fn mouse_position(value: LPARAM) -> (i32, i32) {
     )
 }
 
+/// 把 `build_dib` 造好的 CF_DIB 负载放进剪贴板。Win32 边界只做搬运与所有权交接，
+/// 字节怎么排由 `image::build_dib` 负责并已有纯函数单测。
+///
+/// CF_DIB 的注册格式编号。写常量而不是引 `Win32_System_Ole::CF_DIB`：那个常量住在 OLE 模块里，
+/// 为一个文档固定的编号开整个特性面不划算。编号 8 由 Win32 剪贴板格式表定义。
+const CLIPBOARD_FORMAT_DIB: u32 = 8;
+
+/// 三处容易踩的地方写在代码里：
+/// - `SetClipboardData` **成功之后那块内存的所有权归系统**，再 `GlobalFree` 就是双重释放；
+///   所以只有两条失败路径（锁定失败、移交失败）才由本函数回收。
+/// - `GlobalUnlock` 返回 FALSE 在 windows-rs 里统一映射成 `Err`，含义包括"块还有其他锁"，
+///   不能当失败判据；这里是单次锁-拷-解，不因为它报错。
+/// - 剪贴板是整机单锁资源，别的程序占着就打不开。这属于正常竞争，文案要能行动。
+/// - `CloseClipboard` 必须无条件执行，否则失败路径会把整机的剪贴板锁死。
+pub(crate) fn copy_dib_to_clipboard(hwnd: HWND, dib: &[u8]) -> Result<()> {
+    use windows::Win32::Foundation::GlobalFree;
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+
+    // SAFETY: hwnd 属于当前 UI 线程且仍在消息处理栈内；剪贴板所有权在本次调用结束前释放。
+    if unsafe { OpenClipboard(Some(hwnd)) }.is_err() {
+        return Err(anyhow::anyhow!("剪贴板正被其他程序占用，请稍后再试"));
+    }
+    let result = (|| -> Result<()> {
+        // SAFETY: 已持有剪贴板所有权。
+        unsafe { EmptyClipboard() }.context("清空剪贴板失败")?;
+        // SAFETY: GMEM_MOVEABLE 是交给 SetClipboardData 的唯一合法形态；长度就是本次负载长度。
+        let handle =
+            unsafe { GlobalAlloc(GMEM_MOVEABLE, dib.len()) }.context("分配剪贴板内存失败")?;
+        if handle.is_invalid() {
+            return Err(anyhow::anyhow!(
+                "分配剪贴板内存失败：GlobalAlloc 返回空句柄"
+            ));
+        }
+        // SAFETY: 句柄有效；返回指针的可用容量就是上面分配的字节数。
+        let pointer = unsafe { GlobalLock(handle) } as *mut u8;
+        if pointer.is_null() {
+            // SAFETY: 尚未交给任何人，所有权仍在本函数。
+            let _ = unsafe { GlobalFree(Some(handle)) };
+            return Err(anyhow::anyhow!("锁定剪贴板内存失败"));
+        }
+        // SAFETY: 源与目标都是本次调用内有效的字节缓冲，长度一致且区域不重叠。
+        // GlobalUnlock 的 Err 含"块仍被锁定"这一正常语义，因此不作为失败判据。
+        unsafe {
+            std::ptr::copy_nonoverlapping(dib.as_ptr(), pointer, dib.len());
+            let _ = GlobalUnlock(handle);
+        }
+        // SAFETY: 格式编号是系统定义的标准注册格式；句柄由本线程分配且尚未移交。
+        // HGLOBAL 在 windows-rs 里是独立包装类型，而 SetClipboardData 收的是 HANDLE；
+        // 两者都是同一个指针宽度的不透明句柄，这里只做类型转写，不复制所有权。
+        if let Err(error) =
+            unsafe { SetClipboardData(CLIPBOARD_FORMAT_DIB, Some(HANDLE(handle.0))) }
+        {
+            // SAFETY: 移交失败，所有权还在本函数手上，必须由这里回收。
+            let _ = unsafe { GlobalFree(Some(handle)) };
+            return Err(error).context("写入剪贴板失败");
+        }
+        Ok(())
+    })();
+    // SAFETY: 与 OpenClipboard 配对；无论上面成败都必须释放整机剪贴板锁。
+    unsafe {
+        let _ = CloseClipboard();
+    }
+    result
+}
+
 /// 虚拟键与修饰位 → 窗口动作。这张表单独成为函数，是为了让"哪个键触发什么"第一次可以在
 /// 不建窗口、不发消息的前提下被逐条判定（`src/app/interaction_tests.rs`）。
 ///
@@ -565,6 +633,9 @@ pub(crate) fn key_action(
         // 显示镜像：H。Shift+H 与 H 同义，避免为同一个动作编出第二条语义；自动重复不触发。
         // R / Shift+R 暂时不绑定——见 WindowAction::FlipHorizontal 上的说明。
         (key, false, _, false) if key == VK_H.0 as u32 => Some(WindowAction::FlipHorizontal),
+        // Ctrl+C 复制当前画面。Shift 不参与（Ctrl+Shift+C 是同一个意图）；自动重复不触发，
+        // 否则按住不放会一遍遍重写剪贴板，也会让别的程序反复丢失剪贴板链上的位置。
+        (key, true, _, false) if key == VK_C.0 as u32 => Some(WindowAction::CopyImage),
         _ => None,
     }
 }
@@ -715,5 +786,105 @@ mod tests {
 
         // 空句柄必须安静地返回空列表，而不是解引用空指针。
         assert!(dropped_paths(WPARAM(0)).is_empty());
+    }
+
+    /// Ctrl+C 的真实通路：把 `build_dib` 的负载交给剪贴板，再从剪贴板读回来逐字节比较。
+    ///
+    /// 标 `#[ignore]` 是硬要求：这个用例**真的会覆盖宿主机的剪贴板**，默认 `cargo test`
+    /// 不该动用户正在粘贴的东西。字节怎么排已由 `src/image/dib_tests.rs` 的纯函数用例钉住，
+    /// 这里只验 Win32 边界：格式编号、所有权移交、以及系统没有替我们改写负载。
+    #[test]
+    #[ignore = "会覆盖宿主剪贴板；只在显式要求时运行"]
+    fn release_clipboard_carries_the_dib_we_handed_it() -> Result<()> {
+        use windows::Win32::Foundation::HGLOBAL;
+        use windows::Win32::System::DataExchange::{
+            CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+        };
+        use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_OVERLAPPEDWINDOW,
+        };
+
+        // 3×2 的已知像素：行优先递增，任何翻行或截断都会立刻改变字节序列。
+        let width = 3u32;
+        let height = 2u32;
+        let pixels: Vec<u8> = (0..width * height)
+            .flat_map(|index| [index as u8, 40 + index as u8, 200 - index as u8, 255])
+            .collect();
+        let source = crate::image::SourceIdentity::read(std::path::Path::new("Cargo.toml"))?;
+        let image = crate::image::DecodedImage {
+            source,
+            width,
+            height,
+            format: crate::image::PixelFormat::Bgra8Premultiplied,
+            stride: width * 4,
+            pixels,
+            gif_poster: None,
+            _charge: None,
+        };
+        let expected = crate::image::build_dib(&image);
+        assert_eq!(expected.len(), crate::image::DIB_HEADER_BYTES + 24);
+
+        // SAFETY: STATIC 是系统类，字符串是静态字面量；窗口隐藏，只由本线程拥有。
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!("clipboard probe"),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                64,
+                48,
+                None,
+                None,
+                None,
+                None,
+            )
+        }?;
+
+        let result = (|| -> Result<()> {
+            copy_dib_to_clipboard(hwnd, &expected)?;
+            // SAFETY: 只读取本次刚写入的格式；剪贴板在本次调用结束前关闭。
+            if unsafe { OpenClipboard(None) }.is_err() {
+                return Err(anyhow::anyhow!("读回时打不开剪贴板"));
+            }
+            let read = (|| -> Result<()> {
+                // 这个函数在 windows-rs 里返回 Result<()>：格式不存在就是 Err，没有 BOOL 可读。
+                unsafe { IsClipboardFormatAvailable(CLIPBOARD_FORMAT_DIB) }
+                    .context("剪贴板里没有 CF_DIB，说明写入根本没被系统接受")?;
+                // SAFETY: 上面已确认格式存在；返回的句柄由系统持有，本函数只读不释放。
+                let handle = unsafe { GetClipboardData(CLIPBOARD_FORMAT_DIB) }
+                    .context("读取剪贴板 CF_DIB 失败")?;
+                // GetClipboardData 给的是 HANDLE，而 Global* 一族要 HGLOBAL；同为指针宽度的
+                // 不透明句柄，这里只做类型转写。
+                let block = HGLOBAL(handle.0);
+                // SAFETY: 句柄来自系统且已确认存在。
+                let pointer = unsafe { GlobalLock(block) } as *const u8;
+                assert!(!pointer.is_null(), "CF_DIB 内存锁不住");
+                // SAFETY: 长度向系统要（GlobalSize），不拿我们自己的期望值当依据。
+                let size = unsafe { GlobalSize(block) };
+                // SAFETY: 上面确认了指针非空，容量由同一句柄的 GlobalSize 给出。
+                let got = unsafe { std::slice::from_raw_parts(pointer, size) }.to_vec();
+                // SAFETY: 与上面的 GlobalLock 配对，只做解锁。
+                let _ = unsafe { GlobalUnlock(block) };
+                assert_eq!(got.len(), expected.len(), "剪贴板里的负载长度被改过");
+                assert_eq!(got, expected, "剪贴板里的字节与我们交出去的不自洽");
+                // 单独再钉一次方向：biHeight 必须是负的 2。
+                assert_eq!(i32::from_le_bytes(got[8..12].try_into().unwrap()), -2);
+                Ok(())
+            })();
+            // SAFETY: 与 OpenClipboard 配对。
+            unsafe {
+                let _ = CloseClipboard();
+            }
+            read
+        })();
+
+        // SAFETY: 本线程拥有该窗口，且剪贴板已关闭。
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        result
     }
 }

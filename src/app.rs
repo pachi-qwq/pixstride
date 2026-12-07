@@ -27,7 +27,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, Weak,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -96,6 +96,9 @@ struct PendingState {
     snapshot: RenderSnapshot,
     // 只描述已接受图片的显示尺寸，不是目标选择；GIF 换帧不改变它。
     view_image: Option<(u64, (u32, u32))>,
+    // Ctrl+C 的取源。这里**只存 Weak**：CPU 缓存与渲染线程才是像素的持有者，
+    // UI 多攥一份强引用会让已被淘汰的缓冲继续占着预算，而内存 accounting 看不见那一份。
+    displayed: Option<Weak<DecodedImage>>,
     // 最小化的零客户区不能覆盖 Resize 保持观察位置所需的最后有效尺寸。
     last_viewport: (u32, u32),
     image_generation: u64,
@@ -535,6 +538,12 @@ impl Shared {
         self.pending().view_image
     }
 
+    /// Ctrl+C 的取源：升级 Weak 得到当前显示的那张解码图。拿不到就返回 `None`
+    /// （还没图、或缓存已把这份像素淘汰），由调用方给可读提示，绝不静默复制上一张。
+    pub(crate) fn displayed_image(&self) -> Option<Arc<DecodedImage>> {
+        self.pending().displayed.as_ref().and_then(Weak::upgrade)
+    }
+
     /// 锚点使用客户区物理像素；只做数学和状态发布，不读取文件或重新解码。
     /// 传入当前显示方向，因此旋转后的滚轮缩放仍以光标处的画面为不动点。
     pub(crate) fn zoom_at(&self, factor: f64, point: (f64, f64)) {
@@ -772,6 +781,9 @@ impl Shared {
                 return;
             }
             pending.accepted_image_generation = generation;
+            // 记下"现在屏幕上该是哪张图"给 Ctrl+C 用。这里是唯一的写入点，且只在接受
+            // 该代际之后写，所以过期解码不可能把旧画面塞进剪贴板。
+            pending.displayed = Some(Arc::downgrade(&image));
             pending.snapshot.sequence = pending.snapshot.sequence.wrapping_add(1);
             pending.snapshot.requested_at = requested_at;
             pending.snapshot.request_origin = RequestOrigin::ImageReady;
@@ -953,6 +965,8 @@ pub(crate) enum WindowAction {
     ZoomIn,
     ZoomOut,
     ResetView,
+    /// Ctrl+C：把当前显示的画面作为 32bpp CF_DIB 放进剪贴板。不写文件、不动缓存内容。
+    CopyImage,
     /// H：沿显示空间竖直轴镜像。只改视图，不写文件。
     /// R / Shift+R 尚未绑定：quad 的 position 与 uv 共用同一个 corner，90 度这类
     /// 需要交换 uv 轴的旋用在当前表示下写不出来（见 decision.tsv 的 P3-ORIENT-*）。
@@ -1091,6 +1105,7 @@ pub(crate) fn run() -> Result<()> {
             animation_control: AnimationControl::default(),
             snapshot: initial_snapshot,
             view_image: None,
+            displayed: None,
             last_viewport: (0, 0),
             image_generation: 0,
             progress_floor: None,
@@ -1480,6 +1495,23 @@ fn process_window_action(
         WindowAction::FlipHorizontal => {
             window::cancel_drag(context);
             context.shared.flip_view();
+        }
+        WindowAction::CopyImage => {
+            window::cancel_drag(context);
+            // 复制的是"当前显示的这张解码图"，不是屏幕像素：棋盘背景、缩放与镜像都不参与，
+            // 因为用户复制走的是图片本身，而不是截图。取不到就明确报错，绝不静默留一份旧的。
+            match context.shared.displayed_image() {
+                None => show_error(
+                    hwnd,
+                    "没有可复制的画面：等图片显示出来之后再按 Ctrl+C（大图仍在构建时也还没有可复制的像素）",
+                ),
+                Some(image) => {
+                    let dib = crate::image::build_dib(&image);
+                    if let Err(error) = window::copy_dib_to_clipboard(hwnd, &dib) {
+                        show_error(hwnd, &format!("复制失败：{error:#}"));
+                    }
+                }
+            }
         }
         WindowAction::First => navigate_to(context, loader, 0),
         WindowAction::Last => navigate_to(context, loader, usize::MAX),
@@ -2076,6 +2108,7 @@ pub(crate) mod tests {
                     orientation: super::ViewOrientation::IDENTITY,
                 },
                 view_image: None,
+                displayed: None,
                 last_viewport: (0, 0),
                 image_generation: 0,
                 progress_floor: None,

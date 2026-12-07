@@ -12,8 +12,8 @@ use windows::Win32::{
     Foundation::{LPARAM, WPARAM},
     UI::{
         Input::KeyboardAndMouse::{
-            VK_0, VK_1, VK_F, VK_H, VK_HOME, VK_LEFT, VK_NEXT, VK_O, VK_PRIOR, VK_R, VK_RIGHT,
-            VK_TAB,
+            VK_0, VK_1, VK_C, VK_F, VK_H, VK_HOME, VK_LEFT, VK_NEXT, VK_O, VK_PRIOR, VK_R,
+            VK_RIGHT, VK_TAB,
         },
         WindowsAndMessaging::{SendMessageW, WM_KEYDOWN},
     },
@@ -86,6 +86,19 @@ fn key_table_binds_orientation_keys_and_leaves_every_existing_key_alone() {
     // Some(RotateClockwise / RotateCounterClockwise) 才是 R 真正接上的时刻。
     assert_eq!(window::key_action(vk(VK_R.0), false, false, false), None);
     assert_eq!(window::key_action(vk(VK_R.0), false, true, false), None);
+
+    // Ctrl+C 复制位图：只在按住 Ctrl 时成立，Shift 不参与，自动重复不触发。
+    assert_eq!(
+        window::key_action(vk(VK_C.0), true, false, false),
+        Some(WindowAction::CopyImage)
+    );
+    assert_eq!(
+        window::key_action(vk(VK_C.0), true, true, false),
+        Some(WindowAction::CopyImage)
+    );
+    assert_eq!(window::key_action(vk(VK_C.0), true, false, true), None);
+    // 没有 Ctrl 的裸 C 不得复制（那是文本框里的普通输入键）。
+    assert_eq!(window::key_action(vk(VK_C.0), false, false, false), None);
 
     // 三条"必须没有动作"：Ctrl 让给宿主、自动重复不反复镜像、未绑定键不生效。
     assert_eq!(window::key_action(vk(VK_R.0), true, false, false), None);
@@ -245,6 +258,69 @@ fn wheel_zoom_keeps_the_picture_point_under_the_cursor_for_every_orientation() -
             );
         }
     }
+    Ok(())
+}
+
+/// Ctrl+C 的取源必须跟着"被接受的那一代"走：过期解码不能把上一张图塞进剪贴板，
+/// 缓存淘汰之后要老实说"没有可复制的画面"，而不是继续交出旧像素。
+#[test]
+fn clipboard_source_tracks_the_accepted_generation_and_dies_with_the_pixels() -> Result<()> {
+    let (shared, _event) = tests::test_shared()?;
+    let root = std::env::temp_dir().join(format!("pixstride-clip-{}", std::process::id()));
+    std::fs::create_dir_all(&root)?;
+    let make = |name: &str, marker: u8| -> Result<Arc<DecodedImage>> {
+        let path = root.join(name);
+        std::fs::write(&path, [marker])?;
+        Ok(Arc::new(DecodedImage {
+            source: crate::image::SourceIdentity::read(&path)?,
+            width: 1,
+            height: 1,
+            format: crate::image::PixelFormat::Bgra8Premultiplied,
+            stride: 4,
+            pixels: vec![marker; 4],
+            gif_poster: None,
+            _charge: None,
+        }))
+    };
+    let first = make("first.png", 11)?;
+    let second = make("second.png", 22)?;
+
+    // 还没上图：没有可复制的东西。
+    assert!(shared.displayed_image().is_none());
+
+    shared.set_image_generation(1);
+    shared.set_image(1, Arc::clone(&first), Instant::now(), false);
+    assert_eq!(
+        shared.displayed_image().map(|image| image.pixels[0]),
+        Some(11),
+        "接受第一代之后就该能取到它"
+    );
+
+    // UI 已经走到第二代，第一代那份迟到的解码必须被拒，剪贴板取源也不许被它改写。
+    shared.set_image_generation(2);
+    shared.set_image(1, Arc::clone(&first), Instant::now(), false);
+    assert_eq!(
+        shared.displayed_image().map(|image| image.pixels[0]),
+        Some(11)
+    );
+    shared.set_image(2, Arc::clone(&second), Instant::now(), false);
+    assert_eq!(
+        shared.displayed_image().map(|image| image.pixels[0]),
+        Some(22),
+        "第二代被接受后取源必须跟着换"
+    );
+
+    // 淘汰模拟：渲染线程把待办取走（image_update 里的强引用随之释放），本地 Arc 也丢掉，
+    // 此时只剩 PendingState 里那个 Weak。它必须升级失败——宁可报"没有可复制的画面"，
+    // 也不许替缓存多攥一份像素（那会让 CPU 预算看不见自己在占内存）。
+    drop(shared.take_pending().image);
+    drop(first);
+    drop(second);
+    assert!(
+        shared.displayed_image().is_none(),
+        "像素已经被释放，却还能取到一份可复制的图，说明这里攥的是强引用"
+    );
+    std::fs::remove_dir_all(root)?;
     Ok(())
 }
 
