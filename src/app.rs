@@ -2455,6 +2455,76 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// 阶段 3 · 任务 1 的结案断言。
+    ///
+    /// 渲染线程在 GPU 探测快路径里遇到 `claim_image_generation` 返回 false 时直接 `continue`
+    /// （`src/renderer/d3d11.rs`），连带跳过本帧的 resize 检查、`tiles.pump`、`needs_render`
+    /// 合并、动画泵与一个预加载槽。这条分支会不会吞帧，不靠"探针里计数为 0"结案，而靠下面这条
+    /// 不变量：**只要 `image_generation` 单调不减，探测代际就不可能被拒**。
+    ///
+    /// 推理（同一份 `PendingState` 的三个判据）：能走到认领那一步，说明
+    /// `is_image_generation_current` 已成立，即 `selection.generation == image_generation`；
+    /// 而 `accepted_image_generation` 只在 `claim_image_generation` 与 `set_image` 里写，两处
+    /// 都先要求 `generation <= image_generation`（`candidate_allowed`），且写入后
+    /// `image_generation` 不会变小，故 `accepted <= image_generation` 恒成立；拒绝条件
+    /// `generation < accepted` 与之矛盾。生产里代际只由三处
+    /// `navigation.generation.wrapping_add(1).max(1)` 推进，全部不减（u64 回绕除外）。
+    #[test]
+    fn monotonic_generations_make_the_probe_claim_unrejectable() -> Result<()> {
+        let (shared, _event) = test_shared()?;
+        let identity = crate::image::SourceIdentity::read(std::path::Path::new("Cargo.toml"))?;
+        let image = Arc::new(crate::image::DecodedImage {
+            source: identity,
+            width: 1,
+            height: 1,
+            format: crate::image::PixelFormat::Bgra8Premultiplied,
+            stride: 4,
+            pixels: vec![0; 4],
+            gif_poster: None,
+            _charge: None,
+        });
+        // 正向：按生产节奏推进代际，并交替走两条会写 accepted 的路径（探测认领 / 解码发布）。
+        let mut claimed = 0usize;
+        let mut published = 0usize;
+        for generation in 1..=64u64 {
+            shared.set_image_generation(generation);
+            assert!(
+                shared.is_image_generation_current(generation),
+                "第 {generation} 代际刚发布就被判为过期"
+            );
+            if generation % 2 == 0 {
+                assert!(
+                    shared.claim_image_generation(generation),
+                    "第 {generation} 代际的探测认领被拒：accepted 跑到了当前代际之前，单调性已破"
+                );
+                claimed += 1;
+            } else {
+                shared.set_image(generation, Arc::clone(&image), Instant::now(), false);
+                assert_eq!(
+                    shared.take_pending().image.map(|(seen, _, _)| seen),
+                    Some(generation),
+                    "第 {generation} 代际的解码结果被丢弃：set_image 看到的 accepted 已越界"
+                );
+                published += 1;
+            }
+            assert!(shared.can_present_image_generation(generation));
+        }
+        // 两条路径都必须真的被走到，否则上面那一串断言只是在原地空转。
+        assert_eq!((claimed, published), (32, 32));
+
+        // 否证对照：只有人为让 image_generation 倒退，探测认领才会失败。
+        // 这不是生产的形状，它存在的意义是证明正向那 64 次绿不是恒真。
+        shared.set_image_generation(200);
+        assert!(shared.claim_image_generation(200));
+        shared.set_image_generation(150);
+        assert!(shared.is_image_generation_current(150));
+        assert!(
+            !shared.claim_image_generation(150),
+            "代际倒退后仍能认领，说明这条判据根本没承重，正向那 64 次断言是空转出来的"
+        );
+        Ok(())
+    }
+
     /// 观察循环的前置条件修复：探针窗口被外部最小化时按不抢焦点的方式恢复显示。
     ///
     /// 桌面"显示桌面"（Win+D）、任务栏右键最小化一类的动作会让窗口收到 `WM_SIZE` +
