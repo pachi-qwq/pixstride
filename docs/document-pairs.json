@@ -103,7 +103,7 @@
       "id": "development",
       "en": "docs/en/development.md",
       "zh-CN": "docs/zh-CN/development.md",
-      "revision": 38,
+      "revision": 39,
       "shared_literals": [
         "3.11",
         "1.96.0",
@@ -164,7 +164,12 @@
         "ANMF",
         "MAX_FRAMES",
         "release_webp_wic_frame_shape",
-        "release_webp_animation_memory"
+        "release_webp_animation_memory",
+        "test_gate_contract.py",
+        "probe-tile-exif-gpu-readback",
+        "probe-webp-animation-memory",
+        "probe-wic-band-memory",
+        "worst_delta=0"
       ]
     },
     {

@@ -99,6 +99,19 @@ function Invoke-GateStep([string]$Name, [string]$Exe, [string[]]$CommandArgument
     return $text
 }
 
+# 探针"跑过了"不等于"证明了东西"：过滤器打错、断言被删、或者只跑了恒等档，都能让
+# test result: ok 照样出现。所以每个探针步骤还要按名字核它自己打印的判别字段。
+function Require-Pattern([string]$Text, [string]$Pattern, [int]$Minimum, [string]$Step) {
+    $found = @([regex]::Matches($Text, $Pattern))
+    if ($found.Count -lt $Minimum) {
+        $report.Status = 'Failed'
+        Save-Report
+        $count = $found.Count
+        throw "Verification step $Step printed $count match(es) for /$Pattern/, expected at least $Minimum."
+    }
+    return $found
+}
+
 Push-Location $repo
 try {
     foreach ($key in $overrides.Keys) {
@@ -117,13 +130,13 @@ try {
     $null = Invoke-GateStep 'cargo-build-release' 'cargo' @('build', '--release', '--locked')
 
     if (-not $SkipReleaseProbes) {
-        $a1Probe = Invoke-GateStep 'probe-a1-recovery' 'cargo' @('test', '--release', '--locked', 'large::cache::recovery_tests::release_a1_recovery_probe', '--', '--exact', '--ignored', '--nocapture')
+        $a1Probe = Invoke-GateStep 'probe-a1-recovery' 'cargo' @('test', '--release', '--locked', 'large::cache::recovery_tests::release_a1_recovery_probe', '--', '--exact', '--ignored', '--nocapture') -RequireTested
         if ($a1Probe -notmatch 'warm_p50_us=(\d+)') { throw 'probe-a1-recovery missing warm_p50_us' }
         if ([int]$Matches[1] -gt 1000) { throw "probe-a1-recovery warm_p50_us regressed: $($Matches[1]) us > 1000 us" }
 
         $a1Cache = Join-Path $run 'tiles-a1-viewer'
         $null = New-Item -ItemType Directory -Path $a1Cache
-        $a1Viewer = Invoke-GateStep 'probe-a1-unattended-viewer' 'cargo' @('test', '--release', '--locked', 'app::fullscreen_tests::release_a1_unattended_viewer_recovery', '--', '--exact', '--ignored', '--nocapture') @{
+        $a1Viewer = Invoke-GateStep 'probe-a1-unattended-viewer' 'cargo' @('test', '--release', '--locked', 'app::fullscreen_tests::release_a1_unattended_viewer_recovery', '--', '--exact', '--ignored', '--nocapture') -RequireTested @{
             PIXSTRIDE_TILE_CACHE = $a1Cache
         }
         $hits = @([regex]::Matches($a1Viewer, 'Tile cache: hit=(true|false)') | ForEach-Object { $_.Groups[1].Value })
@@ -147,6 +160,51 @@ try {
         $null = New-Item -ItemType Directory -Path $fullscreenCache
         $null = Invoke-GateStep 'probe-fullscreen-viewer' 'cargo' @('test', '--release', '--locked', 'app::fullscreen_tests::release_fullscreen_viewer', '--', '--exact', '--ignored', '--nocapture') -RequireTested @{
             PIXSTRIDE_TILE_CACHE = $fullscreenCache
+        }
+
+        # 以下六步是本轮（P5 任务 3）纳入的关键回归防线。候选探针在纳入前各实测三轮，
+        # 18/18 绿且读数一致（receipt-gate-candidates.txt），且都不写宿主剪贴板/回收站。
+        # 瓦片 90° 的 GPU 回读：曾经只能人工显式跑，删掉 shader 的 uv 轴交换不会让门禁变红。
+        $tileRotation = Invoke-GateStep 'probe-tile-rotation-gpu-readback' 'cargo' @('test', '--release', '--locked', 'renderer::d3d11::tests::release_tile_rotation_gpu_readback', '--', '--exact', '--ignored', '--nocapture') -RequireTested
+        $null = Require-Pattern $tileRotation 'orientation=90CW' 1 'probe-tile-rotation-gpu-readback'
+        $null = Require-Pattern $tileRotation 'uv_axis_swap=shader' 1 'probe-tile-rotation-gpu-readback'
+        $null = Require-Pattern $tileRotation 'blended=\d+ passed' 1 'probe-tile-rotation-gpu-readback'
+
+        # 超大 JPEG 瓦片回读：四档都必须逐像素等值，bad_channels 是 RGBA 四通道全比而不是单通道。
+        $tileJpeg = Invoke-GateStep 'probe-tile-jpeg-gpu-readback' 'cargo' @('test', '--release', '--locked', 'renderer::d3d11::tests::release_tile_jpeg_gpu_readback', '--', '--exact', '--ignored', '--nocapture') -RequireTested
+        $null = Require-Pattern $tileJpeg 'worst_delta=0 bad_channels=0' 4 'probe-tile-jpeg-gpu-readback'
+
+        # 带 EXIF 方向的超大 JPEG 瓦片回读：20 档 = EXIF 1/2/3/6/8 × native/R/H/H+R。
+        # 只数 20 档还不够：必须至少有一档是**源方向自己**把轴换了（EXIF 6/8 的 native 档 swap=true），
+        # 否则探针退化成"只有按键能换轴"就白跑了。
+        $tileExif = Invoke-GateStep 'probe-tile-exif-gpu-readback' 'cargo' @('test', '--release', '--locked', 'renderer::d3d11::tests::release_tile_exif_orientation_gpu_readback', '--', '--exact', '--ignored', '--nocapture') -RequireTested
+        $null = Require-Pattern $tileExif 'worst_delta=0' 20 'probe-tile-exif-gpu-readback'
+        $null = Require-Pattern $tileExif 'EXIF [68] native:.*swap=true' 1 'probe-tile-exif-gpu-readback'
+        $null = Require-Pattern $tileExif 'EXIF 1 native:.*swap=false' 1 'probe-tile-exif-gpu-readback'
+
+        # 动图 WebP 的 GPU 帧回读：两条夹具各自的精确像素数 + 额度守恒。
+        $webpGpu = Invoke-GateStep 'probe-webp-gpu-frames' 'cargo' @('test', '--release', '--locked', 'renderer::d3d11::animation::tests::release_webp_gpu_frames', '--', '--exact', '--ignored', '--nocapture') -RequireTested
+        $null = Require-Pattern $webpGpu 'exact_pixels=96' 1 'probe-webp-gpu-frames'
+        $null = Require-Pattern $webpGpu 'exact_pixels=24' 1 'probe-webp-gpu-frames'
+        $null = Require-Pattern $webpGpu 'credit_peak=2 final_credits=0' 2 'probe-webp-gpu-frames'
+
+        # 动图 WebP 的内存上界：两 Credit 是 GIF 与 WebP 共享的前提，所以这里同时是 GIF 的防线。
+        $webpMemory = Invoke-GateStep 'probe-webp-animation-memory' 'cargo' @('test', '--release', '--locked', 'image::animation::webp_tests::release_webp_animation_memory', '--', '--exact', '--ignored', '--nocapture') -RequireTested
+        $null = Require-Pattern $webpMemory 'credit_peak=2' 1 'probe-webp-animation-memory'
+        $null = Require-Pattern $webpMemory 'queued_peak=2' 1 'probe-webp-animation-memory'
+        $null = Require-Pattern $webpMemory 'final_credits=0' 1 'probe-webp-animation-memory'
+
+        # 条带内存契约：3072 边长整幅 37,748,736 字节，进程峰值必须停在条带量级而不是整幅量级。
+        # 口径写清：peak_working_set 是**全进程**指标（含测试二进制底噪），所以这里只要求它
+        # 远低于整幅，不把它当"这条路径只占这么多"的证据（P4 审阅抓过这个口径错）。
+        $bandMemory = Invoke-GateStep 'probe-wic-band-memory' 'cargo' @('test', '--release', '--locked', 'large::stream::tests::release_wic_band_memory_probe', '--', '--exact', '--ignored', '--nocapture') -RequireTested
+        $null = Require-Pattern $bandMemory 'full_frame_bytes=37748736' 1 'probe-wic-band-memory'
+        $peaks = @(Require-Pattern $bandMemory 'peak_working_set=(\d+)' 3 'probe-wic-band-memory' | ForEach-Object { [int64]$_.Groups[1].Value })
+        $maxPeak = ($peaks | Measure-Object -Maximum).Maximum
+        if ($maxPeak -ge 18874368) {
+            $report.Status = 'Failed'
+            Save-Report
+            throw "probe-wic-band-memory peak_working_set $maxPeak is not below half the 37,748,736-byte full frame; the band path appears to materialise frames."
         }
     }
 

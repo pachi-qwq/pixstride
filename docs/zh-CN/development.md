@@ -1,6 +1,6 @@
 [English](../en/development.md) | [简体中文](development.md)
 
-<!-- doc-id: development; revision: 38; status: fullscreen-review -->
+<!-- doc-id: development; revision: 39; status: fullscreen-review -->
 
 # 开发状态与检查
 
@@ -154,7 +154,8 @@ ID 由表内位置决定且必须从 1 起连续，测试会钉住这一点（�
 `renderer::d3d11::tests::release_tile_exif_orientation_gpu_readback` 是它带方向的双胞胎：生成 EXIF 1/2/3/6/8 的
 1025 × 769 JPEG，先让金字塔走到 Ready 使原生方向生效，再在原生、`R`、`H`、`H` 接 `R` 四种视图下回读全部四个通道，
 每个屏幕像素都按"每步按键的定义式"与已经烘焙过方向的 `decode_wic` 整帧相比，而不是用被测的矩阵算期望。
-两条探针都不在 13 步门禁之内，需要显式运行。
+两条探针现在都是门禁步骤（`probe-tile-rotation-gpu-readback`、`probe-tile-exif-gpu-readback`），
+不再依赖有人手动去跑。
 窗口把位置与尺寸记在 `%LOCALAPPDATA%\Pixstride` 下的 `state.json`：四个整数（`x`、`y`、`width`、`height`）手写扁平
 JSON 而不是引入序列化依赖，这样写出端与解析端只有一条规则。退出时取 `GetWindowPlacement` 的正常态矩形，所以最大化
 状态下关掉程序不会记下一个铺满屏幕的坐标。启动时把记下的矩形按当前虚拟桌面钳制回来，并保留 48 像素的可见余量——
@@ -256,10 +257,28 @@ pwsh7 scripts/gate_nofocus.ps1
 进程退出即释放该锁。加 `-SkipReleaseProbes` 只跑静态与测试步骤。不需要前台保护时，
 `scripts/verify_pr.ps1` 仍可单独运行。
 
-门禁共 13 步：`cargo-fmt`、`cargo-clippy`、`cargo-test`、`docs-check`、`docs-tests`、
-`cargo-build-release`，以及七项 Release 探针（`probe-a1-recovery`、`probe-a1-unattended-viewer`、
+门禁共 19 步：`cargo-fmt`、`cargo-clippy`、`cargo-test`、`docs-check`、`docs-tests`、
+`cargo-build-release`，以及十三项 Release 探针（`probe-a1-recovery`、`probe-a1-unattended-viewer`、
 `probe-tile-gpu-readback`、`probe-checker-background-gpu-pixels`、`probe-view-transform-gpu-pixels`、
-`probe-fullscreen-gpu-pixels`、`probe-fullscreen-viewer`）。棋盘探针不只是"跑过就算"：该步还要求它
+`probe-fullscreen-gpu-pixels`、`probe-fullscreen-viewer`、`probe-tile-rotation-gpu-readback`、
+`probe-tile-jpeg-gpu-readback`、`probe-tile-exif-gpu-readback`、`probe-webp-gpu-frames`、
+`probe-webp-animation-memory`、`probe-wic-band-memory`）。本轮新纳六项，把过去只能人工显式跑的
+瓦片旋转、超大 JPEG 与动图 WebP 回读收进门禁。纳入之前每条各实测三轮、读数一致（18/18 绿），
+它们只往运行目录写文件，也不碰宿主剪贴板与回收站——那两条探针按负责人的常驻规矩留在门禁之外。
+
+探针步骤不接受"跑过就算"：这六步除了 `RequireTested`（零用例即红）之外，还要按名字核对
+自己打印出的判别字段。旋转探针必须出现 `orientation=90CW`、`uv_axis_swap=shader` 与
+`blended=… passed`；JPEG 瓦片探针要四档都是 `worst_delta=0 bad_channels=0`（比的是 RGBA 四通道，
+不是单字节）；EXIF 瓦片探针要 20 档 `worst_delta=0`，**且**至少一档 native 的 `swap=true`
+来自源方向而不是按键；WebP GPU 探针要 `exact_pixels=96`、`exact_pixels=24` 与两行
+`credit_peak=2 final_credits=0`；WebP 内存探针要 `credit_peak=2`、`queued_peak=2`、`final_credits=0`；
+条带内存探针要 `full_frame_bytes=37748736` 加三个 `peak_working_set` 读数，且最大值低于整幅的一半。
+最后这条刻意写成**全进程**指标的上界：峰值工作集含测试二进制自身底噪，所以门禁读作"没有物化整帧"，
+不读作"这条路径只占这么多"。`scripts/tests/test_gate_contract.py` 钉住步骤清单、
+每个探针步骤都带 `-RequireTested`、以及这些打印字段，所以改个步骤名或删掉一条证据校验，
+即使门禁照样打出 19/19 也会红。
+
+棋盘探针不只是"跑过就算"：该步还要求它
 打印出的证据齐全（`exact_pixels` 不小于 20000、`pan_invariant` 列表非空、`zoom2_pan32_identical=true`、
 `resize_overlap_identical=true`，以及 100%、150%、200% 三档实测格宽都是 32x32）。加这一步之前，
 棋盘的不变性只在有人手动跑探针时才被检验，删掉背景绘制或让它重新跟回视图都不会让门禁变红。它在仓库外新建带 GUID 的运行目录，把 `PIXSTRIDE_TEST_ROOT` 和
