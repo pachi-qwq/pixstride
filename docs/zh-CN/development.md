@@ -1,6 +1,6 @@
 [English](../en/development.md) | [简体中文](development.md)
 
-<!-- doc-id: development; revision: 40; status: fullscreen-review -->
+<!-- doc-id: development; revision: 41; status: fullscreen-review -->
 
 # 开发状态与检查
 
@@ -80,7 +80,8 @@ APNG 是同一套接缝上的第三个容器：`src/image/animation/apng.rs` 自
 `DISPOSE_OP_PREVIOUS` 回退到那块区域的快照。帧样本是直通 alpha，在解码当口就预乘并进全站 PBGRA 契约。
 
 两种帧数据排布都支持，各有一条夹具：`IDAT` 之前有 `fcTL` 时，`IDAT` 就是第 0 帧，帧数等于
-`acTL.num_frames`；没有时 `IDAT` 只是给非动画查看器的回退图，Session 会交回 `num_frames + 1` 帧。
+`acTL.num_frames`；没有时 `IDAT` 只是给非动画查看器的回退图，Session 仍然只交回 `acTL.num_frames` 帧
+—— 回退图不是动画帧（png-3 §4.9.1 原文 "Otherwise, the static image is not part of the animation"）。
 `fcTL` 与 `fdAT` 共用一个从 0 起的序号计数器，跳号即错误。延迟换算规则由本模块定死并写在
 `apng::centiseconds`：`den == 0` 按 100 处理，`num == 0` 记 0 并交给既有播放时钟给下限，其余四舍五入后
 夹到 `u16::MAX`；WebP 的向上取整是另一格语义，这里不借用。`Metadata.raw_loop` 因为 acTL 的 `num_plays`
@@ -186,7 +187,7 @@ ID 由表内位置决定且必须从 1 起连续，测试会钉住这一点（�
 并在旋转态下以最近邻取样复核 2 倍缩放的锚点；另有一条被 `#[ignore]` 的 Release 探针
 `renderer::d3d11::tests::release_tile_rotation_gpu_readback`，把客户区取成**旋转后的显示尺寸**，
 逐位回读瓦片路径的 34,833 个像素，期望值里因此不出现任何居中算术。
-`renderer::d3d11::tests::release_tile_exif_orientation_gpu_readback` 是它带方向的双胞胎：生成 EXIF 1/2/3/6/8 的
+`renderer::d3d11::tests::release_tile_exif_orientation_gpu_readback` 是它带方向的双胞胎：生成 EXIF 全部八档 1..8 的
 1025 × 769 JPEG，先让金字塔走到 Ready 使原生方向生效，再在原生、`R`、`H`、`H` 接 `R` 四种视图下回读全部四个通道，
 每个屏幕像素都按"每步按键的定义式"与已经烘焙过方向的 `decode_wic` 整帧相比，而不是用被测的矩阵算期望。
 两条探针现在都是门禁步骤（`probe-tile-rotation-gpu-readback`、`probe-tile-exif-gpu-readback`），
@@ -304,7 +305,7 @@ pwsh7 scripts/gate_nofocus.ps1
 探针步骤不接受"跑过就算"：这六步除了 `RequireTested`（零用例即红）之外，还要按名字核对
 自己打印出的判别字段。旋转探针必须出现 `orientation=90CW`、`uv_axis_swap=shader` 与
 `blended=… passed`；JPEG 瓦片探针要四档都是 `worst_delta=0 bad_channels=0`（比的是 RGBA 四通道，
-不是单字节）；EXIF 瓦片探针要 20 档 `worst_delta=0`，**且**至少一档 native 的 `swap=true`
+不是单字节）；EXIF 瓦片探针要 32 档 `worst_delta=0`（八档方向全覆盖，因为 5 与 7 是唯一「换轴且镜像」同时置位的组合），**且**至少一档 native 的 `swap=true`
 来自源方向而不是按键；WebP GPU 探针要 `exact_pixels=96`、`exact_pixels=24` 与两行
 `credit_peak=2 final_credits=0`；WebP 内存探针要 `credit_peak=2`、`queued_peak=2`、`final_credits=0`；
 条带内存探针要 `full_frame_bytes=37748736` 加三个 `peak_working_set` 读数，且最大值低于整幅的一半。

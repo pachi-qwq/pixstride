@@ -1,6 +1,6 @@
 [English](development.md) | [简体中文](../zh-CN/development.md)
 
-<!-- doc-id: development; revision: 40; status: fullscreen-review -->
+<!-- doc-id: development; revision: 41; status: fullscreen-review -->
 
 # Development status and checks
 
@@ -106,7 +106,9 @@ contract at the decode boundary.
 
 Both frame-data layouts are supported, each with its own fixture: with an `fcTL` before `IDAT` the `IDAT`
 data *is* frame 0 and the frame count equals `acTL.num_frames`; without one, `IDAT` is only the fallback
-image for non-animated viewers and the session yields `num_frames + 1` frames. `fcTL` and `fdAT` share one
+image for non-animated viewers, so the session still yields exactly `acTL.num_frames` frames - the fallback
+picture is not an animation frame (png-3 §4.9.1: "Otherwise, the static image is not part of the animation").
+`fcTL` and `fdAT` share one
 sequence counter starting at 0, so a gap is an error. Delay conversion is this module's own rule, recorded in
 `apng::centiseconds`: `den == 0` reads as 100, `num == 0` records 0 and the existing playback clock supplies
 its floor, otherwise round-half-up with a clamp at `u16::MAX`; WebP's round-up is a different semantic and is
@@ -240,7 +242,7 @@ all four channels, including the zoom anchor re-checked at 2× with nearest samp
 release probe `renderer::d3d11::tests::release_tile_rotation_gpu_readback` reads back 34,833 pixels of the tile path at
 90° with a client sized to the rotated display, so the expectation contains no centering arithmetic.
 `renderer::d3d11::tests::release_tile_exif_orientation_gpu_readback` is the orientation-carrying twin: it generates
-1025 × 769 JPEGs with EXIF 1/2/3/6/8, lets the pyramid reach Ready so the native direction is applied, then reads all
+1025 × 769 JPEGs with all eight EXIF orientations 1..8, lets the pyramid reach Ready so the native direction is applied, then reads all
 four channels back at native, `R`, `H` and `H`-then-`R`, comparing each screen pixel against the already-baked
 `decode_wic` frame through per-key definition formulas instead of the matrix under test. Both are now gate steps
 (`probe-tile-rotation-gpu-readback` and `probe-tile-exif-gpu-readback`), so neither depends on someone remembering
@@ -375,7 +377,8 @@ A probe step is not accepted on `test result: ok` alone. Every one of the six al
 fields that carry the claim, checked by name: the rotation probe must show `orientation=90CW`,
 `uv_axis_swap=shader` and a `blended=… passed` line; the JPEG tile probe needs four tiers each with
 `worst_delta=0 bad_channels=0` (all four channels compared, not one byte); the EXIF tile probe needs
-twenty `worst_delta=0` tiers **and** at least one native tier where `swap=true` comes from the source
+thirty-two `worst_delta=0` tiers (all eight EXIF codes, because 5 and 7 are the only ones where axis exchange
+and mirroring are set at the same time) **and** at least one native tier where `swap=true` comes from the source
 orientation rather than a key press; the WebP GPU probe needs `exact_pixels=96`, `exact_pixels=24` and
 two `credit_peak=2 final_credits=0` lines; the WebP memory probe needs `credit_peak=2`, `queued_peak=2`
 and `final_credits=0`; and the band-memory probe needs `full_frame_bytes=37748736` plus three

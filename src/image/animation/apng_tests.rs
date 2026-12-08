@@ -409,16 +409,27 @@ fn apng_idat_is_first_frame_and_disposes_to_transparent_black() -> Result<()> {
     Ok(())
 }
 
+/// Table 4 的默认图**不是**动画帧（规范 §4.9.1："Otherwise, the static image is not part of
+/// the animation."），所以发布的帧数就等于 acTL 声明的 fcTL 个数。
+///
+/// 这条判据是本轮由参考合成器交叉核对撞出来的（异厂商审阅 B2）：第一版实现把 `png` crate 多交回
+/// 的那张默认图当成第 0 帧发布，于是每一轮播放都会先闪一下默认图（默认图与第 0 帧不同的文件上
+/// 肉眼可见），且 `Metadata.frames` 比 acTL 多一个，轮次算术跟着偏。
+/// 静态首帧仍然显示默认图，但那走的是 WIC 的 PNG 路径（`apng_static_path_shows_the_default_image…`），
+/// 两件事互不依赖。
 #[test]
-fn apng_separate_default_image_adds_one_frame() -> Result<()> {
+fn apng_separate_default_image_is_not_an_animation_frame() -> Result<()> {
     let dir = Directory::new()?;
     let path = fixture(&dir, "separate-default")?;
-    // Table 4：IDAT 不入动画序列 ⇒ 它是给非动画查看器的默认图，帧数 = num_frames + 1，
-    // 而且它没有 fcTL，因此时长 0（下限归播放时钟）。
     let info = apng::poster_info(&path).context("IDAT 不入序列的排布应被识别为动画")?;
-    assert_eq!((info.size, info.frames), ([4u32, 3u32], 3));
+    assert_eq!(
+        (info.size, info.frames),
+        ([4u32, 3u32], 2),
+        "Table 4 的发布帧数必须等于 acTL 的 num_frames，默认图不占名额"
+    );
     assert!(!info.idat_is_first_frame);
     assert_eq!(info.declared_frames, 2, "acTL 只数受 fcTL 控制的帧");
+    // poster 元数据描述的仍是那张默认图：它没有 fcTL，所以时长 0（下限归播放时钟）。
     assert_eq!(info.poster_delay_cs, Some(0));
     let pool = CpuMemory::new(ImageBudget::default().cpu_cache_bytes);
     let mut worker = AnimationWorker::new(pool.clone());
@@ -427,11 +438,11 @@ fn apng_separate_default_image_adds_one_frame() -> Result<()> {
         path,
         1,
         RestoreBackground::Transparent,
-        3,
+        2,
         |ordinal, frame| match ordinal {
-            0 => expect_frame(ordinal, frame, 4, 3, 3, &["YYYY", "YYYY", "YYYY"]),
-            1 => expect_frame(ordinal, frame, 4, 3, 3, &["RRRR", "RRRR", "RRRR"]),
-            2 => expect_frame(ordinal, frame, 4, 3, 3, &["RRRR", "RRGG", "RRGG"]),
+            // 第 0 帧就是第一个 fcTL 那帧（整幅红），默认图（黄）不得出现在任何发布帧上。
+            0 => expect_frame(ordinal, frame, 4, 3, 2, &["RRRR", "RRRR", "RRRR"]),
+            1 => expect_frame(ordinal, frame, 4, 3, 2, &["RRRR", "RRGG", "RRGG"]),
             other => panic!("不该产出第 {other} 帧"),
         },
     )?;
@@ -508,12 +519,13 @@ fn apng_first_fctl_with_previous_disposes_to_background() -> Result<()> {
         path.clone(),
         1,
         RestoreBackground::Transparent,
-        3,
+        2,
         |ordinal, frame| match ordinal {
-            0 => expect_frame(ordinal, frame, 4, 2, 3, &["YYYY", "YYYY"]),
-            // 第 1 帧（首个受控帧）presented 时仍是红；它之后的恢复必须是透明而不是黄。
-            1 => expect_frame(ordinal, frame, 4, 2, 3, &["RRRR", "RRRR"]),
-            2 => expect_frame(ordinal, frame, 4, 2, 3, &["GGkk", "GGkk"]),
+            // 动画第 0 帧 = 第一个 fcTL 那帧（红）。默认图（黄）不是动画帧，不得出现在任何发布帧上。
+            // 首个受控帧写 PREVIOUS：它"绘制之前"没有快照 ⇒ 按决策当 BACKGROUND 处理。
+            0 => expect_frame(ordinal, frame, 4, 2, 2, &["RRRR", "RRRR"]),
+            // 它之后的恢复必须是**全透明黑**，既不是黄色（默认图）也不是红色（上一帧）。
+            1 => expect_frame(ordinal, frame, 4, 2, 2, &["GGkk", "GGkk"]),
             other => panic!("不该产出第 {other} 帧"),
         },
     )?;
@@ -1134,4 +1146,295 @@ fn release_apng_animation_memory() -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// 参考合成器：与生产实现**不共享任何解析或合成代码**的第二套实现，逐帧交叉核对。
+///
+/// 为什么需要它（异厂商审阅 P5-B2 的旗标）：WebP 那一侧有 WIC 当第二实现
+/// （`webp_compositor_matches_wic_canvas`），而 APNG 没有可用的第二实现——WIC 只能解出默认图，
+/// 合成语义在 Windows 上无处可借。手写期望表能防"代码漂移"，防不了"语义写错"，
+/// 因为期望表与实现出自同一份理解。这里补的正是那一层：
+/// 块由本函数自己走（只看类型与长度），fcTL 的矩形与两个 op 由本函数按规范的字段表自己读，
+/// 叠合按 #blend-op-values / #dispose-op-values 的**直白文本**在直通 alpha 域里做
+/// （教科书 source-over，分母是合成 alpha），最后整幅一次性转预乘再与生产输出比。
+///
+/// 两条边界要说清，别把它当成比它更强的东西：
+/// 1. 它能抓"我们把 op 选择、矩形位置、混合公式、回退范围写错了"，
+///    抓不了"我们对规范的理解本身错了"——两边会一起错。那一层靠规范条款锚点与夹具的声明表对照
+///    （本用例同时断言 fcTL 读回来的值与声明表一致，所以"编码器写错 op"这类也会被抓住）。
+/// 2. 比较容差 ±1/通道，因为生产在**预乘域**逐步合成、本参考在**直通域**合成后再预乘一次，
+///    两条舍入路径不同；这不是放宽——精确相等的期望在这里本来就是错的。
+#[test]
+fn apng_reference_compositor_matches_the_pipeline() -> Result<()> {
+    /// 块走查的结果：(画布尺寸, bKGD, 每个 fcTL 的 [x,y,w,h,dispose,blend], 默认图是否入序列之外)。
+    type Walked = ([u32; 2], Option<[u8; 4]>, Vec<[u32; 6]>, bool);
+
+    /// 从文件里自己走一遍块表，返回 `Walked`。
+    ///
+    /// 最后一位由**块序**判定而不是由夹具声明：规范 Table 3 是"第一个 fcTL 出现在 IDAT 之前"
+    /// （此时 IDAT 就是第 0 帧，占一个 fcTL 名额），Table 4 是 IDAT 先出现（此时它是给
+    /// 不懂 APNG 的查看器看的默认图，**不占** fcTL 名额）。所以两种排布的 fcTL 个数差一个，
+    /// 用例第一版把这条写死了，跑 Table 4 就报"2 个 fcTL 对 3 帧声明"。
+    fn read_chunks(bytes: &[u8]) -> Result<Walked> {
+        anyhow::ensure!(&bytes[..8] == b"\x89PNG\r\n\x1a\n", "PNG 签名不对");
+        let mut size = [0u32; 2];
+        let mut bkgd = None;
+        let mut records = Vec::new();
+        let mut saw_idat = false;
+        let mut default_outside = false;
+        // 块边界用 CRC32 定，不按"奇数长度补一字节"的假设硬走：
+        // 实测本机 `png` 0.18.1 写出的 IHDR 之后**没有**补位字节（补位假设会把下一个块的
+        // 类型读成 "acTL" 中间偏一格，第一次跑就报"块长度越界"）。
+        // 所以这里对每个块试两种排布，取 CRC 真正对得上的那个——判定由文件自身给出，不靠猜。
+        let mut at = 8usize;
+        while at + 8 <= bytes.len() {
+            let len = u32::from_be_bytes(bytes[at..at + 4].try_into()?) as usize;
+            let kind = &bytes[at + 4..at + 8];
+            let body = at + 8;
+            anyhow::ensure!(body + len + 4 <= bytes.len(), "块长度越界");
+            let data = &bytes[body..body + len];
+            let crc_at = |pad: usize| -> bool {
+                let at_crc = body + len + pad;
+                if at_crc + 4 > bytes.len() {
+                    return false;
+                }
+                let stored = (u32::from(bytes[at_crc]) << 24)
+                    | (u32::from(bytes[at_crc + 1]) << 16)
+                    | (u32::from(bytes[at_crc + 2]) << 8)
+                    | u32::from(bytes[at_crc + 3]);
+                let mut hasher = crc32fast::Hasher::new();
+                hasher.update(kind);
+                hasher.update(data);
+                stored == hasher.finalize()
+            };
+            let pad = if crc_at(if len % 2 == 1 { 1 } else { 0 }) {
+                if len % 2 == 1 { 1 } else { 0 }
+            } else if crc_at(0) {
+                0
+            } else if crc_at(1) {
+                1
+            } else {
+                anyhow::bail!(
+                    "{} 块的 CRC 在补位 0 与 1 两种排布下都对不上",
+                    String::from_utf8_lossy(kind)
+                );
+            };
+            match kind {
+                b"IHDR" => {
+                    size = [
+                        u32::from_be_bytes(data[0..4].try_into()?),
+                        u32::from_be_bytes(data[4..8].try_into()?),
+                    ];
+                }
+                // bKGD 对颜色类型 2/6 是 6 字节 RGB；本轮夹具都是带 alpha 的真彩，
+                // 初值取那个不透明色（规范说 bKGD 只用于填画布，不是恢复动作的参照）。
+                b"bKGD" if len == 6 => {
+                    bkgd = Some([data[0], data[2], data[4], 255]);
+                }
+                b"IDAT" => {
+                    // 第一个 fcTL 之前出现 IDAT ⇒ Table 4：默认图不入帧序列。
+                    if records.is_empty() {
+                        default_outside = true;
+                    }
+                    saw_idat = true;
+                }
+                b"fcTL" => {
+                    // 规范字段表（png-3 #fcTL-structure）：sequence_number(0..4)、width(4..8)、
+                    // height(8..12)、x_offset(12..16)、y_offset(16..20)、delay_num(20..22)、
+                    // delay_den(22..24)、dispose_op(24)、blend_op(25)。
+                    // 这里按 [x, y, width, height, dispose, blend] 存，与夹具声明表的 rect 同序。
+                    records.push([
+                        u32::from_be_bytes(data[12..16].try_into()?),
+                        u32::from_be_bytes(data[16..20].try_into()?),
+                        u32::from_be_bytes(data[4..8].try_into()?),
+                        u32::from_be_bytes(data[8..12].try_into()?),
+                        u32::from(data[24]),
+                        u32::from(data[25]),
+                    ]);
+                }
+                _ => {}
+            }
+            at = body + len + pad + 4;
+        }
+        // `saw_idat` 只用于把"有没有 IDAT"这条也变成断言：动画容器必须有默认图像素段。
+        anyhow::ensure!(saw_idat, "APNG 夹具里没有 IDAT，块走查不可信");
+        Ok((size, bkgd, records, default_outside))
+    }
+
+    /// 直通 alpha 的 source-over（png-3 #blend-op-values 的第二种变体，按文本直写）。
+    fn over(src: [u8; 4], dst: [u8; 4]) -> [u8; 4] {
+        let sa = src[3] as u32;
+        let da = dst[3] as u32;
+        let num = sa * 255 + da * (255 - sa);
+        if num == 0 {
+            return [0, 0, 0, 0];
+        }
+        let mut out = [0u8; 4];
+        for channel in 0..3 {
+            let v = src[channel] as u32 * sa * 255 + dst[channel] as u32 * da * (255 - sa);
+            out[channel] = (((v + num / 2) / num).min(255)) as u8;
+        }
+        out[3] = ((num + 127) / 255).min(255) as u8;
+        out
+    }
+
+    let dir = Directory::new()?;
+    for name in [
+        "idat-frame0",
+        "separate-default",
+        "dispose-previous",
+        "first-previous",
+        "blend-alpha",
+    ] {
+        let declared = apng_fixture::frames_of(name).context("参考用例缺夹具")?;
+        let path = fixture(&dir, name)?;
+        let bytes = std::fs::read(&path)?;
+        let (size, bkgd, records, default_outside) = read_chunks(&bytes)?;
+        // Table 4 时声明表的第一帧是默认图，它没有 fcTL，所以对照从第二项开始。
+        let offset = usize::from(default_outside);
+        anyhow::ensure!(
+            records.len() + offset == declared.len(),
+            "{name}：文件里的 fcTL 有 {} 个（默认图入序列={}），声明表给了 {} 帧",
+            records.len(),
+            !default_outside,
+            declared.len()
+        );
+        // 声明与落盘一致（编码器把 op 写错会在这里红，而不是两边一起错）。
+        for (record, frame) in records.iter().zip(&declared[offset..]) {
+            anyhow::ensure!(
+                [record[0], record[1], record[2], record[3]] == frame.rect
+                    && record[4] == u32::from(frame.dispose)
+                    && record[5] == u32::from(frame.blend),
+                "{name}：fcTL 读回 {:?}，与声明 {:?} 不符",
+                record,
+                frame.rect
+            );
+        }
+
+        // 参考合成：画布是直通 RGBA，初值按规范取 bKGD 或全透明黑。
+        let (w, h) = (size[0] as usize, size[1] as usize);
+        let mut canvas = vec![0u8; w * h * 4];
+        if let Some(color) = bkgd {
+            for pixel in canvas.chunks_exact_mut(4) {
+                pixel.copy_from_slice(&color);
+            }
+        }
+        let mut expected: Vec<Vec<u8>> = Vec::new();
+        for (index, (record, frame)) in records.iter().zip(&declared[offset..]).enumerate() {
+            let [x, y, fw, fh] = [
+                record[0] as usize,
+                record[1] as usize,
+                record[2] as usize,
+                record[3] as usize,
+            ];
+            let dispose = record[4] as u8;
+            let blend = record[5] as u8;
+            // PREVIOUS 要回退到"本帧绘制之前"，所以快照必须在画之前取；
+            // 第一个受控帧没有"之前"，规范让它按 BACKGROUND 走（不拍快照）。
+            let snapshot = if dispose == 2 && index > 0 {
+                let mut saved = vec![0u8; fw * fh * 4];
+                for row in 0..fh {
+                    let dst = ((y + row) * w + x) * 4;
+                    saved[row * fw * 4..][..fw * 4].copy_from_slice(&canvas[dst..dst + fw * 4]);
+                }
+                Some(saved)
+            } else {
+                None
+            };
+            let rows = frame.grid;
+            for row in 0..fh {
+                for col in 0..fw {
+                    let letter = rows[row % rows.len()]
+                        .chars()
+                        .nth(col % rows[0].len())
+                        .unwrap();
+                    let src = apng_fixture::raw(letter);
+                    let at = ((y + row) * w + x + col) * 4;
+                    let dst = [canvas[at], canvas[at + 1], canvas[at + 2], canvas[at + 3]];
+                    // blend_op：0 SOURCE 连 alpha 一起覆盖，1 OVER 按 alpha 合成。
+                    let mixed = if blend == 1 { over(src, dst) } else { src };
+                    canvas[at..at + 4].copy_from_slice(&mixed);
+                }
+            }
+            // 展示的就是"画完之后、处置之前"的这块画面。
+            let mut shown = Vec::with_capacity(canvas.len());
+            for pixel in canvas.chunks_exact(4) {
+                // 直通过渡到预乘（全站像素契约），与本模块末尾的那次换算同式。
+                let a = pixel[3] as u16;
+                shown.push(((pixel[2] as u16 * a + 127) / 255) as u8);
+                shown.push(((pixel[1] as u16 * a + 127) / 255) as u8);
+                shown.push(((pixel[0] as u16 * a + 127) / 255) as u8);
+                shown.push(pixel[3]);
+            }
+            expected.push(shown);
+            match dispose {
+                1 | 2 if snapshot.is_none() => {
+                    for row in 0..fh {
+                        let at = ((y + row) * w + x) * 4;
+                        for pixel in canvas[at..at + fw * 4].chunks_exact_mut(4) {
+                            pixel.copy_from_slice(&[0, 0, 0, 0]);
+                        }
+                    }
+                }
+                2 => {
+                    let saved = snapshot.unwrap();
+                    for row in 0..fh {
+                        let at = ((y + row) * w + x) * 4;
+                        canvas[at..at + fw * 4].copy_from_slice(&saved[row * fw * 4..][..fw * 4]);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 生产输出逐帧对照：允许 ±1/通道（两条舍入路径不同），alpha 与颜色同一容差。
+        let pool = CpuMemory::new(ImageBudget::default().cpu_cache_bytes);
+        let mut worker = AnimationWorker::new(pool.clone());
+        let mut ordinal = 0u32;
+        play(
+            &mut worker,
+            path,
+            1,
+            RestoreBackground::Transparent,
+            records.len() as u32,
+            |seen, frame| {
+                let got = frame.pixels();
+                let want = &expected[seen as usize];
+                assert_eq!(got.len(), want.len(), "{name} 第 {seen} 帧长度不同");
+                let mut worst = 0i32;
+                for (g, e) in got.iter().zip(want.iter()) {
+                    let delta = (*g as i32 - *e as i32).abs();
+                    if delta > worst {
+                        worst = delta;
+                    }
+                }
+                assert!(
+                    worst <= 1,
+                    "{name} 第 {seen} 帧与参考合成器最大偏差 {worst}（允许 1）：\n生产 {}\n参考 {}",
+                    grid8(got, size[0]),
+                    grid8(want, size[0])
+                );
+                ordinal = ordinal.max(seen + 1);
+            },
+        )?;
+        stop(&mut worker)?;
+        assert_eq!(ordinal, records.len() as u32, "{name}：对照的帧数不足");
+        assert_eq!(pool.usage().total, 0, "{name}：跑完不留像素");
+        println!("APNG 参考合成器 {name}: frames={} 最大偏差<=1", ordinal);
+    }
+    Ok(())
+}
+
+/// 把 PBGRA 画布打成可读行，只用于断言消息（不参与判定）。
+fn grid8(pixels: &[u8], width: u32) -> String {
+    pixels
+        .chunks_exact(4 * width as usize)
+        .map(|row| {
+            row.chunks_exact(4)
+                .map(|p| format!("[{},{},{},{}]", p[0], p[1], p[2], p[3]))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect::<Vec<_>>()
+        .join(" / ")
 }

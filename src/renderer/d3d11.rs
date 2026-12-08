@@ -2143,8 +2143,9 @@ mod tests {
         let root = root("exif-readback");
         let _com = ComMta::initialize()?;
         let mut lines = Vec::new();
-        // 至少覆盖 1、2、3、6、8：不换轴 / 镜像 / 180° / 顺时针 90° / 逆时针 90°。
-        for code in [1u16, 2, 3, 6, 8] {
+        // 八档全覆盖（异厂商审阅 P5 指出 5/7 是唯一"换轴 **且** 镜像"同时置位的组合，
+        // 只测 1/2/3/6/8 会漏掉 destination 符号与 swap_uv 两条标志同真这条分支）。
+        for code in 1u16..=8 {
             let source = root.join(format!("exif-{code}.jpg"));
             generate_jpeg_oriented(&source, SOURCE_W, SOURCE_H, code)?;
             let identity = SourceIdentity::read(&source)?;
@@ -2430,7 +2431,7 @@ mod tests {
         }
         std::fs::remove_dir_all(root)?;
         println!(
-            "GPU readback (EXIF-oriented JPEG tiles): {} views (5 codes x native/R/H/H+R) over \
+            "GPU readback (EXIF-oriented JPEG tiles): {} views (8 codes x native/R/H/H+R) over \
              {SOURCE_W}x{SOURCE_H} source, reference = decode_wic (baked), tolerance +/-2, per-view: {}",
             lines.len(),
             lines.join(" | ")

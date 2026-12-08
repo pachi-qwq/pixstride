@@ -174,11 +174,13 @@ try {
         $tileJpeg = Invoke-GateStep 'probe-tile-jpeg-gpu-readback' 'cargo' @('test', '--release', '--locked', 'renderer::d3d11::tests::release_tile_jpeg_gpu_readback', '--', '--exact', '--ignored', '--nocapture') -RequireTested
         $null = Require-Pattern $tileJpeg 'worst_delta=0 bad_channels=0' 4 'probe-tile-jpeg-gpu-readback'
 
-        # 带 EXIF 方向的超大 JPEG 瓦片回读：20 档 = EXIF 1/2/3/6/8 × native/R/H/H+R。
+        # 带 EXIF 方向的超大 JPEG 瓦片回读：32 档 = EXIF 1..8 全部 × native/R/H/H+R。
+        # 八档都要：5/7（transpose/transverse）是唯一"换轴且镜像"同时置位的组合，
+        # 只测 1/2/3/6/8 会漏掉 destination 符号与 swap_uv 同真这条分支（异厂商审阅 P5-E2）。
         # 只数 20 档还不够：必须至少有一档是**源方向自己**把轴换了（EXIF 6/8 的 native 档 swap=true），
         # 否则探针退化成"只有按键能换轴"就白跑了。
         $tileExif = Invoke-GateStep 'probe-tile-exif-gpu-readback' 'cargo' @('test', '--release', '--locked', 'renderer::d3d11::tests::release_tile_exif_orientation_gpu_readback', '--', '--exact', '--ignored', '--nocapture') -RequireTested
-        $null = Require-Pattern $tileExif 'worst_delta=0' 20 'probe-tile-exif-gpu-readback'
+        $null = Require-Pattern $tileExif 'worst_delta=0' 32 'probe-tile-exif-gpu-readback'
         $null = Require-Pattern $tileExif 'EXIF [68] native:.*swap=true' 1 'probe-tile-exif-gpu-readback'
         $null = Require-Pattern $tileExif 'EXIF 1 native:.*swap=false' 1 'probe-tile-exif-gpu-readback'
 

@@ -372,6 +372,24 @@ const IDAT_FRAME0: [Frame; 3] = [
     },
 ];
 
+/// 把夹具自己的**声明式**帧表按名字取出来（矩形、两个 op、子帧网格）。
+///
+/// 这是给参考合成器用例（`apng_tests::apng_reference_compositor_matches_the_pipeline`）用的：
+/// 它只搬运已有的 const 表，不复制任何数据，因此不存在第二个真相源；
+/// 参考实现与生产实现共享「夹具长什么样」，但**不共享「怎么合成」**——那正是被交叉核对的那一层。
+/// 画布尺寸与 bKGD 不在这里给：参考实现自己从文件的 IHDR/bKGD 块读，连元数据也不依赖生产解析。
+pub(crate) fn frames_of(name: &str) -> Option<&'static [Frame]> {
+    Some(match name {
+        "idat-frame0" => &IDAT_FRAME0,
+        "separate-default" => &SEPARATE_DEFAULT,
+        "dispose-previous" => &DISPOSE_PREVIOUS,
+        "first-previous" => &FIRST_PREVIOUS,
+        "blend-alpha" => &BLEND_ALPHA,
+        "single-frame" => &SINGLE_FRAME,
+        _ => return None,
+    })
+}
+
 /// 返回 named 夹具的字节。畸形样本在这里做块级手术，合法样本走 `encode`。
 pub(crate) fn bytes(name: &str) -> Result<Vec<u8>> {
     let anim = match name {

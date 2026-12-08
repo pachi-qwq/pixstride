@@ -476,23 +476,19 @@ fn inspect<R: Read + Seek>(mut scan: Scan<R>, full_table: bool) -> Result<Info> 
         "acTL 声明 {declared_frames} 帧，实际读到 {controlled} 个 fcTL"
     );
     if !idat_is_first_frame {
-        // Table 4：默认图作为第 0 帧交回，整幅覆盖、时长 0（下限归播放时钟）。
-        let default_image = Descriptor {
-            rect: [0, 0, width, height],
-            delay_cs: 0,
-            over: false,
-            dispose: DISPOSE_OP_NONE,
-            controlled: false,
-        };
-        poster_delay_cs = Some(default_image.delay_cs);
+        // Table 4：IDAT 先出现 ⇒ 它是**给不懂 APNG 的查看器**看的默认图。
+        // 规范 §4.9.1 原文："Otherwise, the static image is not part of the animation."
+        // 所以它不进发布帧表：它只在静态路径上作为首帧显示（`image::decode_wic_reserved`
+        // 走 WIC 解 IDAT），动画的第 0 帧是第一个 fcTL 那帧。
+        // 但 `poster_delay_cs` 仍然记 0——poster 元数据描述的就是这张默认图。
+        poster_delay_cs = Some(0);
+        // 默认图那一段图像数据仍要被跨过（`next_frame_info` 会把它 inflate 掉），
+        // 依赖在那期间持有一整幅行缓冲，所以最坏子帧按整幅计，不是白拿。
         max_patch = max_patch.max(canvas);
-        if full_table {
-            table.insert(0, default_image);
-        }
     }
-    // Table 4 会多交回一张默认图，所以总帧数是 controlled + 1；Table 3 的 IDAT 已经算在
-    // controlled 里。上限检查在 acTL 那一臂做过，这里不再重复。
-    let frames = controlled + u32::from(!idat_is_first_frame);
+    // 两种排布的发布帧数都等于 acTL 声明的 fcTL 个数（Table 3 的 IDAT 本身就占一个 fcTL 名额，
+    // Table 4 的默认图不占）——上限检查在 acTL 那一臂做过，这里不再重复。
+    let frames = controlled;
     Ok(Info {
         size: [width, height],
         frames,
@@ -746,12 +742,16 @@ impl Decoder {
             .table
             .get(usize::try_from(index).unwrap_or(usize::MAX))
             .ok_or_else(|| anyhow::anyhow!("APNG 帧表缺少第 {index} 项"))?;
-        if index < self.position {
+        // 发布帧号 → 依赖流的帧号：Table 4 时流的第 0 帧是那张**不发布**的默认图，
+        // 所以整个流比发布表多走一格（Table 3 为 0，两者一一对应）。
+        let offset = u32::from(!self.checked.info.idat_is_first_frame);
+        let target = index.saturating_add(offset);
+        if target < self.position {
             self.rewind()?;
         }
-        // 归零之后必然 `index >= position`；重开流是这条不变量唯一的补救手段。
-        debug_assert!(index >= self.position);
-        while self.position < index {
+        // 归零之后必然 `target >= position`；重开流是这条不变量唯一的补救手段。
+        debug_assert!(target >= self.position);
+        while self.position < target {
             self.advance()?;
         }
         let [x, y, w, h] = descriptor.rect;
@@ -808,10 +808,10 @@ impl Decoder {
         // 交回之后立刻把流推到下一帧：`next_row` 读到 None 只会收尾当前数据序列，
         // 不会自己跨过下一个 fcTL，所以这一步必须由本模块做。最后一帧之后没有可推的帧，
         // 再取帧必然先经过 rewind。
-        if index + 1 < self.metadata.frames {
+        if target + 1 < offset + self.metadata.frames {
             self.advance()?;
         } else {
-            self.position = self.metadata.frames;
+            self.position = offset + self.metadata.frames;
         }
         Ok(Layer {
             rect: [x, y, w, h],
