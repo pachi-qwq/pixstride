@@ -1034,6 +1034,13 @@ fn premultiply_channel_pixels(value: u8, alpha: u8) -> u8 {
 ///
 /// 只在 `.webp` 扩展名 + `Static` 标签上被调用（见 `decode_wic_reserved` 的拦截点），
 /// 失败直接报中文错误、不回退 WIC——回退只会把 CI 上同一个 0x88982F8B 再报一遍。
+///
+/// 阶段计时的口径与既有的零 COM BMP 快速路径一致（那里同样借用 `WicOpen`/`WicCopyPixels`
+/// 这两个时段名，见 `try_decode_bmp_fast`）：描述的是"打开/取像素"这一阶段，而不是断言
+/// 调用过 COM。真正表示"没创建 WIC 对象"的判据是这里**不记** `WicFactoryCreation`、
+/// `WicDecoderOpen`、`WicGetFrame` 三项，`all_ten_webp_fixtures_decode_without_touching_wic`
+/// 钉的正是这三项。总耗时由调用方 `decode_wic_reserved` 的 `ImageDecodeTotal` 计一次，
+/// 本函数不再重复记录（重复会让同一次解码出现两个总耗时样本）。
 fn decode_webp_builtin_reserved(
     identity: &SourceIdentity,
     budget: ImageBudget,
@@ -1042,11 +1049,6 @@ fn decode_webp_builtin_reserved(
     allocate: &mut impl FnMut(usize) -> Result<(Vec<u8>, memory::Charge)>,
 ) -> Result<DecodedImage> {
     use crate::diagnostics::Metric;
-    let _total = StageTimer {
-        started: Instant::now(),
-        record,
-        metric: Metric::ImageDecodeTotal,
-    };
     check_decode_current(is_current)?;
     let open_started = Instant::now();
     let file = OpenOptions::new()

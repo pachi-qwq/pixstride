@@ -292,6 +292,98 @@ fn webp_fixtures_decode_and_keep_transparency() -> Result<()> {
     Ok(())
 }
 
+/// 内置 WebP 解码必须在**分配之前**拒绝超预算的图，且拒绝类型可辨（`BudgetRejection`），
+/// 而不是先把整幅位图撑出来再报错。这条也是变异判据：绕过 `checked_layout` 它就红。
+///
+/// 拒绝走一个小 helper 而不是 `expect_err`：变异体解码成功时，`expect_err` 会把整幅
+/// `DecodedImage`（32×32×4 = 4096 字节加 Debug 嵌套）打进失败输出，把真正要说的那句话
+/// 淹掉。这里只报尺寸与阶段名。
+#[test]
+fn builtin_webp_budget_rejection_happens_before_allocation() -> Result<()> {
+    let _com = ComMta::initialize()?;
+    let lossy = PathBuf::from("tests/fixtures/formats-webp-lossy-32.webp");
+    let identity = super::SourceIdentity::read(&lossy)?;
+
+    // 只报可读摘要的拒绝断言。
+    let reject = |budget: super::ImageBudget, label: &str| {
+        let stages = std::cell::RefCell::new(Vec::new());
+        let result = super::decode_wic(
+            &lossy,
+            &identity,
+            budget,
+            |metric, _| stages.borrow_mut().push(metric),
+            || true,
+        );
+        let stages = stages.into_inner();
+        match result {
+            Err(error) => {
+                assert!(
+                    error.is::<super::BudgetRejection>(),
+                    "{label}：应是 BudgetRejection，实际 {error:#}"
+                );
+                (format!("{error:#}"), stages)
+            }
+            Ok(image) => panic!(
+                "{label}：必须被拒，却解码成功 {}×{} stride={} pixels={} 字节，阶段 {stages:?}",
+                image.width,
+                image.height,
+                image.stride,
+                image.pixels.len()
+            ),
+        }
+    };
+
+    // 两条拒绝路径（边长、解码字节数）共用同一个内置函数，所以结构判据要在两边都成立；
+    // 只在一边断言的话，"另一条路径提前分配了像素"这类缺陷测不出来。
+    let cases = [
+        (
+            super::ImageBudget {
+                max_dimension: 16,
+                ..super::ImageBudget::default()
+            },
+            "max_dimension=16",
+            "超过单张纹理边长上限",
+        ),
+        (
+            super::ImageBudget {
+                max_decoded_bytes: 4,
+                ..super::ImageBudget::default()
+            },
+            "max_decoded_bytes=4",
+            "超过当前单图 CPU 预算",
+        ),
+    ];
+    for (budget, label, needle) in cases {
+        let (text, stages) = reject(budget, label);
+        assert!(
+            text.contains(needle),
+            "{label}：文案应点名「{needle}」，实际 {text}"
+        );
+
+        // 拒绝必须发生在像素分配之前：阶段里不许出现分配/取像素。
+        assert!(
+            !stages.iter().any(|metric| matches!(
+                metric,
+                crate::diagnostics::Metric::PixelAllocation
+                    | crate::diagnostics::Metric::WicCopyPixels
+            )),
+            "{label}：拒绝前不该发生像素分配，实际阶段 {stages:?}"
+        );
+
+        // 总耗时恰好一条：外层 decode_wic_reserved 已经计了 ImageDecodeTotal，内置函数再计
+        // 一次会让同一次解码留下两个"总耗时"样本（这个重复正是变异检验当场暴露出来的）。
+        let totals = stages
+            .iter()
+            .filter(|metric| matches!(metric, crate::diagnostics::Metric::ImageDecodeTotal))
+            .count();
+        assert_eq!(
+            totals, 1,
+            "{label}：一次解码应恰好记一条 ImageDecodeTotal，实际 {totals} 条，阶段 {stages:?}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn undecodable_or_missing_codec_files_report_readable_chinese() -> Result<()> {
     let _com = ComMta::initialize()?;
