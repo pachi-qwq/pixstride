@@ -1,6 +1,6 @@
 [English](development.md) | [简体中文](../zh-CN/development.md)
 
-<!-- doc-id: development; revision: 44; status: fullscreen-review -->
+<!-- doc-id: development; revision: 45; status: fullscreen-review -->
 
 # Development status and checks
 
@@ -14,9 +14,13 @@ See [Stage C](stage-c.md) for cache variables, build measurements, supported enc
 There is no public release. Stage D has merged EXIF 1–8 correction, static GIF posters and
 [D1-b2 GIF playback](stage-d1b2.md), including all eight owner-reported Windows manual scenarios.
 [D3-a1 shared view geometry](stage-d3a1.md) is merged through PR #10; the owner reports all ten
-Windows manual checks passed. This local branch adds [D3-a2 borderless fullscreen](stage-d3a2.md).
-Its automated verification passes; owner Windows desktop acceptance and PR review remain pending.
-Further Stage D scope remains subject to approval.
+Windows manual checks passed. [D3-a2 borderless fullscreen](stage-d3a2.md) merged through
+[PR #12](https://github.com/pachi-qwq/pixstride/pull/12) (2026-10-27): its automated verification
+passes, and the owner reported normal behaviour in the exercised fullscreen cases with all five
+build-progress checks passed. Uncovered monitor/DPI combinations remain unverified.
+[PR #13](https://github.com/pachi-qwq/pixstride/pull/13) then brought in A1 cache recovery and
+[PR #14](https://github.com/pachi-qwq/pixstride/pull/14) the large-image performance and format
+close-out (2026-12-08). Further Stage D scope remains subject to approval.
 
 Format coverage on this branch goes past the Stage B list. `is_supported_path` accepts jpg, jpeg, png,
 bmp, gif, webp, apng, ico, cur, tif, tiff, avif, heic and heif; that list controls what the directory shows and

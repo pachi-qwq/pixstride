@@ -1,12 +1,14 @@
 [English](../en/stage-d3a2.md) | [简体中文](stage-d3a2.md)
 
-<!-- doc-id: borderless-fullscreen; revision: 6; status: fullscreen-review -->
+<!-- doc-id: borderless-fullscreen; revision: 7; status: merged -->
 
 # D3-a2：无边框全屏与窗口状态恢复
 
-本地分支在已合并的 D3-a1 几何基础上增加 F11 无边框全屏和 Esc 恢复。
+D3-a2 在已合并的 D3-a1 几何基础上增加 F11 无边框全屏和 Esc 恢复。
 自动化验证通过。负责人反馈已执行的全屏场景正常，构建进度五项人工验收全部通过。
-未覆盖的显示器/DPI 场景仍未验证，PR 审核及合并待完成。
+未覆盖的显示器/DPI 场景仍未验证。本页所述功能已通过 [PR #12](https://github.com/pachi-qwq/pixstride/pull/12)
+合并（2026-10-27），A1 缓存恢复另经 [PR #13](https://github.com/pachi-qwq/pixstride/pull/13) 合并；
+文档此前写的「PR 审核及合并待完成」是合并前的状态，已按远端核实更正。
 继续复用既有 HWND、Device、Immediate Context、Swap Chain 和 Render Thread，不改变显示模式或刷新率，
 不调用 `SetFullscreenState(TRUE)`。
 

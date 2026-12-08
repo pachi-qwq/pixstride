@@ -1,13 +1,16 @@
 [English](stage-d3a2.md) | [简体中文](../zh-CN/stage-d3a2.md)
 
-<!-- doc-id: borderless-fullscreen; revision: 6; status: fullscreen-review -->
+<!-- doc-id: borderless-fullscreen; revision: 7; status: merged -->
 
 # D3-a2: borderless fullscreen and window restoration
 
-This local branch adds F11 borderless fullscreen and Esc restoration to merged D3-a1 geometry.
+D3-a2 adds F11 borderless fullscreen and Esc restoration to merged D3-a1 geometry.
 Automated verification passed. The owner reported normal operation in the exercised fullscreen cases
-and passed all five build-progress checks. Uncovered display/DPI scenarios remain unverified;
-PR review and merge are still pending.
+and passed all five build-progress checks. Uncovered display/DPI scenarios remain unverified.
+What this page describes merged through [PR #12](https://github.com/pachi-qwq/pixstride/pull/12)
+(2026-10-27), with A1 cache recovery landing via
+[PR #13](https://github.com/pachi-qwq/pixstride/pull/13); the earlier "PR review and merge are still
+pending" line described the pre-merge state and has been corrected against the remote.
 The implementation reuses the existing HWND, Device, Immediate Context, Swap Chain and Render Thread.
 It changes neither display modes nor refresh rates and never calls `SetFullscreenState(TRUE)`.
 

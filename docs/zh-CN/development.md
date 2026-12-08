@@ -1,6 +1,6 @@
 [English](../en/development.md) | [简体中文](development.md)
 
-<!-- doc-id: development; revision: 44; status: fullscreen-review -->
+<!-- doc-id: development; revision: 45; status: fullscreen-review -->
 
 # 开发状态与检查
 
@@ -11,8 +11,11 @@ CPU/GPU 缓存。负责人已确认真实图片显示、缩放、键盘导航、
 缓存变量、构建测量、支持的编码和人工检查见[阶段 C](stage-c.md)。项目尚无公开发行版；阶段 D 已合并 EXIF 1–8
 修正、GIF 静态首帧、后台 Worker 和 [D1-b2 GIF 播放](stage-d1b2.md)，负责人报告其八项 Windows 人工验收全部通过。
 [D3-a1 统一视口几何](stage-d3a1.md) 已通过 PR #10 合并，负责人报告十项 Windows 人工验收全部通过。
-本地分支增加 [D3-a2 无边框全屏](stage-d3a2.md)，自动化验证通过，负责人 Windows 桌面验收及 PR 审核待完成。
-后续阶段 D 范围仍需批准。
+[D3-a2 无边框全屏](stage-d3a2.md) 已通过 [PR #12](https://github.com/pachi-qwq/pixstride/pull/12) 合并
+（2026-10-27），自动化验证通过、负责人反馈已执行的全屏场景正常且构建进度五项人工验收全部通过；
+未覆盖的显示器/DPI 组合仍未验证。此后 [PR #13](https://github.com/pachi-qwq/pixstride/pull/13) 带入
+A1 缓存恢复，[PR #14](https://github.com/pachi-qwq/pixstride/pull/14) 带入大图性能与格式覆盖收口
+（2026-12-08）。后续阶段 D 范围仍需批准。
 
 本分支的格式覆盖已超出阶段 B 的清单。`is_supported_path` 接受 jpg、jpeg、png、bmp、gif、webp、apng、ico、cur、
 tif、tiff、avif、heic、heif；这份清单决定目录里能看到什么、普通解码器可以打开什么，但它不是大图门槛：

@@ -1,6 +1,6 @@
 [English](../en/stage-d1b2.md) | [简体中文](stage-d1b2.md)
 
-<!-- doc-id: animation-playback; revision: 7; status: implemented -->
+<!-- doc-id: animation-playback; revision: 8; status: implemented -->
 
 # D1-b2：在 D3D11 渲染线程播放 GIF
 
@@ -74,8 +74,9 @@ GIF89a 将非零 Delay 定义为百分之一秒，但这本身并未规定零延
 此策略依据独立检查的 [Chromium Delay 处理](https://raw.githubusercontent.com/chromium/chromium/main/third_party/blink/renderer/platform/graphics/deferred_image_decoder.cc)
 和 [Firefox FrameTimeout](https://raw.githubusercontent.com/mozilla-firefox/firefox/main/image/FrameTimeout.h)。
 Loop 依据 Firefox 的 [NETSCAPE 解析](https://raw.githubusercontent.com/mozilla-firefox/firefox/main/image/decoders/nsGIFDecoder2.cpp)
-及确定性浏览器样本核对。Worker 原始元数据不变。负责人已在人工测试中验收当前短 Delay 节奏和 Loop 行为，
-代码评审仍待完成；没有采用此前 Prototype 建议的 20 ms 下限。这些检查不代表兼容所有编码器。
+及确定性浏览器样本核对。Worker 原始元数据不变。负责人已在人工测试中验收当前短 Delay 节奏和 Loop 行为，代码评审已完成并通过
+[PR #9](https://github.com/pachi-qwq/pixstride/pull/9) 合并（2026-10-23）；没有采用此前 Prototype 建议的
+20 ms 下限。这些检查不代表兼容所有编码器。
 
 2026-10-22，隔离的 Headless Edge 155.0.4283.62 和 Firefox 153.5.0 分别播放自制三色 GIF 4.5 秒。
 宿主时间戳截图读取合成器像素，不测量光子。Firefox 取得 755 个样本，截图调用 P50 为 1.502 ms；
@@ -264,7 +265,10 @@ $medium = Get-ChildItem (Join-Path $env:PIXSTRIDE_TEST_ROOT 'animation-fixtures'
 | 长按、反向、Resize、Fit/100%、播放中关闭。 | 通过。 |
 | 暂停、播放结束、静态空闲时未观察到持续异常占用。 | 通过。 |
 
-上述自动化证据和性能测量边界与人工验收记录分别保留。代码评审和 PR 合并仍待完成。
+上述自动化证据和性能测量边界与人工验收记录分别保留。本页描述的动图 WebP 播放与动图 APNG 已随大图性能收口通过
+[PR #14](https://github.com/pachi-qwq/pixstride/pull/14) 合并（2026-12-08）；此前写的「代码评审和 PR
+合并仍待完成」是合并前的状态。WebP 改用内置纯 Rust 解码、APNG 两条探针纳入门禁与三条颜色分支补齐，
+都属于合并之后的后续加固。
 
 广泛编码器兼容性、User Input Flag 语义、阻塞存储/codec、Device Lost、真实分配失败、长期稳定性及 Input-to-Photon
 仍未全面验证。不支持 Seek、调速、倒放、APNG/WebP 动画，本轮没有 HDR/ICC 或 Stage C 缓存改动。

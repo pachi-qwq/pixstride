@@ -1,6 +1,6 @@
 [English](../en/stage-c.md) | [简体中文](stage-c.md)
 
-<!-- doc-id: stage-c; revision: 19; status: merged -->
+<!-- doc-id: stage-c; revision: 20; status: merged -->
 
 # Stage C：超大图片流式路径
 
@@ -43,7 +43,9 @@ D3-a2 功能分支在窗口标题和启动控制台显示构建进度，依次�
 此次验收不代表多显示器、混合 DPI、负坐标显示器或热插拔的实际设备场景通过，这些仍未验证。
 首次构建慢、无渐进式预览、系统 I/O 阻塞、历史视口长尾、[Issue #11](https://github.com/pachi-qwq/pixstride/issues/11)、
 Device Lost 恢复、资源耗尽/长期稳定性缺口及显示计时限制继续保留。Present 返回不代表实际屏幕显示完成。
-功能分支仍待 PR 审核及合并；此次验收不改变原有 Stage C 性能证据。
+该 D3-a2 功能分支已通过 [PR #12](https://github.com/pachi-qwq/pixstride/pull/12) 合并（2026-10-27），
+后续大图性能与格式覆盖经 [PR #14](https://github.com/pachi-qwq/pixstride/pull/14) 合并（2026-12-08）；
+此次验收不改变原有 Stage C 性能证据。
 
 ## C1 行解码原型
 

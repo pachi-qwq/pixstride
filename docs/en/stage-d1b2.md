@@ -1,6 +1,6 @@
 [English](stage-d1b2.md) | [简体中文](../zh-CN/stage-d1b2.md)
 
-<!-- doc-id: animation-playback; revision: 7; status: implemented -->
+<!-- doc-id: animation-playback; revision: 8; status: implemented -->
 
 # D1-b2: GIF playback on the D3D11 render thread
 
@@ -86,8 +86,9 @@ and [Firefox FrameTimeout](https://raw.githubusercontent.com/mozilla-firefox/fir
 Loop interpretation was checked against Firefox's
 [NETSCAPE parser](https://raw.githubusercontent.com/mozilla-firefox/firefox/main/image/decoders/nsGIFDecoder2.cpp)
 and deterministic browser samples. Raw Worker metadata is unchanged. The owner accepted the current
-short-delay pacing and Loop behavior in manual testing; code review remains pending. The earlier
-20 ms prototype suggestion is not used. These checks do not establish compatibility with all encoders.
+short-delay pacing and Loop behavior in manual testing; review completed and the branch merged through
+[PR #9](https://github.com/pachi-qwq/pixstride/pull/9) (2026-10-23). The earlier 20 ms prototype
+suggestion is not used. These checks do not establish compatibility with all encoders.
 
 On 2026-10-22, isolated headless Edge 155.0.4283.62 and Firefox 153.5.0 displayed self-authored
 three-color GIFs for 4.5 seconds. Host-timestamped screenshots sampled compositor pixels, not photons.
@@ -310,7 +311,12 @@ pixel-level correctness proofs, precise timing measurements or long-duration CPU
 | No sustained abnormal utilization observed while paused, after playback ends or during static idle. | Passed. |
 
 The automated evidence and performance boundaries above remain separate from this manual record.
-Code review and PR merge are still pending.
+The animated WebP playback and animated APNG described here merged with the large-image close-out
+through
+[PR #14](https://github.com/pachi-qwq/pixstride/pull/14) (2026-12-08); the earlier "code review and PR
+merge are still pending" line described the pre-merge state. Moving WebP onto the built-in pure-Rust
+decoder, admitting the two APNG probes into the gate, and covering the three extra colour branches all
+came after that merge.
 
 Broad GIF encoder compatibility, User Input Flag semantics, blocked storage/codecs, Device Lost,
 actual allocation failures, long-duration stability and Input-to-Photon remain incomplete. There is

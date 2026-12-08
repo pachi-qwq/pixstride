@@ -82,7 +82,7 @@
       "id": "architecture",
       "en": "docs/en/architecture.md",
       "zh-CN": "docs/zh-CN/architecture.md",
-      "revision": 21,
+      "revision": 22,
       "shared_literals": [
         "CopyPixels",
         "16384",
@@ -103,7 +103,7 @@
       "id": "development",
       "en": "docs/en/development.md",
       "zh-CN": "docs/zh-CN/development.md",
-      "revision": 44,
+      "revision": 45,
       "shared_literals": [
         "3.11",
         "1.96.0",
@@ -219,7 +219,7 @@
       "id": "maintenance",
       "en": "docs/en/maintenance.md",
       "zh-CN": "docs/zh-CN/maintenance.md",
-      "revision": 11,
+      "revision": 12,
       "shared_literals": [
         "2026-10-18",
         "master",
@@ -302,7 +302,7 @@
       "id": "stage-c",
       "en": "docs/en/stage-c.md",
       "zh-CN": "docs/zh-CN/stage-c.md",
-      "revision": 19,
+      "revision": 20,
       "shared_literals": [
         "png 0.18.1",
         "StreamSize",
@@ -396,7 +396,7 @@
       "id": "animation-playback",
       "en": "docs/en/stage-d1b2.md",
       "zh-CN": "docs/zh-CN/stage-d1b2.md",
-      "revision": 7,
+      "revision": 8,
       "shared_literals": [
         "512 MiB",
         "256 MiB",
@@ -454,7 +454,7 @@
       "id": "borderless-fullscreen",
       "en": "docs/en/stage-d3a2.md",
       "zh-CN": "docs/zh-CN/stage-d3a2.md",
-      "revision": 6,
+      "revision": 7,
       "shared_literals": [
         "F11",
         "Esc",
