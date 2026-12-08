@@ -231,7 +231,7 @@ fn release_view_transform_gpu_pixels() -> Result<()> {
     shared.set_image_generation(1);
     r.upload_image(Arc::clone(&image), true, &shared)?;
     r.selection_generation = Some(1);
-    shared.activate_view(1, (8, 6));
+    shared.activate_view(1, (8, 6), ViewOrientation::IDENTITY);
     let srv = r.image_cache[&image.source].0.as_raw();
     let uploads = shared.metrics_report();
     let mut checked = 0usize;
@@ -306,7 +306,7 @@ fn release_view_transform_gpu_pixels() -> Result<()> {
     shared.set_image_generation(2);
     r.upload_image(Arc::clone(&poster), true, &shared)?;
     r.selection_generation = Some(2);
-    shared.activate_view(2, (4, 3));
+    shared.activate_view(2, (4, 3), ViewOrientation::IDENTITY);
     let pool = CpuMemory::new(ImageBudget::default().cpu_cache_bytes);
     let mut worker = AnimationWorker::new(pool.clone());
     let key = worker.start(Request {
@@ -415,7 +415,7 @@ fn release_fullscreen_gpu_pixels() -> Result<()> {
     shared.set_image_generation(1);
     r.upload_image(Arc::clone(&image), true, &shared)?;
     r.selection_generation = Some(1);
-    shared.activate_view(1, (2, 2));
+    shared.activate_view(1, (2, 2), ViewOrientation::IDENTITY);
     let device = r.device.as_raw();
     let chain = r.swap_chain.as_raw();
     let srv = r.image_cache[&image.source].0.as_raw();
@@ -562,7 +562,7 @@ fn release_checker_background_gpu_pixels() -> Result<()> {
     shared.set_image_generation(1);
     r.upload_image(Arc::clone(&image), true, &shared)?;
     r.selection_generation = Some(1);
-    shared.activate_view(1, (2, 2));
+    shared.activate_view(1, (2, 2), ViewOrientation::IDENTITY);
     r.resize_resources(client.0, client.1, false, &shared)?;
     let shot =
         |r: &mut Renderer, client: (u32, u32), zoom: f64, pan: (f64, f64)| -> Result<Vec<u8>> {

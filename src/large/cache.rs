@@ -18,7 +18,9 @@ use std::{
 
 const MAGIC: &[u8; 8] = b"PXSTILE1";
 /// v2：`pixels.bin` 是纯追加日志，Tile 用有序 run 表定位字节；v1 的预分配单段布局不能复用。
-const VERSION: u32 = 2;
+/// v3：index 固定头新增源图原生 EXIF 方向（u32，1..=8）。v2 没有这个字段，头部布局也不同，
+/// 复用旧索引就等于按"方向 1"画一张本该旋转的图——所以旧版本一律按格式不兼容处理并重建。
+const VERSION: u32 = 3;
 const MAX_TILES: usize = 262_144;
 const MAX_INDEX: u64 = 16 * 1024 * 1024;
 /// index 里 run 数的前缀：小于 0xFF 直接写 u8，否则写 0xFF 逃逸再加 u16。
@@ -27,8 +29,9 @@ const RUN_COUNT_ESCAPE: u8 = u8::MAX;
 const TILE_ENTRY_FIXED: usize = 6 * 4;
 /// 每段固定字段：offset u64 + len u32。
 const RUN_ENTRY: usize = 8 + 4;
-/// index 固定头：magic + version/edge/width/height/tile 数/路径长度 + 源长度 + 修改时间 + 三处采样。
-const INDEX_HEADER_FIXED: usize = 8 + 6 * 4 + 8 + 16 + 3 * 4;
+/// index 固定头：magic + version/edge/width/height/orientation/tile 数/路径长度
+/// + 源长度 + 修改时间 + 三处采样。`orientation` 是 v3 新增的原生 EXIF 方向（1..=8）。
+const INDEX_HEADER_FIXED: usize = 8 + 7 * 4 + 8 + 16 + 3 * 4;
 
 /// 磁盘和 Builder 有独立预算；超过 2 GiB 的覆盖值只能在负责人批准后配置。
 ///
@@ -86,7 +89,9 @@ pub(crate) struct Tile {
     pub(crate) crc: u32,
 }
 
-/// 只含有界索引与几何信息，不含整层像素。
+/// 只含有界索引与几何信息，不含整层像素。`size` 连同源图原生 EXIF 方向一起被携带，
+/// 金字塔本身永远是**解码序**的瓦片网格：方向不改层级、瓦片数量与像素字节，只随索引落盘，
+/// 由渲染侧复合。
 #[derive(Clone, Debug)]
 pub(crate) struct Plan {
     pub(crate) size: StreamSize,
@@ -100,8 +105,9 @@ impl Plan {
     /// 只生成有界索引与几何，检查尺寸、Tile 数和 u64 总长度；不分配图片像素，也不预先决定文件偏移。
     pub(crate) fn new(size: StreamSize, edge: u32) -> Result<Self> {
         ensure!([512, 1024, 2048].contains(&edge), "不支持的 Tile 尺寸");
-        // 索引只保存几何，不保存容器种类，所以这里的越界提示只能说"大图"：真正的容器文案在
-        // `stream::inspect` 里给出，那条一定先于本函数运行（构建路径先 inspect 再建 Plan）。
+        // 索引只保存几何与原生方向，不保存容器种类，所以这里的越界提示只能说"大图"：真正的容器
+        // 文案在 `stream::inspect` 里给出，那条一定先于本函数运行（构建路径先 inspect 再建 Plan）。
+        // 行预算按原生宽度算：方向只改显示而不改解码序的行形状。
         stream::layout_any(size, StreamBudget::default())?;
         let mut levels = Vec::new();
         let mut tiles = Vec::new();
@@ -810,11 +816,14 @@ pub(crate) struct CacheReport {
 fn encode(stamp: &Stamp, plan: &Plan) -> Result<Vec<u8>> {
     let mut b = Vec::new();
     b.extend_from_slice(MAGIC);
+    // 头部字段的**顺序与数量**就是 `INDEX_HEADER_FIXED` 计的那一段，`open_cache` 按同一顺序读回；
+    // `orientation` 是 v3 新增的原生 EXIF 方向，读回时再硬校验一次 1..=8。
     for n in [
         VERSION,
         plan.edge,
         plan.size.width,
         plan.size.height,
+        u32::from(plan.size.exif_orientation()),
         plan.tiles.len() as u32,
         stamp.path.len() as u32,
     ] {
@@ -888,7 +897,14 @@ impl<'a> Cursor<'a> {
     }
 }
 
-fn open_cache(directory: &Path, expected: &Stamp) -> Result<DiskCache> {
+/// 打开并逐字段校验一个已发布的索引。任何不符都返回 Err，调用方据此当作未命中去重建，
+/// 绝不带着对不上的几何或方向去画像素。
+///
+/// `expected_size` 是同一份源文件刚 `stream::inspect` 出来的几何与**原生方向**。索引里的这两个
+/// 字段必须与它完全一致才算可复用：方向对不上说明磁盘条目与源文件已经不是同一件事（格式漂移、
+/// 或源被换而 Stamp 没变），静默复用就会按旧方向画一张本该旋转的图。读回时还单独硬校验一次
+/// 1..=8（`StreamSize::oriented`），0 与 9+ 一律拒绝而不是默认成"正常方向"。
+fn open_cache(directory: &Path, expected: &Stamp, expected_size: StreamSize) -> Result<DiskCache> {
     let meta = directory.join("index.bin");
     ensure!(fs::metadata(&meta)?.len() <= MAX_INDEX, "缓存索引超过上限");
     let b = fs::read(meta)?;
@@ -899,15 +915,24 @@ fn open_cache(directory: &Path, expected: &Stamp) -> Result<DiskCache> {
         "缓存索引 CRC 错误"
     );
     let mut c = Cursor(&b[..end]);
+    // 版本位是旧格式的唯一门槛：v2 头部没有方向字段、布局也不同，这里必须让整条索引按
+    // "格式版本不兼容"失败（→ 冷重建），而不是把后面 4 字节当成方向读出一个错值继续画。
     ensure!(
         c.take(8)? == MAGIC && c.u32()? == VERSION,
         "缓存格式版本不兼容"
     );
     let edge = c.u32()?;
-    let size = StreamSize {
-        width: c.u32()?,
-        height: c.u32()?,
-    };
+    let (width, height) = (c.u32()?, c.u32()?);
+    let orientation = c.u32()?;
+    ensure!(
+        orientation <= u32::from(u16::MAX),
+        "缓存索引的 EXIF 方向字段超出 u16 范围"
+    );
+    let size = StreamSize::oriented(width, height, orientation as u16)?;
+    ensure!(
+        size == expected_size,
+        "缓存索引的几何或原生方向与源文件不符"
+    );
     let count = c.u32()? as usize;
     let path_len = c.u32()? as usize;
     ensure!(path_len <= 65536, "缓存源路径过长");
@@ -1442,7 +1467,9 @@ fn build_reporting(
         .share_mode(0)
         .open(root.join("builder.lock"))
         .context("缓存 Builder 正忙，请稍后重试")?;
-    if let Ok(cache) = open_cache(&target, &stamp) {
+    // 命中与否由 `open_cache` 判定：MAGIC/VERSION、几何与原生方向、Stamp、逐瓦片几何任一不符
+    // 都返回 Err，这里就当成未命中继续往下冷重建——旧格式的缓存因此是"重建"而不是"画错"。
+    if let Ok(cache) = open_cache(&target, &stamp, size) {
         ensure!(
             cache.plan.edge == budget.tile_edge && cache.plan.bytes <= budget.disk_bytes,
             "缓存配置超过当前预算"
@@ -1560,7 +1587,7 @@ fn build_reporting(
     let at = Instant::now();
     fs::rename(&temporary, &target).context("原子发布 Tile Cache 失败")?;
     drop(guard);
-    let cache = open_cache(&target, &stamp)?;
+    let cache = open_cache(&target, &stamp, size)?;
     phases.publish = at.elapsed();
     Ok((
         cache,
@@ -1775,7 +1802,9 @@ mod recovery_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::super::stream::tests::{generate, generate_jpeg, generate_tiff, root};
+    use super::super::stream::tests::{
+        generate, generate_jpeg, generate_jpeg_oriented, generate_tiff, root,
+    };
     use super::*;
     use crate::image::decode_wic;
 
@@ -2057,13 +2086,7 @@ mod tests {
         let temporary = root.join(".build-test");
         fs::create_dir(&temporary)?;
         fs::write(temporary.join("owner"), MAGIC)?;
-        let plan = Plan::new(
-            StreamSize {
-                width: 3,
-                height: 3,
-            },
-            512,
-        )?;
+        let plan = Plan::new(StreamSize::new(3, 3), 512)?;
         {
             let _guard = PartialBuild(temporary.clone());
             let mut sink = Fails;
@@ -2098,7 +2121,7 @@ mod tests {
         for (width, height) in [(1025, 769), (4097, 2049)] {
             let source = root.join(format!("{width}.png"));
             generate(&source, width, height)?;
-            let plan = Plan::new(StreamSize { width, height }, 1024)?;
+            let plan = Plan::new(StreamSize::new(width, height), 1024)?;
             for round in 0..3 {
                 // 交替顺序，减少顺序造成的缓存/调度偏差；不声称清除了 OS 缓存。
                 for disk in if round % 2 == 0 {
@@ -2337,16 +2360,7 @@ mod tests {
         let (cache, _) = build_or_open(&image, &c, CacheBudget::default(), || true)?;
         assert!(!incomplete.exists());
         drop(cache);
-        assert!(
-            Plan::new(
-                StreamSize {
-                    width: u32::MAX,
-                    height: u32::MAX
-                },
-                1024
-            )
-            .is_err()
-        );
+        assert!(Plan::new(StreamSize::new(u32::MAX, u32::MAX), 1024).is_err());
         fs::remove_dir_all(root)?;
         Ok(())
     }
@@ -2384,6 +2398,192 @@ mod tests {
         assert_eq!(before.modified, after.modified);
         assert_ne!(before.samples, after.samples);
         assert!(build_or_open(&image, &c, CacheBudget::default(), || true).is_err());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// index 固定头里 EXIF 方向的字节位置：magic(8) + version/edge/width/height(16) = 24。
+    /// 写侧（`encode`）与读侧（`open_cache`）都按这个顺序，测试也按同一个偏移核对，
+    /// 这样"字段被挪走但仍能自洽往返"这种改版会被立刻发现。
+    const ORIENTATION_FIELD_AT: usize = 8 + 4 * 4;
+
+    /// 把手上的 v3 索引改写回**字节精确的 v2 布局**（去掉 orientation 字段、版本号退回 2、
+    /// 重算 CRC），用来证明旧格式缓存走的是"格式版本不兼容 → 重建"，而不是把后面 4 字节
+    /// 当成方向读出一个错值继续画。
+    fn downgrade_index_to_v2(bytes: &[u8]) -> Result<Vec<u8>> {
+        let field =
+            |at: usize| -> Result<u32> { Ok(u32::from_le_bytes(bytes[at..at + 4].try_into()?)) };
+        anyhow::ensure!(&bytes[..8] == MAGIC, "索引不是本仓库写的格式");
+        anyhow::ensure!(field(8)? == VERSION, "只有当前版本可以被降级成判据");
+        anyhow::ensure!(bytes.len() > INDEX_HEADER_FIXED + 4, "索引短于固定头");
+        let mut out = Vec::with_capacity(bytes.len());
+        out.extend_from_slice(&bytes[..8]);
+        for value in [
+            2u32,
+            field(12)?,
+            field(16)?,
+            field(20)?,
+            field(ORIENTATION_FIELD_AT + 4)?,
+            field(ORIENTATION_FIELD_AT + 8)?,
+        ] {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        // v2 头之后紧跟源长度 / 修改时间 / 三处采样（v3 里就在偏移 36 起），再是瓦片表与补齐。
+        out.extend_from_slice(&bytes[8 + 7 * 4..bytes.len() - 4]);
+        let crc = crc32fast::hash(&out);
+        out.extend_from_slice(&crc.to_le_bytes());
+        Ok(out)
+    }
+
+    /// 原地改写 index 的方向字段并重封 CRC；模拟"索引里的方向与源文件对不上"。
+    fn rewrite_orientation(index: &Path, code: u32) -> Result<()> {
+        let mut bytes = fs::read(index)?;
+        bytes[ORIENTATION_FIELD_AT..ORIENTATION_FIELD_AT + 4].copy_from_slice(&code.to_le_bytes());
+        let end = bytes.len() - 4;
+        let crc = crc32fast::hash(&bytes[..end]);
+        bytes[end..].copy_from_slice(&crc.to_le_bytes());
+        fs::write(index, bytes)?;
+        Ok(())
+    }
+
+    /// 原生 EXIF 方向随金字塔一起落盘、一起读回：冷构建 → 校验头字段 → 暖命中仍带同一方向 →
+    /// 瓦片像素仍等于按定义式映射后的静态整帧。
+    #[test]
+    fn pyramid_index_round_trips_the_native_orientation() -> Result<()> {
+        let root = root("oriented-index");
+        let image = root.join("exif6.jpg");
+        let cache_root = root.join("tiles");
+        generate_jpeg_oriented(&image, 513, 311, 6)?;
+        let size = stream::inspect(&image)?;
+        assert_eq!(size.exif_orientation(), 6);
+        let (cache, report) = build_or_open(&image, &cache_root, CacheBudget::default(), || true)?;
+        assert!(!report.cache_hit, "首次构建不应命中");
+        assert_eq!(
+            cache.plan.size, size,
+            "金字塔必须记住源图的原生方向，而不是只记几何"
+        );
+        let directory = cache.directory.clone();
+        let bytes = cache.plan.bytes;
+        drop(cache);
+        let index = fs::read(directory.join("index.bin"))?;
+        assert_eq!(
+            u32::from_le_bytes(index[ORIENTATION_FIELD_AT..][..4].try_into()?),
+            6,
+            "方向没有按约定的偏移写进固定头"
+        );
+        assert_eq!(
+            u32::from_le_bytes(index[8..12].try_into()?),
+            VERSION,
+            "带方向的索引必须是新格式版本，旧读者不能复用"
+        );
+        // 暖命中：方向从磁盘读回，不重新扫描也不把命中打成未命中。
+        let (cache, report) = build_or_open(&image, &cache_root, CacheBudget::default(), || true)?;
+        assert!(report.cache_hit, "同一修订的带方向索引应当命中");
+        assert!(report.scan.is_none(), "命中路径不应重新扫描");
+        assert_eq!(cache.plan.size, size);
+        assert_eq!(cache.plan.bytes, bytes);
+        drop(cache);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// 粗览缓冲的带序语义：EXIF 5..8 的超大 JPEG，概览仍然按**解码序**逐行生长，
+    /// 概览尺寸按原生几何算。方向只进视图，不许偷偷烘焙进粗览——那需要整幅帧，
+    /// 而且会让"构建期预览"与"就绪后瓦片"对同一行给出不同内容。
+    #[test]
+    fn overview_grows_in_decode_order_for_an_oriented_jpeg() -> Result<()> {
+        use super::super::overview::OverviewFrame;
+        let root = root("oriented-overview");
+        let image = root.join("exif6.jpg");
+        // 513×311 ⇒ 采样因子 f=1，概览就是整幅原生像素，逐字节可比。
+        generate_jpeg_oriented(&image, 513, 311, 6)?;
+        let size = stream::inspect(&image)?;
+        assert_eq!(size.exif_orientation(), 6);
+        let log: std::sync::Arc<std::sync::Mutex<Vec<std::sync::Arc<OverviewFrame>>>> =
+            Default::default();
+        let sink_log = std::sync::Arc::clone(&log);
+        let sink = Box::new(move |frame: std::sync::Arc<OverviewFrame>| {
+            sink_log
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(frame);
+            true
+        });
+        let (cache, report) = build_or_open_with_overview(
+            &image,
+            &root.join("tiles"),
+            CacheBudget::default(),
+            || true,
+            |_| {},
+            sink,
+        )?;
+        assert!(report.preview_publishes > 0, "带方向的 JPEG 也应发布粗览");
+        // 概览几何按**原生**尺寸：换向后是 311×513，若那里出现换向就说明方向被烘焙了。
+        let frames = std::mem::take(&mut *log.lock().unwrap());
+        let last = frames.last().expect("至少发布过一帧");
+        assert_eq!((last.width, last.height), (513, 311));
+        assert_eq!((last.source.width, last.source.height), (513, 311));
+        assert_eq!(last.source.exif_orientation(), 6, "概览快照要带上原生方向");
+        assert_eq!(last.rows, 311);
+        // 末帧逐字节等于按解码序拼接的源行；显示序的话第一个字节就会不同。
+        let mut expected = Vec::new();
+        stream::scan(
+            &image,
+            StreamBudget::default(),
+            || true,
+            |_, row, _| {
+                expected.extend_from_slice(row);
+                Ok(())
+            },
+        )?;
+        assert_eq!(last.bytes, expected, "粗览不再按解码序生长");
+        assert_eq!(cache.plan.size, size);
+        drop(cache);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// 旧 v2 索引与"方向被改坏"的索引都必须走**重建**，绝不静默复用：
+    /// v2 缺少方向字段（格式版本不兼容），非法方向（0/9）与和源文件不一致的方向（2）都不匹配。
+    #[test]
+    fn stale_and_inconsistent_orientation_records_are_rebuilt_not_reused() -> Result<()> {
+        let root = root("orientation-invalid-index");
+        let image = root.join("exif8.jpg");
+        let cache_root = root.join("tiles");
+        generate_jpeg_oriented(&image, 401, 263, 8)?;
+        let size = stream::inspect(&image)?;
+        let (cache, _) = build_or_open(&image, &cache_root, CacheBudget::default(), || true)?;
+        let directory = cache.directory.clone();
+        let tiles = cache.plan.tiles.len();
+        let payload = std::fs::read(directory.join("pixels.bin"))?.len();
+        drop(cache);
+        let published = fs::read(directory.join("index.bin"))?;
+
+        // 1) 字节精确的 v2 头：版本号不兼容 → 未命中 → 冷重建，重建后方向又回到 8。
+        let downgraded = downgrade_index_to_v2(&published)?;
+        fs::write(directory.join("index.bin"), &downgraded)?;
+        let (cache, report) = build_or_open(&image, &cache_root, CacheBudget::default(), || true)?;
+        assert!(!report.cache_hit, "v2 索引必须按格式不兼容重建，而不是复用");
+        assert_eq!(report.scan.expect("重建应带回扫描诊断").rows, 263);
+        assert_eq!(cache.plan.size, size);
+        assert_eq!(cache.plan.tiles.len(), tiles);
+        drop(cache);
+
+        let index = directory.join("index.bin");
+        for code in [0u32, 9, 2] {
+            // 2) 非法方向（0、9）与合法但不一致的方向（2）：读回硬校验/一致性检查都得挡住。
+            rewrite_orientation(&index, code)?;
+            let (cache, report) =
+                build_or_open(&image, &cache_root, CacheBudget::default(), || true)?;
+            assert!(
+                !report.cache_hit,
+                "索引里写着方向 {code}，源文件却是 8：必须重建，不能按错方向画"
+            );
+            assert_eq!(cache.plan.size, size, "重建后的方向必须回到源图的 8");
+            drop(cache);
+        }
+        // 像素日志没被这轮反复重建改写成长度不符的形状。
+        assert_eq!(std::fs::read(directory.join("pixels.bin"))?.len(), payload);
         fs::remove_dir_all(root)?;
         Ok(())
     }

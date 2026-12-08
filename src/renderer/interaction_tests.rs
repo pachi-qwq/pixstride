@@ -69,7 +69,7 @@ fn renderer_with_image(
     shared.set_image_generation(1);
     renderer.upload_image(Arc::clone(image), true, &shared)?;
     renderer.selection_generation = Some(1);
-    shared.activate_view(1, (image.width, image.height));
+    shared.activate_view(1, (image.width, image.height), ViewOrientation::IDENTITY);
     shared.set_view_mode(crate::app::ViewMode::NativePixels);
     Ok((window, wake, shared, renderer))
 }

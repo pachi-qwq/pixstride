@@ -114,7 +114,11 @@ fn native_fullscreen_state_restores_normal_maximized_and_failed_transactions() -
     let original_rect = window_rect(w.hwnd)?;
     let shared = Arc::clone(&w.context.shared);
     shared.set_image_generation(17);
-    shared.activate_view(17, (701, 1400));
+    shared.activate_view(
+        17,
+        (701, 1400),
+        crate::view_transform::ViewOrientation::IDENTITY,
+    );
     shared.set_view_mode(crate::app::ViewMode::NativePixels);
     shared.zoom_at(3.0, (31.0, 77.0));
     shared.pan_by(37.0, -59.0);

@@ -99,6 +99,21 @@ impl ViewOrientation {
         self.x.1 != 0
     }
 
+    /// 显示空间的**增量**映射回原图轴；只给位移量，不给点。
+    ///
+    /// 增量没有平移，所以不需要图像尺寸：矩阵 `x`/`y` 两行把原图点送到显示点，反方向就是它的
+    /// **转置**（带符号置换矩阵的逆即转置），于是这里按列点乘，与 `view_to_source` 去掉平移后
+    /// 逐项相同。需要它的是"屏幕拖了多少 → 瓦片网格该往哪个轴推进"这类换算（`renderer::tiles`
+    /// 的 `grid_direction`）：`pan` 永远是客户区像素，而瓦片网格的两个轴是原图的 x/y，换轴或镜像
+    /// 之后两者不再重合，直接把屏幕增量当网格方向就会预取错轴。
+    pub(crate) fn view_delta_to_source(self, delta: (f64, f64)) -> (f64, f64) {
+        let (dx, dy) = delta;
+        (
+            f64::from(self.x.0) * dx + f64::from(self.y.0) * dy,
+            f64::from(self.x.1) * dx + f64::from(self.y.1) * dy,
+        )
+    }
+
     /// 原图尺寸 → 显示尺寸；Fit/100% 的基础倍率按显示尺寸求，因此 90° 时矩形自动换向。
     pub(crate) fn display_size(self, source: (u32, u32)) -> (u32, u32) {
         if self.swaps_axes() {
@@ -150,8 +165,9 @@ impl ViewOrientation {
     }
 
     /// 8 个元素各自对应的 EXIF Orientation 编号，与 ``image.rs`` 的 WIC 映射基准同序。
-    /// 只用于测试两侧共用同一套方向语义；正式绘制走矩阵，不需要这个编号。
-    #[cfg(test)]
+    ///
+    /// 生产代码用它把视图方向写进磁盘索引（`large::cache`），所以它不再是测试专用；
+    /// `from_exif` 是它的逆表，两张表一一对应由 `from_exif_inverts_the_eight_element_table` 钉住。
     pub(crate) fn exif_code(self) -> u16 {
         match (self.x, self.y) {
             ((1, 0), (0, 1)) => 1,
@@ -166,6 +182,41 @@ impl ViewOrientation {
             // 返回 0（不是合法 EXIF 编号）让越界情况在测试里直接失败，而不是伪装成"正常方向"。
             _ => 0,
         }
+    }
+
+    /// EXIF Orientation 编号 → 显示方向；`exif_code` 的逆表。
+    ///
+    /// 超大图的条带行来源永远按**解码序**交付像素，方向不进像素、只进视图，所以从 EXIF 到
+    /// `ViewOrientation` 是这条链上唯一的转换点，也是"原生方向"进入渲染与磁盘索引的唯一入口。
+    /// 0、9 及以上返回 `None`：宁可让调用方拒绝这张图，也不能把非法值默认成"正常方向"——
+    /// 那会让同一份像素在两条路径上被解释成两种朝向，而症状只是"图看起来歪了"。
+    pub(crate) fn from_exif(code: u16) -> Option<Self> {
+        let orientation = match code {
+            1 => Self::IDENTITY,
+            2 => Self::FLIP_HORIZONTAL,
+            3 => Self {
+                x: (-1, 0),
+                y: (0, -1),
+            },
+            4 => Self {
+                x: (1, 0),
+                y: (0, -1),
+            },
+            5 => Self {
+                x: (0, 1),
+                y: (1, 0),
+            },
+            6 => Self::ROTATE_90,
+            7 => Self {
+                x: (0, -1),
+                y: (-1, 0),
+            },
+            8 => Self::ROTATE_270,
+            _ => return None,
+        };
+        // 表里的 8 项与 `exif_code` 必须逐字互逆；这条断言把"有人只改一张表"变成运行期就红。
+        debug_assert_eq!(orientation.exif_code(), code);
+        Some(orientation)
     }
 }
 
@@ -834,6 +885,127 @@ mod tests {
         );
         assert_eq!(ViewOrientation::ROTATE_270.exif_code(), 8);
         assert_eq!(ViewOrientation::FLIP_HORIZONTAL.exif_code(), 2);
+    }
+
+    /// `from_exif` 是 `exif_code` 的逆表，而且 8 个编号的几何含义与 EXIF 规范的定义式逐像素一致。
+    ///
+    /// 两条判据分开写才有意义：只验往返相等，挡不住"两张表一起写反"这种自洽的错；所以还要拿
+    /// "存储在第 (x,y) 的像素显示在哪"的定义式核一遍几何——那条 match 是独立写出的，与
+    /// `image::orientation_tests::expected`（既有 oracle）同一条定义式，也不由本模块生成。
+    #[test]
+    fn from_exif_inverts_the_eight_element_table() {
+        // 按键能走到的 8 个元素：各自的编号 → from_exif → 必须落回同一个元素。
+        let reached = [
+            ViewOrientation::IDENTITY,
+            ViewOrientation::IDENTITY.flipped_horizontal(),
+            ViewOrientation::IDENTITY.rotated_cw().rotated_cw(),
+            ViewOrientation::IDENTITY
+                .rotated_cw()
+                .rotated_cw()
+                .flipped_horizontal(),
+            ViewOrientation::IDENTITY.rotated_cw().flipped_horizontal(),
+            ViewOrientation::IDENTITY.rotated_cw(),
+            ViewOrientation::IDENTITY.rotated_ccw().flipped_horizontal(),
+            ViewOrientation::IDENTITY.rotated_ccw(),
+        ];
+        for orientation in reached {
+            let code = orientation.exif_code();
+            assert!((1..=8).contains(&code), "按键可达元素的编号越界：{code}");
+            assert_eq!(
+                ViewOrientation::from_exif(code),
+                Some(orientation),
+                "from_exif({code}) 与按键生成的方向不是同一个元素"
+            );
+        }
+        for code in 1..=8u16 {
+            let orientation = ViewOrientation::from_exif(code).unwrap();
+            assert_eq!(
+                orientation.exif_code(),
+                code,
+                "from_exif 与 exif_code 不互逆（{code}）"
+            );
+        }
+        // 合法域之外一律 `None`：0、9、42、u16::MAX 都不许被悄悄解释成某个方向。
+        for code in [0u16, 9, 42, u16::MAX] {
+            assert_eq!(
+                ViewOrientation::from_exif(code),
+                None,
+                "from_exif({code}) 必须拒绝而不是默认成某一档"
+            );
+        }
+        // 几何核对：非方形源图，避免"转 90° 看不出来"的对称陷阱。
+        let (w, h) = (5u32, 3u32);
+        for code in 1..=8u16 {
+            let orientation = ViewOrientation::from_exif(code).unwrap();
+            let display = orientation.display_size((w, h));
+            for y in 0..h {
+                for x in 0..w {
+                    let (dx, dy) = match code {
+                        2 => (w - 1 - x, y),
+                        3 => (w - 1 - x, h - 1 - y),
+                        4 => (x, h - 1 - y),
+                        5 => (y, x),
+                        6 => (h - 1 - y, x),
+                        7 => (h - 1 - y, w - 1 - x),
+                        8 => (y, w - 1 - x),
+                        _ => (x, y),
+                    };
+                    assert!(
+                        dx < display.0 && dy < display.1,
+                        "EXIF {code} 的定义式落出显示框之外"
+                    );
+                    let stored = (f64::from(x) + 0.5, f64::from(y) + 0.5);
+                    let shown = orientation.source_to_view(stored, (f64::from(w), f64::from(h)));
+                    assert_eq!(
+                        shown,
+                        (f64::from(dx) + 0.5, f64::from(dy) + 0.5),
+                        "EXIF {code} 把存储像素 ({x},{y}) 送到了别处"
+                    );
+                    assert_eq!(
+                        orientation.view_to_source(shown, (f64::from(w), f64::from(h))),
+                        stored,
+                        "EXIF {code} 的正反换算不闭合"
+                    );
+                }
+            }
+        }
+    }
+
+    /// 增量映射必须与"两个点各自换算再相减"完全相同，并且不吃图像尺寸（平移不参与增量）。
+    ///
+    /// 瓦片预取方向用的就是它：`pan` 是客户区像素差，网格方向要的是原图轴上的差。
+    #[test]
+    fn view_delta_mapping_matches_the_point_mapping() {
+        for code in 1..=8u16 {
+            let orientation = ViewOrientation::from_exif(code).unwrap();
+            for source in [(400.0, 200.0), (1.0, 1.0), (48000.0, 32000.0)] {
+                for from in [(0.0, 0.0), (13.5, -7.25), (399.0, 199.0)] {
+                    for delta in [(2.5, -1.5), (0.0, 7.0), (-3.0, 0.0)] {
+                        let direct = orientation.view_delta_to_source(delta);
+                        let a = orientation.view_to_source(from, source);
+                        let b = orientation
+                            .view_to_source((from.0 + delta.0, from.1 + delta.1), source);
+                        assert!(
+                            (direct.0 - (b.0 - a.0)).abs() < 1e-9
+                                && (direct.1 - (b.1 - a.1)).abs() < 1e-9,
+                            "EXIF {code} 的增量映射与逐点映射不符：{direct:?} vs {:?}",
+                            (b.0 - a.0, b.1 - a.1)
+                        );
+                        // 恒等方向的增量映射必须是恒等函数——瓦片路径的历史写法就是这个特例。
+                        if code == 1 {
+                            assert_eq!(direct, delta);
+                        }
+                    }
+                }
+            }
+        }
+        // 换轴档必须真的把屏幕横向增量送进网格 **y** 轴：这是本次修复的那一格。
+        // EXIF 6 的显示 X 取自原图 Y 的反向，所以屏幕往右拖 4 像素 = 原图 y 往回 4。
+        let quarter = ViewOrientation::from_exif(6).unwrap();
+        assert_eq!(quarter.view_delta_to_source((4.0, 0.0)), (0.0, -4.0));
+        // 镜像只差符号，不换轴。
+        let mirrored = ViewOrientation::from_exif(2).unwrap();
+        assert_eq!(mirrored.view_delta_to_source((4.0, 0.0)), (-4.0, 0.0));
     }
 
     /// 缩放锚点与 Resize 保持的画面点都在显示空间，旋转后输入不会让画面跳回原图坐标。

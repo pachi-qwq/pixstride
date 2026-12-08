@@ -48,7 +48,7 @@ fn quiet(context: &mut WindowContext, loader: &ImageLoader, hwnd: HWND) -> Resul
 fn duplicate_client_size_does_not_publish_work_or_reset_view() -> Result<()> {
     let (shared, _wake) = tests::test_shared()?;
     shared.resize(800, 600);
-    shared.activate_view(0, (601, 301));
+    shared.activate_view(0, (601, 301), ViewOrientation::IDENTITY);
     shared.zoom_at(3.0, (123.0, 77.0));
     shared.pan_by(27.0, -16.0);
     let before = shared.current_snapshot();
@@ -105,7 +105,7 @@ fn release_fullscreen_viewer() -> Result<()> {
             shared.zoom_at(2.0, (130.0, 100.0));
             shared.pan_by(13.0, -17.0);
             // a.jpg 的最终尺寸从正式已接受视图确认，后续检查使用相同尺寸。
-            let image_size = shared.pending().view_image.unwrap().1;
+            let image_size = shared.pending().view_image.unwrap().source;
             let observed = |s: RenderSnapshot| {
                 ViewTransform::new(image_size, (s.width, s.height), s.view_mode, s.zoom, s.pan)
                     .unwrap()

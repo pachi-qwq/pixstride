@@ -630,10 +630,7 @@ mod tests {
         });
         let frame = |rows: u32| {
             Arc::new(super::super::overview::OverviewFrame {
-                source: super::super::stream::StreamSize {
-                    width: 4,
-                    height: 8,
-                },
+                source: super::super::stream::StreamSize::new(4, 8),
                 factor: 1,
                 width: 4,
                 height: 8,

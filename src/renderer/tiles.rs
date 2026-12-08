@@ -453,13 +453,10 @@ impl Scene {
         let in_atlas = self.atlas.slots.contains(pixels.id);
         self.pending.push(pixels, &view, in_atlas);
     }
-    /// 平移方向直接取自相邻两次快照的 pan：pan 变大意味着图像右移，视野因此看向更小的列号。
+    /// 平移方向取自相邻两次快照的 pan，但**先换算回瓦片网格轴**再取符号（见 `grid_direction`）。
     fn update_direction(&mut self, snapshot: &RenderSnapshot) {
         if snapshot.pan != self.pan {
-            self.direction = (
-                -sign(snapshot.pan.0 - self.pan.0),
-                -sign(snapshot.pan.1 - self.pan.1),
-            );
+            self.direction = grid_direction(self.pan, snapshot);
             self.pan_at = Instant::now();
         }
         self.pan = snapshot.pan;
@@ -710,8 +707,12 @@ impl Tiles {
                         continue;
                     }
                     atlas.slots.attach_preview(0, preview.id);
+                    // 瓦片金字塔永远是**解码序**的原生像素，所以这里交出去的是原生尺寸配上
+                    // 索引里的原生方向；静态路径（`renderer::d3d11`）相反，交出去的是已烘焙的
+                    // 显示尺寸配恒等。两侧复合出来的画面必须相同，见 `app::Viewed` 的注释。
                     let size = (cache.plan.size.width, cache.plan.size.height);
-                    let Some(view) = shared.activate_view(generation, size) else {
+                    let base = cache.plan.size.orientation();
+                    let Some(view) = shared.activate_view(generation, size, base) else {
                         continue;
                     };
                     snapshot = view;
@@ -1198,6 +1199,25 @@ fn sign(value: f64) -> i32 {
     }
 }
 
+/// 上一次 pan 与本次快照 → 瓦片网格的预取方向（`view::prefetch` 的 `direction` 参数）。
+///
+/// `pan` 永远是客户区（显示空间）的物理像素，而网格的两个轴是**原图 x/y**：恒等方向下两者重合，
+/// 镜像与 180° 只差符号，一旦换轴（EXIF 5..8 或用户按 R）屏幕横向拖动对应的网格轴就是 y。
+/// 直接拿屏幕增量当网格方向就会预取错的那一轴——拖动越快缺块越多，症状是"转 90° 看长图时横着拖，
+/// 读回来的始终是已经看得见的那一排"。映射只用增量，因此不需要图像尺寸（带符号置换的逆即转置）。
+/// 取负号的原因与恒等方向下的历史写法一致：pan 变大意味着图像右移、视野看向更小的原图坐标。
+///
+/// **方向是从快照里读的，不是参数**：签名原本是 `grid_direction(orientation, from, to)`，
+/// 变异检验时发现把调用点写成 `grid_direction(ViewOrientation::IDENTITY, ..)` 后
+/// 229 条用例一字不红——纯函数被单测钉住了，调用点却没有。改成吃整个快照之后，
+/// "传错方向"这个自由度在类型上就不存在了，比再加一条断言更可靠。
+fn grid_direction(from: (f64, f64), snapshot: &RenderSnapshot) -> (i32, i32) {
+    let (dx, dy) = snapshot
+        .orientation
+        .view_delta_to_source((snapshot.pan.0 - from.0, snapshot.pan.1 - from.1));
+    (-sign(dx), -sign(dy))
+}
+
 /// 瓦片在其槽位内的 UV 裁剪框：保留四边一个采样边框，与旧的单纹理公式逐位一致，
 /// 只是把归一化分母从瓦片自身尺寸换成整槽尺寸。
 fn tile_uv(tile: &Tile, dim: f32) -> [f32; 4] {
@@ -1263,6 +1283,8 @@ fn report_upload_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+    // 生产代码不再直接写方向类型（`grid_direction` 吃整个快照），所以这个导入放在测试这边。
+    use crate::view_transform::ViewOrientation;
 
     fn pixels(id: usize) -> Arc<TilePixels> {
         Arc::new(TilePixels {
@@ -1440,6 +1462,18 @@ mod tests {
         assert_eq!(queue.len(), PENDING_MAX);
     }
 
+    /// 带方向与 pan 的快照：`grid_direction` 的两个输入都从这一个对象来，
+    /// 所以测试喂的和生产喂的是同一种东西。
+    fn panned_snapshot(
+        orientation: crate::app::ViewOrientation,
+        pan: (f64, f64),
+    ) -> RenderSnapshot {
+        let mut snap = snapshot(crate::app::ViewMode::Fit, 8, 8);
+        snap.orientation = orientation;
+        snap.pan = pan;
+        snap
+    }
+
     fn snapshot(mode: crate::app::ViewMode, width: u32, height: u32) -> RenderSnapshot {
         RenderSnapshot {
             sequence: 0,
@@ -1522,5 +1556,237 @@ mod tests {
         throttle.observe(Duration::from_millis(1), 2, Duration::from_millis(2));
         assert_eq!(throttle.last_batch, Duration::from_millis(1));
         assert_eq!(throttle.estimate, Duration::from_micros(1750));
+    }
+
+    /// 预取方向必须落在**瓦片网格轴**上：恒等下与屏幕轴重合，镜像只差符号，换轴档整条增量搬到 y。
+    ///
+    /// 三档具名对照就是本次修复的判据。旧写法把 `(-sign(Δpan.x), -sign(Δpan.y))` 直接当网格方向，
+    /// 在 EXIF 5..8（或用户按 R）下会把预取派到错的那一轴：屏幕横向拖动对应的是网格 y。
+    #[test]
+    fn grid_direction_maps_screen_pan_onto_the_tile_axes() {
+        // 方向与 pan 都从同一个快照读，所以这里传进去的就是生产上会传进去的那个对象；
+        // 唯一另给的是上一次的 pan（`from`），它来自 Scene 自己。
+        let identity = ViewOrientation::IDENTITY;
+        let mirrored = ViewOrientation::from_exif(2).unwrap();
+        let quarter = ViewOrientation::from_exif(6).unwrap();
+        // 向右拖 120 客户区像素：视野看向更小的原图坐标 → 网格 x 的 -1 方向。
+        assert_eq!(
+            grid_direction((0.0, 0.0), &panned_snapshot(identity, (120.0, 0.0))),
+            (-1, 0)
+        );
+        // 镜像后屏幕左边是原图右边 → 同一拖动改成 +1。
+        assert_eq!(
+            grid_direction((0.0, 0.0), &panned_snapshot(mirrored, (120.0, 0.0))),
+            (1, 0)
+        );
+        // 换轴后屏幕横向增量落在网格 **y** 轴上，x 分量必须归零。
+        assert_eq!(
+            grid_direction((0.0, 0.0), &panned_snapshot(quarter, (120.0, 0.0))),
+            (0, 1)
+        );
+        // 反向拖动逐分量取反。
+        assert_eq!(
+            grid_direction((0.0, 0.0), &panned_snapshot(quarter, (-120.0, 0.0))),
+            (0, -1)
+        );
+        assert_eq!(
+            grid_direction((0.0, 0.0), &panned_snapshot(identity, (0.0, -90.0))),
+            (0, 1)
+        );
+        // 斜向：两个分量都保留，换轴档把屏幕 (x,y) 送到网格 (y,x) 并带上各自符号。
+        assert_eq!(
+            grid_direction((0.0, 0.0), &panned_snapshot(identity, (120.0, 90.0))),
+            (-1, -1)
+        );
+        assert_eq!(
+            grid_direction((0.0, 0.0), &panned_snapshot(quarter, (120.0, 90.0))),
+            (-1, 1)
+        );
+        // 没有增量就没有方向信号：`pick_prefetch` 据此退回"只读视口"。
+        // 这条同时钉住 `from` 真的参与了减法——若实现忽略 from 直接把 pan 当增量，这里就红。
+        assert_eq!(
+            grid_direction((7.0, -3.0), &panned_snapshot(quarter, (7.0, -3.0))),
+            (0, 0)
+        );
+        // 同一方向下 from 不同必须给出不同的符号（防止把 pan 当成增量直接用）。
+        assert_eq!(
+            grid_direction((200.0, 0.0), &panned_snapshot(identity, (120.0, 0.0))),
+            (1, 0)
+        );
+
+        // 八个元素各自成一对单位增量，结果必须仍是 -1/0/1 且不为 (0,0)。
+        for code in 1..=8u16 {
+            let orientation = ViewOrientation::from_exif(code).unwrap();
+            for delta in [(120.0, 0.0), (0.0, 90.0), (120.0, 90.0), (-5.0, 11.0)] {
+                let direction = grid_direction((0.0, 0.0), &panned_snapshot(orientation, delta));
+                assert!(
+                    direction.0.abs() <= 1 && direction.1.abs() <= 1,
+                    "EXIF {code} 的 {delta:?} 给出了越界方向 {direction:?}"
+                );
+                assert_ne!(direction, (0, 0), "EXIF {code} 的 {delta:?} 丢掉了方向信号");
+                // 换轴档（5..8）里，纯屏幕横向增量绝不能落在网格 x 上。
+                let horizontal =
+                    grid_direction((0.0, 0.0), &panned_snapshot(orientation, (120.0, 0.0)));
+                assert_eq!(
+                    horizontal.0 != 0,
+                    !orientation.swaps_axes(),
+                    "EXIF {code} 的横向预取轴没有跟着方向换"
+                );
+            }
+        }
+    }
+
+    /// 构建期粗览在**每一个** EXIF 方向下的带序语义：已扫描的原生行带必须出现在显示画面的
+    /// 对应那一条带上，且 `destination` 与 `tile_uv` 必须描述同一块画面（否则转 90° 后预览会
+    /// 画成轴向混合的糊图）。
+    ///
+    /// 判据完全独立写出：期望表按 EXIF 定义式手写（同 `image::orientation_tests::expected`），
+    /// shader 的插值式在测试里重算一遍（`position = lerp(dest.xy, dest.zw, corner)`，
+    /// `uv = lerp(uv.xy, uv.zw, swap ? corner.yx : corner)`），再和"把 uv 还原成原图坐标、
+    /// 按定义式送进显示空间、按 NativePixels 换算成 NDC"的结果对撞。f=1 时这条恒等是精确的。
+    #[test]
+    fn build_preview_band_lands_on_the_displayed_strip_for_every_orientation() {
+        let source = (1000u32, 750u32);
+        let rows = 300u32;
+        let total = 750u32;
+        let scanned = f64::from(rows);
+        for code in 1..=8u16 {
+            let orientation = ViewOrientation::from_exif(code).unwrap();
+            let (display_width, display_height) = if (5..=8).contains(&code) {
+                (source.1, source.0)
+            } else {
+                source
+            };
+            let view = snapshot(
+                crate::app::ViewMode::NativePixels,
+                display_width,
+                display_height,
+            );
+            let view = RenderSnapshot {
+                orientation,
+                ..view
+            };
+            let instance = preview_instance(source, 1, rows, total, &view).expect("粗览实例应有效");
+            // 轴交换开关与定义式同档：5..8 才换。
+            assert_eq!(
+                instance.swap_uv,
+                u32::from((5..=8).contains(&code)),
+                "EXIF {code} 的粗览没有按定义式置交换轴的那一档"
+            );
+            // 已扫描带在显示空间里的位置：把原生矩形 [0,w]×[0,scanned] 的四个角按定义式送出去。
+            // 这里是**连续**形式（`w - x` 而不是像素索引的 `w-1-x`）：矩形边不是像素中心。
+            let map = |x: f64, y: f64| -> (f64, f64) {
+                let w = f64::from(source.0);
+                let h = f64::from(source.1);
+                match code {
+                    2 => (w - x, y),
+                    3 => (w - x, h - y),
+                    4 => (x, h - y),
+                    5 => (y, x),
+                    6 => (h - y, x),
+                    7 => (h - y, w - x),
+                    8 => (y, w - x),
+                    _ => (x, y),
+                }
+            };
+            let corners = [
+                map(0.0, 0.0),
+                map(f64::from(source.0), 0.0),
+                map(0.0, scanned),
+                map(f64::from(source.0), scanned),
+            ];
+            let left = corners.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+            let right = corners
+                .iter()
+                .map(|p| p.0)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let top = corners.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+            let bottom = corners
+                .iter()
+                .map(|p| p.1)
+                .fold(f64::NEG_INFINITY, f64::max);
+            // NativePixels + 客户区恰为显示尺寸 ⇒ scale=1、offset=(0,0)，显示像素即客户区像素。
+            let ndc = |x: f64, y: f64| {
+                (
+                    2.0 * x / f64::from(display_width) - 1.0,
+                    1.0 - 2.0 * y / f64::from(display_height),
+                )
+            };
+            let (a, b) = (ndc(left, top), ndc(right, bottom));
+            let [dl, dt, dr, db] = {
+                let d = instance.destination;
+                [
+                    f64::from(d[0]),
+                    f64::from(d[1]),
+                    f64::from(d[2]),
+                    f64::from(d[3]),
+                ]
+            };
+            let box_left = dl.min(dr);
+            let box_right = dl.max(dr);
+            let box_top = dt.max(db);
+            let box_bottom = dt.min(db);
+            for (name, actual, expect) in [
+                ("left", box_left, a.0),
+                ("right", box_right, b.0),
+                ("top", box_top, a.1),
+                ("bottom", box_bottom, b.1),
+            ] {
+                assert!(
+                    (actual - expect).abs() < 1e-3,
+                    "EXIF {code} 的粗览带 {name} 边：实读 {actual}，按定义式应为 {expect}"
+                );
+            }
+            // 粗览带只覆盖已扫描的那一条：另一根轴必须铺满，带所在的那根轴占 scanned/原生高。
+            let swapping = (5..=8).contains(&code);
+            let expect_width = if swapping {
+                2.0 * scanned / f64::from(display_width)
+            } else {
+                2.0
+            };
+            let expect_height = if swapping {
+                2.0
+            } else {
+                2.0 * scanned / f64::from(display_height)
+            };
+            assert!(
+                ((box_right - box_left) - expect_width).abs() < 1e-3
+                    && ((box_top - box_bottom) - expect_height).abs() < 1e-3,
+                "EXIF {code} 的粗览带尺寸不符：NDC {}x{}，应为 {expect_width}x{expect_height}",
+                box_right - box_left,
+                box_top - box_bottom
+            );
+            // destination 与 tile_uv 必须指同一块画面：按 shader 的式子重算四个角。
+            let uv = {
+                let u = instance.tile_uv;
+                [
+                    f64::from(u[0]),
+                    f64::from(u[1]),
+                    f64::from(u[2]),
+                    f64::from(u[3]),
+                ]
+            };
+            for (cx, cy) in [(0.0f64, 0.0f64), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+                let swapped = if instance.swap_uv != 0 {
+                    (cy, cx)
+                } else {
+                    (cx, cy)
+                };
+                let px = dl + (dr - dl) * cx;
+                let py = dt + (db - dt) * cy;
+                let u = uv[0] + (uv[2] - uv[0]) * swapped.0;
+                let v = uv[1] + (uv[3] - uv[1]) * swapped.1;
+                // uv 落在概览纹理上；f=1 时纹理就是原图，故原图坐标 = (u*w, v*h)。
+                let (nx, ny) = (u * f64::from(source.0), v * f64::from(source.1));
+                let (vx, vy) = map(nx, ny);
+                let want = ndc(vx, vy);
+                assert!(
+                    (px - want.0).abs() < 2e-3 && (py - want.1).abs() < 2e-3,
+                    "EXIF {code} 的 corner ({cx},{cy})：画面落在 ({px},{py})，该处像素应在 ({},{})",
+                    want.0,
+                    want.1
+                );
+            }
+        }
     }
 }

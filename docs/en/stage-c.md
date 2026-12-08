@@ -1,6 +1,6 @@
 [English](stage-c.md) | [简体中文](../zh-CN/stage-c.md)
 
-<!-- doc-id: stage-c; revision: 18; status: merged -->
+<!-- doc-id: stage-c; revision: 19; status: merged -->
 
 # Stage C: large image streaming path
 
@@ -77,11 +77,24 @@ A multi-page TIFF uses frame 0, matching the ordinary path; the frame count appe
 when frame 0 itself cannot be read. WIC failures keep the repository's single format, a Chinese sentence
 followed by `（HRESULT 0x……）`.
 
-Two limits are deliberate refusals rather than gaps. A JPEG whose EXIF orientation is not 1 is rejected
-before allocation: the ordinary path bakes that orientation into its pixels, and a band source that can
-only deliver rows top to bottom would hand the pyramid a differently oriented image for the same file.
-CMYK containers (4-component JPEG, `PhotometricInterpretation` 5 TIFF) and bit depths other than 8 or 16
-are rejected for the same reason — the row contract here is 8-bit BGRA.
+EXIF orientation is geometry, not pixels. `StreamSize` carries the source's native D4 direction:
+`StreamSize::new(w, h)` is orientation 1 and `StreamSize::oriented(w, h, code)` takes an EXIF code, so the
+field cannot hold anything outside 1..=8. `inspect_jpeg` records that direction instead of refusing it, and
+TIFF and PNG get a definite 1 rather than an `Option` — the ordinary path looks orientation up for JPEG
+containers only, so both paths read the same direction out of the same file.
+Bands are still delivered in decode order; `scan_wic_bands` keeps its row contract word for word. Baking the
+rotation into pixels would need the whole frame held at once, which is exactly what this path exists to avoid,
+so the direction travels with the pyramid and the view composes it: the signed-permutation matrix in
+`view_transform.rs` maps source to display, `destination` carries the sign and `swap_uv` the axis order. The
+ordinary path keeps baking orientation in `apply_orientation_bgra`; the two therefore agree on the displayed
+image rather than on row order, and the equivalence tests map each delivered row through the EXIF definition
+before comparing against `decode_wic`.
+
+One limit stays a deliberate refusal rather than a gap. CMYK containers (4-component JPEG,
+`PhotometricInterpretation` 5 TIFF) and bit depths other than 8 or 16 are rejected before any pixel buffer
+exists — the row contract here is 8-bit BGRA. "Before any pixel buffer" is observable, not a turn of phrase:
+every band, row-batch and premultiply allocation goes through `allocated`, and the refusal tests assert that
+counter and the delivered-row count both stay at zero.
 
 The decoder has a 64 MiB best-effort limit, with a separate 4 MiB row limit. Chunk-header preflight
 uses checked 64-bit offsets, caps ancillary chunks at 1 MiB each and 8 MiB combined, and caps chunk
@@ -246,9 +259,9 @@ That hard residency gate is kept for PNG only. For JPEG and TIFF the pre-check r
 resides locally, because refusing every cloud placeholder JPEG would take away an ordinary photo's ability
 to open on demand, which is existing behaviour. A very large placeholder JPEG is still not hydrated for
 free: the builder entry applies the same residency check and reports it in Chinese before any download.
-Large BMP, other formats, and unsupported encodings — interlaced or 16-bit PNG, Adam7, APNG, a non-1 EXIF
-orientation on a large JPEG, CMYK, BigTIFF, or a bit depth outside 8/16 on a large TIFF — still report
-errors. Ordinary budgets remain 256 MiB per image and 512 MiB per CPU/GPU cache.
+Large BMP, other formats, and unsupported encodings — interlaced or 16-bit PNG, Adam7, APNG, arithmetic or
+differential JPEG coding, CMYK, BigTIFF, or a bit depth outside 8/16 on a large TIFF — still report errors.
+A non-1 EXIF orientation is no longer on that list: it is carried into the pyramid instead of being refused. Ordinary budgets remain 256 MiB per image and 512 MiB per CPU/GPU cache.
 
 A lazily started Tile worker owns construction and reads: one latest build slot, one latest viewport
 slot, at most two replies, and a 64 MiB CPU Tile LRU. Replies, active upload, and preview retain extra
@@ -478,10 +491,11 @@ All timings above stop at application/API boundaries. They do not measure displa
 or input-to-photon latency. First build n=1 and the small reopen/viewport sample counts cannot establish
 stable P95/P99. Controlled cold/warm startup, Device Lost injection/recovery, disk exhaustion, forced
 allocation failure, driver-stalled shutdown, and long-duration stability remain
-unverified. EXIF Orientation, ICC/HDR, APNG, Adam7, and 16-bit large-PNG handling are outside this path;
-large PNG orientation metadata is not applied. For the newer containers the boundary is stated the same
-way: a large JPEG whose EXIF orientation is not 1 is refused rather than shown unrotated, and a large
-TIFF is limited to 8/16-bit RGB(A) with CMYK and BigTIFF refused. What has been measured is that streamed
+unverified. ICC/HDR, APNG, Adam7, and 16-bit large-PNG handling are outside this path; large PNG
+orientation metadata is not applied. EXIF Orientation on a large JPEG is now in the path and is applied at
+display time only — the stored pixels and the on-disk pyramid stay in decode order. For the newer containers
+the boundary is stated the same way: a large JPEG carries its native direction 1..=8 through `StreamSize`,
+the index header and the view, and a large TIFF is limited to 8/16-bit RGB(A) with CMYK and BigTIFF refused. What has been measured is that streamed
 JPEG and TIFF rows equal `decode_wic` for the same file, not that every encoder in the wild round-trips.
 
 The initial C4 checkpoint had 58 passing Rust tests and 10 explicit diagnostics omitted by default; document
@@ -684,15 +698,24 @@ owns 524,800 bytes of band buffer, still one buffer and never the frame. A child
 JPEG, whose full frame is 37,748,736 bytes, at 13,336,576 bytes peak — 1,105,920 bytes above the 1024 × 1024
 run, so growth tracks the band buffer, not the pixel count. Rejected inputs each produce Chinese text and
 no panic: truncated JPEG, header-only JPEG, a JPEG renamed to `.png` (streamed as JPEG), zero-size file,
-bogus magic, BigTIFF, 12-bit TIFF, CMYK TIFF, EXIF-oriented JPEG, and a TIFF whose declared pixel data is
-missing; the last reports `HRESULT 0x88982F60`. A GPU readback probe drew a 2049 × 17 JPEG through the
+bogus magic, BigTIFF, 12-bit TIFF, CMYK TIFF, arithmetic-coded (SOF 0xC9) and CMYK-patched JPEG, and a TIFF
+whose declared pixel data is missing; the last reports `HRESULT 0x88982F60`. Every one of those refusals
+reports zero delivered rows and zero `allocated` calls. A GPU readback probe drew a 2049 × 17 JPEG through the
 tile path across the 1024 and 2048 tile boundaries in four views — identity, nearest, horizontal mirror,
 and 90° — and every pixel matched the reference decode with a worst channel delta of 0.
 
+The orientation extension is measured the same way. Generated 601 × 401 JPEGs with EXIF 1 through 8 all
+stream: geometry stays native, rows stay in decode order, the band buffer stays far below the 964,004-byte
+full frame, and every displayed pixel matches `decode_wic` (which bakes the direction) inside the ±1
+premultiplication tolerance. A 513 × 311 EXIF-6 JPEG builds a pyramid whose index header reports direction 6,
+reopens warm with the same direction, and rebuilds rather than reuse when that field is rewritten to 0, to 9,
+to a valid but different 2, or when the whole header is downgraded to the byte-exact version-2 layout.
+
 Not claimed: no real-world camera JPEG, no progressive JPEG, no CMYK image that WIC could otherwise
 decode, and no tiled TIFF with unusual strip geometry was exercised, so those remain WIC's behaviour on
-demand rather than verified here. The pyramid's on-disk index still stores geometry only, so the cache
-format and its version are unchanged and existing PNG caches stay valid.
+demand rather than verified here. The pyramid's on-disk index now stores the source's native direction next to
+its geometry, so `VERSION` moved from 2 to 3: caches published by the earlier format are rejected as
+incompatible and rebuilt on first open rather than reused.
 
 Generate owned GUI inputs with `PIXSTRIDE_TEST_ROOT` set to a dedicated directory outside Git:
 

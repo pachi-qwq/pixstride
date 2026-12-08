@@ -1,6 +1,6 @@
 [English](../en/stage-c.md) | [简体中文](stage-c.md)
 
-<!-- doc-id: stage-c; revision: 18; status: merged -->
+<!-- doc-id: stage-c; revision: 19; status: merged -->
 
 # Stage C：超大图片流式路径
 
@@ -61,9 +61,21 @@ JPEG 与 TIFF 走 WIC 条带来源：用一个 `IWICFormatConverter` 转成 `GUI
 多页 TIFF 取第 0 帧，与普通路径一致；连第 0 帧都读不出来时，失败文案会给出总帧数。WIC 失败沿用仓库唯一的
 格式：中文说明加 `（HRESULT 0x……）`。
 
-有两类拒绝是刻意为之，不是漏做。EXIF 方向不是 1 的 JPEG 会在分配前被拒：普通路径会把该方向烘焙进像素，
-而只能自上而下交付行的条带来源会就同一个文件交出一张方向不同的图。CMYK 容器（4 分量 JPEG、
-`PhotometricInterpretation` 为 5 的 TIFF）与 8/16-bit 之外的位深同理被拒——本路径的行契约是 8-bit BGRA。
+EXIF 方向属于几何，不属于像素。`StreamSize` 携带源图的原生 D4 方向：`StreamSize::new(w, h)` 就是方向 1，
+`StreamSize::oriented(w, h, code)` 接受 EXIF 编号，字段本身无法表示 1..=8 之外的值。`inspect_jpeg` 改为
+记录方向而不再拒绝；TIFF 与 PNG 给确定值 1，不留 `Option`——普通路径也只对 JPEG 容器查方向，
+两条路径因此对同一个文件读出同一个方向。
+
+条带仍按解码序交付，`scan_wic_bands` 的行序契约一字未改。把旋转烘焙进像素要同时持有整幅帧，
+正是这条路径要避免的事；方向随金字塔一起往下走，由视图复合：`view_transform.rs` 的带符号置换矩阵把原图点
+送到显示点，`destination` 管符号、`swap_uv` 管轴序。普通路径继续在 `apply_orientation_bgra` 里烘焙方向，
+所以两边相等的是**显示出来的那张图**，而不是行序；等价性用例先把交付的每一行按 EXIF 定义式映射回显示序，
+再与 `decode_wic` 比。
+
+仍然保留的刻意拒绝是一类，不是漏做：CMYK 容器（4 分量 JPEG、`PhotometricInterpretation` 为 5 的 TIFF）
+与 8/16-bit 之外的位深，都会在像素缓冲分配之前就失败——本路径的行契约是 8-bit BGRA。
+"分配之前"是可观测的，不是措辞：条带、行批与预乘缓冲全都经 `allocated` 申请，拒绝类用例同时断言这个计数
+与已交付行数都为 0。
 
 解码器有 64 MiB 尽力限制，调用方另设 4 MiB 行限制。块头预检使用检查过的 64 位偏移，限制单个附加块 1 MiB、合计
 8 MiB，并限制块数。PNG 解码验证 CRC 和 Adler 校验，不解释忽略的文本和 ICC 内容。取消在块头与行之间检查，无法抢占
@@ -184,7 +196,8 @@ cargo test --release --locked release_tile_sizes_probe -- --ignored --nocapture
 这条硬性驻留门槛只对 PNG 保留。JPEG 与 TIFF 只在文件已经本地驻留时做几何前筛：若一律拒绝云端占位 JPEG，
 就会夺走普通照片按需取回后打开的既有能力。超大占位 JPEG 仍然不会被免费取回——构建入口用同一道驻留检查
 在下载之前给出中文提示。超大 BMP、其他格式，以及新路径不支持的编码——隔行或 16-bit PNG、Adam7、APNG、
-超大 JPEG 的非 1 EXIF 方向、CMYK、BigTIFF、超大 TIFF 中 8/16-bit 之外的位深——仍返回错误。
+算术/差分编码的 JPEG、CMYK、BigTIFF、超大 TIFF 中 8/16-bit 之外的位深——仍返回错误。
+非 1 的 EXIF 方向已经从这份名单里去掉：它随金字塔带下去，不再被拒绝。
 普通预算保持单图 256 MiB、CPU/GPU 缓存各 512 MiB。
 
 首次大图请求才启动单个 Tile Worker：一个最新构建槽、一个最新视口槽、最多两项答复和 64 MiB CPU Tile LRU。
@@ -361,9 +374,10 @@ Hardware Device，Feature Level 11.1。以下数据来自负责人提供的退�
 
 以上计时结束于应用/API 边界，不是屏幕显示完成或 Input-to-Photon 延迟。首建 n=1，重开/视口样本较少，不能得出稳定
 P95/P99。受控冷/热启动、Device Lost 注入/恢复、真实磁盘耗尽、强制分配失败、驱动阻塞时关闭和长期稳定性尚未验证。
-EXIF Orientation、ICC/HDR、APNG、Adam7 和 16-bit 超大 PNG 不在当前路径范围内；大 PNG 的
-方向元数据不会应用。新接的两个容器用同样的方式写清边界：EXIF 方向不是 1 的超大 JPEG 会被拒绝，
-而不是被转成没旋过的画面；超大 TIFF 限定 8/16-bit 的 RGB(A)，CMYK 与 BigTIFF 拒绝。
+ICC/HDR、APNG、Adam7 和 16-bit 超大 PNG 不在当前路径范围内；大 PNG 的
+方向元数据不会应用。超大 JPEG 的 EXIF Orientation 现在在这条路径里，而且只在显示时施加——存储的像素与
+磁盘金字塔都保持解码序。新接的两个容器用同样的方式写清边界：超大 JPEG 把原生方向 1..=8 随 `StreamSize`、
+索引固定头与视图一路带下去；超大 TIFF 限定 8/16-bit 的 RGB(A)，CMYK 与 BigTIFF 拒绝。
 已经量到的是 JPEG/TIFF 的流式行与同一文件的 `decode_wic` 一致，不是任何编码器产出的文件都能原样往返。
 
 首次 C4 检查点为 58 项 Rust 测试通过，10 项显式诊断默认不运行；文档工具回归 41 项通过。格式、Clippy、Release 构建、
@@ -522,13 +536,20 @@ Windows 磁盘写满错误后的半成品清理、100 次源/视口替换、路�
 独立子进程峰值工作集探针扫描一张生成的 3072 × 3072 JPEG（整幅 37,748,736 字节）时峰值为 13,336,576 字节，
 只比 1024 × 1024 那次高 1,105,920 字节，增长跟着条带缓冲而不是像素总量。
 被拒绝的输入每种都给出中文提示且不 panic：截断 JPEG、只剩头的 JPEG、改名成 `.png` 的 JPEG（按 JPEG 流式处理）、
-零字节文件、假魔术字节、BigTIFF、12-bit TIFF、CMYK TIFF、带 EXIF 方向的 JPEG，以及声明了像素却没有数据的 TIFF；
-最后一条报出 `HRESULT 0x88982F60`。GPU 回读探针把一张 2049 × 17 的 JPEG 送进瓦片路径，跨过 1024 与 2048
+零字节文件、假魔术字节、BigTIFF、12-bit TIFF、CMYK TIFF、改成算术编码（SOF 0xC9）与被改成 4 分量的 JPEG，
+以及声明了像素却没有数据的 TIFF；最后一条报出 `HRESULT 0x88982F60`。这些拒绝每一种都断言了
+已交付行数为 0、`allocated` 次数为 0。GPU 回读探针把一张 2049 × 17 的 JPEG 送进瓦片路径，跨过 1024 与 2048
 两条瓦片边界，在恒等、最近邻、水平镜像和 90° 四个方向下逐像素回读，最大通道差值为 0。
 
+方向这部分的判据用同样的方式测量。601 × 401 的 EXIF 1 到 8 合成 JPEG 全部可以流式读取：几何保持原生、
+行序保持解码序、条带缓冲远低于 964,004 字节的整幅位图，且每一个显示像素都与烘焙过方向的 `decode_wic`
+在 ±1 预乘舍入内相等。513 × 311 的 EXIF-6 JPEG 建出的索引固定头报出方向 6、重开仍按同一方向命中；
+把该字段改写成 0、9 或合法却不一致的 2，以及把整个固定头降级成字节精确的 v2 布局，都必须冷重建，
+而不是按错方向画。
+
 没有声称的部分：没有用真实相机的 JPEG、没有渐进式 JPEG、没有 WIC 本可解码的 CMYK 图片，也没有条带布局
-古怪的分块 TIFF，所以这些情形属于 WIC 按需给出的行为，而不是此处验证过的结论。金字塔的磁盘索引仍然只存
-几何，因此缓存格式与版本号都没变，已有的 PNG 缓存继续有效。
+古怪的分块 TIFF，所以这些情形属于 WIC 按需给出的行为，而不是此处验证过的结论。金字塔的磁盘索引现在把
+源图原生方向与几何一起存储，因此 `VERSION` 从 2 走到 3：旧格式缓存首次打开即按版本不兼容拒绝并重建。
 
 先将 `PIXSTRIDE_TEST_ROOT` 设为 Git 外的专用目录，再生成自己拥有的 GUI 输入：
 

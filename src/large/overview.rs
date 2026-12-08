@@ -144,7 +144,7 @@ mod tests {
     use super::*;
 
     fn size(width: u32, height: u32) -> StreamSize {
-        StreamSize { width, height }
+        StreamSize::new(width, height)
     }
 
     /// 采样因子公式与缓冲上界：48k 得 64 → 750×500 → 1.5 MiB；任何几何不得越过 4 MiB 预算。

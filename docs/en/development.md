@@ -1,6 +1,6 @@
 [English](development.md) | [简体中文](../zh-CN/development.md)
 
-<!-- doc-id: development; revision: 37; status: fullscreen-review -->
+<!-- doc-id: development; revision: 38; status: fullscreen-review -->
 
 # Development status and checks
 
@@ -167,9 +167,18 @@ clipboard is marked `#[ignore]`: **the default `cargo test` never writes to the 
 turn it 90° clockwise / counter-clockwise (`RotateClockwise` / `RotateCounterClockwise`); the context menu offers the
 same three actions, so a menu row and its key are one meaning, not two. All three are display-only transforms: nothing
 is written to disk, nothing is re-decoded, the texture is untouched, and only how the UV is read changes. `0` resets the
-orientation together with any extra zoom and pan, and opening another image returns to the identity orientation on its
-own, because `Shared::activate_view` treats a new selection as a fresh view — so rotate before a large picture finishes
-activating and the rotation is legitimately cleared, which the tile readback probe has to sequence around.
+orientation together with any extra zoom and pan, and opening another image returns to the orientation the picture
+arrives with, because `Shared::activate_view` takes that start value with the pixel size and treats a new selection as a
+fresh view. The ordinary path passes the identity — its pixels already have EXIF baked in — while the tile path passes
+the direction stored with the pyramid, so a portrait phone JPEG opens upright and is not spun back to landscape by `0`.
+Rotate before a large picture finishes activating and the rotation is still legitimately cleared, which the tile
+readback probes have to sequence around.
+`ViewOrientation::from_exif` is the single point where an EXIF code becomes a view element, and it returns `None`
+outside 1..=8 rather than defaulting a bad code to upright. Keys compose on top of the start value with the existing
+`composed(outer = user, inner = current)`, so the result is `user ∘ base`. The other order, `base ∘ user`, draws the
+wrong picture, and every older interaction sequence starts from the identity where the two agree — so
+`app::interaction_tests::user_keys_compose_over_the_native_direction_not_under_it` starts from EXIF 2, where
+`user ∘ base` is 7 and `base ∘ user` is 5.
 The full D4 model (signed permutation matrices, the same group as EXIF Orientation 1..=8) lives in
 `src/view_transform.rs`. A 90°/270° turn needs more than a reversed rectangle: `VSTile` and `VSTileArray` interpolate
 position and uv from the same `corner`, and for those two elements the uv axes must also swap. The constant buffers
@@ -182,8 +191,12 @@ Before that slot existed, wiring the key up rendered an axis-transposed blend (a
 (0/90/180/270/360 plus mirror-then-rotate and rotate-then-mirror, which differ because D4 is not abelian) bit-exactly on
 all four channels, including the zoom anchor re-checked at 2× with nearest sampling while rotated; and the ignored
 release probe `renderer::d3d11::tests::release_tile_rotation_gpu_readback` reads back 34,833 pixels of the tile path at
-90° with a client sized to the rotated display, so the expectation contains no centering arithmetic. That probe is not
-one of the 13 gate steps and runs explicitly.
+90° with a client sized to the rotated display, so the expectation contains no centering arithmetic.
+`renderer::d3d11::tests::release_tile_exif_orientation_gpu_readback` is the orientation-carrying twin: it generates
+1025 × 769 JPEGs with EXIF 1/2/3/6/8, lets the pyramid reach Ready so the native direction is applied, then reads all
+four channels back at native, `R`, `H` and `H`-then-`R`, comparing each screen pixel against the already-baked
+`decode_wic` frame through per-key definition formulas instead of the matrix under test. Neither probe is one of the
+13 gate steps; both run explicitly.
 The window remembers its position and size in `state.json` under `%LOCALAPPDATA%\Pixstride`: four integers
 (`x`, `y`, `width`, `height`) written by hand instead of through a serialization dependency, so writer and parser stay
 one rule. On exit the rectangle comes from `GetWindowPlacement`'s normal-position field, so closing the program while

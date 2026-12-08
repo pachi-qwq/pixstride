@@ -77,7 +77,10 @@ pub(crate) struct RenderSnapshot {
     pub(crate) view_mode: ViewMode,
     pub(crate) zoom: f64,
     pub(crate) pan: (f64, f64),
-    /// 显示方向（R / Shift+R / H）。只影响几何与 UV，不改文件、不改解码像素，切图即回到恒等。
+    /// 显示方向（R / Shift+R / H）。只影响几何与 UV，不改文件、不改解码像素。
+    /// 起点与复位值是当前像素源的**原生方向**（`Viewed::base`）：静态路径恒为恒等，
+    /// 瓦片路径是源图的 EXIF 方向，于是 `user ∘ base` 而不是 `base ∘ user`——顺序写反会画错，
+    /// 见 `app::interaction_tests::user_keys_compose_over_the_native_direction_not_under_it`。
     pub(crate) orientation: ViewOrientation,
     /// 放大取样模式：false = 双线性（默认，与历史行为逐字节一致），true = 最近邻，用于逐像素查看。
     /// 这是显示偏好，**不随切图复位**：连续对比多张图的像素时不该被切图打断。
@@ -105,14 +108,34 @@ pub(crate) enum FrameStep {
     Backward,
 }
 
+/// 已接受图片的像素源：选择代际、纹理尺寸，以及该纹理的**原生方向**（视图复位的落点）。
+///
+/// 两条接受路径给出的两个字段口径不同，这是刻意的不对称，读代码时最容易看漏：
+///
+/// * 静态路径（`renderer::d3d11` 的解码上屏与 GPU 命中）的 `source` 是**已经烘焙过 EXIF 方向**的
+///   像素尺寸——`apply_orientation_bgra` 已经把方向写进像素，纹理里没有方向可再施加，所以它的
+///   `base` 恒为 `IDENTITY`。
+/// * 瓦片路径（`renderer::tiles`）的 `source` 是金字塔的**原生（解码序）**尺寸，像素一个字没动，
+///   方向必须由 `base` 带进视图。
+///
+/// 传反了会怎样：给静态路径配一个非恒等 base，等于把同一张图转两次；给瓦片路径传显示尺寸当
+/// source，Fit/100% 的适配矩形会比瓦片网格多出/少掉一档，缩放锚点跟着错位。
+/// `app::interaction_tests::the_two_accept_paths_keep_their_documented_asymmetry` 按这条断言钉住。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Viewed {
+    generation: u64,
+    source: (u32, u32),
+    base: ViewOrientation,
+}
+
 struct PendingState {
     animation_control: AnimationControl,
     // 单槽邮箱：只保留最新一次按键方向，Render Thread 取走即清空。
     // 连按不会累积出无界待办，也不会让同一按键被后续帧重复消费。
     animation_step: Option<FrameStep>,
     snapshot: RenderSnapshot,
-    // 只描述已接受图片的显示尺寸，不是目标选择；GIF 换帧不改变它。
-    view_image: Option<(u64, (u32, u32))>,
+    // 只描述已接受图片的像素源（尺寸与原生方向），不是目标选择；GIF 换帧不改变它。
+    view_image: Option<Viewed>,
     // Ctrl+C 的取源。这里**只存 Weak**：CPU 缓存与渲染线程才是像素的持有者，
     // UI 多攥一份强引用会让已被淘汰的缓冲继续占着预算，而内存 accounting 看不见那一份。
     displayed: Option<Weak<DecodedImage>>,
@@ -475,10 +498,15 @@ impl Shared {
     /// Renderer 接受新图片后同步最终尺寸并重置额外视图；GPU 命中与解码共用此入口。
     /// 返回同一锁下的最新几何，避免上传期间的输入或 Resize 被旧批次覆盖。
     /// 仅真实图片选择改变时重置；动画输出从不调用此方法。
+    ///
+    /// `base` 是这份像素源的**原生方向**，它同时是复位值与"像素里还剩多少方向没施加"的声明：
+    /// 静态路径传 `IDENTITY`（像素已烘焙），瓦片路径传索引里的 EXIF 方向。传错不会崩，但用户
+    /// 会看到一张歪图，所以 `Viewed` 的注释把这条不对称写在了类型上。
     pub(crate) fn activate_view(
         &self,
         generation: u64,
         size: (u32, u32),
+        base: ViewOrientation,
     ) -> Option<RenderSnapshot> {
         let mut p = self.pending();
         if size.0 == 0
@@ -488,12 +516,19 @@ impl Shared {
         {
             return None;
         }
-        if p.view_image != Some((generation, size)) {
-            p.view_image = Some((generation, size));
+        let viewed = Viewed {
+            generation,
+            source: size,
+            base,
+        };
+        if p.view_image != Some(viewed) {
+            p.view_image = Some(viewed);
             p.snapshot.zoom = 1.0;
             p.snapshot.pan = (0.0, 0.0);
-            // 新选择一律回到不旋转、不镜像，和额外的 Zoom/Pan 复位同一条规则。
-            p.snapshot.orientation = ViewOrientation::IDENTITY;
+            // 新选择一律回到像素源的**原生方向**，和额外的 Zoom/Pan 复位同一条规则。
+            // 恒等仍是静态路径的复位落点（它的 base 恒为 IDENTITY），所以普通图片行为逐字不变；
+            // 带 EXIF 的超大 JPEG 因此一打开就是正着的，而不是先歪一下再等用户按键。
+            p.snapshot.orientation = base;
         }
         Some(p.snapshot)
     }
@@ -561,9 +596,25 @@ impl Shared {
         self.pending().animation_control.user_paused
     }
 
-    /// 当前视图正在显示的图片（世代与像素尺寸）。还没上图时返回 `None`，标题栏据此省略尺寸段。
+    /// 当前视图正在显示的图片（世代与**像素源尺寸**）。还没上图时返回 `None`。
+    ///
+    /// 像素源尺寸按 `Viewed` 的口径：静态路径是烘焙后的显示尺寸、瓦片路径是原生尺寸。
+    /// 要给用户看的那个尺寸用 `viewed_display_size`；这条只给用例读，生产路径不显示像素源尺寸。
+    #[cfg(test)]
     pub(crate) fn viewed_image(&self) -> Option<(u64, (u32, u32))> {
-        self.pending().view_image
+        self.pending()
+            .view_image
+            .map(|viewed| (viewed.generation, viewed.source))
+    }
+
+    /// 当前图片在**原生方向**下的显示尺寸，即用户刚打开图片、还没按 R/H 时看到的宽高。
+    ///
+    /// 标题栏用它：静态路径的像素已烘焙，所以它就是纹理尺寸（与历史逐字一致）；瓦片路径按索引
+    /// 里的 EXIF 方向换算，于是同一个 EXIF 6 的文件，两条路径报出同一个尺寸。用户按键**不**改它
+    /// ——那是"这张图本身多大"，不是"现在屏幕横竖"。还没上图时返回 `None`。
+    pub(crate) fn viewed_display_size(&self) -> Option<(u32, u32)> {
+        let viewed = self.pending().view_image?;
+        Some(viewed.base.display_size(viewed.source))
     }
 
     /// Ctrl+C 的取源：升级 Weak 得到当前显示的那张解码图。拿不到就返回 `None`
@@ -576,9 +627,9 @@ impl Shared {
     /// 传入当前显示方向，因此旋转后的滚轮缩放仍以光标处的画面为不动点。
     pub(crate) fn zoom_at(&self, factor: f64, point: (f64, f64)) {
         self.publish(RequestOrigin::Paint, |p| {
-            if let Some((_, size)) = p.view_image {
+            if let Some(viewed) = p.view_image {
                 let geometry = crate::view_transform::ViewGeometry::new(
-                    size,
+                    viewed.source,
                     (p.snapshot.width, p.snapshot.height),
                     p.snapshot.view_mode,
                     p.snapshot.orientation,
@@ -663,12 +714,18 @@ impl Shared {
     }
 
     /// 0：把视图整体复位到"适应窗口"，包含方向；最近邻是显示偏好，不在此列。
+    ///
+    /// 方向复位到**原生方向**而不是恒等：竖拍的超大 JPEG（EXIF 6/8）按 0 之后仍然是竖的，
+    /// 只是回到"没被用户转过"的那一档。静态路径的原生方向恒为恒等（像素已烘焙），所以这条
+    /// 对普通图片与历史逐字相同。
     pub(crate) fn reset_view(&self) {
         self.publish(RequestOrigin::KeyInput, |pending| {
             pending.snapshot.view_mode = ViewMode::Fit;
             pending.snapshot.zoom = 1.0;
             pending.snapshot.pan = (0.0, 0.0);
-            pending.snapshot.orientation = ViewOrientation::IDENTITY;
+            pending.snapshot.orientation = pending
+                .view_image
+                .map_or(ViewOrientation::IDENTITY, |viewed| viewed.base);
         });
     }
 
@@ -797,9 +854,9 @@ impl Shared {
         };
         self.publish(origin, |pending| {
             if width > 0 && height > 0 {
-                if let Some((_, size)) = pending.view_image {
+                if let Some(viewed) = pending.view_image {
                     if let Some(pan) = crate::view_transform::resized_pan_oriented(
-                        size,
+                        viewed.source,
                         pending.last_viewport,
                         (width, height),
                         pending.snapshot.view_mode,
@@ -1744,11 +1801,7 @@ fn refresh_image_title(
     path: &std::path::Path,
 ) {
     let snapshot = context.shared.current_snapshot();
-    let size = context
-        .shared
-        .viewed_image()
-        .map(|(_, size)| size)
-        .unwrap_or((0, 0));
+    let size = context.shared.viewed_display_size().unwrap_or((0, 0));
     let position = context
         .navigation
         .directory
@@ -2243,7 +2296,7 @@ fn set_window_title(hwnd: windows::Win32::Foundation::HWND, title: &str) {
 pub(crate) mod tests {
     use super::{
         CompletionEvent, CompletionSignal, Metrics, PendingState, RenderSnapshot, Shared,
-        WakeEvent, run_render_worker, window_title,
+        ViewOrientation, WakeEvent, run_render_worker, window_title,
     };
     use anyhow::{Context, Result};
     use std::{
@@ -2350,7 +2403,7 @@ pub(crate) mod tests {
     fn large_source_reset_and_center_zoom_do_not_reuse_an_old_pan() -> Result<()> {
         let (shared, _event) = test_shared()?;
         shared.resize(1000, 600);
-        shared.activate_view(0, (400, 200));
+        shared.activate_view(0, (400, 200), ViewOrientation::IDENTITY);
         shared.set_image_generation(4);
         shared.pan_by(10.0, 20.0);
         shared.zoom_by(2.0);
@@ -2368,7 +2421,7 @@ pub(crate) mod tests {
         });
         // 请求尚未就绪时保留旧画面；接受新预览的同一入口才重置普通图/Tile 的视图。
         assert_eq!(shared.current_snapshot().pan, (20.0, 40.0));
-        shared.activate_view(4, (20000, 65));
+        shared.activate_view(4, (20000, 65), ViewOrientation::IDENTITY);
         assert_eq!(shared.current_snapshot().pan, (0.0, 0.0));
         assert_eq!(shared.current_snapshot().zoom, 1.0);
         shared.set_image_generation(5);
@@ -2576,8 +2629,12 @@ pub(crate) mod tests {
         let restored = shared.current_snapshot();
         assert_eq!((restored.width, restored.height), (1200, 800));
         assert!(shared.can_present_image_generation(7));
-        assert!(shared.activate_view(7, (64, 64)).is_some());
-        assert_eq!(shared.pending().view_image, Some((7, (64, 64))));
+        assert!(
+            shared
+                .activate_view(7, (64, 64), ViewOrientation::IDENTITY)
+                .is_some()
+        );
+        assert_eq!(shared.viewed_image(), Some((7, (64, 64))));
         Ok(())
     }
 
@@ -3047,7 +3104,7 @@ pub(crate) mod tests {
                 "恢复可见时抢占了前台焦点，量具在用户桌面上不该有这样的副作用"
             );
             assert_eq!(
-                shared.pending().view_image,
+                shared.viewed_image(),
                 Some((target, (64, 64))),
                 "最小化后最终目标没有真正上图"
             );
@@ -4065,7 +4122,7 @@ pub(crate) mod tests {
                     // 松键到最终正确画面真正上图的收尾时间；为 0 量级说明松键时画面已经就位。
                     settle_us.push(released_at.elapsed().as_micros() as u64);
                     assert_eq!(
-                        shared.pending().view_image,
+                        shared.viewed_image(),
                         Some((target, (width, height))),
                         "第 {pass} 趟 direction={direction:+} 松键后画面仍停留在旧选择"
                     );
@@ -4361,7 +4418,7 @@ pub(crate) mod tests {
                     |_| presented_generation(&watch) == generation,
                 )?;
                 assert_eq!(
-                    shared.pending().view_image,
+                    shared.viewed_image(),
                     Some((generation, (width, height))),
                     "复核扫描在 {} 处留在旧画面",
                     file_name(path)

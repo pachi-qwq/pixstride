@@ -1,6 +1,6 @@
 [English](../en/development.md) | [简体中文](development.md)
 
-<!-- doc-id: development; revision: 37; status: fullscreen-review -->
+<!-- doc-id: development; revision: 38; status: fullscreen-review -->
 
 # 开发状态与检查
 
@@ -130,8 +130,15 @@ ID 由表内位置决定且必须从 1 起连续，测试会钉住这一点（�
 显示方向有三个键：`H` 沿屏幕竖直轴镜像（`WindowAction::FlipHorizontal`），`R`/`Shift+R` 顺时针与逆时针转 90°
 （`RotateClockwise` / `RotateCounterClockwise`）；右键菜单给的是同样三个动作，所以菜单行与按键是一个语义而不是两个。
 三者都是纯显示变换——不写文件、不重新解码、不改纹理，只换 UV 的读法。`0` 会把方向连同额外 Zoom/Pan 一起复位，
-切到另一张图也自动回到恒等方向，因为 `Shared::activate_view` 把新选择当作一次全新视图——所以大图还没激活完就先转，
-方向会被这条规则正当清掉，瓦片回读探针的时序就是照着这个排的。方向的完整 D4 模型（带符号置换矩阵，
+切到另一张图则回到这张图**自带的方向**，因为 `Shared::activate_view` 连同像素尺寸一起接受这个起点值，
+并把新选择当作一次全新视图。静态路径交来的是恒等（它的像素已经烘焙过 EXIF），瓦片路径交来的是随金字塔存下来的
+方向，于是竖拍的手机图一打开就是正的，按 `0` 也不会被拍回横图。大图还没激活完就先转，方向仍会被这条规则正当清掉，
+瓦片回读探针的时序就是照着这个排的。EXIF 编号变成视图元素只有 `ViewOrientation::from_exif` 这一个入口，
+1..=8 之外返回 `None`，谁都不能把一个坏编号默认成"正常方向"。按键继续走既有的
+`composed(outer = 用户操作, inner = 当前方向)`，所以结果是 `user ∘ base`；反过来写成 `base ∘ user` 会画错，
+而过去每一条交互序列都从恒等起步、两种顺序在那儿恰好相同——
+`app::interaction_tests::user_keys_compose_over_the_native_direction_not_under_it` 从 EXIF 2 起算把它钉住，
+那里 `user ∘ base` 是 7、`base ∘ user` 是 5。方向的完整 D4 模型（带符号置换矩阵，
 与 EXIF Orientation 1..=8 同一个群）在 `src/view_transform.rs`。90°/270° 光有"反向的矩形"不够：
 `VSTile` 与 `VSTileArray` 用同一个 `corner` 同时插值 position 与 uv，这两档还要求 uv 的两根轴跟着交换。
 于是两套常量缓冲各多出一个槽位——单图是 `QuadConstants::swap_uv`（缓冲从 32 字节变 48 字节），
@@ -143,7 +150,11 @@ ID 由表内位置决定且必须从 1 起连续，测试会钉住这一点（�
 （0/90/180/270/360，以及先镜像再转、先转再镜像——D4 非交换所以两者不同）逐通道钉住，
 并在旋转态下以最近邻取样复核 2 倍缩放的锚点；另有一条被 `#[ignore]` 的 Release 探针
 `renderer::d3d11::tests::release_tile_rotation_gpu_readback`，把客户区取成**旋转后的显示尺寸**，
-逐位回读瓦片路径的 34,833 个像素，期望值里因此不出现任何居中算术。该探针不在 13 步门禁之内，需要显式运行。
+逐位回读瓦片路径的 34,833 个像素，期望值里因此不出现任何居中算术。
+`renderer::d3d11::tests::release_tile_exif_orientation_gpu_readback` 是它带方向的双胞胎：生成 EXIF 1/2/3/6/8 的
+1025 × 769 JPEG，先让金字塔走到 Ready 使原生方向生效，再在原生、`R`、`H`、`H` 接 `R` 四种视图下回读全部四个通道，
+每个屏幕像素都按"每步按键的定义式"与已经烘焙过方向的 `decode_wic` 整帧相比，而不是用被测的矩阵算期望。
+两条探针都不在 13 步门禁之内，需要显式运行。
 窗口把位置与尺寸记在 `%LOCALAPPDATA%\Pixstride` 下的 `state.json`：四个整数（`x`、`y`、`width`、`height`）手写扁平
 JSON 而不是引入序列化依赖，这样写出端与解析端只有一条规则。退出时取 `GetWindowPlacement` 的正常态矩形，所以最大化
 状态下关掉程序不会记下一个铺满屏幕的坐标。启动时把记下的矩形按当前虚拟桌面钳制回来，并保留 48 像素的可见余量——

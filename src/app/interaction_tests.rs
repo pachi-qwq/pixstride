@@ -204,7 +204,11 @@ fn orientation_is_view_only_state_and_resets_with_a_new_selection() -> Result<()
     shared.resize(800, 600);
     shared.set_image_generation(1);
     assert!(shared.claim_image_generation(1));
-    assert!(shared.activate_view(1, (400, 200)).is_some());
+    assert!(
+        shared
+            .activate_view(1, (400, 200), ViewOrientation::IDENTITY)
+            .is_some()
+    );
     assert_eq!(
         shared.current_snapshot().orientation,
         ViewOrientation::IDENTITY
@@ -269,12 +273,208 @@ fn orientation_is_view_only_state_and_resets_with_a_new_selection() -> Result<()
     );
     shared.set_image_generation(2);
     assert!(shared.claim_image_generation(2));
-    assert!(shared.activate_view(2, (300, 500)).is_some());
+    assert!(
+        shared
+            .activate_view(2, (300, 500), ViewOrientation::IDENTITY)
+            .is_some()
+    );
     assert_eq!(
         shared.current_snapshot().orientation,
         ViewOrientation::IDENTITY
     );
     Ok(())
+}
+
+/// 带原生方向时，R / Shift+R / H 都作用在**已经转正的画面**上：结果 = `user ∘ base`。
+///
+/// 顺序反过来（`base ∘ user`）会画错，而 D4 不可交换——现有全部交互用例的起点都是恒等方向，
+/// 恒等在两个顺序下结果相同，所以那批用例抓不到写反。这里的期望按"先把画面转正、再按屏幕按键"
+/// 手写：base=2（水平镜像）后按 R 是**显示 7**（副对角转置），写成显示 5 就是顺序反了。
+#[test]
+fn user_keys_compose_over_the_native_direction_not_under_it() -> Result<()> {
+    let (shared, _wake) = tests::test_shared()?;
+    shared.resize(800, 600);
+    let codes = |s: &Shared| s.current_snapshot().orientation.exif_code();
+
+    // base = EXIF 2（镜像）：打开即镜像，R 之后是 7 而不是 5。
+    shared.set_image_generation(1);
+    assert!(shared.claim_image_generation(1));
+    shared.activate_view(1, (400, 200), ViewOrientation::from_exif(2).unwrap());
+    assert_eq!(codes(&shared), 2, "打开后应停在原生方向上");
+    shared.rotate_view(true);
+    assert_eq!(
+        codes(&shared),
+        7,
+        "R 必须作用在转正后的画面上：user ∘ base = 7，写成 base ∘ user 才会是 5"
+    );
+    // 逆着按回去：Shift+R 是 R 的逆元，回到原生方向而不是恒等。
+    shared.rotate_view(false);
+    assert_eq!(codes(&shared), 2);
+    // 在转正的画面上再镜像 = 显示 1（镜像自己抵消），base ∘ user 同样给 1，所以这条不区分顺序，
+    // 留着是为了说明"抵消"仍然成立，真正的判据是上面那条。
+    shared.flip_view();
+    assert_eq!(codes(&shared), 1);
+    shared.flip_view();
+    assert_eq!(codes(&shared), 2);
+
+    // base = EXIF 6（竖拍）：R → 3、再 R → 8、四次 R 回到 6（不是回到 1）。
+    shared.set_image_generation(2);
+    assert!(shared.claim_image_generation(2));
+    shared.activate_view(2, (400, 200), ViewOrientation::from_exif(6).unwrap());
+    assert_eq!(codes(&shared), 6);
+    for expected in [3u16, 8, 1, 6] {
+        shared.rotate_view(true);
+        assert_eq!(
+            codes(&shared),
+            expected,
+            "从 EXIF 6 起算的第 {expected} 档不符"
+        );
+    }
+    // H 落在转正后的画面上：显示 6 再镜像是 5（`composed(FLIP, ROTATE_90)`）。
+    shared.flip_view();
+    assert_eq!(codes(&shared), 5, "镜像必须叠在当前朝向上");
+    shared.flip_view();
+    assert_eq!(codes(&shared), 6);
+
+    // base = EXIF 8：Shift+R 再转 90° 逆时针 = 累计 180° ⇒ 显示 3。
+    shared.set_image_generation(3);
+    assert!(shared.claim_image_generation(3));
+    shared.activate_view(3, (400, 200), ViewOrientation::from_exif(8).unwrap());
+    shared.rotate_view(false);
+    assert_eq!(codes(&shared), 3);
+    Ok(())
+}
+
+/// 切图与 `0` 都复位到**原生方向**：竖拍的超大 JPEG 不会被拍回横图。
+///
+/// 静态路径（base 恒为恒等）的复位落点仍是恒等，与历史逐字相同；这条同时钉住"复位值取自
+/// `Viewed::base`"而不是写死的 `IDENTITY`。
+#[test]
+fn reset_and_new_selection_land_on_the_native_direction() -> Result<()> {
+    let base = ViewOrientation::from_exif(6).unwrap();
+    let (shared, _wake) = tests::test_shared()?;
+    shared.resize(800, 600);
+    shared.set_image_generation(1);
+    assert!(shared.claim_image_generation(1));
+    shared.activate_view(1, (4000, 3000), base);
+    assert_eq!(
+        shared.current_snapshot().orientation,
+        base,
+        "打开 EXIF 6 的图必须先转正"
+    );
+    // 用户转、翻、缩放、平移之后按 0：回到原生方向那一档。
+    shared.rotate_view(true);
+    shared.flip_view();
+    shared.zoom_at(3.0, (120.0, 90.0));
+    shared.pan_by(40.0, -12.0);
+    assert_ne!(shared.current_snapshot().orientation, base);
+    shared.reset_view();
+    let after = shared.current_snapshot();
+    assert_eq!(after.orientation, base, "0 键把竖图拍回横图了");
+    assert_eq!((after.zoom, after.pan), (1.0, (0.0, 0.0)));
+    assert_eq!(after.view_mode, ViewMode::Fit);
+    // 切图复位：同一张图重开也停在原生方向。
+    shared.rotate_view(true);
+    shared.set_image_generation(2);
+    assert!(shared.claim_image_generation(2));
+    shared.activate_view(2, (4000, 3000), base);
+    assert_eq!(shared.current_snapshot().orientation, base);
+    // 换到一张没有方向的图（静态路径的 base = 恒等）：复位落点跟着换，不残留上一张的方向。
+    shared.set_image_generation(3);
+    assert!(shared.claim_image_generation(3));
+    shared.activate_view(3, (800, 600), ViewOrientation::IDENTITY);
+    assert_eq!(
+        shared.current_snapshot().orientation,
+        ViewOrientation::IDENTITY
+    );
+    // 还没接受任何图片时按 0，仍然是恒等，不 panic 也不借用上一张的方向。
+    let (fresh, _wake) = tests::test_shared()?;
+    fresh.resize(640, 480);
+    fresh.rotate_view(true);
+    fresh.reset_view();
+    assert_eq!(
+        fresh.current_snapshot().orientation,
+        ViewOrientation::IDENTITY
+    );
+    Ok(())
+}
+
+/// 两条接受路径的尺寸口径不对称，而**用户看到的尺寸必须一致**：
+/// 瓦片路径交原生尺寸 + EXIF 方向，静态路径交已烘焙尺寸 + 恒等。
+///
+/// 标题栏、Fit/100% 的基础倍率与缩放锚点都按复合后的显示尺寸算。传反了会怎样：瓦片路径交显示
+/// 尺寸，Fit 会按错的边长算倍率（下面那条 scale 断言就是量这个的）；静态路径交非恒等 base，
+/// 同一张图就被转了两次。
+#[test]
+fn the_two_accept_paths_keep_their_documented_asymmetry() -> Result<()> {
+    let native = (4000u32, 3000u32);
+    let client = (1000u32, 750u32);
+    let exif6 = ViewOrientation::from_exif(6).unwrap();
+    // 瓦片入口：金字塔是解码序，所以 source 是原生尺寸、base 是 EXIF 方向。
+    let (tiles, _wake) = tests::test_shared()?;
+    tiles.resize(client.0, client.1);
+    tiles.set_image_generation(1);
+    assert!(tiles.claim_image_generation(1));
+    tiles.activate_view(1, native, exif6);
+    assert_eq!(
+        tiles.viewed_image(),
+        Some((1, native)),
+        "瓦片路径交给视图的必须是原生尺寸"
+    );
+    assert_eq!(
+        tiles.viewed_display_size(),
+        Some((3000, 4000)),
+        "标题栏必须报复合后的显示尺寸（竖图就是竖的）"
+    );
+    // 静态入口：像素已按 EXIF 烘焙，所以 source 已经是显示尺寸、base 恒为恒等。
+    let (still, _wake) = tests::test_shared()?;
+    still.resize(client.0, client.1);
+    still.set_image_generation(1);
+    assert!(still.claim_image_generation(1));
+    still.activate_view(1, (3000, 4000), ViewOrientation::IDENTITY);
+    assert_eq!(still.viewed_image(), Some((1, (3000, 4000))));
+    assert_eq!(
+        still.viewed_display_size(),
+        Some((3000, 4000)),
+        "同一个文件的两条入口必须报出同一个标题尺寸"
+    );
+    // Fit 的基础倍率按复合后的显示尺寸算：竖幅 3000×4000 在 1000×750 里由高度封顶。
+    let transform = crate::view_transform::ViewTransform::oriented;
+    let fit = transform(native, client, ViewMode::Fit, 1.0, (0.0, 0.0), exif6).expect("几何应有效");
+    assert_eq!(fit.scale, 750.0 / 4000.0);
+    // 若把 base 配成恒等（漏掉方向），倍率就变成按横幅算的 1000/4000——这正是传反的症状。
+    let wrong = transform(
+        native,
+        client,
+        ViewMode::Fit,
+        1.0,
+        (0.0, 0.0),
+        ViewOrientation::IDENTITY,
+    )
+    .expect("几何应有效");
+    assert_eq!(wrong.scale, 1000.0 / 4000.0);
+    assert_ne!(fit.scale, wrong.scale);
+    // 缩放锚点也走同一条复合几何：光标下那个**原图点**在缩放前后必须仍在光标下。
+    let geometry = crate::view_transform::ViewGeometry::new(native, client, ViewMode::Fit, exif6);
+    let point = (480.0, 610.0);
+    let (zoom, pan) =
+        crate::view_transform::zoom_at_oriented(geometry, 1.0, (0.0, 0.0), 2.0, point)
+            .expect("锚点缩放应有效");
+    let before = transform(native, client, ViewMode::Fit, 1.0, (0.0, 0.0), exif6).unwrap();
+    let after = transform(native, client, ViewMode::Fit, zoom, pan, exif6).unwrap();
+    let stays = |view: crate::view_transform::ViewTransform| {
+        view.view_to_source(view.client_to_image(point))
+    };
+    near(stays(after), stays(before));
+    Ok(())
+}
+
+/// `near` 的本地替身：本模块没有引入 view_transform 的测试辅助函数。
+fn near(actual: (f64, f64), expect: (f64, f64)) {
+    assert!(
+        (actual.0 - expect.0).abs() < 1e-6 && (actual.1 - expect.1).abs() < 1e-6,
+        "几何不符：{actual:?} vs {expect:?}"
+    );
 }
 
 /// 旋转后的滚轮缩放仍以光标处那个**画面点**为不动点。
@@ -295,7 +495,11 @@ fn wheel_zoom_keeps_the_picture_point_under_the_cursor_for_every_orientation() -
             assert!(shared.claim_image_generation(generation));
             assert!(
                 shared
-                    .activate_view(generation, (source.0 as u32, source.1 as u32))
+                    .activate_view(
+                        generation,
+                        (source.0 as u32, source.1 as u32),
+                        ViewOrientation::IDENTITY,
+                    )
                     .is_some()
             );
             for _ in 0..turns {
@@ -487,7 +691,11 @@ fn real_key_presses_rotate_and_flip_through_the_production_path() -> Result<()> 
         shared.resize(800, 600);
         shared.set_image_generation(1);
         assert!(shared.claim_image_generation(1));
-        assert!(shared.activate_view(1, (640, 360)).is_some());
+        assert!(
+            shared
+                .activate_view(1, (640, 360), ViewOrientation::IDENTITY)
+                .is_some()
+        );
         assert_eq!(
             shared.current_snapshot().orientation,
             ViewOrientation::IDENTITY

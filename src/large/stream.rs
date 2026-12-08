@@ -4,6 +4,11 @@
 //! PNG 走 `png` crate 的行解码 + 行批流水线；JPEG/TIFF 走 WIC 的条带（band）`CopyPixels`。
 //! 两条行来源共用同一个输出契约：按行号升序、每行 `width * 4` 字节的预乘 BGRA，恰好交付
 //! `height` 行。容器一律由魔术字节判定，不看扩展名。
+//!
+//! EXIF 方向属于几何而不属于像素：`StreamSize` 携带源图原生方向（JPEG 读 APP1 标签 274，
+//! TIFF/PNG 给确定值 1），而行来源永远按解码序交付。把方向烘焙进像素需要同时持有整幅帧
+//! （镜像/180° 要倒带序，5..8 还要换轴），那正是这条路径要避免的事；方向由视图层的
+//! `destination` 与 `swap_uv` 复合，静态路径才走 `apply_orientation_bgra` 那一步。
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::{
@@ -52,10 +57,51 @@ impl Container {
 }
 
 /// 解码前已经验证的几何信息（任意受支持容器）；不携带整个文件或 COM 接口。
+///
+/// `orientation` 是**源图的原生 EXIF 方向**（1..=8），不是当前显示方向：条带行来源永远按解码序
+/// 交付像素（行序契约在 `scan` 的文档注释里，`scan_wic_bands` 逐条实现它），方向只随几何往下走，
+/// 由视图层复合。
+/// 字段是私有的，只有 `new` / `oriented` 两个入口，且 `oriented` 拒绝 1..=8 之外的编号——
+/// 非法方向在这条链上无法被表示出来，磁盘索引与渲染因此不可能拿到需要"再猜一次"的值。
+/// TIFF/PNG 在本路径没有方向语义（`inspect_tiff` 不读标签 274，PNG 没有等价标签），一律给确定值 1，
+/// 不留 `Option`：留 `Option` 会让每个下游都要写"不知道方向时怎么办"。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StreamSize {
     pub(crate) width: u32,
     pub(crate) height: u32,
+    orientation: crate::view_transform::ViewOrientation,
+}
+
+impl StreamSize {
+    /// 无方向（EXIF 1）的几何：PNG、TIFF 与所有既有调用点用它，与改动前的裸字面量逐位等价。
+    pub(crate) fn new(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            orientation: crate::view_transform::ViewOrientation::IDENTITY,
+        }
+    }
+
+    /// 带原生方向的几何；`code` 落在 1..=8 之外直接报错，不把非法方向带进金字塔。
+    pub(crate) fn oriented(width: u32, height: u32, code: u16) -> Result<Self> {
+        let orientation = crate::view_transform::ViewOrientation::from_exif(code)
+            .with_context(|| format!("EXIF 方向 {code} 不是 1–8 的合法值"))?;
+        Ok(Self {
+            width,
+            height,
+            orientation,
+        })
+    }
+
+    /// 源图原生方向，视图复用的正是这一个值。
+    pub(crate) fn orientation(self) -> crate::view_transform::ViewOrientation {
+        self.orientation
+    }
+
+    /// 原生方向的 EXIF 编号（恒为 1..=8）；写进磁盘索引的就是它。
+    pub(crate) fn exif_orientation(self) -> u16 {
+        self.orientation.exif_code()
+    }
 }
 
 /// 解码器内部限制和调用方行缓冲限制分开计费；不是整个进程的硬内存上限。
@@ -226,14 +272,15 @@ fn inspect_png(file: &mut File) -> Result<StreamSize> {
         h[24] <= 8 && h[28] == 0,
         "超大 PNG 路径暂不支持 16-bit 或 Adam7 隔行"
     );
-    Ok(StreamSize {
-        width: u32::from_be_bytes(h[16..20].try_into()?),
-        height: u32::from_be_bytes(h[20..24].try_into()?),
-    })
+    Ok(StreamSize::new(
+        u32::from_be_bytes(h[16..20].try_into()?),
+        u32::from_be_bytes(h[20..24].try_into()?),
+    ))
 }
 
-/// 从 JPEG 段表里取 SOF 的几何。基线（C0）、扩展（C1）与渐进（C2）都支持；精度非 8-bit、
-/// CMYK（4 分量）与找不到 SOF 一律在分配前拒绝，错误文案说明是"暂不支持"而不是"文件损坏"。
+/// 从 JPEG 段表里取 SOF 的几何**与原生 EXIF 方向**。基线（C0）、扩展（C1）与渐进（C2）都支持；
+/// 精度非 8-bit、CMYK（4 分量）与找不到 SOF 一律在分配前拒绝，错误文案说明是"暂不支持"而不是
+/// "文件损坏"。方向 2..8 不拒绝，只记录（见函数内注释）：像素按解码序交付，方向留给视图复合。
 fn inspect_jpeg(path: &Path, file: &mut File, length: u64) -> Result<StreamSize> {
     // SOI 之后的可用字节数；写成 `length.min(cap)` 会在小文件上多读两字节，让 `read_exact`
     // 因为撞到 EOF 而失败——4 KiB 的测试夹具正好会踩到。
@@ -299,17 +346,14 @@ fn inspect_jpeg(path: &Path, file: &mut File, length: u64) -> Result<StreamSize>
                 matches!(marker, 0xc0..=0xc2),
                 "超大 JPEG 路径暂不支持该 JPEG 编码（SOF 0x{marker:02X}），请另存为基线或渐进 JPEG"
             );
-            // 静态路径会先按 EXIF 方向把像素旋转/镜像再交出去（`src/image.rs` 的
-            // `apply_orientation_bgra`），而条带行来源只能按解码顺序自上而下交付：镜像/180° 要把
-            // 带序倒过来，5..8 还要换轴，两者都得先攒下整幅帧，正好违背这条路径存在的理由。
-            // 所以这里在分配前拒绝，而不是悄悄交付一张方向不对的图——两条路径对同一文件
-            // 给出不同方向，等价性判据就从测试失效变成用户看到的错图。
+            // EXIF 方向不再被拒绝，也**不进像素**：条带行来源永远按解码序交付（`scan` 的
+            // 行序契约一字未改），原生方向随几何一起交给金字塔、磁盘索引与视图，由
+            // `destination`（管符号）与 `swap_uv`（管轴序）在渲染时复合。
+            // 静态路径相反：`src/image.rs` 的 `apply_orientation_bgra` 会把方向烘焙进像素，
+            // 那需要一份等长缓冲，也就是攒整幅帧——正是这条路径不能做的事。两条路径因此
+            // 在"显示结果"这一层相等，而不是在"字节序"这一层相等；等价性判据按前者写。
             let orientation = crate::image::parse_jpeg_exif_orientation(path);
-            ensure!(
-                orientation == 1,
-                "超大 JPEG 路径暂不支持 EXIF 方向 {orientation}，请先在图片应用里把方向写进像素再打开"
-            );
-            return Ok(StreamSize { width, height });
+            return StreamSize::oriented(width, height, orientation);
         }
         if marker == 0xda {
             bail!("JPEG 头部没有 SOF 段，无法确定尺寸");
@@ -428,7 +472,10 @@ fn inspect_tiff(file: &mut File, length: u64) -> Result<StreamSize> {
         bits == 8 || bits == 16,
         "超大 TIFF 路径暂不支持 {bits}-bit 位深，请另存为 8-bit 或 16-bit RGB TIFF"
     );
-    Ok(StreamSize { width, height })
+    // TIFF 的 Orientation 是标签 274，本函数只读 256/257/258/262/277，所以这里给**确定值 1**，
+    // 不是"未知"：静态路径同样只按 JPEG 容器查 EXIF（`src/image.rs` 的 `decode_wic`），两条路径
+    // 对同一份 TIFF 得到同一个方向，才不会出现"换个入口打开就歪 90°"。
+    Ok(StreamSize::new(width, height))
 }
 
 /// 容器 + 几何一次读齐；`inspect` 与 `scan` 共用，避免为同一文件重复开两次头。
@@ -958,8 +1005,35 @@ fn consume_rows(
     (rows, convert, visitor, None)
 }
 
+thread_local! {
+    /// 测试专用计数：本线程经 `allocated` 申请过几次、共多少字节。
+    ///
+    /// `allocated` 是这条路径**唯一**的行/条带/像素缓冲入口（PNG 的行批池、预乘缓冲与 WIC 条带
+    /// 都走它），所以"在分配像素缓冲之前就拒绝"是一句可以观测的判断，而不只是措辞。头检自己的
+    /// 段表小缓冲（`inspect_jpeg` 的 `head`/`tail`）故意不经它：那不是像素内存。
+    #[cfg(test)]
+    static PIXEL_ALLOCATIONS: std::cell::Cell<(u32, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// 把本线程的像素缓冲计数清零；紧接着跑一条应当被拒的扫描，再读回来断言仍是 0。
+#[cfg(test)]
+pub(crate) fn reset_pixel_allocations() {
+    PIXEL_ALLOCATIONS.with(|value| value.set((0, 0)));
+}
+
+/// 自上次清零以来本线程经 `allocated` 申请的（次数, 字节数）。
+#[cfg(test)]
+pub(crate) fn pixel_allocations() -> (u32, usize) {
+    PIXEL_ALLOCATIONS.with(|value| value.get())
+}
+
 /// 使用可返回错误的分配，调用方已验证相应资源预算。
 pub(crate) fn allocated(len: usize) -> Result<Vec<u8>> {
+    #[cfg(test)]
+    PIXEL_ALLOCATIONS.with(|value| {
+        let (count, bytes) = value.get();
+        value.set((count + 1, bytes + len));
+    });
     let mut bytes = Vec::new();
     bytes
         .try_reserve_exact(len)
@@ -1257,6 +1331,47 @@ pub(crate) mod tests {
         )
     }
 
+    /// 在 SOI 之后插入一段只含 Orientation=`code` 的 APP1/EXIF，压缩扫描数据逐字节不变。
+    ///
+    /// 与 `image::orientation_tests::Fixture::write` 同一手法（那里是普通尺寸，这里是超大图）：
+    /// 手写 JPEG 等于再造一个编码器，而方向这件事只需要一个段表条目就能钉住。放在 SOI 之后第一段，
+    /// `parse_jpeg_exif_orientation` 先看到它，就不会再去看 WIC 编码器自己写的 APP0/APP1。
+    pub(crate) fn write_exif_orientation(path: &Path, code: u16) -> Result<()> {
+        let bytes = std::fs::read(path)?;
+        anyhow::ensure!(bytes.starts_with(&[0xff, 0xd8]), "夹具不是 JPEG");
+        let mut exif = Vec::new();
+        exif.extend_from_slice(b"Exif\0\0");
+        exif.extend_from_slice(b"II");
+        exif.extend_from_slice(&42u16.to_le_bytes()); // TIFF 版本
+        exif.extend_from_slice(&8u32.to_le_bytes()); // IFD0 紧跟 8 字节头
+        exif.extend_from_slice(&1u16.to_le_bytes()); // 1 条目录项
+        exif.extend_from_slice(&274u16.to_le_bytes()); // Orientation
+        exif.extend_from_slice(&3u16.to_le_bytes()); // SHORT
+        exif.extend_from_slice(&1u32.to_le_bytes()); // 数量
+        exif.extend_from_slice(&code.to_le_bytes()); // 内联值
+        exif.extend_from_slice(&0u16.to_le_bytes());
+        exif.extend_from_slice(&0u32.to_le_bytes()); // 下一个 IFD：无
+        let mut patched = Vec::with_capacity(bytes.len() + exif.len() + 4);
+        patched.extend_from_slice(&bytes[..2]);
+        patched.extend_from_slice(&[0xff, 0xe1]);
+        patched.extend_from_slice(&u16::try_from(exif.len() + 2)?.to_be_bytes());
+        patched.extend_from_slice(&exif);
+        patched.extend_from_slice(&bytes[2..]);
+        std::fs::write(path, patched)?;
+        Ok(())
+    }
+
+    /// 带 EXIF 方向的单页 JPEG 夹具：像素与 `generate_jpeg` 完全相同，只多一段方向 APP1。
+    pub(crate) fn generate_jpeg_oriented(
+        path: &Path,
+        width: u32,
+        height: u32,
+        code: u16,
+    ) -> Result<()> {
+        generate_jpeg(path, width, height)?;
+        write_exif_orientation(path, code)
+    }
+
     /// 多页 TIFF 夹具；`pages` 每一项是一页的尺寸，页与页的像素由 `fixture_pixel` 的 page 位移区分。
     ///
     /// 用 32bppBGRA（直通 alpha）而不是 PBGRA：实测 WIC 的 TIFF 编码器会把请求的 PBGRA 换成
@@ -1285,15 +1400,60 @@ pub(crate) mod tests {
         )
     }
 
-    /// 逐行比对流式输出与 `decode_wic` 全幅输出，容差沿用 PNG 用例的 ±1（预乘舍入）。
+    /// EXIF 方向编号 → "存储在第 (x,y) 的那个像素显示在哪个位置"的定义式。
+    ///
+    /// 这张表按 EXIF 规范独立写出，与 `image::orientation_tests::expected`（既有 oracle，
+    /// 覆盖 1..=8）同一条定义式，**不调用** `ViewOrientation`：等价性判据必须由被测代码之外的
+    /// 东西算出来。否则方向矩阵写反时参照和实现一起错、用例照样绿——这正是带方向的等价性
+    /// 最容易做成假绿的地方。
+    fn exif_display_map(code: u16, x: u32, y: u32, w: u32, h: u32) -> (u32, u32) {
+        match code {
+            2 => (w - 1 - x, y),
+            3 => (w - 1 - x, h - 1 - y),
+            4 => (x, h - 1 - y),
+            5 => (y, x),
+            6 => (h - 1 - y, x),
+            7 => (h - 1 - y, w - 1 - x),
+            8 => (y, w - 1 - x),
+            _ => (x, y),
+        }
+    }
+
+    /// 逐像素比对流式输出与 `decode_wic` 全幅输出，容差沿用 PNG 用例的 ±1（预乘舍入）。
+    ///
+    /// **按方向映射，不按行号直接比**：`decode_wic` 会先把 EXIF 方向烘焙进像素（静态路径的既定
+    /// 语义，代价是攒下整幅帧），而条带行来源永远按解码序交付。于是"流式第 y 行 == 参照第 y 行"
+    /// 只在方向 1 成立；带 2..8 的夹具必须把交付的像素按定义式放回显示序，再与参照整帧比。
+    /// 判据本身没有放宽：仍然是**四通道逐像素**、覆盖整幅、容差 ±1，只是坐标口径换成
+    /// "两条路径显示出来的那张图"——那才是它们应当相遇的那一层。
+    /// 行序契约照旧断言：条带必须严格按解码序恰好交付原生 `height` 行（契约见 `scan` 的文档注释）。
     fn assert_matches_full_decode(
         path: &Path,
         budget: StreamBudget,
         expected_container: Container,
     ) -> Result<usize> {
+        let size = inspect(path)?;
+        let code = size.exif_orientation();
         let reference = wic_full_decode(path)?;
+        let (display_width, display_height) = if (5..=8).contains(&code) {
+            (size.height, size.width)
+        } else {
+            (size.width, size.height)
+        };
+        assert_eq!(
+            (reference.width, reference.height),
+            (display_width, display_height),
+            "静态路径没有按 EXIF {code} 换向，参照与判据不再是同一件事"
+        );
+        let stride = reference.stride as usize;
+        anyhow::ensure!(
+            reference.pixels.len() == stride * reference.height as usize,
+            "参照整帧长度与行跨度不符"
+        );
+        // 流式侧先把解码序的行按定义式摊进显示序缓冲，再一次性与参照比；
+        // 边交付边比会漏掉"两行写到同一个显示位置"这种覆盖错误（镜像/转置才犯得出来）。
+        let mut delivered = vec![0u8; display_width as usize * display_height as usize * 4];
         let mut order = Vec::new();
-        let mut worst = 0u8;
         let report = scan(
             path,
             budget,
@@ -1306,28 +1466,48 @@ pub(crate) mod tests {
                     row.len(),
                     size.width
                 );
-                let at = y as usize * reference.stride as usize;
-                let expected = &reference.pixels[at..at + row.len()];
-                for (actual, expect) in row.iter().zip(expected) {
-                    worst = worst.max(actual.abs_diff(*expect));
+                for x in 0..size.width as usize {
+                    let (dx, dy) = exif_display_map(code, x as u32, y, size.width, size.height);
+                    let at = (dy as usize * display_width as usize + dx as usize) * 4;
+                    delivered[at..at + 4].copy_from_slice(&row[x * 4..x * 4 + 4]);
                 }
-                anyhow::ensure!(
-                    worst <= 1,
-                    "WIC 像素差异超过预乘舍入误差：y={y} 最大差 {worst}"
-                );
                 Ok(())
             },
         )?;
         assert_eq!(report.container, expected_container);
-        assert_eq!(report.rows, reference.height);
         assert_eq!(
-            order,
-            (0..reference.height).collect::<Vec<u32>>(),
-            "行序被打乱"
+            report.rows, size.height,
+            "条带必须按原生行数交付，与显示方向无关"
         );
         assert_eq!(
-            reference.pixels.len(),
-            reference.stride as usize * reference.height as usize
+            order,
+            (0..size.height).collect::<Vec<u32>>(),
+            "行序被打乱（条带的交付契约就是解码序）"
+        );
+        let mut worst = 0u8;
+        let mut first_bad = None;
+        for y in 0..display_height as usize {
+            for x in 0..display_width as usize {
+                let actual = &delivered[(y * display_width as usize + x) * 4..][..4];
+                let expected = &reference.pixels[y * stride + x * 4..][..4];
+                for channel in 0..4 {
+                    let diff = actual[channel].abs_diff(expected[channel]);
+                    if diff > worst {
+                        worst = diff;
+                    }
+                    if diff > 1 && first_bad.is_none() {
+                        first_bad = Some(format!(
+                            "显示({x},{y}) 通道 {channel}：流式 {} vs 静态 {}",
+                            actual[channel], expected[channel]
+                        ));
+                    }
+                }
+            }
+        }
+        anyhow::ensure!(
+            worst <= 1,
+            "WIC 像素差异超过预乘舍入误差（EXIF {code}）：{}",
+            first_bad.unwrap_or_default()
         );
         Ok(worst as usize)
     }
@@ -1679,40 +1859,277 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// EXIF 1..=8 的超大 JPEG 全部接受：几何保持原生、像素保持解码序、方向随 `StreamSize`
+    /// 一路带到视图，并且与"已烘焙方向"的静态整帧**逐像素**相等（判据见
+    /// `assert_matches_full_decode`，映射表按 EXIF 定义式独立写出）。
+    ///
+    /// 这条同时钉住三件容易各自漂移的事：方向编号 ↔ `ViewOrientation` 的唯一换算点、
+    /// "带方向不再被拒"、以及"接受方向不等于开始攒整帧"。
     #[test]
-    fn exif_oriented_jpeg_is_refused_before_any_allocation() -> Result<()> {
+    fn exif_oriented_jpegs_stream_in_decode_order_and_match_the_baked_reference() -> Result<()> {
         let root = root("jpeg-orientation");
-        let path = root.join("rotated.jpg");
-        generate_jpeg(&path, 601, 401)?;
-        // 在 SOI 之后插一段只含 Orientation=6 的 APP1/EXIF，不动压缩数据本身：
-        // 静态路径会据此把像素转 90°，条带路径做不到，所以必须提前拒绝而不是交付错方向的图。
-        let bytes = std::fs::read(&path)?;
-        let mut exif = Vec::new();
-        exif.extend_from_slice(b"Exif\0\0");
-        exif.extend_from_slice(b"II");
-        exif.extend_from_slice(&42u16.to_le_bytes()); // TIFF 版本
-        exif.extend_from_slice(&8u32.to_le_bytes()); // IFD0 紧跟 8 字节头
-        exif.extend_from_slice(&1u16.to_le_bytes()); // 1 条目录项
-        exif.extend_from_slice(&274u16.to_le_bytes()); // Orientation
-        exif.extend_from_slice(&3u16.to_le_bytes()); // SHORT
-        exif.extend_from_slice(&1u32.to_le_bytes());
-        exif.extend_from_slice(&6u16.to_le_bytes());
-        exif.extend_from_slice(&0u16.to_le_bytes());
-        exif.extend_from_slice(&0u32.to_le_bytes()); // 下一个 IFD：无
-        let mut patched = Vec::with_capacity(bytes.len() + exif.len() + 4);
-        patched.extend_from_slice(&bytes[..2]);
-        patched.extend_from_slice(&[0xff, 0xe1]);
-        patched.extend_from_slice(&((exif.len() + 2) as u16).to_be_bytes());
-        patched.extend_from_slice(&exif);
-        patched.extend_from_slice(&bytes[2..]);
-        std::fs::write(&path, patched)?;
-        let message = format!("{:#}", inspect(&path).unwrap_err());
-        assert!(message.contains("EXIF 方向 6"), "应点名方向值：{message}");
-        assert!(message.contains("暂不支持"), "应说明是暂不支持：{message}");
-        assert!(
-            scan(&path, StreamBudget::default(), || true, |_, _, _| Ok(())).is_err(),
-            "带方向的超大 JPEG 不得进入条带扫描"
+        let mut readings = Vec::new();
+        for code in 1..=8u16 {
+            let path = root.join(format!("oriented-{code}.jpg"));
+            generate_jpeg_oriented(&path, 601, 401, code)?;
+            let size = inspect(&path)?;
+            assert_eq!(
+                (size.width, size.height),
+                (601, 401),
+                "EXIF {code} 不该改动原生几何——换向发生在视图层"
+            );
+            assert_eq!(
+                size.exif_orientation(),
+                code,
+                "EXIF {code} 没有随几何带下来"
+            );
+            let view = size.orientation();
+            assert_eq!(view.exif_code(), code, "EXIF {code} 编号往返不一致");
+            assert_eq!(
+                view.display_size((601, 401)),
+                if (5..=8).contains(&code) {
+                    (401, 601)
+                } else {
+                    (601, 401)
+                },
+                "EXIF {code} 的显示宽高与定义式不符"
+            );
+            let worst =
+                assert_matches_full_decode(&path, StreamBudget::default(), Container::Jpeg)?;
+            // "不攒整帧"的硬证据：条带自有内存远小于整幅位图，5..8 换轴也不例外。
+            let report = scan(&path, StreamBudget::default(), || true, |_, _, _| Ok(()))?;
+            let full = 601usize * 401 * 4;
+            assert!(
+                report.owned_row_bytes < full,
+                "EXIF {code} 的条带缓冲 {} 不小于整幅位图 {full}",
+                report.owned_row_bytes
+            );
+            assert_eq!(report.size, size, "扫描报告的几何与头检不一致");
+            assert_eq!(report.rows, 401);
+            readings.push(format!(
+                "EXIF {code}: owned_row_bytes={}/{} worst_diff={worst}",
+                report.owned_row_bytes, full
+            ));
+            std::fs::remove_file(&path)?;
+        }
+        println!("oriented JPEG bands: {}", readings.join(" | "));
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// 换轴方向（5..8）下条带仍按原生行交付、行数仍等于原生高度，且行预算被夹到极小时
+    /// 也不会退化成"整帧一次读完"——那是方向带进像素的旧做法留下的形状。
+    #[test]
+    fn transposed_orientations_keep_band_order_and_row_budget() -> Result<()> {
+        let root = root("jpeg-transposed");
+        for code in [5u16, 6, 7, 8] {
+            let path = root.join(format!("transposed-{code}.jpg"));
+            generate_jpeg_oriented(&path, 517, 263, code)?;
+            let budget = StreamBudget {
+                row_bytes: 64 * 1024,
+                ..StreamBudget::default()
+            };
+            let mut order = Vec::new();
+            let report = scan(
+                &path,
+                budget,
+                || true,
+                |y, row, size| {
+                    order.push(y);
+                    anyhow::ensure!(
+                        row.len() == usize::try_from(size.width)? * 4,
+                        "EXIF {code} 交付的行宽不是原生宽度"
+                    );
+                    Ok(())
+                },
+            )?;
+            assert_eq!(
+                order,
+                (0..263u32).collect::<Vec<u32>>(),
+                "EXIF {code} 的交付顺序不再等于解码序"
+            );
+            assert_eq!(report.rows, 263);
+            assert!(report.owned_row_bytes <= budget.row_bytes);
+            assert!(report.owned_row_bytes < 517 * 263 * 4);
+        }
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// 没有 APP1、以及方向编号非法（0 / 9）的 JPEG：条带路径给出的必须是**方向 1**，
+    /// 与静态路径 `decode_wic` 的处理逐字一致（那里 `parse_jpeg_exif_orientation` 也回落到 1）。
+    /// 这条是"两条路径不能对同一文件给出两种朝向"的边界版本。
+    #[test]
+    fn missing_or_illegal_exif_orientation_falls_back_to_upright_like_the_static_path() -> Result<()>
+    {
+        use crate::image::orientation_tests::Fixture;
+        let _com = crate::image::ComMta::initialize()?;
+        let fixture = Fixture::new()?;
+        for (name, tag) in [("none", None), ("zero", Some(0u16)), ("nine", Some(9u16))] {
+            let path = fixture.write(&format!("big-{name}.jpg"), tag.map(|v| (3, v)))?;
+            let size = inspect(&path)?;
+            assert_eq!(
+                size.exif_orientation(),
+                1,
+                "{name}：非法/缺失方向必须回落成 1，不能默认成别的档"
+            );
+            let worst =
+                assert_matches_full_decode(&path, StreamBudget::default(), Container::Jpeg)?;
+            println!(
+                "{name} → orientation={}, rows={}, worst_diff={worst}",
+                size.exif_orientation(),
+                size.height
+            );
+        }
+        Ok(())
+    }
+
+    /// 段表里**第一个** SOF 段的 `FF` 字节位置；返回 `ff`，则标记码在 `ff+1`、SOF 的分量数在
+    /// `ff+9`（`FF <marker> <len:2> <precision> <height:2> <width:2> <components>`）。
+    ///
+    /// 必须按段表走，不能用 `windows(2).position([0xff,0xc0])`：量化表与 Huffman 表的原始字节里
+    /// 就可能出现 `FF C0`，那条捷径会把补丁打到 DQT 中间去——几何被改坏、而 SOF 检查照样放行。
+    fn jpeg_sof_offset(bytes: &[u8]) -> Result<usize> {
+        anyhow::ensure!(bytes.starts_with(&[0xff, 0xd8]), "夹具不是 JPEG");
+        let mut at = 2usize;
+        while at + 3 < bytes.len() {
+            anyhow::ensure!(bytes[at] == 0xff, "段表不合规：位置 {at} 缺 0xFF 前缀");
+            let marker = bytes[at + 1];
+            // 进入熵编码数据或收尾就没有 SOF 可改了；独立标记（RST/SOI/EOI/TEM）没有长度字段。
+            if matches!(marker, 0xda | 0xd9) {
+                break;
+            }
+            if marker == 0x01 || marker == 0xd8 || (0xd0..=0xd7).contains(&marker) {
+                at += 2;
+                continue;
+            }
+            let len = u16::from_be_bytes([bytes[at + 2], bytes[at + 3]]) as usize;
+            anyhow::ensure!(len >= 2, "位置 {at} 的段长度非法");
+            if (0xc0..=0xcf).contains(&marker) && !matches!(marker, 0xc4 | 0xc8 | 0xcc) {
+                anyhow::ensure!(at + 9 < bytes.len(), "SOF 段被截断");
+                anyhow::ensure!(
+                    bytes[at + 4] == 8 && matches!(bytes[at + 9], 1 | 3),
+                    "SOF 段不是预期的 8-bit 三通道基线码流"
+                );
+                return Ok(at);
+            }
+            at += 2 + len;
+        }
+        bail!("夹具的段表里没有 SOF 段")
+    }
+
+    /// 真正不支持的编码一律在**分配像素缓冲之前**被拒绝：交付行数为 0、`allocated` 次数为 0。
+    ///
+    /// 这条用例过去叫 `exif_oriented_jpeg_is_refused_before_any_allocation`，名字里有两点不成立：
+    /// 方向 2..8 现在被接受（本次改动），而"分配前"当时只是措辞——`inspect_jpeg` 在此之前已经
+    /// 堆分配过头部段表缓冲。现在"分配前"有可观测计数：`PIXEL_ALLOCATIONS` 只统计 `allocated`
+    /// 那条像素/行/条带缓冲入口，头检的段表小缓冲不算像素，也不该算进来。
+    /// 保留的判据（而不是放宽）：中文文案点名容器与不支持的原因、行数为 0、像素缓冲次数为 0。
+    #[test]
+    fn unsupported_encodings_are_refused_before_any_pixel_buffer() -> Result<()> {
+        let root = root("unsupported-encodings");
+        // CMYK JPEG：把 SOF 的分量数改成 4（`FF` 位置 + 9）。
+        let jpeg = root.join("cmyk.jpg");
+        generate_jpeg(&jpeg, 337, 211)?;
+        let mut bytes = std::fs::read(&jpeg)?;
+        let sof = jpeg_sof_offset(&bytes)?;
+        bytes[sof + 9] = 4;
+        std::fs::write(&jpeg, &bytes)?;
+        // 算术编码 JPEG：把基线 SOF 标记 C0 换成 C9（SOF9）。WIC 的编码器给不出这种码流，
+        // 换标记字节就够了——本路径在段表阶段就拒，压根没走到解码器。
+        let plain = root.join("plain.jpg");
+        generate_jpeg(&plain, 337, 211)?;
+        let arithmetic = root.join("arithmetic.jpg");
+        let mut bytes = std::fs::read(&plain)?;
+        let sof = jpeg_sof_offset(&bytes)?;
+        bytes[sof + 1] = 0xc9;
+        std::fs::write(&arithmetic, &bytes)?;
+        // BigTIFF：版本号 43，IFD 偏移是 8 字节，按 42 解析会把像素读歪，所以显式拒绝。
+        let bigtiff = root.join("big.tif");
+        std::fs::write(&bigtiff, b"II\x2b\x00\x08\x00\x00\x00")?;
+        // 12-bit TIFF 与 CMYK TIFF：WIC 编码器写不出这两种子格式，用手写最小 TIFF 合成。
+        let twelve = root.join("twelve.tif");
+        write_raw_tiff(&twelve, 64, 48, 12, 3, 2)?;
+        let cmyk_tiff = root.join("cmyk.tif");
+        write_raw_tiff(&cmyk_tiff, 64, 48, 8, 4, 5)?;
+        // 尾检：砍掉后三分之二的码流（EOI 随之消失）同样不得进入像素分配。
+        let truncated = root.join("truncated.jpg");
+        let whole = std::fs::read(&plain)?;
+        std::fs::write(&truncated, &whole[..whole.len() / 3])?;
+
+        for (case, path, need) in [
+            ("CMYK JPEG", &jpeg, "CMYK"),
+            ("算术编码 JPEG", &arithmetic, "SOF 0xC9"),
+            ("BigTIFF", &bigtiff, "BigTIFF"),
+            ("12-bit TIFF", &twelve, "位深"),
+            ("CMYK TIFF", &cmyk_tiff, "CMYK"),
+            ("截断 JPEG", &truncated, "截断"),
+        ] {
+            // 先验头检本身（分配前的那道门），再验整条扫描：两条都必须失败。
+            let head = format!("{:#}", inspect(path).unwrap_err());
+            anyhow::ensure!(
+                head.chars()
+                    .any(|c| (0x4e00..=0x9fff).contains(&(c as u32))),
+                "{case} 的提示应是中文：{head}"
+            );
+            anyhow::ensure!(head.contains(need), "{case} 的提示应含「{need}」：{head}");
+            super::reset_pixel_allocations();
+            let mut delivered = 0u32;
+            let error = scan(
+                path,
+                StreamBudget::default(),
+                || true,
+                |y, _, _| {
+                    delivered = delivered.max(y + 1);
+                    Ok(())
+                },
+            )
+            .err()
+            .with_context(|| format!("{case} 必须失败而不是交付半张图"))?;
+            let (count, bytes_allocated) = super::pixel_allocations();
+            anyhow::ensure!(
+                count == 0 && bytes_allocated == 0,
+                "{case} 在拒绝之前已经申请了 {count} 次共 {bytes_allocated} 字节像素缓冲"
+            );
+            anyhow::ensure!(
+                delivered == 0,
+                "{case} 在被拒之前还交付了 {delivered} 行像素"
+            );
+            let text = format!("{error:#}");
+            anyhow::ensure!(text.contains(need), "{case} 的扫描文案应同指一处：{text}");
+            println!("{case} → {head}（pixels=0 rows=0）");
+        }
+        // 正对照（缺了它上面六条 "pixels=0" 就只是在断言一个恒零的计数器）：
+        // 同一线程上一条**成功**的扫描必须把计数推到非零。计数是 thread-local 的，
+        // 所以这里同时证明了两件事——JPEG 条带在调用线程分配，PNG 的行批池也在调用线程初始化
+        // （`scan_png` 在 `thread::scope` 之前就把 DECODE_BATCH_POOL 个缓冲 send 进队列）。
+        super::reset_pixel_allocations();
+        let mut ok_rows = 0u32;
+        scan(
+            &plain,
+            StreamBudget::default(),
+            || true,
+            |y, _, _| {
+                ok_rows = ok_rows.max(y + 1);
+                Ok(())
+            },
+        )?;
+        let (jpeg_count, jpeg_bytes) = super::pixel_allocations();
+        anyhow::ensure!(
+            jpeg_count > 0 && jpeg_bytes > 0 && ok_rows == 211,
+            "正对照失效：成功的 JPEG 扫描只计到 {jpeg_count} 次 / {jpeg_bytes} 字节、交付 {ok_rows} 行；\
+             那么上面所有 pixels=0 的断言都不成立"
         );
+        let png = root.join("positive-control.png");
+        generate(&png, 257, 129)?;
+        super::reset_pixel_allocations();
+        scan(&png, StreamBudget::default(), || true, |_, _, _| Ok(()))?;
+        let (png_count, png_bytes) = super::pixel_allocations();
+        anyhow::ensure!(
+            png_count as usize >= DECODE_BATCH_POOL && png_bytes > 0,
+            "正对照失效：PNG 行批池的分配没有计到调用线程（{png_count} 次 / {png_bytes} 字节）"
+        );
+        println!("正对照 pixels: jpeg={jpeg_count}/{jpeg_bytes} png={png_count}/{png_bytes}");
         std::fs::remove_dir_all(root)?;
         Ok(())
     }
@@ -1775,16 +2192,7 @@ pub(crate) mod tests {
             )
             .is_err()
         );
-        assert!(
-            row_layout(
-                StreamSize {
-                    width: u32::MAX,
-                    height: u32::MAX
-                },
-                StreamBudget::default()
-            )
-            .is_err()
-        );
+        assert!(row_layout(StreamSize::new(u32::MAX, u32::MAX), StreamBudget::default()).is_err());
         std::fs::remove_dir_all(root)?;
         Ok(())
     }
@@ -2066,15 +2474,22 @@ pub(crate) mod tests {
     ///
     /// 3072×3072 的位图是 36 MiB；峰值工作集必须明显低于它（还要扣掉进程自身与 WIC 常驻开销），
     /// 同时与 1024×1024（4 MiB 位图）那档的差值不能随面积线性增长——线性增长就说明峰值来自像素。
+    ///
+    /// 第三档是**带 EXIF 方向 6** 的同尺寸 JPEG：方向只多一个整数，绝不该多出一帧像素。
+    /// 如果哪天有人改成"烘焙旋转再切条带"，这一档会先崩——它和 3072/方向 1 那档必须同高。
     #[test]
-    #[ignore = "Release WIC 条带内存诊断，自己生成合成 JPEG，不读取私人图片"]
+    #[ignore = "Release WIC 条带内存诊断，自己生成合成 JPEG（含一档带 EXIF），不读取私人图片"]
     fn release_wic_band_memory_probe() -> Result<()> {
         let root = root("wic-memory");
         let mut peaks = Vec::new();
         let mut fulls = Vec::new();
-        for edge in [1024u32, 3072u32] {
-            let path = root.join(format!("own-{edge}.jpg"));
-            generate_jpeg(&path, edge, edge)?;
+        for (edge, code) in [(1024u32, 1u16), (3072, 1), (3072, 6)] {
+            let path = root.join(format!("own-{edge}-{code}.jpg"));
+            if code == 1 {
+                generate_jpeg(&path, edge, edge)?;
+            } else {
+                generate_jpeg_oriented(&path, edge, edge, code)?;
+            }
             let full = usize::try_from(edge)? * usize::try_from(edge)? * 4;
             let script = format!(
                 "$p = Start-Process -FilePath '{}' -ArgumentList 'stream_memory_child --ignored --nocapture' -PassThru -WindowStyle Hidden -RedirectStandardOutput '{}' -RedirectStandardError '{}'; $peak=0L; while (!$p.HasExited) {{ $p.Refresh(); $peak=[Math]::Max($peak,$p.PeakWorkingSet64); Start-Sleep -Milliseconds 5 }}; Write-Output ('PEAK_WORKING_SET_BYTES='+$peak); exit $p.ExitCode",
@@ -2118,6 +2533,18 @@ pub(crate) mod tests {
             peaks[1].saturating_sub(peaks[0]) < fulls[1] as u64 / 2,
             "边长 3 倍（面积 9 倍）后工作集增长了 {} 字节，与像素量线性相关",
             peaks[1].saturating_sub(peaks[0])
+        );
+        // 带 EXIF 的第三档：同尺寸、同像素量，只是多一段方向 APP1。
+        ensure!(
+            peaks[2] < fulls[2] as u64 / 2,
+            "3072x3072 带 EXIF 方向的峰值工作集 {} 不小于整幅位图 {} 的一半，方向很可能被烘焙进了像素",
+            peaks[2],
+            fulls[2]
+        );
+        ensure!(
+            peaks[2].abs_diff(peaks[1]) < fulls[2] as u64 / 8,
+            "同一尺寸换一档 EXIF 方向就让工作集变了 {} 字节；条带路径不该因为方向多拿内存",
+            peaks[2].abs_diff(peaks[1])
         );
         std::fs::remove_dir_all(root)?;
         Ok(())
