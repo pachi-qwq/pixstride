@@ -19,6 +19,8 @@
 /tools/bin/
 /.idea/
 /.vscode/
+# Alma 运行时会话快照库（含二进制对象），不是仓库内容；忽略以免 docs-check 误扫。
+/.alma-snapshots/
 .env
 .env.*
 !.env.example
