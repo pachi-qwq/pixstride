@@ -103,7 +103,7 @@
       "id": "development",
       "en": "docs/en/development.md",
       "zh-CN": "docs/zh-CN/development.md",
-      "revision": 42,
+      "revision": 43,
       "shared_literals": [
         "3.11",
         "1.96.0",
@@ -180,6 +180,8 @@
         "probe-webp-animation-memory",
         "probe-apng-animation-memory",
         "probe-apng-gpu-frames",
+        "probe-streaming-memory",
+        "owned_row_bytes=4161536",
         "probe-wic-band-memory",
         "worst_delta=0"
       ]

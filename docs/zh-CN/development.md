@@ -1,6 +1,6 @@
 [English](../en/development.md) | [简体中文](development.md)
 
-<!-- doc-id: development; revision: 42; status: fullscreen-review -->
+<!-- doc-id: development; revision: 43; status: fullscreen-review -->
 
 # 开发状态与检查
 
@@ -302,16 +302,19 @@ pwsh7 scripts/gate_nofocus.ps1
 进程退出即释放该锁。加 `-SkipReleaseProbes` 只跑静态与测试步骤。不需要前台保护时，
 `scripts/verify_pr.ps1` 仍可单独运行。
 
-门禁共 21 步：`cargo-fmt`、`cargo-clippy`、`cargo-test`、`docs-check`、`docs-tests`、
-`cargo-build-release`，以及十五项 Release 探针（`probe-a1-recovery`、`probe-a1-unattended-viewer`、
+门禁共 22 步：`cargo-fmt`、`cargo-clippy`、`cargo-test`、`docs-check`、`docs-tests`、
+`cargo-build-release`，以及十六项 Release 探针（`probe-a1-recovery`、`probe-a1-unattended-viewer`、
 `probe-tile-gpu-readback`、`probe-checker-background-gpu-pixels`、`probe-view-transform-gpu-pixels`、
 `probe-fullscreen-gpu-pixels`、`probe-fullscreen-viewer`、`probe-tile-rotation-gpu-readback`、
 `probe-tile-jpeg-gpu-readback`、`probe-tile-exif-gpu-readback`、`probe-webp-gpu-frames`、
 `probe-webp-animation-memory`、`probe-apng-animation-memory`、`probe-apng-gpu-frames`、
-`probe-wic-band-memory`）。前一轮新纳六项，把过去只能人工显式跑的瓦片旋转、超大 JPEG 与动图 WebP
-回读收进门禁；本轮再纳 APNG 两条，关掉 P5-REVIEW-C1 记下的"约 2,100 行 APNG 代码在门禁里零守卫"缺口。
-纳入之前每条各实测三轮、读数一致，它们只往运行目录写文件，也不碰宿主剪贴板与回收站——
-那两条探针按负责人的常驻规矩留在门禁之外。
+`probe-streaming-memory`、`probe-wic-band-memory`）。前一轮新纳六项，把过去只能人工显式跑的瓦片旋转、
+超大 JPEG 与动图 WebP 回读收进门禁；本轮再纳 APNG 两条，关掉 P5-REVIEW-C1 记下的"约 2,100 行 APNG
+代码在门禁里零守卫"缺口。`probe-streaming-memory` 是重写后才纳入的：旧版量的是子进程
+`PeakWorkingSet64` 的两档差值，那是全进程指标、轮间方差近 90%（P4 审阅记过），挂进免焦点门禁等于装一台
+随机变红的机器；重写后读的是产品自报的 `owned_row_bytes`（行批池加一份单行预乘缓冲，同进程、确定、可复算），
+三轮实测逐字节一致（`4161536 → 12615680`）。纳入之前每条各实测三轮、读数一致，它们只往运行目录写文件，
+也不碰宿主剪贴板与回收站——那两条探针按负责人的常驻规矩留在门禁之外。
 
 探针步骤不接受"跑过就算"：这六步除了 `RequireTested`（零用例即红）之外，还要按名字核对
 自己打印出的判别字段。旋转探针必须出现 `orientation=90CW`、`uv_axis_swap=shader` 与
@@ -324,7 +327,8 @@ APNG 内存探针要三个 `credit_peak=2`、三个 `final_credits=0`，且三�
 同一帧数的两份字节，差别只在有没有 `DISPOSE_OP_PREVIOUS`，`animation_peak` 的差额 `524288` 正好一整幅
 画布，证明恢复快照进了预算而不是白拿；APNG GPU 探针要 `exact_pixels=24`、`exact_pixels=48`、
 两行 `credit_peak=2 final_credits=0` 与两个 `transparent_pixels` 读数（两条夹具都必须出现 alpha 0 像素，
-一条来自 SOURCE 擦除、一条来自 BACKGROUND 恢复）；
+一条来自 SOURCE 擦除、一条来自 BACKGROUND 恢复）；行批内存探针要两档确定读数
+`owned_row_bytes=4161536` 与 `owned_row_bytes=12615680`（后者撞上限后仍不到整幅 134,217,728 的十分之一）；
 条带内存探针要 `full_frame_bytes=37748736` 加三个 `peak_working_set` 读数，且最大值低于整幅的一半。
 最后这条刻意写成**全进程**指标的上界：峰值工作集含测试二进制自身底噪，所以门禁读作"没有物化整帧"，
 不读作"这条路径只占这么多"。`scripts/tests/test_gate_contract.py` 钉住步骤清单、

@@ -221,6 +221,13 @@ try {
         $null = Require-Pattern $apngGpu 'credit_peak=2 final_credits=0' 2 'probe-apng-gpu-frames'
         $null = Require-Pattern $apngGpu 'transparent_pixels=' 2 'probe-apng-gpu-frames'
 
+        # 行批流式内存（P6 重写后纳入）：改用产品自报的 owned_row_bytes（路径级、确定量），不再用
+        # 子进程 PeakWorkingSet64 差值（全进程指标，P4 审阅记过它方差近 90%）。三轮实测逐字节一致
+        # （4161536→12615680，见 receipt-p6-streaming-memory.txt），无窗口、无宿主副作用。
+        $streamMemory = Invoke-GateStep 'probe-streaming-memory' 'cargo' @('test', '--release', '--locked', 'large::stream::tests::release_streaming_memory_probe', '--', '--exact', '--ignored', '--nocapture') -RequireTested
+        $null = Require-Pattern $streamMemory 'owned_row_bytes=4161536' 1 'probe-streaming-memory'
+        $null = Require-Pattern $streamMemory 'owned_row_bytes=12615680' 1 'probe-streaming-memory'
+
         # 条带内存契约：3072 边长整幅 37,748,736 字节，进程峰值必须停在条带量级而不是整幅量级。
         # 口径写清：peak_working_set 是**全进程**指标（含测试二进制底噪），所以这里只要求它
         # 远低于整幅，不把它当"这条路径只占这么多"的证据（P4 审阅抓过这个口径错）。

@@ -45,6 +45,7 @@ STEPS = [
     "probe-webp-animation-memory",
     "probe-apng-animation-memory",
     "probe-apng-gpu-frames",
+    "probe-streaming-memory",
     "probe-wic-band-memory",
 ]
 
@@ -66,6 +67,7 @@ EVIDENCE = {
         "animation_peak=33554432",
     ],
     "probe-apng-gpu-frames": ["exact_pixels=24", "exact_pixels=48", "transparent_pixels="],
+    "probe-streaming-memory": ["owned_row_bytes=4161536", "owned_row_bytes=12615680"],
     "probe-wic-band-memory": ["full_frame_bytes=37748736", "peak_working_set="],
 }
 
