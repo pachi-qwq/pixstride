@@ -709,6 +709,20 @@ fn corrupted_webp_animations_fail_in_plain_chinese_without_panicking() -> Result
             "截断",
         ),
         (
+            // 只裁**最后一个** ANMF（at 140，payload 148 起：16 字节帧头 + 24 字节 VP8L body）：
+            // length 40→16、文件截到 164、RIFF 尺寸改 156，容器 framing 才能保持成立
+            // （裁中间帧会让扫描器把下一帧 body 当块标签，报的是顺序错而不是短位流）。
+            // inspect 的 length>=16 放行后 body 为 0 字节，修复前 `decoded_frame` 对空 probe
+            // 做 `&probe[..4]` 直接 panic（P6 收尾审阅 F3）；现在必须先过长度判据、出中文错误。
+            "空帧位流",
+            mutated("webp-anim-basic.webp", &dir, "emptybody.webp", |bytes| {
+                bytes[144..148].copy_from_slice(&16u32.to_le_bytes());
+                bytes.truncate(164);
+                bytes[4..8].copy_from_slice(&156u32.to_le_bytes());
+            })?,
+            "过短",
+        ),
+        (
             "帧越出画布",
             mutated("webp-anim-basic.webp", &dir, "oob.webp", |bytes| {
                 // 第 0 帧的 Frame Width Minus One（帧头 +6..+9）改成 0xFFFFFE → 帧宽远超画布 4。
@@ -803,6 +817,82 @@ fn corrupted_webp_animations_fail_in_plain_chinese_without_panicking() -> Result
         assert_eq!(pool.usage().animation, 0, "{label} 失败后不留动画像素");
         assert_eq!(pool.usage().total, 0, "{label} 失败后不留像素");
     }
+    Ok(())
+}
+
+/// P6 收尾审阅 F2：帧位流的暂存窗口（源缓冲 bytes 与拼装 riff 同时在世）必须进记账与准入模型。
+/// 两半判据缺一不可：
+/// (a) basic 夹具（4×4 画布）旧模型 worst 仅 3×64+64=256 字节，新模型再加暂存窗口
+///     2×(16 MiB+30)=33,554,492，总计 33,554,748。**恰好 32 MiB 的子额度必须拒绝**——
+///     这证明暂存进了准入，不是只写在注释里；把 `staging_window` 从 `worst_pixels` 里删掉，本半红。
+/// (b) 默认额度下三帧完整播放、结束归零——证明新模型没有把正常文件误杀。
+#[test]
+fn staging_window_participates_in_admission_and_normal_pool_still_plays() -> Result<()> {
+    let _com = crate::image::ComMta::initialize()?;
+    let path = fixture("webp-anim-basic.webp");
+    // (a) 32 MiB：够旧模型一万倍，不够新模型 332 字节。
+    let tight = CpuMemory::new(32 * 1024 * 1024);
+    assert!(
+        tight.animation_limit() < 33_554_748,
+        "夹具尺寸变了：暂存窗口判据需要重算"
+    );
+    let mut worker = AnimationWorker::new(tight.clone());
+    let started = worker.start(Request {
+        path: path.clone(),
+        selection_generation: 1,
+        passes: Some(std::num::NonZeroU32::new(1).unwrap()),
+        background: RestoreBackground::Transparent,
+    });
+    match started {
+        Ok(_) => {
+            let snap = wait_state(&worker, |s| {
+                matches!(s.phase, Phase::Failed | Phase::Completed)
+            });
+            assert_eq!(
+                snap.phase,
+                Phase::Failed,
+                "32 MiB 子额度不该放进带暂存窗口的动画"
+            );
+            assert!(
+                snap.error.clone().unwrap_or_default().contains("子额度"),
+                "错误必须点名预算子额度，实际：{:?}",
+                snap.error
+            );
+            stop(&mut worker)?;
+        }
+        Err(error) => assert!(
+            format!("{error:#}").contains("子额度"),
+            "同步拒绝的错误也应点名子额度，实际：{error:#}"
+        ),
+    }
+    assert_eq!(tight.usage().total, 0, "拒绝后不留像素");
+    // (b) 默认额度：三帧全播，动画账结束归零。
+    let pool = CpuMemory::new(ImageBudget::default().cpu_cache_bytes);
+    let mut worker = AnimationWorker::new(pool.clone());
+    let key = worker.start(Request {
+        path,
+        selection_generation: 1,
+        passes: Some(std::num::NonZeroU32::new(1).unwrap()),
+        background: RestoreBackground::Transparent,
+    })?;
+    let mut worst = 0u64;
+    for ordinal in 0..3u64 {
+        let frame = next(&worker, key)?;
+        assert_eq!(frame.ordinal, ordinal);
+        worst = frame.metadata.worst_pixels;
+        drop(frame);
+    }
+    wait_state(&worker, |s| s.phase == Phase::Completed);
+    // 最坏值本身也要钉死：4×4 画布=64 字节、max_patch=64，暂存窗口 2×(16 MiB+30)。
+    // 删掉 `+ staging_window` 这一项，本断言红——(a) 的拒绝判据同样红，两处互不冗余。
+    assert_eq!(
+        worst,
+        64 * 3 + 64 + (16 * 1024 * 1024 + 12 + 18) * 2,
+        "准入模型必须把暂存窗口计进最坏工作集"
+    );
+    stop(&mut worker)?;
+    assert_eq!(pool.usage().animation, 0, "帧释放后暂存与像素都须归账");
+    assert_eq!(pool.usage().total, 0);
     Ok(())
 }
 

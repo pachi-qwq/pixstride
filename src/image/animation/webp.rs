@@ -63,12 +63,16 @@ use windows::{
     Win32::{
         Foundation::GENERIC_READ,
         Graphics::Imaging::{
-            CLSID_WICImagingFactory, GUID_ContainerFormatWebp, IWICBitmapDecoder,
-            IWICImagingFactory, WICDecodeMetadataCacheOnDemand,
+            IWICBitmapDecoder, IWICImagingFactory, WICDecodeMetadataCacheOnDemand,
         },
-        System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
     },
     core::PCWSTR,
+};
+// 仅测试构建的 WIC 交叉核对块用到实例化与容器 GUID 常量（P6 审阅 F4 后 release 不再构造）。
+#[cfg(test)]
+use windows::Win32::{
+    Graphics::Imaging::{CLSID_WICImagingFactory, GUID_ContainerFormatWebp},
+    System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
 };
 
 /// 结构扫描允许触达的最大文件长度，与 GIF 预检同档。
@@ -320,6 +324,13 @@ fn inspect(mut reader: impl Read + Seek, limit: u64, animation: bool) -> Result<
                         "WebP 帧位流 {data_len} 字节，超过压缩数据上限 {} 字节",
                         MAX_FRAME_DATA_BYTES
                     );
+                    // 位流至少要有 4 字节块标签 + 4 字节块尺寸才可能被解出；在准入就拒，
+                    // 而不是等 `decoded_frame` 惰性踩到（P6 收尾审阅 F3：预取队列会把逐帧错误
+                    // 堵成挂起，损坏必须在 open 就变成中文错误）。
+                    ensure!(
+                        data_len >= 8,
+                        "WebP 第 {frames} 帧位流过短（{data_len} 字节），无法构成图像块"
+                    );
                     max_patch = max_patch.max(patch);
                     table.push(Frame {
                         rect,
@@ -499,11 +510,18 @@ impl Decoder {
         let info = &checked.info;
         let [width, height] = info.size;
         let (_, _, canvas) = image::checked_layout(width, height, ImageBudget::default())?;
-        // 额度模型：两份在途输出（2×canvas）+ 运行画布（1×canvas）+ 当前帧矩形（max_patch）。
-        // 压缩位流的暂存缓冲另有 `MAX_FRAME_DATA_BYTES` 独立上限，在 `frame()` 里逐帧检查。
+        // 额度模型：运行画布 + 两份在途输出（3×canvas）+ 当前帧像素（max_patch，与在途输出
+        // 重叠期为 +1）+ 位流暂存窗口。暂存窗口的来历（P6 收尾审阅 F2）：`decoded_frame` 里
+        // 源缓冲 bytes 与拼装的 riff **同时**在世（先填 riff 后 drop bytes），两者上界都是
+        // MAX_FRAME_DATA_BYTES+容器头；这段现在走 Pixels 记账，旧实现是裸 Vec，注释说记账而
+        // 实际漏记——准入过、真跑超、budget_error 测不出，正是"先记账再分配"要挡的形状。
+        // straight（≤max_patch）与 pixels 的重叠期已被 max_patch 项与 2×staging 中较大者覆盖：
+        // MAX_FRAME_BYTES（单帧上限）≤ 2×(MAX_FRAME_DATA_BYTES+30) 恒成立。
+        let staging_window = (MAX_FRAME_DATA_BYTES + 12 + 18) * 2;
         let worst_pixels = canvas
             .checked_mul(3)
             .and_then(|n| n.checked_add(info.max_patch))
+            .and_then(|n| n.checked_add(staging_window))
             .ok_or_else(|| anyhow::anyhow!("WebP 动画工作集溢出"))?;
         ensure!(
             worst_pixels <= pool.animation_limit(),
@@ -521,11 +539,18 @@ impl Decoder {
             worst_pixels,
         };
         image::check_decode_current(current)?;
-        // 帧像素走内置纯 Rust 解码，WIC 只在**本机装了 WebP 扩展**时用来交叉核对
-        // （容器 GUID + 帧数）。扩展缺失（CI 的 0x88982F8B）时二者为 None，生产路径不受影响。
-        let mut factory = None;
-        let mut decoder = None;
+        // 帧像素走内置纯 Rust 解码，WIC 只用作交叉核对（容器 GUID + 帧数），且**只在测试
+        // 构建里核对**：像素路径已与扩展脱钩，release 不该为一处没人读的判定多付一次 COM
+        // 往返（P6 收尾审阅 F4）。缺组件（CI 的 0x88982F8B）时 factory/decoder 为 None。
+        #[cfg(test)]
         let availability = wic_webp_probe(&source.path);
+        #[cfg(not(test))]
+        let availability = WebpWic::Present; // release 不探测；该字段只有测试读，此值永不出门。
+        #[cfg_attr(not(test), expect(unused_mut, reason = "release 不构造交叉核对引用"))]
+        let mut factory = None;
+        #[cfg_attr(not(test), expect(unused_mut, reason = "release 不构造交叉核对引用"))]
+        let mut decoder = None;
+        #[cfg(test)]
         if availability == WebpWic::Present {
             // SAFETY: 调用者在当前线程持有 ComMta；COM 接口只在本 MTA 内使用。
             let wic_factory: IWICImagingFactory =
@@ -630,6 +655,13 @@ impl Decoder {
         // （与旧实现 `standalone_frame` 的暂存缓冲同一账本语义）。
         let bytes = self._checked.read(frame.data_at, frame.data_len as usize)?;
         let probe = &bytes.data;
+        // 先验长度再切片：ANMF 只保证 length>=16，body 可以合法地为 0 字节，
+        // 直接 probe[..4] 会 panic，破坏"损坏文件只出中文错误"的契约（P6 收尾审阅 F3）。
+        ensure!(
+            probe.len() >= 8,
+            "WebP 帧位流过短（{} 字节），连块标签都放不下",
+            probe.len()
+        );
         let (need_vp8x, first_is_alph) = match &probe[..4] {
             b"ALPH" => (true, true),
             b"VP8 " | b"VP8L" => (false, false),
@@ -642,21 +674,26 @@ impl Decoder {
             bail!("WebP 帧内 ALPH 之后缺少图像块");
         }
         let header = if need_vp8x { 12 + 18 } else { 12 };
-        let mut riff = Vec::with_capacity(header + frame.data_len as usize);
-        riff.extend_from_slice(b"RIFF");
-        riff.extend_from_slice(&u32::try_from(header + frame.data_len as usize - 8)?.to_le_bytes());
-        riff.extend_from_slice(b"WEBP");
+        // 暂存缓冲按"先记账再分配"走共同额度：它与输出 pixels 在 `frame()` 里**同时**存在
+        // （straight 在两者之间，由 open 的 max_patch 项计费），漏记就等于让动画峰值
+        // 超模型却测不出——旧实现 standalone_frame 也是 Pixels 记账，注释说的是同一账本。
+        let mut riff = Pixels::new(pool, header + frame.data_len as usize)?;
+        riff.data.clear();
+        riff.data.extend_from_slice(b"RIFF");
+        riff.data
+            .extend_from_slice(&u32::try_from(header + frame.data_len as usize - 8)?.to_le_bytes());
+        riff.data.extend_from_slice(b"WEBP");
         if need_vp8x {
-            riff.extend_from_slice(b"VP8X");
-            riff.extend_from_slice(&10u32.to_le_bytes());
-            riff.push(0x10); // Alpha=bit3（MSB0），Animation 位必须为 0。
-            riff.extend_from_slice(&[0, 0, 0]);
-            riff.extend_from_slice(&(w - 1).to_le_bytes()[..3]);
-            riff.extend_from_slice(&(h - 1).to_le_bytes()[..3]);
+            riff.data.extend_from_slice(b"VP8X");
+            riff.data.extend_from_slice(&10u32.to_le_bytes());
+            riff.data.push(0x10); // Alpha=bit3（MSB0），Animation 位必须为 0。
+            riff.data.extend_from_slice(&[0, 0, 0]);
+            riff.data.extend_from_slice(&(w - 1).to_le_bytes()[..3]);
+            riff.data.extend_from_slice(&(h - 1).to_le_bytes()[..3]);
         }
-        riff.extend_from_slice(&bytes.data);
+        riff.data.extend_from_slice(&bytes.data);
         drop(bytes);
-        let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(&riff))
+        let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(&riff.data))
             .map_err(|error| anyhow::anyhow!("WebP 帧位流解码失败：{error}"))?;
         ensure!(
             decoder.dimensions() == (w, h),
@@ -672,7 +709,6 @@ impl Decoder {
             .read_image(&mut straight)
             .map_err(|error| anyhow::anyhow!("WebP 帧位流解码失败：{error}"))?;
         image::check_decode_current(current)?;
-        let _ = pool;
         Ok((straight, samples))
     }
 
@@ -757,6 +793,8 @@ pub(super) fn webp_wic_from_hresult(code: i32) -> WebpWic {
 }
 
 /// 探测本机 WIC 能否解这个 WebP。`PIXSTRIDE_WEBP_NO_WIC` 在有扩展的机器上复现缺组件情形。
+/// 只在测试构建里调用（P6 审阅 F4）：release 的像素路径与 WIC 可用性无关，不再为它付 COM 往返。
+#[cfg_attr(not(test), expect(dead_code, reason = "交叉核对仅测试构建执行"))]
 pub(super) fn wic_webp_probe(path: &Path) -> WebpWic {
     if std::env::var_os("PIXSTRIDE_WEBP_NO_WIC").is_some() {
         return WebpWic::MissingCodec { code: 0x8898_2F8B };

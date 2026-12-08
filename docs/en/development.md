@@ -1,6 +1,6 @@
 [English](development.md) | [简体中文](../zh-CN/development.md)
 
-<!-- doc-id: development; revision: 45; status: fullscreen-review -->
+<!-- doc-id: development; revision: 46; status: fullscreen-review -->
 
 # Development status and checks
 
@@ -28,7 +28,9 @@ what the ordinary decoder may open. It is not the large-image gate: `large::stre
 tif and tiff by extension, then decides the actual container from magic bytes, so a file whose extension
 disagrees with its content is streamed as its content and not as its name. WebP still-image and animation
 decoding no longer goes through WIC: the `.webp` entry uses the pure-Rust `image-webp` 0.2.5 (see
-[Animated WebP playback](#animated-webp-playback)), so a machine without the Microsoft Store WebP Image
+[Animated WebP playback](#animated-webp-playback)), and the intercept keys on the `RIFF….WEBP` magic
+bytes — a byte stream that is really PNG/JPEG under a `.webp` name still falls back to the content-sniffing
+WIC path instead of regressing from "viewable" to "error". So a machine without the Microsoft Store WebP Image
 Extension — such as windows-latest CI — works out of the box. ICO and TIFF decode through the existing WIC
 path and budgets: ICO takes the largest frame in the container because frame 0 is not reliably the biggest,
 and a multi-page TIFF uses page 0. AVIF, HEIC and HEIF depend on the system's optional image extensions;

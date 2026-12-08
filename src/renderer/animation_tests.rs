@@ -862,6 +862,10 @@ fn release_apng_gpu_frames() -> Result<()> {
             pool.usage().total,
         );
     }
+    // P6 收尾审阅 F5：大画布探针并入本步骤。此前 `--exact` 只选中两条小用例，
+    // `exact_pixels=98304` 的局部矩形/OVER/PREVIOUS 判据只在变异回执里手工跑过一次，
+    // 没有任何自动化钉住它——步骤名没变、契约没红，正是"步骤存在不等于声明被执行"。
+    apng_gpu_large_rectangles()?;
     memory("apng-gpu-after")?;
     Ok(())
 }
@@ -870,9 +874,8 @@ fn release_apng_gpu_frames() -> Result<()> {
 /// 期望表**程序化生成**（按坐标判断每个像素落进哪个区域），不是从被测实现反推：
 /// 第 0 帧整幅红；第 1 帧左上 128×64 是半透明绿叠红（OVER，`M` 那一格），其余仍是红；
 /// 第 2 帧右上 128×64 是蓝（SOURCE），左上已由 PREVIOUS 恢复到红。
-#[test]
-#[ignore = "Windows Release 大画布 APNG 的 GPU 上传与逐通道回读（局部矩形 + OVER + PREVIOUS）"]
-fn release_apng_gpu_frames_large_rectangles() -> Result<()> {
+/// 由 `release_apng_gpu_frames`（门禁步）与独立 `#[ignore]` 用例共同调用（审阅 F5）。
+fn apng_gpu_large_rectangles() -> Result<()> {
     memory("apng-large-before")?;
     let (device, _, context, _) = create_device()?;
     let dir = Directory::new()?;

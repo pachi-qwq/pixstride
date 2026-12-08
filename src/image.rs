@@ -530,13 +530,17 @@ pub(crate) fn decode_wic_reserved(
         }
     }
     // WebP 走纯 Rust 内置解码，不经过 WIC：windows-latest 没有微软商店 WebP Image Extension，
-    // WIC 对 WebP 报 HRESULT 0x88982F8B，会让静态与动图 WebP 在 CI 上红掉。这里把 `.webp`
+    // WIC 对 WebP 报 HRESULT 0x88982F8B，会让静态与动图 WebP 在 CI 上红掉。这里把**真** WebP
     // 完全从 WIC 路径上摘下来，poster 元数据也在内置解码内部用纯 Rust 结构探测补齐。
+    // 判据是容器 magic 而不是只看扩展名（P6 收尾审阅 F1）：顶着 `.webp` 名字实为
+    // PNG/JPEG/GIF 的字节流仍然走下面的内容嗅探路径，守住 development.md「按内容而不是
+    // 按名字解码」的政策——只按扩展名拦截会让这类文件从"能看"退化成"报错"。
     if identity.content == ImageContent::Static
         && identity
             .path
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("webp"))
+        && webp_container_magic(&identity)?
     {
         return decode_webp_builtin_reserved(&identity, budget, &record, &is_current, allocate);
     }
@@ -1025,6 +1029,24 @@ fn premultiply_channel_pixels(value: u8, alpha: u8) -> u8 {
     ((scaled + 1 + (scaled >> 8)) >> 8) as u8
 }
 
+/// 文件头 12 字节是否为 `RIFF????WEBP`。用于 `.webp` 拦截点的容器确认（P6 审阅 F1）：
+/// 真 WebP 走内置解码，错名文件（PNG/JPEG/GIF 顶着 .webp）回落到内容嗅探路径。
+/// 只读 12 字节，不整读；长度已知的文件先按 `identity.length` 短路。
+fn webp_container_magic(identity: &SourceIdentity) -> Result<bool> {
+    if identity.length < 12 {
+        return Ok(false);
+    }
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
+        .open(&identity.path)?;
+    let mut head = [0u8; 12];
+    if file.read_exact(&mut head).is_err() {
+        return Ok(false);
+    }
+    Ok(&head[0..4] == b"RIFF" && &head[8..12] == b"WEBP")
+}
+
 /// 纯 Rust 解码静态 WebP 与动画 WebP 的 poster 首帧，不经过 WIC 的 WebP 扩展。
 ///
 /// 存在理由是 CI：windows-latest 没有微软商店 WebP Image Extension，WIC 对 WebP 报
@@ -1032,8 +1054,9 @@ fn premultiply_channel_pixels(value: u8, alpha: u8) -> u8 {
 /// 输出仍是全站契约的 Bgra8Premultiplied；poster 元数据仍由 `animation::webp_poster`
 /// 的纯 Rust 结构探测给出（那条路径本来就不碰 WIC）。
 ///
-/// 只在 `.webp` 扩展名 + `Static` 标签上被调用（见 `decode_wic_reserved` 的拦截点），
-/// 失败直接报中文错误、不回退 WIC——回退只会把 CI 上同一个 0x88982F8B 再报一遍。
+/// 只在 `.webp` 扩展名 + **WebP 容器 magic** + `Static` 标签上被调用（见
+/// `decode_wic_reserved` 的拦截点），真 WebP 失败直接报中文错误、不回退 WIC——
+/// 回退只会把 CI 上同一个 0x88982F8B 再报一遍；错名文件则在拦截点前就被放走。
 ///
 /// 阶段计时的口径与既有的零 COM BMP 快速路径一致（那里同样借用 `WicOpen`/`WicCopyPixels`
 /// 这两个时段名，见 `try_decode_bmp_fast`）：描述的是"打开/取像素"这一阶段，而不是断言

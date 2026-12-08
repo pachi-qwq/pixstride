@@ -1,6 +1,6 @@
 [English](../en/development.md) | [简体中文](development.md)
 
-<!-- doc-id: development; revision: 45; status: fullscreen-review -->
+<!-- doc-id: development; revision: 46; status: fullscreen-review -->
 
 # 开发状态与检查
 
@@ -22,6 +22,8 @@ tif、tiff、avif、heic、heif；这份清单决定目录里能看到什么、�
 `large::stream` 按扩展名把 png、jpg、jpeg、tif、tiff 路由过来，再按魔术字节判定真正的容器，
 所以扩展名与内容不符的文件会按内容被流式处理，而不是按名字。WebP 的静态与动图解码**不再依赖 WIC**：
 `.webp` 入口走纯 Rust 的 `image-webp` 0.2.5（见[动图 WebP 播放](#动图-webp-播放)），
+且拦截以 `RIFF….WEBP` 魔术字节为准——顶着 `.webp` 名字实为 PNG/JPEG 的字节流仍按内容回落到
+WIC 嗅探路径解码，不让改错扩展名的图从"能看"退化成"报错"；
 所以 windows-latest 这类没有微软商店 WebP Image Extension 的机器也能开箱即用；ICO、TIFF 走既有 WIC 解码路径与预算：
 ICO 取容器内面积最大的帧，因为第 0 帧不保证是最大那张；多页 TIFF 取第 0 页。AVIF、HEIC、HEIF 依赖系统可选的
 图像扩展，没有注册解码器时返回中文提示，指明是缺组件还是文件头损坏并保留原始 HRESULT，不 panic，

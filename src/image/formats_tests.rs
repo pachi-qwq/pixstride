@@ -384,6 +384,35 @@ fn builtin_webp_budget_rejection_happens_before_allocation() -> Result<()> {
     Ok(())
 }
 
+/// P6 收尾审阅 F1：`.webp` 拦截点必须认容器 magic 而不是只认扩展名。顶着 `.webp` 的 PNG
+/// 字节流按 development.md 的政策"按内容解码"，走 WIC 内容嗅探路径解出来；修复前它被
+/// 内置解码直接拒签，让本来能看的图退化成报错——这条就是钉住那个回退。
+#[test]
+fn mislabeled_webp_falls_back_to_content_sniffing() -> Result<()> {
+    let _com = ComMta::initialize()?;
+    let scratch = Scratch::new("liar")?;
+    // 最小合法 PNG：69 字节、1×1 不透明红，三段 CRC 由 zlib.crc32 现算——本机与 CI 的
+    // WIC 都自带 PNG 解码器（无扩展依赖），回落必然可解。
+    let png: Vec<u8> = vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x78, 0xDA, 0x63, 0xF8,
+        0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0xF7, 0x03, 0x41, 0x43, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let liar = scratch.path("liar.webp");
+    fs::write(&liar, &png)?;
+    let decoded = decode(&liar).expect("错名 PNG 必须按内容解出来，而不是被 .webp 拦截点拒签");
+    assert_eq!(
+        (decoded.width, decoded.height),
+        (1, 1),
+        "解出的必须是那张 1×1"
+    );
+    // 回落成立的反证：真 RIFF/WEBP 容器仍走内置路径（无 WIC 对象），由
+    // all_ten_webp_fixtures_decode_without_touching_wic 钉住；这里只验"错名不再误杀"。
+    Ok(())
+}
+
 #[test]
 fn undecodable_or_missing_codec_files_report_readable_chinese() -> Result<()> {
     let _com = ComMta::initialize()?;

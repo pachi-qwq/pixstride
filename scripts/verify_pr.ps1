@@ -213,12 +213,15 @@ try {
         # 动图 APNG 的 GPU 帧回读：帧走生产上传函数进 D3D11，回读纹理与手写像素表逐字节比对，
         # 两条夹具都必须出现 alpha 0 像素（一条来自 SOURCE 擦除、一条来自 BACKGROUND 恢复）。
         $apngGpu = Invoke-GateStep 'probe-apng-gpu-frames' 'cargo' @('test', '--release', '--locked', 'renderer::d3d11::animation::tests::release_apng_gpu_frames', '--', '--exact', '--ignored', '--nocapture') -RequireTested
-        # blend-alpha 3 帧 × 8 像素 = 24；opaque-background 2 轮 × 3 帧 × 8 像素 = 48。
+        # blend-alpha 3 帧 × 8 像素 = 24；opaque-background 2 轮 × 3 帧 × 8 像素 = 48；
+        # large-rectangles 256×128 × 3 帧 = 98304（P6 审阅 F5 并入本步，此前无人钉住）。
         $null = Require-Pattern $apngGpu 'case=blend-alpha ' 1 'probe-apng-gpu-frames'
         $null = Require-Pattern $apngGpu 'case=opaque-background ' 1 'probe-apng-gpu-frames'
+        $null = Require-Pattern $apngGpu 'case=large-rectangles ' 1 'probe-apng-gpu-frames'
         $null = Require-Pattern $apngGpu 'exact_pixels=24' 1 'probe-apng-gpu-frames'
         $null = Require-Pattern $apngGpu 'exact_pixels=48' 1 'probe-apng-gpu-frames'
-        $null = Require-Pattern $apngGpu 'credit_peak=2 final_credits=0' 2 'probe-apng-gpu-frames'
+        $null = Require-Pattern $apngGpu 'exact_pixels=98304' 1 'probe-apng-gpu-frames'
+        $null = Require-Pattern $apngGpu 'credit_peak=2 final_credits=0' 3 'probe-apng-gpu-frames'
         $null = Require-Pattern $apngGpu 'transparent_pixels=' 2 'probe-apng-gpu-frames'
 
         # 行批流式内存（P6 重写后纳入）：改用产品自报的 owned_row_bytes（路径级、确定量），不再用
