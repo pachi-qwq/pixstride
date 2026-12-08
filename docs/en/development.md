@@ -1,6 +1,6 @@
 [English](development.md) | [简体中文](../zh-CN/development.md)
 
-<!-- doc-id: development; revision: 41; status: fullscreen-review -->
+<!-- doc-id: development; revision: 42; status: fullscreen-review -->
 
 # Development status and checks
 
@@ -373,18 +373,20 @@ user put it; the lock is released when the process exits. Pass `-SkipReleaseProb
 test steps only. `scripts/verify_pr.ps1` remains usable on its own when no foreground protection is
 needed.
 
-The gate has 19 steps: `cargo-fmt`, `cargo-clippy`, `cargo-test`, `docs-check`, `docs-tests`,
-`cargo-build-release`, and thirteen Release probes (`probe-a1-recovery`, `probe-a1-unattended-viewer`,
+The gate has 21 steps: `cargo-fmt`, `cargo-clippy`, `cargo-test`, `docs-check`, `docs-tests`,
+`cargo-build-release`, and fifteen Release probes (`probe-a1-recovery`, `probe-a1-unattended-viewer`,
 `probe-tile-gpu-readback`, `probe-checker-background-gpu-pixels`, `probe-view-transform-gpu-pixels`,
 `probe-fullscreen-gpu-pixels`, `probe-fullscreen-viewer`, `probe-tile-rotation-gpu-readback`,
 `probe-tile-jpeg-gpu-readback`, `probe-tile-exif-gpu-readback`, `probe-webp-gpu-frames`,
-`probe-webp-animation-memory`, `probe-wic-band-memory`). Six of them joined this round, so the tile
-rotation, large-JPEG and animated-WebP readbacks that used to be manual-only now fail the gate on their
-own. Before being admitted, each candidate ran three rounds with identical readings (18/18 green);
-they write only into the run directory and none of them touches the host clipboard or recycle bin,
+`probe-webp-animation-memory`, `probe-apng-animation-memory`, `probe-apng-gpu-frames`,
+`probe-wic-band-memory`). Six of them joined the previous round, so the tile rotation, large-JPEG and
+animated-WebP readbacks that used to be manual-only now fail the gate on their own; this round adds the
+two APNG probes, closing the "about 2,100 lines of APNG code have zero gate coverage" gap recorded as
+P5-REVIEW-C1. Before being admitted, each candidate ran three rounds with identical readings; they
+write only into the run directory and none of them touches the host clipboard or recycle bin,
 which stay `#[ignore]` and outside the gate by the owner's standing rule.
 
-A probe step is not accepted on `test result: ok` alone. Every one of the six also has to print the
+A probe step is not accepted on `test result: ok` alone. Every one of the probes also has to print the
 fields that carry the claim, checked by name: the rotation probe must show `orientation=90CW`,
 `uv_axis_swap=shader` and a `blended=… passed` line; the JPEG tile probe needs four tiers each with
 `worst_delta=0 bad_channels=0` (all four channels compared, not one byte); the EXIF tile probe needs
@@ -392,13 +394,19 @@ thirty-two `worst_delta=0` tiers (all eight EXIF codes, because 5 and 7 are the 
 and mirroring are set at the same time) **and** at least one native tier where `swap=true` comes from the source
 orientation rather than a key press; the WebP GPU probe needs `exact_pixels=96`, `exact_pixels=24` and
 two `credit_peak=2 final_credits=0` lines; the WebP memory probe needs `credit_peak=2`, `queued_peak=2`
-and `final_credits=0`; and the band-memory probe needs `full_frame_bytes=37748736` plus three
-`peak_working_set` readings whose maximum stays below half of that frame. That last bound is stated as
-a ceiling on a **whole-process** metric on purpose: peak working set includes the test binary's own
-footprint, so the gate reads it as "no full frame is materialised", never as "this path costs exactly
-this much". `scripts/tests/test_gate_contract.py` pins the step list, the `-RequireTested` guard on
-every probe step, and these printed patterns, so renaming a step or dropping an evidence check goes red
-even when the gate itself still prints 19/19.
+and `final_credits=0`; the APNG memory probe needs three `credit_peak=2` and three `final_credits=0`,
+plus one `animation_peak` per case (medium `2097152`, medium-previous `2621440`, large `33554432`) —
+medium and medium-previous are the same canvas and frame count, differing only in `DISPOSE_OP_PREVIOUS`,
+so the `524288` gap in `animation_peak` is exactly one whole canvas and proves the restore snapshot is
+charged, not free; the APNG GPU probe needs `exact_pixels=24`, `exact_pixels=48`, two
+`credit_peak=2 final_credits=0` and two `transparent_pixels` readings (both fixtures must show an alpha-0
+pixel, one from a SOURCE wipe and one from a BACKGROUND restore); and the band-memory probe needs
+`full_frame_bytes=37748736` plus three `peak_working_set` readings whose maximum stays below half of
+that frame. That last bound is stated as a ceiling on a **whole-process** metric on purpose: peak
+working set includes the test binary's own footprint, so the gate reads it as "no full frame is
+materialised", never as "this path costs exactly this much". `scripts/tests/test_gate_contract.py`
+pins the step list, the `-RequireTested` guard on every probe step, and these printed patterns, so
+renaming a step or dropping an evidence check goes red even when the gate itself still prints 21/21.
 
 The checkerboard probe is not just run and
 trusted: the step also requires its printed evidence (`exact_pixels` at least 20000, a non-empty

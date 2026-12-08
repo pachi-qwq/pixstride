@@ -1,6 +1,6 @@
 [English](../en/development.md) | [简体中文](development.md)
 
-<!-- doc-id: development; revision: 41; status: fullscreen-review -->
+<!-- doc-id: development; revision: 42; status: fullscreen-review -->
 
 # 开发状态与检查
 
@@ -302,14 +302,16 @@ pwsh7 scripts/gate_nofocus.ps1
 进程退出即释放该锁。加 `-SkipReleaseProbes` 只跑静态与测试步骤。不需要前台保护时，
 `scripts/verify_pr.ps1` 仍可单独运行。
 
-门禁共 19 步：`cargo-fmt`、`cargo-clippy`、`cargo-test`、`docs-check`、`docs-tests`、
-`cargo-build-release`，以及十三项 Release 探针（`probe-a1-recovery`、`probe-a1-unattended-viewer`、
+门禁共 21 步：`cargo-fmt`、`cargo-clippy`、`cargo-test`、`docs-check`、`docs-tests`、
+`cargo-build-release`，以及十五项 Release 探针（`probe-a1-recovery`、`probe-a1-unattended-viewer`、
 `probe-tile-gpu-readback`、`probe-checker-background-gpu-pixels`、`probe-view-transform-gpu-pixels`、
 `probe-fullscreen-gpu-pixels`、`probe-fullscreen-viewer`、`probe-tile-rotation-gpu-readback`、
 `probe-tile-jpeg-gpu-readback`、`probe-tile-exif-gpu-readback`、`probe-webp-gpu-frames`、
-`probe-webp-animation-memory`、`probe-wic-band-memory`）。本轮新纳六项，把过去只能人工显式跑的
-瓦片旋转、超大 JPEG 与动图 WebP 回读收进门禁。纳入之前每条各实测三轮、读数一致（18/18 绿），
-它们只往运行目录写文件，也不碰宿主剪贴板与回收站——那两条探针按负责人的常驻规矩留在门禁之外。
+`probe-webp-animation-memory`、`probe-apng-animation-memory`、`probe-apng-gpu-frames`、
+`probe-wic-band-memory`）。前一轮新纳六项，把过去只能人工显式跑的瓦片旋转、超大 JPEG 与动图 WebP
+回读收进门禁；本轮再纳 APNG 两条，关掉 P5-REVIEW-C1 记下的"约 2,100 行 APNG 代码在门禁里零守卫"缺口。
+纳入之前每条各实测三轮、读数一致，它们只往运行目录写文件，也不碰宿主剪贴板与回收站——
+那两条探针按负责人的常驻规矩留在门禁之外。
 
 探针步骤不接受"跑过就算"：这六步除了 `RequireTested`（零用例即红）之外，还要按名字核对
 自己打印出的判别字段。旋转探针必须出现 `orientation=90CW`、`uv_axis_swap=shader` 与
@@ -317,6 +319,12 @@ pwsh7 scripts/gate_nofocus.ps1
 不是单字节）；EXIF 瓦片探针要 32 档 `worst_delta=0`（八档方向全覆盖，因为 5 与 7 是唯一「换轴且镜像」同时置位的组合），**且**至少一档 native 的 `swap=true`
 来自源方向而不是按键；WebP GPU 探针要 `exact_pixels=96`、`exact_pixels=24` 与两行
 `credit_peak=2 final_credits=0`；WebP 内存探针要 `credit_peak=2`、`queued_peak=2`、`final_credits=0`；
+APNG 内存探针要三个 `credit_peak=2`、三个 `final_credits=0`，且三个 case 各报一次 `animation_peak`
+（medium `2097152`、medium-previous `2621440`、large `33554432`）——medium 与 medium-previous 是同一画布
+同一帧数的两份字节，差别只在有没有 `DISPOSE_OP_PREVIOUS`，`animation_peak` 的差额 `524288` 正好一整幅
+画布，证明恢复快照进了预算而不是白拿；APNG GPU 探针要 `exact_pixels=24`、`exact_pixels=48`、
+两行 `credit_peak=2 final_credits=0` 与两个 `transparent_pixels` 读数（两条夹具都必须出现 alpha 0 像素，
+一条来自 SOURCE 擦除、一条来自 BACKGROUND 恢复）；
 条带内存探针要 `full_frame_bytes=37748736` 加三个 `peak_working_set` 读数，且最大值低于整幅的一半。
 最后这条刻意写成**全进程**指标的上界：峰值工作集含测试二进制自身底噪，所以门禁读作"没有物化整帧"，
 不读作"这条路径只占这么多"。`scripts/tests/test_gate_contract.py` 钉住步骤清单、

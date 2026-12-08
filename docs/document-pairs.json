@@ -103,7 +103,7 @@
       "id": "development",
       "en": "docs/en/development.md",
       "zh-CN": "docs/zh-CN/development.md",
-      "revision": 41,
+      "revision": 42,
       "shared_literals": [
         "3.11",
         "1.96.0",
@@ -178,6 +178,8 @@
         "test_gate_contract.py",
         "probe-tile-exif-gpu-readback",
         "probe-webp-animation-memory",
+        "probe-apng-animation-memory",
+        "probe-apng-gpu-frames",
         "probe-wic-band-memory",
         "worst_delta=0"
       ]
