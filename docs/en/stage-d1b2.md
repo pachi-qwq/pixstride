@@ -1,6 +1,6 @@
 [English](stage-d1b2.md) | [简体中文](../zh-CN/stage-d1b2.md)
 
-<!-- doc-id: animation-playback; revision: 8; status: implemented -->
+<!-- doc-id: animation-playback; revision: 9; status: implemented -->
 
 # D1-b2: GIF playback on the D3D11 render thread
 
@@ -177,7 +177,8 @@ channel against the frame buffer, reporting `exact_pixels=98304`, `credit_peak=2
 
 ## Automated evidence and measurements
 
-The default suite passes 95 tests; 31 explicit probes are not included in that run. Playback adds
+The default suite passes 95 tests; 31 explicit probes are not included in that run. Those counts are
+this checkpoint's record; the branch-wide totals live in development.md. Playback adds
 virtual-clock, session/order, pause-intent and invalid-state checks. Release tests use actual WIC
 and hardware D3D11. Ten GPU uploads reuse one Texture; 120 pixel positions across two passes match
 an independent coordinate oracle, including transparency and Disposal 0–3. Credit/byte release,

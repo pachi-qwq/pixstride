@@ -1,6 +1,6 @@
 [English](../en/stage-d1b2.md) | [简体中文](stage-d1b2.md)
 
-<!-- doc-id: animation-playback; revision: 8; status: implemented -->
+<!-- doc-id: animation-playback; revision: 9; status: implemented -->
 
 # D1-b2：在 D3D11 渲染线程播放 GIF
 
@@ -149,7 +149,7 @@ samples==4，另验 bKGD 的 indexed 分支）、16-bit 源（经 STRIP_16 降�
 
 ## 自动化证据与测量
 
-默认测试通过 95 项，另有 31 项显式诊断不在默认运行中。播放新增虚拟时钟、Session/顺序、暂停意图和非法状态测试。
+默认测试通过 95 项，另有 31 项显式诊断不在默认运行中；该计数是本检查点的记录，分支全量口径见 development.md。播放新增虚拟时钟、Session/顺序、暂停意图和非法状态测试。
 Release 测试使用真实 WIC 和硬件 D3D11。十次 GPU 上传复用一个 Texture，跨两轮的 120 个像素位置
 与独立坐标参考完全一致，含透明和 Disposal 0–3。测试覆盖 Credit/字节回收、共同额度拒绝、Query 退役、
 有限循环、暂停/对话框/最小化、旧结果处理、慢 Worker Underflow、静态导航及关闭。
