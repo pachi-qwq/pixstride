@@ -1231,6 +1231,10 @@ fn apng_reset_between_passes_restarts_the_canvas_and_the_stream() -> Result<()> 
 #[test]
 #[ignore = "测量 APNG 动画的每帧字节、队列深度、credit_peak 与 CPU 峰值（含/不含 DISPOSE_OP_PREVIOUS 各一次）"]
 fn release_apng_animation_memory() -> Result<()> {
+    // P6 收尾审阅 F9：medium 与 medium-previous 的 animation_peak 差额必须恰好一整幅画布，
+    // 这条断言要落在代码里而不是只活在 verify_pr.ps1 的 Require-Pattern 字面量里——
+    // 直接跑本探针的人（以及未来改夹具的人）也得当场知道"PREVIOUS 快照进了预算"被证伪会怎样。
+    let mut peaks: Vec<(String, u64)> = Vec::new();
     for name in ["medium", "medium-previous", "large"] {
         let path = apng_fixture::case_file(name)?;
         crate::image::gif_tests::memory(&format!("apng-{name}-before"))?;
@@ -1283,7 +1287,23 @@ fn release_apng_animation_memory() -> Result<()> {
             worker.snapshot().credits,
             shutdown.as_micros(),
         );
+        peaks.push((name.to_string(), usage.animation_peak));
     }
+    let read = |want: &str| -> u64 {
+        peaks
+            .iter()
+            .find(|(n, _)| n == want)
+            .map(|(_, p)| *p)
+            .unwrap_or_else(|| panic!("缺 {want} 样本"))
+    };
+    let canvas_bytes: u64 = 512 * 256 * 4;
+    assert_eq!(
+        read("medium-previous") - read("medium"),
+        canvas_bytes,
+        "DISPOSE_OP_PREVIOUS 的恢复快照必须恰好多占一整幅画布（{} 字节）；\
+         差额不对说明快照要么没进预算、要么被算了两次",
+        canvas_bytes
+    );
     Ok(())
 }
 
