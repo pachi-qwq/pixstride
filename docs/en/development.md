@@ -1,6 +1,6 @@
 [English](development.md) | [简体中文](../zh-CN/development.md)
 
-<!-- doc-id: development; revision: 43; status: fullscreen-review -->
+<!-- doc-id: development; revision: 44; status: fullscreen-review -->
 
 # Development status and checks
 
@@ -85,6 +85,23 @@ without the WebP Image Extension. WIC is used only as a cross-check of the conta
 the extension is installed locally (`webp_compositor_matches_wic_canvas`); when it is absent that check is
 skipped and correctness rests entirely on the hand-written reference table. `PIXSTRIDE_WEBP_NO_WIC` reproduces
 the no-extension path on a host that has it.
+
+The degradation rule is an **environment-independent** code table (`webp::webp_wic_from_hresult`), because CI
+reports `0x88982F8B` (`WINCODEC_ERR_COMPONENTINITIALIZEFAILURE`), not `0x88982F50`
+(`WINCODEC_ERR_COMPONENTNOTFOUND`) — matching only the latter would raise an error on real CI instead of
+degrading, and the seven WebP cases would stay red even with the built-in decoder in place. Each of the three
+codes (`0x88982F50` / `0x80040154` / `0x88982F8B`) was checked against the SDK `winerror.h` text rather than by
+name, and `0x88982F60` (`BADIMAGE`, a genuinely corrupt file) is deliberately *not* treated as "no extension",
+which would let the cross-check disappear silently because of one bad file. The verdict is stored on
+`Decoder::wic` and printed whenever the cross-check is skipped, so the degradation is visible rather than
+silent. The same verification corrected a pre-existing mislabel in `wic_open_hint`: it treated `0x88982F51` as
+`WINCODEC_ERR_WRONGHEADER`, a symbol that does not exist in the SDK — `0x88982F51` is
+`WINCODEC_ERR_IMAGESIZEOUTOFRANGE`, and header damage is really `0x88982F61` (`BADHEADER`); the old mapping
+reported "image too large for WIC" as "your file is corrupt".
+`all_ten_webp_fixtures_decode_without_touching_wic` additionally pins "did not go through WIC" structurally:
+the still-image decode must not record `WicFactoryCreation` / `WicDecoderOpen` / `WicGetFrame` (the real WIC
+path records those unconditionally), so it yields the same verdict on this host, which has the extension, and
+on CI, which does not — instead of relying on the switch to simulate it.
 
 Named bounds live in `webp.rs`: `MAX_FILE_BYTES` (64 MiB of container scan), `MAX_FRAMES` (10000, rejected
 outright rather than truncated), `MAX_FRAME_BYTES` (64 MiB of decoded pixels for one frame) and

@@ -1,6 +1,6 @@
 [English](../en/development.md) | [简体中文](development.md)
 
-<!-- doc-id: development; revision: 43; status: fullscreen-review -->
+<!-- doc-id: development; revision: 44; status: fullscreen-review -->
 
 # 开发状态与检查
 
@@ -64,6 +64,19 @@ HEIFImageExtension 1.2.70.0 与 AV1VideoExtension 2.0.35.0；WebP 已脱离该�
 交给 `image-webp`，所以帧像素在**任何没有 WebP Image Extension 的机器**上都能解出来。WIC 仅在本机装了该
 扩展时用来交叉核对容器 GUID 与帧数（`webp_compositor_matches_wic_canvas`），扩展缺失时核对自动跳过、
 核心正确性由手写参考表 100% 覆盖；`PIXSTRIDE_WEBP_NO_WIC` 开关可在本机复现这条"无扩展"路径。
+
+降级判据写成一张**环境无关**的码表（`webp::webp_wic_from_hresult`），因为 CI 报的是
+`0x88982F8B`（`WINCODEC_ERR_COMPONENTINITIALIZEFAILURE`，组件初始化失败），而不是
+`0x88982F50`（`COMPONENTNOTFOUND`）——只认后者的话真 CI 上会抛错而不是降级，内置解码修好了那 7 条
+照样红。三个码（`0x88982F50` / `0x80040154` / `0x88982F8B`）都按 SDK `winerror.h` 原文逐个核过，
+且刻意**不**把 `0x88982F60`（`BADIMAGE`，文件本身坏了）算成"环境没扩展"，否则交叉核对会因为一个坏文件
+而静默消失。判定结果存在 `Decoder::wic` 上并在跳过交叉核对时打印出来，降级是看得见的而不是无声的。
+同一次核查还纠正了 `wic_open_hint` 的一处既有错标：它把 `0x88982F51` 当作 `WINCODEC_ERR_WRONGHEADER`，
+而 SDK 里没有这个符号——`0x88982F51` 实为 `IMAGESIZEOUTOFRANGE`（尺寸越界），头损坏的真码是
+`0x88982F61`（`BADHEADER`）；旧写法会把"图太大 WIC 不支持"误报成"文件坏了"。
+`all_ten_webp_fixtures_decode_without_touching_wic` 进一步把"没走 WIC"钉成结构判据：静态解码的阶段计时里
+不许出现 `WicFactoryCreation`/`WicDecoderOpen`/`WicGetFrame`（真 WIC 路径无条件记这三个），所以它在装了
+扩展的本机与没装扩展的 CI 上给出同样的结论，而不是靠开关模拟。
 
 额度上界写在 `webp.rs`：`MAX_FILE_BYTES`（结构扫描最多 64 MiB）、`MAX_FRAMES`（10000 帧，超出直接报错，
 绝不静默截断）、`MAX_FRAME_BYTES`（单帧解码像素最多 64 MiB）、`MAX_FRAME_DATA_BYTES`（单帧压缩位流最多

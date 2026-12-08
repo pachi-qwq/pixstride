@@ -367,20 +367,23 @@ pub(crate) fn checked_layout(
 ///
 /// 只映射已确认含义的错误码：找不到编解码组件与文件本身损坏是两件事，前者应装系统图像扩展，
 /// 后者重存或换文件。未知码保留原始 HRESULT 交给调用方显示，不做猜测性归因。
+///
+/// 码值逐个对过 Windows SDK 10.0.26100.0 的 `winerror.h` 原文（不是照抄名字）：
+/// `WINCODEC_ERR_COMPONENTNOTFOUND 0x88982F50`、`WINCODEC_ERR_BADIMAGE 0x88982F60`
+/// （"the image is unrecognized"）、`WINCODEC_ERR_BADHEADER 0x88982F61`。
+/// 早期版本这里把 `0x88982F51` 写成 `WINCODEC_ERR_WRONGHEADER`——那个符号在 SDK 里**不存在**，
+/// `0x88982F51` 实为 `WINCODEC_ERR_IMAGESIZEOUTOFRANGE`（尺寸越界），归到"文件损坏"会把
+/// "图太大 WIC 不支持"误报成"文件坏了"；头损坏该认的是 `0x88982F61 BADHEADER`，现已改用。
 pub(crate) fn wic_open_hint(code: windows::core::HRESULT) -> &'static str {
-    // WINCODEC_ERR_COMPONENTNOTFOUND 0x88982F50 / REGDB_E_CLASSNOTREG 0x80040154：容器没有注册解码器。
-    // WINCODEC_ERR_WRONGHEADER 0x88982F51 / WINCODEC_ERR_BADIMAGE 0x88982F60：文件头或数据本身有问题。
     const WINCODEC_ERR_COMPONENTNOTFOUND: i32 = 0x8898_2F50u32 as i32;
-    const WINCODEC_ERR_WRONGHEADER: i32 = 0x8898_2F51u32 as i32;
     const WINCODEC_ERR_BADIMAGE: i32 = 0x8898_2F60u32 as i32;
+    const WINCODEC_ERR_BADHEADER: i32 = 0x8898_2F61u32 as i32;
     const REGDB_E_CLASSNOTREG: i32 = 0x8004_0154u32 as i32;
     match code.0 {
         WINCODEC_ERR_COMPONENTNOTFOUND | REGDB_E_CLASSNOTREG => {
             "系统缺少解码该图片格式的组件，可在「设置 > 应用 > 可选功能」或 Microsoft Store 安装对应图像扩展"
         }
-        WINCODEC_ERR_WRONGHEADER | WINCODEC_ERR_BADIMAGE => {
-            "图片文件头或数据损坏，无法按该格式解析"
-        }
+        WINCODEC_ERR_BADIMAGE | WINCODEC_ERR_BADHEADER => "图片文件头或数据损坏，无法按该格式解析",
         _ => "WIC 无法打开图片",
     }
 }
@@ -1238,7 +1241,7 @@ mod tests {
     use super::{
         CLSID_WICImagingFactory, ComMta, IWICImagingFactory, ImageBudget, PixelFormat,
         SourceIdentity, checked_layout, decode_wic, is_supported_path, orientation_transform,
-        straight_to_premultiplied_bgra, wide_nul,
+        straight_to_premultiplied_bgra, wic_open_hint, wide_nul,
     };
     use anyhow::{Context, Result};
     use std::path::{Path, PathBuf};
@@ -1434,6 +1437,37 @@ mod tests {
         bmp[34..38].copy_from_slice(&8u32.to_le_bytes());
         bmp[54..62].copy_from_slice(&[0, 0, 255, 0, 255, 0, 0, 0]);
         std::fs::write(path, bmp).unwrap();
+    }
+
+    #[test]
+    fn wic_open_hint_maps_each_verified_hresult_to_its_own_action() {
+        // 三个分组必须有各自的文案，否则"缺组件"与"文件损坏"在用户那里长成同一句话。
+        let missing = wic_open_hint(windows::core::HRESULT(0x8898_2F50u32 as i32)); // COMPONENTNOTFOUND
+        assert!(
+            missing.contains("缺少解码"),
+            "缺组件应指向装扩展：{missing}"
+        );
+        assert!(missing.contains("Microsoft Store"));
+        // REGDB_E_CLASSNOTREG 与 COMPONENTNOTFOUND 同一处置。
+        assert_eq!(
+            wic_open_hint(windows::core::HRESULT(0x8004_0154u32 as i32)),
+            missing
+        );
+        let corrupt = wic_open_hint(windows::core::HRESULT(0x8898_2F60u32 as i32)); // BADIMAGE
+        assert!(corrupt.contains("损坏"), "坏图像应指向重存：{corrupt}");
+        assert_ne!(corrupt, missing, "缺组件与文件损坏是两件事，不能共用一句话");
+        // 头损坏用的是 BADHEADER 0x88982F61（SDK 里没有 WRONGHEADER 这个符号）。
+        assert_eq!(
+            wic_open_hint(windows::core::HRESULT(0x8898_2F61u32 as i32)),
+            corrupt
+        );
+        // 0x88982F51 是 IMAGESIZEOUTOFRANGE，不是"头损坏"：它落进未知码，交给调用方显示原值，
+        // 而不是被误报成"文件坏了"。
+        assert_eq!(
+            wic_open_hint(windows::core::HRESULT(0x8898_2F51u32 as i32)),
+            "WIC 无法打开图片",
+            "尺寸越界不该被归因成文件损坏"
+        );
     }
 
     #[test]

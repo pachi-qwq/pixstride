@@ -464,6 +464,16 @@ pub(super) struct Decoder {
         )
     )]
     factory: Option<IWICImagingFactory>,
+    /// 本机 WIC 对 WebP 的可用性。缺组件与「文件打不开」分开记，
+    /// 交叉核对跳过时能说清是哪一种，而不是统一变成一个 0 帧。
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "只有测试与诊断探针读它；生产路径不依赖 WIC 可用性"
+        )
+    )]
+    wic: WebpWic,
     pub(super) metadata: Metadata,
     // 句柄最后释放，保证帧位流读取期间禁止外部新建写入/删除句柄。
     _checked: CheckedWebP,
@@ -515,7 +525,8 @@ impl Decoder {
         // （容器 GUID + 帧数）。扩展缺失（CI 的 0x88982F8B）时二者为 None，生产路径不受影响。
         let mut factory = None;
         let mut decoder = None;
-        if wic_webp_available(&source.path)? {
+        let availability = wic_webp_probe(&source.path);
+        if availability == WebpWic::Present {
             // SAFETY: 调用者在当前线程持有 ComMta；COM 接口只在本 MTA 内使用。
             let wic_factory: IWICImagingFactory =
                 unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }?;
@@ -546,10 +557,17 @@ impl Decoder {
         Ok(Self {
             decoder,
             factory,
+            wic: availability,
             metadata,
             _checked: checked,
             _thread: PhantomData,
         })
+    }
+
+    /// 本机 WIC 对 WebP 的可用性判定，供测试与诊断探针说清"交叉核对为什么跳过"。
+    #[cfg(test)]
+    pub(super) fn wic_availability(&self) -> WebpWic {
+        self.wic
     }
 
     /// 解出第 `index` 帧**未被合成**的像素：ANMF 里那段位流就地在内存里解出，
@@ -699,20 +717,55 @@ impl Decoder {
     }
 }
 
-/// 判断本机 WIC 是否有 WebP 编解码扩展。实现用 `CreateDecoderFromFilename` 打开文件，
-/// 命中 0x88982F8B（WINCODEC_ERR_COMPONENTNOTFOUND）或 0x80040154（REGDB_E_CLASSNOTREG）
-/// 即"扩展缺失"；其它错误（文件损坏）视为"扩展存在，交叉核对另有别的问题"，向上抛。
+/// 本机 WIC 对 WebP 的可用性判定，三种情形分开，因为它们对用户的含义不同。
 ///
-/// 本函数被 `Decoder::open` 调用，只决定要不要做 WIC 交叉核对，不影响内置纯 Rust 解码。
-fn wic_webp_available(path: &Path) -> Result<bool> {
-    // 独立开关：模拟 windows-latest 无 WebP 扩展的环境，让"完全不调用 WIC WebP 扩展"
-    // 这条路径在本机也能确定性验证（CI 上该环境是真实的，这里只是把它可复现）。
-    if std::env::var_os("PIXSTRIDE_WEBP_NO_WIC").is_some() {
-        return Ok(false);
+/// * `Present`：装了解码组件，交叉核对可用。
+/// * `MissingCodec`：环境缺组件——这是 CI 的真实情形，**不是**用户文件的任何问题。
+/// * `Other`：其它打开失败（文件损坏等）。参照拿不到，但生产像素已由内置路径给出，
+///   所以同样降级；分开记是因为它值得在诊断里看见，而不是被算成"没装扩展"。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WebpWic {
+    Present,
+    MissingCodec { code: u32 },
+    Other { code: u32 },
+}
+
+/// 判定一个 HRESULT 是否表示「本机没有可用的 WebP WIC 组件」。
+///
+/// 三个码的语义都按 Windows SDK 10.0.26100.0 的 `winerror.h` 原文核过，不是照抄名字：
+/// * `0x88982F50` `WINCODEC_ERR_COMPONENTNOTFOUND`：容器没有注册解码组件。
+/// * `0x80040154` `REGDB_E_CLASSNOTREG`：COM 类未注册（同类情形，`wic_open_hint` 一直这么读）。
+/// * `0x88982F8B` `WINCODEC_ERR_COMPONENTINITIALIZEFAILURE`：组件初始化失败——
+///   **这才是 windows-latest 上跑 WebP 实际返回的那个码**（PR #14 的 rust 检查回执原文写着
+///   「7 条 WebP 用例报 WIC 0x88982F8B 组件初始化失败」）。只匹配前两个码会让真 CI 直接抛错，
+///   内置解码路径修好了也照样红，所以这条必须算进来。
+///
+/// 刻意**不**把 `0x88982F60`（`WINCODEC_ERR_BADIMAGE`，图像无法识别）算作"组件缺失"：
+/// 那是文件本身坏了，把它读成"环境没有扩展"会让交叉核对静默消失、掩盖真问题。
+pub(super) fn webp_wic_from_hresult(code: i32) -> WebpWic {
+    const COMPONENT_NOT_FOUND: i32 = 0x8898_2F50u32 as i32;
+    const CLASS_NOT_REGISTERED: i32 = 0x8004_0154u32 as i32;
+    const COMPONENT_INITIALIZE_FAILURE: i32 = 0x8898_2F8Bu32 as i32;
+    if matches!(
+        code,
+        COMPONENT_NOT_FOUND | CLASS_NOT_REGISTERED | COMPONENT_INITIALIZE_FAILURE
+    ) {
+        WebpWic::MissingCodec { code: code as u32 }
+    } else {
+        WebpWic::Other { code: code as u32 }
     }
-    let factory = image::wic_factory()?;
+}
+
+/// 探测本机 WIC 能否解这个 WebP。`PIXSTRIDE_WEBP_NO_WIC` 在有扩展的机器上复现缺组件情形。
+pub(super) fn wic_webp_probe(path: &Path) -> WebpWic {
+    if std::env::var_os("PIXSTRIDE_WEBP_NO_WIC").is_some() {
+        return WebpWic::MissingCodec { code: 0x8898_2F8B };
+    }
+    let Ok(factory) = image::wic_factory() else {
+        return WebpWic::Other { code: 0 };
+    };
     let wide = image::wide_nul(path);
-    // SAFETY: 有效的 NUL UTF16 路径，只读打开。
+    // SAFETY: 有效的 NUL UTF16 路径，只读打开；返回的解码器在本函数内即丢弃。
     match unsafe {
         factory.CreateDecoderFromFilename(
             PCWSTR(wide.as_ptr()),
@@ -721,18 +774,8 @@ fn wic_webp_available(path: &Path) -> Result<bool> {
             WICDecodeMetadataCacheOnDemand,
         )
     } {
-        Ok(_) => Ok(true),
-        Err(error) => {
-            const COMPONENTNOTFOUND: i32 = 0x8898_2F50u32 as i32;
-            const CLASSNOTREG: i32 = 0x8004_0154u32 as i32;
-            let code = error.code().0;
-            if code == COMPONENTNOTFOUND || code == CLASSNOTREG {
-                Ok(false)
-            } else {
-                Err(anyhow::Error::new(error)
-                    .context(format!("WIC 打开 WebP 失败（HRESULT 0x{code:08X}）")))
-            }
-        }
+        Ok(_) => WebpWic::Present,
+        Err(error) => webp_wic_from_hresult(error.code().0),
     }
 }
 

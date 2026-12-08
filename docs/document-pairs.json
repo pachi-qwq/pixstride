@@ -103,7 +103,7 @@
       "id": "development",
       "en": "docs/en/development.md",
       "zh-CN": "docs/zh-CN/development.md",
-      "revision": 43,
+      "revision": 44,
       "shared_literals": [
         "3.11",
         "1.96.0",
@@ -182,6 +182,9 @@
         "probe-apng-gpu-frames",
         "probe-streaming-memory",
         "owned_row_bytes=4161536",
+        "PIXSTRIDE_WEBP_NO_WIC",
+        "0x88982F8B",
+        "all_ten_webp_fixtures_decode_without_touching_wic",
         "probe-wic-band-memory",
         "worst_delta=0"
       ]

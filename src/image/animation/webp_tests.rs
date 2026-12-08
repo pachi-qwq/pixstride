@@ -322,6 +322,39 @@ fn play(
     Ok(produced)
 }
 
+/// 缺组件的判定必须是**确定性**的，不能只在真的没装扩展的机器上才成立——那正好是 CI，
+/// 而 CI 上没人能解释"为什么这条没跑"。windows-latest 报的原始码是 0x88982F8B，
+/// 所以这条用例直接就是"内置解码能不能在 CI 上救活那 7 条"的判据。
+#[test]
+fn webp_wic_absence_recognizes_the_ci_hresult_and_not_a_corrupt_file() {
+    // 0x88982F8B = WINCODEC_ERR_COMPONENTINITIALIZEFAILURE（PR #14 的 rust 回执原文）。
+    assert_eq!(
+        webp::webp_wic_from_hresult(0x8898_2F8Bu32 as i32),
+        webp::WebpWic::MissingCodec { code: 0x8898_2F8B },
+        "windows-latest 实际返回的码必须被判成缺组件，否则真 CI 上仍然抛错而不是降级"
+    );
+    // 0x88982F50 = WINCODEC_ERR_COMPONENTNOTFOUND，0x80040154 = REGDB_E_CLASSNOTREG。
+    assert!(matches!(
+        webp::webp_wic_from_hresult(0x8898_2F50u32 as i32),
+        webp::WebpWic::MissingCodec { .. }
+    ));
+    assert!(matches!(
+        webp::webp_wic_from_hresult(0x8004_0154u32 as i32),
+        webp::WebpWic::MissingCodec { .. }
+    ));
+    // 0x88982F60 = WINCODEC_ERR_BADIMAGE：文件本身坏了，不能算成"环境没扩展"，
+    // 否则交叉核对会因为一个坏文件而静默消失。
+    assert_eq!(
+        webp::webp_wic_from_hresult(0x8898_2F60u32 as i32),
+        webp::WebpWic::Other { code: 0x8898_2F60 },
+        "损坏文件必须落在 Other，不能被读成缺组件"
+    );
+    // 只钉这张**码→结论**的映射表：它环境无关，所以同一条判据在 CI（缺组件）与本机（有扩展）
+    // 上给出同样的结论。"本机探测到什么"不在这里断言——那会把环境当契约（P4-BASELINE-RED 记过
+    // 这个形状）；探测结果由 `webp_compositor_matches_wic_canvas` 与
+    // `all_ten_webp_fixtures_decode_without_touching_wic` 各自消费，两条都能在没有扩展时通过。
+}
+
 #[test]
 fn webp_animation_pixels_metadata_and_loop_boundary() -> Result<()> {
     let pool = CpuMemory::new(ImageBudget::default().cpu_cache_bytes);
@@ -513,8 +546,8 @@ fn webp_compositor_matches_wic_canvas() -> Result<()> {
                 }
                 None => {
                     eprintln!(
-                        "WEBP WIC cross-check skipped for {name} frame {index}: \
-                         no Microsoft WebP Image Extension on this machine"
+                        "WEBP WIC cross-check skipped for {name} frame {index}: {:?}",
+                        decoder.wic_availability()
                     );
                 }
             }
