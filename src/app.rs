@@ -1,6 +1,10 @@
 //! 创建应用状态、启动渲染线程并运行 Win32 消息循环。
 
 #[cfg(test)]
+#[path = "app/apng_tests.rs"]
+mod apng_tests;
+
+#[cfg(test)]
 #[path = "app/cache_progress_tests.rs"]
 mod cache_progress_tests;
 
@@ -11,11 +15,17 @@ mod fullscreen_tests;
 #[path = "app/gif_tests.rs"]
 mod gif_tests;
 #[cfg(test)]
+#[path = "app/interaction_tests.rs"]
+mod interaction_tests;
+#[cfg(test)]
 #[path = "app/playback_tests.rs"]
 mod playback_tests;
 #[cfg(test)]
 #[path = "app/view_tests.rs"]
 mod view_tests;
+#[cfg(test)]
+#[path = "app/webp_tests.rs"]
+mod webp_tests;
 
 use std::{
     collections::VecDeque,
@@ -23,7 +33,10 @@ use std::{
     os::windows::ffi::OsStringExt,
     panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -48,7 +61,7 @@ use windows::core::w;
 const IMAGE_WORKER_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
 use crate::{
-    diagnostics::{Counter, ImageTaskTrace, Metric, Metrics},
+    diagnostics::{self, Counter, ImageTaskTrace, Metric, Metrics},
     image::{
         DecodedImage, ImageBudget, SourceIdentity,
         navigation::{ImageDirectory, absolute_path},
@@ -68,9 +81,17 @@ pub(crate) struct RenderSnapshot {
     pub(crate) view_mode: ViewMode,
     pub(crate) zoom: f64,
     pub(crate) pan: (f64, f64),
+    /// 显示方向（R / Shift+R / H）。只影响几何与 UV，不改文件、不改解码像素。
+    /// 起点与复位值是当前像素源的**原生方向**（`Viewed::base`）：静态路径恒为恒等，
+    /// 瓦片路径是源图的 EXIF 方向，于是 `user ∘ base` 而不是 `base ∘ user`——顺序写反会画错，
+    /// 见 `app::interaction_tests::user_keys_compose_over_the_native_direction_not_under_it`。
+    pub(crate) orientation: ViewOrientation,
+    /// 放大取样模式：false = 双线性（默认，与历史行为逐字节一致），true = 最近邻，用于逐像素查看。
+    /// 这是显示偏好，**不随切图复位**：连续对比多张图的像素时不该被切图打断。
+    pub(crate) nearest: bool,
 }
 
-pub(crate) use crate::view_transform::ViewMode;
+pub(crate) use crate::view_transform::{ViewMode, ViewOrientation};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RequestOrigin {
@@ -83,11 +104,45 @@ pub(crate) enum RequestOrigin {
     ImageReady,
 }
 
+/// 暂停期间的单帧步进方向（`.` 前进、`,` 后退）。**只是意图，不带帧号**：
+/// 到底第几帧仍然只由 `image::animation` 的有界流水线决定，UI 不另存一份帧序号。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FrameStep {
+    Forward,
+    Backward,
+}
+
+/// 已接受图片的像素源：选择代际、纹理尺寸，以及该纹理的**原生方向**（视图复位的落点）。
+///
+/// 两条接受路径给出的两个字段口径不同，这是刻意的不对称，读代码时最容易看漏：
+///
+/// * 静态路径（`renderer::d3d11` 的解码上屏与 GPU 命中）的 `source` 是**已经烘焙过 EXIF 方向**的
+///   像素尺寸——`apply_orientation_bgra` 已经把方向写进像素，纹理里没有方向可再施加，所以它的
+///   `base` 恒为 `IDENTITY`。
+/// * 瓦片路径（`renderer::tiles`）的 `source` 是金字塔的**原生（解码序）**尺寸，像素一个字没动，
+///   方向必须由 `base` 带进视图。
+///
+/// 传反了会怎样：给静态路径配一个非恒等 base，等于把同一张图转两次；给瓦片路径传显示尺寸当
+/// source，Fit/100% 的适配矩形会比瓦片网格多出/少掉一档，缩放锚点跟着错位。
+/// `app::interaction_tests::the_two_accept_paths_keep_their_documented_asymmetry` 按这条断言钉住。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Viewed {
+    generation: u64,
+    source: (u32, u32),
+    base: ViewOrientation,
+}
+
 struct PendingState {
     animation_control: AnimationControl,
+    // 单槽邮箱：只保留最新一次按键方向，Render Thread 取走即清空。
+    // 连按不会累积出无界待办，也不会让同一按键被后续帧重复消费。
+    animation_step: Option<FrameStep>,
     snapshot: RenderSnapshot,
-    // 只描述已接受图片的显示尺寸，不是目标选择；GIF 换帧不改变它。
-    view_image: Option<(u64, (u32, u32))>,
+    // 只描述已接受图片的像素源（尺寸与原生方向），不是目标选择；GIF 换帧不改变它。
+    view_image: Option<Viewed>,
+    // Ctrl+C 的取源。这里**只存 Weak**：CPU 缓存与渲染线程才是像素的持有者，
+    // UI 多攥一份强引用会让已被淘汰的缓冲继续占着预算，而内存 accounting 看不见那一份。
+    displayed: Option<Weak<DecodedImage>>,
     // 最小化的零客户区不能覆盖 Resize 保持观察位置所需的最后有效尺寸。
     last_viewport: (u32, u32),
     image_generation: u64,
@@ -143,9 +198,15 @@ pub(crate) struct Shared {
     gpu_probe_reply: Mutex<Option<GpuProbeReply>>,
     // 构建进度独立使用单槽，不能覆盖缓存命中/错误答复；后台只唤醒 UI，不触发绘制。
     large_progress: Mutex<Option<(u64, crate::large::progress::Stage, Duration)>>,
+    // 构建期粗览预览的字节单槽：与 Reply::PreviewGrow 信号配套，新快照直接覆盖旧值；
+    // 只由 Builder 线程写、Render Thread 读，代际不匹配时读写两侧都视为空。
+    overview: Mutex<Option<(u64, Arc<crate::large::overview::OverviewFrame>)>>,
     ui_ready_event: Mutex<isize>,
     animation_completion: Mutex<Option<crate::image::animation::Completion>>,
     retired_animation_worker: Mutex<Option<crate::image::animation::AnimationWorker>>,
+    /// GPU 纹理缓存是否至少装过一张图片。只由 Render Thread 在写入 `image_cache` 后置真，
+    /// UI 只读：冷启动首图据此跳过必然未命中的 GPU 探测往返。
+    gpu_cache_ever_warm: AtomicBool,
 }
 
 /// 后台已校验的选择请求；只携带源修订和路径，不跨线程传递任何 COM 对象。
@@ -192,6 +253,47 @@ impl Shared {
             // SAFETY: UI 的 ready event 在渲染线程结束前存活；Tile Worker 停止锁禁止退出后发布通知。
             let _ = unsafe { SetEvent(HANDLE(event as _)) };
         }
+    }
+
+    /// Builder 线程发布粗览预览快照：代际过期（取消/换图/关闭）时静默丢弃，不阻塞构建。
+    /// 只覆盖单槽内容，不唤醒 UI；渲染线程由配套的 Reply::PreviewGrow 唤醒后读取。
+    pub(crate) fn publish_overview(
+        &self,
+        generation: u64,
+        frame: Arc<crate::large::overview::OverviewFrame>,
+    ) {
+        if !self.is_image_generation_current(generation) {
+            return;
+        }
+        *self
+            .overview
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((generation, frame));
+    }
+
+    /// Render Thread 读取指定代际的最新粗览帧；代际已切换则返回 None 并拒绝旧帧。
+    pub(crate) fn read_overview(
+        &self,
+        generation: u64,
+    ) -> Option<Arc<crate::large::overview::OverviewFrame>> {
+        if !self.is_image_generation_current(generation) {
+            return None;
+        }
+        let slot = self
+            .overview
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.as_ref()
+            .filter(|(slot_generation, _)| *slot_generation == generation)
+            .map(|(_, frame)| Arc::clone(frame))
+    }
+
+    /// 预览槽回收：Ready 接管、构建失败、取消或换图后由 Render Thread 调用，释放最后一帧像素。
+    pub(crate) fn clear_overview(&self) {
+        *self
+            .overview
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     /// 观察者保活完成事件，UI 等待期间 Render Thread 可以先退出并释放控制器。
@@ -272,6 +374,9 @@ impl Shared {
         let mut pending = self.pending();
         if pending.image_generation == generation && !pending.shutdown {
             pending.animation_control.available = value;
+            if !value {
+                pending.animation_step = None;
+            }
         }
     }
     /// UI 只改变手动播放意图，Render Thread 决定何时暂停生产与计时。
@@ -279,6 +384,13 @@ impl Shared {
         let mut p = self.pending();
         if p.animation_control.available && !p.shutdown {
             p.animation_control.user_paused = !p.animation_control.user_paused;
+            // 恢复播放就作废还没消费的步进意图，否则它会在下一次暂停时突然跳一帧。
+            // 变异检验：这段清空与 `take_animation_step` 里的暂停判定**互为冗余**——
+            // 单独去掉任一处测不出来（另一处正好遮住），两处一起去掉才会让
+            // `frame_step_intent_is_a_single_slot_mailbox` 变红。已按此实测记录。
+            if !p.animation_control.user_paused {
+                p.animation_step = None;
+            }
             drop(p);
             self.wake_render_thread();
         }
@@ -333,6 +445,7 @@ impl Shared {
         pending.image_generation = generation;
         pending.animation_control.user_paused = false;
         pending.animation_control.available = false;
+        pending.animation_step = None;
         pending.progress_floor = progress_floor;
         if pending
             .image_update
@@ -389,10 +502,15 @@ impl Shared {
     /// Renderer 接受新图片后同步最终尺寸并重置额外视图；GPU 命中与解码共用此入口。
     /// 返回同一锁下的最新几何，避免上传期间的输入或 Resize 被旧批次覆盖。
     /// 仅真实图片选择改变时重置；动画输出从不调用此方法。
+    ///
+    /// `base` 是这份像素源的**原生方向**，它同时是复位值与"像素里还剩多少方向没施加"的声明：
+    /// 静态路径传 `IDENTITY`（像素已烘焙），瓦片路径传索引里的 EXIF 方向。传错不会崩，但用户
+    /// 会看到一张歪图，所以 `Viewed` 的注释把这条不对称写在了类型上。
     pub(crate) fn activate_view(
         &self,
         generation: u64,
         size: (u32, u32),
+        base: ViewOrientation,
     ) -> Option<RenderSnapshot> {
         let mut p = self.pending();
         if size.0 == 0
@@ -402,10 +520,19 @@ impl Shared {
         {
             return None;
         }
-        if p.view_image != Some((generation, size)) {
-            p.view_image = Some((generation, size));
+        let viewed = Viewed {
+            generation,
+            source: size,
+            base,
+        };
+        if p.view_image != Some(viewed) {
+            p.view_image = Some(viewed);
             p.snapshot.zoom = 1.0;
             p.snapshot.pan = (0.0, 0.0);
+            // 新选择一律回到像素源的**原生方向**，和额外的 Zoom/Pan 复位同一条规则。
+            // 恒等仍是静态路径的复位落点（它的 base 恒为 IDENTITY），所以普通图片行为逐字不变；
+            // 带 EXIF 的超大 JPEG 因此一打开就是正着的，而不是先歪一下再等用户按键。
+            p.snapshot.orientation = base;
         }
         Some(p.snapshot)
     }
@@ -456,14 +583,63 @@ impl Shared {
         self.wake_render_thread();
     }
 
+    /// 键盘阶梯缩放：以视口中心为锚点，不依赖光标位置。与鼠标滚轮的锚点缩放共用同一条几何。
+    pub(crate) fn zoom_centered(&self, factor: f64) {
+        let snapshot = self.current_snapshot();
+        self.zoom_at(
+            factor,
+            (
+                f64::from(snapshot.width) * 0.5,
+                f64::from(snapshot.height) * 0.5,
+            ),
+        );
+    }
+
+    /// GIF 是否被用户暂停。只读状态，播放控制仍由 `toggle_animation_pause` 唯一负责。
+    pub(crate) fn animation_paused(&self) -> bool {
+        self.pending().animation_control.user_paused
+    }
+
+    /// 当前视图正在显示的图片（世代与**像素源尺寸**）。还没上图时返回 `None`。
+    ///
+    /// 像素源尺寸按 `Viewed` 的口径：静态路径是烘焙后的显示尺寸、瓦片路径是原生尺寸。
+    /// 要给用户看的那个尺寸用 `viewed_display_size`；这条只给用例读，生产路径不显示像素源尺寸。
+    #[cfg(test)]
+    pub(crate) fn viewed_image(&self) -> Option<(u64, (u32, u32))> {
+        self.pending()
+            .view_image
+            .map(|viewed| (viewed.generation, viewed.source))
+    }
+
+    /// 当前图片在**原生方向**下的显示尺寸，即用户刚打开图片、还没按 R/H 时看到的宽高。
+    ///
+    /// 标题栏用它：静态路径的像素已烘焙，所以它就是纹理尺寸（与历史逐字一致）；瓦片路径按索引
+    /// 里的 EXIF 方向换算，于是同一个 EXIF 6 的文件，两条路径报出同一个尺寸。用户按键**不**改它
+    /// ——那是"这张图本身多大"，不是"现在屏幕横竖"。还没上图时返回 `None`。
+    pub(crate) fn viewed_display_size(&self) -> Option<(u32, u32)> {
+        let viewed = self.pending().view_image?;
+        Some(viewed.base.display_size(viewed.source))
+    }
+
+    /// Ctrl+C 的取源：升级 Weak 得到当前显示的那张解码图。拿不到就返回 `None`
+    /// （还没图、或缓存已把这份像素淘汰），由调用方给可读提示，绝不静默复制上一张。
+    pub(crate) fn displayed_image(&self) -> Option<Arc<DecodedImage>> {
+        self.pending().displayed.as_ref().and_then(Weak::upgrade)
+    }
+
     /// 锚点使用客户区物理像素；只做数学和状态发布，不读取文件或重新解码。
+    /// 传入当前显示方向，因此旋转后的滚轮缩放仍以光标处的画面为不动点。
     pub(crate) fn zoom_at(&self, factor: f64, point: (f64, f64)) {
         self.publish(RequestOrigin::Paint, |p| {
-            if let Some((_, size)) = p.view_image {
-                if let Some((zoom, pan)) = crate::view_transform::zoom_at(
-                    size,
+            if let Some(viewed) = p.view_image {
+                let geometry = crate::view_transform::ViewGeometry::new(
+                    viewed.source,
                     (p.snapshot.width, p.snapshot.height),
                     p.snapshot.view_mode,
+                    p.snapshot.orientation,
+                );
+                if let Some((zoom, pan)) = crate::view_transform::zoom_at_oriented(
+                    geometry,
                     p.snapshot.zoom,
                     p.snapshot.pan,
                     factor,
@@ -475,6 +651,88 @@ impl Shared {
             }
         });
     }
+
+    /// R / Shift+R：在显示空间再转 90°。这是纯显示变换——不写文件、不重新解码，
+    /// 像素与 GPU 纹理原样不动，只换 UV 的读法；Fit/100% 的适配矩形由 ViewTransform 换宽高。
+    ///
+    /// 交换轴的那一步由渲染层把 `swaps_axes()` 交给 shader 的 `swap_uv` 完成；
+    /// 方向本身在这里唯一决定，菜单与快捷键共用同一个入口，不存在第二条旋转路径。
+    pub(crate) fn rotate_view(&self, clockwise: bool) {
+        self.publish(RequestOrigin::KeyInput, |pending| {
+            pending.snapshot.orientation = if clockwise {
+                pending.snapshot.orientation.rotated_cw()
+            } else {
+                pending.snapshot.orientation.rotated_ccw()
+            };
+        });
+    }
+
+    /// H：沿当前画面的竖直轴镜像。已经旋转过的画面按屏幕左右翻转，而不是按原图翻回一次。
+    pub(crate) fn flip_view(&self) {
+        self.publish(RequestOrigin::KeyInput, |pending| {
+            pending.snapshot.orientation = pending.snapshot.orientation.flipped_horizontal();
+        });
+    }
+
+    /// N：在双线性与最近邻之间切换。默认仍是双线性，只有显式切换才换采样器对象。
+    /// 返回切换后的值，调用方用它刷新标题栏——N 是静默切换，没有画面差异可看。
+    pub(crate) fn toggle_sampling(&self) -> bool {
+        let next = {
+            let mut pending = self.pending();
+            pending.snapshot.nearest = !pending.snapshot.nearest;
+            pending.snapshot.sequence = pending.snapshot.sequence.wrapping_add(1);
+            pending.snapshot.requested_at = Instant::now();
+            pending.snapshot.request_origin = RequestOrigin::KeyInput;
+            pending.redraw = true;
+            pending.snapshot.nearest
+        };
+        self.wake_render_thread();
+        next
+    }
+
+    /// 暂停状态下的单帧步进：`.` 前进一帧，`,` 后退一帧。
+    ///
+    /// 未暂停时步进先把播放接管为暂停——Space 仍然只负责切换暂停，两条意图互不覆盖。
+    /// 这里只放一个"最新意图"单槽：不保存帧号、不排队、不新建线程。
+    pub(crate) fn step_frame(&self, step: FrameStep) {
+        {
+            let mut pending = self.pending();
+            if pending.shutdown || !pending.animation_control.available {
+                return;
+            }
+            pending.animation_control.user_paused = true;
+            // 单槽覆盖：连按只保留最新方向，不会累积出无界待办。
+            pending.animation_step = Some(step);
+        }
+        self.wake_render_thread();
+    }
+
+    /// Render Thread 取走本次步进意图；取走即清空。仍处于暂停才给出，
+    /// 恢复播放后残留意图自动作废。
+    pub(crate) fn take_animation_step(&self) -> Option<FrameStep> {
+        let mut pending = self.pending();
+        if pending.shutdown || !pending.animation_control.user_paused {
+            return None;
+        }
+        pending.animation_step.take()
+    }
+
+    /// 0：把视图整体复位到"适应窗口"，包含方向；最近邻是显示偏好，不在此列。
+    ///
+    /// 方向复位到**原生方向**而不是恒等：竖拍的超大 JPEG（EXIF 6/8）按 0 之后仍然是竖的，
+    /// 只是回到"没被用户转过"的那一档。静态路径的原生方向恒为恒等（像素已烘焙），所以这条
+    /// 对普通图片与历史逐字相同。
+    pub(crate) fn reset_view(&self) {
+        self.publish(RequestOrigin::KeyInput, |pending| {
+            pending.snapshot.view_mode = ViewMode::Fit;
+            pending.snapshot.zoom = 1.0;
+            pending.snapshot.pan = (0.0, 0.0);
+            pending.snapshot.orientation = pending
+                .view_image
+                .map_or(ViewOrientation::IDENTITY, |viewed| viewed.base);
+        });
+    }
+
     #[cfg(test)]
     pub(crate) fn zoom_by(&self, factor: f64) {
         let s = self.current_snapshot();
@@ -492,6 +750,18 @@ impl Shared {
         });
     }
 
+    /// Render Thread 把一张新图片放进 GPU 缓存后调用；单向、只增不减，无需回收路径。
+    pub(crate) fn mark_gpu_cache_warm(&self) {
+        self.gpu_cache_ever_warm.store(true, Ordering::Release);
+    }
+
+    /// GPU 缓存是否可能命中。为假时探测必然返回 Miss，UI 可以直接入队解码。
+    /// 唯一写者是 Render Thread，因此这里读到过期值（并发预加载刚置真）只会退化成一次多余解码，
+    /// 不会让 GPU 里已有的图片被漏用：`upload_image` 仍会在缓存命中时短路。
+    pub(crate) fn gpu_cache_ever_warm(&self) -> bool {
+        self.gpu_cache_ever_warm.load(Ordering::Acquire)
+    }
+
     /// 向渲染线程发布最新一次已校验的选择；此处不读文件、不访问 GPU。
     pub(crate) fn request_gpu_probe(&self, selection: ResolvedSelection) {
         {
@@ -501,6 +771,7 @@ impl Shared {
             }
             pending.gpu_probe = Some(selection);
         }
+        diagnostics::cold_start_mark("probe_requested");
         self.wake_render_thread();
     }
 
@@ -587,14 +858,15 @@ impl Shared {
         };
         self.publish(origin, |pending| {
             if width > 0 && height > 0 {
-                if let Some((_, size)) = pending.view_image {
-                    if let Some(pan) = crate::view_transform::resized_pan(
-                        size,
+                if let Some(viewed) = pending.view_image {
+                    if let Some(pan) = crate::view_transform::resized_pan_oriented(
+                        viewed.source,
                         pending.last_viewport,
                         (width, height),
                         pending.snapshot.view_mode,
                         pending.snapshot.zoom,
                         pending.snapshot.pan,
+                        pending.snapshot.orientation,
                     ) {
                         pending.snapshot.pan = pan;
                     }
@@ -640,6 +912,9 @@ impl Shared {
                 return;
             }
             pending.accepted_image_generation = generation;
+            // 记下"现在屏幕上该是哪张图"给 Ctrl+C 用。这里是唯一的写入点，且只在接受
+            // 该代际之后写，所以过期解码不可能把旧画面塞进剪贴板。
+            pending.displayed = Some(Arc::downgrade(&image));
             pending.snapshot.sequence = pending.snapshot.sequence.wrapping_add(1);
             pending.snapshot.requested_at = requested_at;
             pending.snapshot.request_origin = RequestOrigin::ImageReady;
@@ -800,15 +1075,46 @@ pub(crate) struct WindowContext {
     navigation: UiNavigation,
 }
 
-#[derive(Clone, Copy)]
+// Debug + PartialEq 是为了让"虚拟键 → 动作"这张表有确定性测试可写。
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum WindowAction {
     ToggleAnimation,
     Open,
+    /// 拖放进来的单个路径：目录直接浏览，图片直接打开。
+    OpenPath(PathBuf),
     Previous,
     Next,
+    /// 目录首张与末张（Home / End）。
+    First,
+    Last,
+    /// 翻十张（PageUp / PageDown）。
+    PagePrevious,
+    PageNext,
     Fit,
     NativePixels,
-    NavigationReleased { direction: isize, at: Instant },
+    /// 阶梯缩放（+ / -）与视图重置（0）。
+    ZoomIn,
+    ZoomOut,
+    ResetView,
+    /// Ctrl+C：把当前显示的画面作为 32bpp CF_DIB 放进剪贴板。不写文件、不动缓存内容。
+    CopyImage,
+    /// N：切换放大取样模式（双线性 ↔ 最近邻）。
+    ToggleSampling,
+    /// `.` / `,`：暂停时前进 / 后退一帧。
+    FrameStepForward,
+    FrameStepBackward,
+    /// Delete：把当前图片**移入回收站**（不是永久删除），并把浏览位置交给下一张。
+    DeleteImage,
+    /// H：沿显示空间竖直轴镜像。只改视图，不写文件。
+    FlipHorizontal,
+    /// R / Shift+R：在显示空间再转 90°。同样只改视图——文件、解码像素与 GPU 纹理都不动，
+    /// 换的是 UV 的读法（`swap_uv`）与 Fit/100% 矩形的宽高。
+    RotateClockwise,
+    RotateCounterClockwise,
+    NavigationReleased {
+        direction: isize,
+        at: Instant,
+    },
     StopNavigation,
 }
 
@@ -905,7 +1211,11 @@ fn run_render_worker(shared: &Shared, render: impl FnOnce() -> Result<()>) {
 }
 
 pub(crate) fn run() -> Result<()> {
-    let process_started = Instant::now();
+    // 冷启动探针在这里登记进程锚点；未配置 PIXSTRIDE_COLD_START_PROBE 时等价于 Instant::now()。
+    let process_started = diagnostics::cold_start_begin(
+        std::env::var_os(diagnostics::COLD_START_ENV).map(PathBuf::from),
+    );
+    diagnostics::cold_start_mark("process_start");
     // SAFETY: 本进程在创建任何 HWND 前设置 Per-Monitor DPI Awareness，后续不会再次更改进程级 DPI 模式。
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
@@ -928,12 +1238,16 @@ pub(crate) fn run() -> Result<()> {
         view_mode: ViewMode::Fit,
         zoom: 1.0,
         pan: (0.0, 0.0),
+        orientation: ViewOrientation::IDENTITY,
+        nearest: false,
     };
     let shared = Arc::new(Shared {
         pending: Mutex::new(PendingState {
             animation_control: AnimationControl::default(),
+            animation_step: None,
             snapshot: initial_snapshot,
             view_image: None,
+            displayed: None,
             last_viewport: (0, 0),
             image_generation: 0,
             progress_floor: None,
@@ -954,9 +1268,11 @@ pub(crate) fn run() -> Result<()> {
         fatal_error: Mutex::new(None),
         gpu_probe_reply: Mutex::new(None),
         large_progress: Mutex::new(None),
+        overview: Mutex::new(None),
         ui_ready_event: Mutex::new(0),
         animation_completion: Mutex::new(None),
         retired_animation_worker: Mutex::new(None),
+        gpu_cache_ever_warm: AtomicBool::new(false),
     });
 
     let mut loader = ImageLoader::start(ImageBudget::default(), Arc::clone(&shared))?;
@@ -972,6 +1288,7 @@ pub(crate) fn run() -> Result<()> {
     let hwnd = window::create_main_window(&mut context).context("创建 Win32 主窗口失败")?;
     let startup_elapsed = process_started.elapsed();
     shared.record(Metric::Startup, startup_elapsed);
+    diagnostics::cold_start_mark("window_created");
     println!(
         "Startup to CreateWindowExW return: {} us",
         startup_elapsed.as_micros()
@@ -1015,7 +1332,9 @@ pub(crate) fn run() -> Result<()> {
         },
     );
 
+    diagnostics::cold_start_mark("render_spawned");
     window::show_main_window(hwnd);
+    diagnostics::cold_start_mark("window_shown");
 
     let initial_argument = std::env::args_os().nth(1).map(PathBuf::from);
     let mut startup_argument_error = None;
@@ -1024,7 +1343,9 @@ pub(crate) fn run() -> Result<()> {
         startup_argument_error = Some("Pixstride 一次只接受一个图片路径参数。".to_owned());
     }
     if let Some(path) = initial_argument.filter(|_| !has_extra_arguments) {
-        if let Err(error) = request_open(&mut context, &loader, hwnd, path) {
+        let opened = request_open(&mut context, &loader, hwnd, path);
+        diagnostics::cold_start_mark("open_requested");
+        if let Err(error) = opened {
             startup_argument_error = Some(format!("无法打开命令行图片：{error:#}"));
         }
     }
@@ -1225,7 +1546,10 @@ fn request_open(
     path: PathBuf,
 ) -> Result<()> {
     if !crate::image::is_supported_path(&path) {
-        bail!("只支持 JPEG、PNG 和 BMP 图片：{}", path.display());
+        bail!(
+            "不支持该文件格式：{}（支持 JPEG、PNG、BMP、GIF、WebP、APNG、ICO、TIFF，以及依赖系统组件的 AVIF/HEIC）",
+            path.display()
+        );
     }
     let path = absolute_path(&path)?;
     window::cancel_drag(context);
@@ -1262,7 +1586,13 @@ fn process_window_action(
         return;
     };
     match action {
-        WindowAction::ToggleAnimation => context.shared.toggle_animation_pause(),
+        WindowAction::ToggleAnimation => {
+            context.shared.toggle_animation_pause();
+            // 暂停状态要立刻反映到标题栏，否则用户只能靠画面静止来判断。
+            if let Some(path) = context.navigation.current_path.clone() {
+                refresh_image_title(context, hwnd, &path);
+            }
+        }
         WindowAction::Open => {
             window::cancel_drag(context);
             stop_navigation(context, loader);
@@ -1289,6 +1619,80 @@ fn process_window_action(
             window::cancel_drag(context);
             context.shared.set_view_mode(ViewMode::NativePixels);
         }
+        WindowAction::ZoomIn => {
+            window::cancel_drag(context);
+            context.shared.zoom_centered(1.25);
+        }
+        WindowAction::ZoomOut => {
+            window::cancel_drag(context);
+            context.shared.zoom_centered(0.8);
+        }
+        WindowAction::ResetView => {
+            window::cancel_drag(context);
+            context.shared.reset_view();
+            if let Some(path) = context.navigation.current_path.clone() {
+                refresh_image_title(context, hwnd, &path);
+            }
+        }
+        WindowAction::FlipHorizontal => {
+            window::cancel_drag(context);
+            context.shared.flip_view();
+        }
+        WindowAction::RotateClockwise | WindowAction::RotateCounterClockwise => {
+            // 与镜像同处理：拖动中先取消拖动，转的是显示方向，不动解码与文件。
+            window::cancel_drag(context);
+            context
+                .shared
+                .rotate_view(matches!(action, WindowAction::RotateClockwise));
+        }
+        WindowAction::DeleteImage => {
+            window::cancel_drag(context);
+            delete_current_image(context, loader, hwnd);
+        }
+        WindowAction::FrameStepForward | WindowAction::FrameStepBackward => {
+            window::cancel_drag(context);
+            context
+                .shared
+                .step_frame(if matches!(action, WindowAction::FrameStepForward) {
+                    FrameStep::Forward
+                } else {
+                    FrameStep::Backward
+                });
+        }
+        WindowAction::ToggleSampling => {
+            window::cancel_drag(context);
+            context.shared.toggle_sampling();
+            // 模式只写在标题栏上：不重刷标题，用户就没法确认自己按到了哪一档。
+            if let Some(path) = context.navigation.current_path.clone() {
+                refresh_image_title(context, hwnd, &path);
+            }
+        }
+        WindowAction::CopyImage => {
+            window::cancel_drag(context);
+            // 复制的是"当前显示的这张解码图"，不是屏幕像素：棋盘背景、缩放与镜像都不参与，
+            // 因为用户复制走的是图片本身，而不是截图。取不到就明确报错，绝不静默留一份旧的。
+            match context.shared.displayed_image() {
+                None => show_error(
+                    hwnd,
+                    "没有可复制的画面：等图片显示出来之后再按 Ctrl+C（大图仍在构建时也还没有可复制的像素）",
+                ),
+                Some(image) => {
+                    let dib = crate::image::build_dib(&image);
+                    if let Err(error) = window::copy_dib_to_clipboard(hwnd, &dib) {
+                        show_error(hwnd, &format!("复制失败：{error:#}"));
+                    }
+                }
+            }
+        }
+        WindowAction::First => navigate_to(context, loader, 0),
+        WindowAction::Last => navigate_to(context, loader, usize::MAX),
+        WindowAction::PagePrevious => navigate(context, loader, -10),
+        WindowAction::PageNext => navigate(context, loader, 10),
+        WindowAction::OpenPath(path) => {
+            if let Err(error) = request_open_target(context, loader, hwnd, path) {
+                show_non_modal_error(hwnd, &format!("{error:#}"));
+            }
+        }
         WindowAction::NavigationReleased { direction, at } => {
             if context.navigation.direction == Some(direction) {
                 stop_navigation(context, loader);
@@ -1296,6 +1700,211 @@ fn process_window_action(
             }
         }
         WindowAction::StopNavigation => stop_navigation(context, loader),
+    }
+}
+
+/// 拖放目标：目录取浏览顺序里的第一张，文件走既有打开路径。
+fn request_open_target(
+    context: &mut WindowContext,
+    loader: &ImageLoader,
+    hwnd: windows::Win32::Foundation::HWND,
+    path: PathBuf,
+) -> Result<()> {
+    let path = if path.is_dir() {
+        ImageDirectory::first_image(&path)?
+    } else {
+        path
+    };
+    request_open(context, loader, hwnd, path)
+}
+
+/// 跳到目录内的绝对位置（Home / End）。越界由 `jump_to` 钳制；位置没变就不重复调度。
+fn navigate_to(context: &mut WindowContext, loader: &ImageLoader, index: usize) {
+    window::cancel_drag(context);
+    stop_navigation(context, loader);
+    let Some(directory) = context.navigation.directory.as_mut() else {
+        return;
+    };
+    if !directory.jump_to(index) {
+        return;
+    }
+    let path = directory.current().to_owned();
+    schedule_selection(context, loader, path);
+}
+
+/// 组装标题栏文本：文件名 | 宽x高 | 缩放% | 序号/总数 | 状态。
+///
+/// 纯函数是为了让这条格式有确定性测试；无边框全屏时标题不可见但照常写入，
+/// 这样退出全屏不需要额外重建状态。缺失的信息直接省略该段，不留空占位。
+fn window_title(
+    file_name: &str,
+    size: (u32, u32),
+    zoom: f64,
+    position: Option<(usize, usize)>,
+    state: Option<&str>,
+) -> String {
+    let mut parts = vec![file_name.to_string()];
+    // 还没上图（尺寸为 0）时不写假数据，只保留文件名与缩放。
+    if size.0 > 0 && size.1 > 0 {
+        parts.push(format!("{}×{}", size.0, size.1));
+    }
+    parts.push(format!("{:.0}%", zoom * 100.0));
+    if let Some((index, total)) = position {
+        parts.push(format!("{index}/{total}"));
+    }
+    if let Some(state) = state.filter(|text| !text.is_empty()) {
+        parts.push(state.to_string());
+    }
+    parts.join(" | ")
+}
+
+/// 标题栏的状态段：先给有时限的瞬时状态（大图构建进度优先，其次 GIF 已暂停），
+/// 再固定附上当前放大取样模式，因为 N 是静默切换——没有画面差异可看，只能靠标题确认。
+///
+/// 只读现有状态，不新增计时或通知；构建完成（Ready）后不再占用标题。
+/// 默认段是"双线性"，即历史行为；默认路径上那张采样器本身一点没被改过。
+fn title_state(context: &WindowContext) -> Option<String> {
+    let transient = {
+        let progress = context
+            .shared
+            .large_progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let building = progress.as_ref().is_some_and(|(generation, stage, _)| {
+            *generation == context.navigation.generation
+                && !matches!(stage, crate::large::progress::Stage::Ready)
+        });
+        if building {
+            // 只读锁内已有的阶段值，description 不触碰共享状态。
+            let stage = progress.as_ref().map(|(_, stage, _)| *stage);
+            drop(progress);
+            stage.map(|stage| stage.description())
+        } else {
+            drop(progress);
+            context
+                .shared
+                .animation_paused()
+                .then(|| "已暂停".to_string())
+        }
+    };
+    let sampling = if context.shared.current_snapshot().nearest {
+        "最近邻"
+    } else {
+        "双线性"
+    };
+    Some(match transient {
+        Some(transient) => format!("{transient} · {sampling}"),
+        None => sampling.to_string(),
+    })
+}
+
+/// 用当前视图与导航状态刷新标题；拿不到尺寸或目录时退回文件名，不做假数据。
+fn refresh_image_title(
+    context: &WindowContext,
+    hwnd: windows::Win32::Foundation::HWND,
+    path: &std::path::Path,
+) {
+    let snapshot = context.shared.current_snapshot();
+    let size = context.shared.viewed_display_size().unwrap_or((0, 0));
+    let position = context
+        .navigation
+        .directory
+        .as_ref()
+        .and_then(ImageDirectory::position);
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.display().to_string());
+    let state = title_state(context);
+    set_window_title(
+        hwnd,
+        &window_title(&file_name, size, snapshot.zoom, position, state.as_deref()),
+    );
+}
+
+/// Delete：把当前图片**移入回收站**，然后把浏览位置交给下一张（删的是最后一张就交给上一张）。
+///
+/// 顺序很关键，写死在这里：**先摘列表 → 再删文件 → 最后调度新目标**。
+/// 反过来做（先删文件）的话，中途任何一次目录重扫都会因为"当前图片不见了"而报成
+/// "图片已被删除、改名" —— 那是用户自己按下的 Delete，报成外部删除是误导。
+///
+/// 删除失败时把条目**放回原位**：内存里的列表不能凭空少一张，否则用户会看到一张
+/// 既不在磁盘上也不在目录里的图。回收站语义由 `window::recycle_file` 里的
+/// `FOF_ALLOWUNDO` 保证，这里不追求"撤销"由本程序实现。
+fn delete_current_image(
+    context: &mut WindowContext,
+    loader: &ImageLoader,
+    hwnd: windows::Win32::Foundation::HWND,
+) {
+    // 先只在目录上做决定，避免后续对 context 的可变借用与目录借用打架。
+    enum Outcome {
+        NothingToDelete,
+        Failed {
+            path: std::path::PathBuf,
+            message: String,
+        },
+        Deleted {
+            next: Option<std::path::PathBuf>,
+        },
+    }
+    let outcome = match context.navigation.directory.as_mut() {
+        None => Outcome::NothingToDelete,
+        Some(directory) => {
+            let index = directory.selected;
+            let Some(removed) = directory.remove_selected() else {
+                return show_error(
+                    hwnd,
+                    "没有正在浏览的目录项：先打开一张图片或一个文件夹，再按 Delete",
+                );
+            };
+            match window::recycle_file(&removed.path) {
+                Ok(()) => Outcome::Deleted {
+                    next: (!removed.became_empty).then(|| directory.current().to_owned()),
+                },
+                Err(error) => {
+                    // 放回原位并恢复选中，列表与磁盘保持一致。
+                    directory.files.insert(index, removed.path.clone());
+                    directory.selected = index;
+                    Outcome::Failed {
+                        path: removed.path,
+                        message: format!("{error:#}"),
+                    }
+                }
+            }
+        }
+    };
+    match outcome {
+        Outcome::NothingToDelete => {
+            show_error(
+                hwnd,
+                "没有正在浏览的目录：先打开一张图片或一个文件夹，再按 Delete",
+            );
+        }
+        Outcome::Failed { path, message } => {
+            // 带上 shell 的真实错误码：只说"失败"用户没法行动（文件在不在？是不是被占用？）。
+            show_error(
+                hwnd,
+                &format!(
+                    "移入回收站失败，文件仍在原处：{}（{message}）",
+                    path.display()
+                ),
+            );
+        }
+        Outcome::Deleted { next } => {
+            // 目标已经换了，长按进度与旧目标的待办必须一并作废。
+            stop_navigation(context, loader);
+            context.navigation.pending_steps = 0;
+            match next {
+                Some(path) => schedule_selection(context, loader, path),
+                None => {
+                    // 目录被删空：明确停在"没有图片"的状态，而不是留着旧目标继续调度。
+                    context.navigation.directory = None;
+                    context.navigation.current_path = None;
+                    context.navigation.requested_at = None;
+                    set_window_title(hwnd, "目录已空：最后一张图片已移入回收站");
+                }
+            }
+        }
     }
 }
 
@@ -1371,7 +1980,7 @@ fn process_large_progress(context: &mut WindowContext, hwnd: windows::Win32::Fou
         if !context.close_started && context.shared.is_image_generation_current(generation) {
             if let Some(path) = context.navigation.current_path.as_ref() {
                 if stage == crate::large::progress::Stage::Ready {
-                    set_window_title(hwnd, &path.display().to_string());
+                    refresh_image_title(context, hwnd, path.as_ref());
                 } else {
                     set_window_title(
                         hwnd,
@@ -1411,7 +2020,7 @@ fn process_gpu_probe_reply(
                 && context.navigation.current_path.as_deref() == Some(path.as_path())
             {
                 context.navigation.fallback = None;
-                set_window_title(hwnd, &path.display().to_string());
+                refresh_image_title(context, hwnd, path.as_ref());
                 loader.request_preloads(
                     generation,
                     context
@@ -1436,6 +2045,7 @@ fn process_gpu_probe_reply(
             if selection.generation == context.navigation.generation
                 && context.navigation.current_path.as_deref() == Some(selection.path.as_path())
             {
+                diagnostics::cold_start_mark("probe_miss_ui");
                 loader.request_decode(selection);
             }
         }
@@ -1462,13 +2072,24 @@ fn process_loader_messages(
                     continue;
                 }
                 match result {
-                    Ok(identity) => context.shared.request_gpu_probe(ResolvedSelection {
-                        generation,
-                        path,
-                        identity,
-                        requested_at,
-                        preloads,
-                    }),
+                    Ok(identity) => {
+                        diagnostics::cold_start_mark("identity_resolved");
+                        let selection = ResolvedSelection {
+                            generation,
+                            path,
+                            identity,
+                            requested_at,
+                            preloads,
+                        };
+                        if context.shared.gpu_cache_ever_warm() {
+                            context.shared.request_gpu_probe(selection);
+                        } else {
+                            // 冷启动首图：GPU 缓存从没装过图片，探测一定回 Miss。
+                            // 直接入队解码，让解码与 Device 创建并行；后续图片仍走探测命中快路。
+                            diagnostics::cold_start_mark("probe_skipped_cold");
+                            loader.request_decode(selection);
+                        }
+                    }
                     Err(error) => {
                         context.shared.increment(Counter::ImageLoadFailed);
                         restore_navigation(context, hwnd);
@@ -1495,6 +2116,7 @@ fn process_loader_messages(
                         if context.navigation.pending_steps != 0 {
                             continue;
                         }
+                        diagnostics::cold_start_mark("decode_returned");
                         if target {
                             context.navigation.fallback = None;
                         }
@@ -1502,7 +2124,7 @@ fn process_loader_messages(
                             .shared
                             .set_image(generation, image, requested_at, cpu_cache_hit);
                         if target {
-                            set_window_title(hwnd, &path.display().to_string());
+                            refresh_image_title(context, hwnd, path.as_ref());
                         } else if let Some(target_path) = context.navigation.current_path.as_ref() {
                             set_window_title(
                                 hwnd,
@@ -1536,6 +2158,7 @@ fn process_loader_messages(
                 requested_at,
             } => {
                 if context.shared.is_image_generation_current(generation) {
+                    diagnostics::cold_start_mark("large_route");
                     context.navigation.fallback = None;
                     set_window_title(hwnd, "正在检查大图缓存；可切换图片或关闭窗口");
                     context.shared.request_large(crate::large::worker::Request {
@@ -1607,7 +2230,7 @@ fn restore_navigation(context: &mut WindowContext, hwnd: windows::Win32::Foundat
         context.navigation.pending_steps = 0;
         context.navigation.requested_at = None;
         if let Some(path) = path {
-            set_window_title(hwnd, &path.display().to_string());
+            refresh_image_title(context, hwnd, path.as_ref());
         } else {
             set_window_title(hwnd, "");
         }
@@ -1615,9 +2238,11 @@ fn restore_navigation(context: &mut WindowContext, hwnd: windows::Win32::Foundat
 }
 
 fn choose_image(hwnd: windows::Win32::Foundation::HWND) -> Result<Option<PathBuf>> {
-    let filter: Vec<u16> = "图片文件\0*.jpg;*.jpeg;*.png;*.bmp;*.gif\0所有文件\0*.*\0\0"
-        .encode_utf16()
-        .collect();
+    // 过滤器与 is_supported_path 保持一致；漏掉扩展名会让人以为功能没实现，而实际只是对话框没显示。
+    let filter: Vec<u16> =
+        "图片文件\0*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.webp;*.apng;*.ico;*.cur;*.tif;*.tiff;*.avif;*.heic;*.heif\0所有文件\0*.*\0\0"
+            .encode_utf16()
+            .collect();
     let mut file = vec![0u16; 32_768];
     let title = w!("打开图片");
     let mut dialog = OPENFILENAMEW {
@@ -1675,18 +2300,46 @@ fn set_window_title(hwnd: windows::Win32::Foundation::HWND, title: &str) {
 pub(crate) mod tests {
     use super::{
         CompletionEvent, CompletionSignal, Metrics, PendingState, RenderSnapshot, Shared,
-        WakeEvent, run_render_worker,
+        ViewOrientation, WakeEvent, run_render_worker, window_title,
     };
     use anyhow::{Context, Result};
     use std::{
         collections::VecDeque,
-        sync::{Arc, Mutex},
+        sync::{Arc, Mutex, atomic::AtomicBool},
         time::{Duration, Instant},
     };
     use windows::Win32::{
         Foundation::WAIT_OBJECT_0,
         System::Threading::{CreateEventW, GetCurrentThreadId, WaitForSingleObject},
     };
+
+    /// 标题栏是"文件名 | 宽x高 | 缩放% | 序号/总数 | 状态"的纯函数，格式必须稳定可测。
+    #[test]
+    fn window_title_composes_the_daily_useful_fields() {
+        assert_eq!(
+            window_title("cat.png", (2400, 1600), 1.0, Some((3, 42)), None),
+            "cat.png | 2400×1600 | 100% | 3/42"
+        );
+        // 非整倍缩放取整显示，不出现 33.33333% 这种噪声。
+        assert_eq!(
+            window_title("a.bmp", (800, 600), 0.3333, Some((1, 9)), None),
+            "a.bmp | 800×600 | 33% | 1/9"
+        );
+        // 状态段用于 GIF 暂停与大图构建进度。
+        assert_eq!(
+            window_title("x.gif", (10, 10), 2.0, None, Some("已暂停")),
+            "x.gif | 10×10 | 200% | 已暂停"
+        );
+        // 还没上图时不写假尺寸；空状态也不留孤立分隔符。
+        assert_eq!(
+            window_title(" loading.png", (0, 0), 1.0, None, Some("")),
+            " loading.png | 100%"
+        );
+        assert_eq!(
+            window_title("build.png", (0, 0), 1.0, None, Some("构建 42%")),
+            "build.png | 100% | 构建 42%"
+        );
+    }
 
     /// 专项窗口仍使用正式 WindowContext；调用方必须在 Box 释放前销毁 HWND。
     pub(crate) fn window_context(shared: Arc<Shared>) -> Box<super::WindowContext> {
@@ -1706,6 +2359,7 @@ pub(crate) mod tests {
         let shared = Arc::new(Shared {
             pending: Mutex::new(PendingState {
                 animation_control: super::AnimationControl::default(),
+                animation_step: None,
                 snapshot: RenderSnapshot {
                     sequence: 0,
                     texture_index: 0,
@@ -1716,8 +2370,11 @@ pub(crate) mod tests {
                     view_mode: super::ViewMode::Fit,
                     zoom: 1.0,
                     pan: (0.0, 0.0),
+                    orientation: super::ViewOrientation::IDENTITY,
+                    nearest: false,
                 },
                 view_image: None,
+                displayed: None,
                 last_viewport: (0, 0),
                 image_generation: 0,
                 progress_floor: None,
@@ -1737,9 +2394,11 @@ pub(crate) mod tests {
             fatal_error: Mutex::new(None),
             gpu_probe_reply: Mutex::new(None),
             large_progress: Mutex::new(None),
+            overview: Mutex::new(None),
             ui_ready_event: Mutex::new(0),
             animation_completion: Mutex::new(None),
             retired_animation_worker: Mutex::new(None),
+            gpu_cache_ever_warm: AtomicBool::new(false),
         });
         Ok((shared, event))
     }
@@ -1748,7 +2407,7 @@ pub(crate) mod tests {
     fn large_source_reset_and_center_zoom_do_not_reuse_an_old_pan() -> Result<()> {
         let (shared, _event) = test_shared()?;
         shared.resize(1000, 600);
-        shared.activate_view(0, (400, 200));
+        shared.activate_view(0, (400, 200), ViewOrientation::IDENTITY);
         shared.set_image_generation(4);
         shared.pan_by(10.0, 20.0);
         shared.zoom_by(2.0);
@@ -1766,7 +2425,7 @@ pub(crate) mod tests {
         });
         // 请求尚未就绪时保留旧画面；接受新预览的同一入口才重置普通图/Tile 的视图。
         assert_eq!(shared.current_snapshot().pan, (20.0, 40.0));
-        shared.activate_view(4, (20000, 65));
+        shared.activate_view(4, (20000, 65), ViewOrientation::IDENTITY);
         assert_eq!(shared.current_snapshot().pan, (0.0, 0.0));
         assert_eq!(shared.current_snapshot().zoom, 1.0);
         shared.set_image_generation(5);
@@ -1920,7 +2579,7 @@ pub(crate) mod tests {
             format: crate::image::PixelFormat::Bgra8Premultiplied,
             stride: 4,
             pixels: vec![0; 4],
-            gif_poster: None,
+            animation_poster: None,
             _charge: None,
         });
         shared.set_navigation_generation(8, Some(3));
@@ -1931,6 +2590,55 @@ pub(crate) mod tests {
         shared.set_image(8, image, Instant::now(), false);
         shared.end_navigation_progress();
         assert_eq!(shared.take_pending().image.unwrap().0, 8);
+        Ok(())
+    }
+
+    /// 视口归零只该压住"提交帧"，不该把最新目标弄丢。`src/window.rs` 收到
+    /// `WM_SIZE`+`SIZE_MINIMIZED` 时调用 `shared.resize(0, 0)`，`src/renderer/d3d11.rs` 以非零视口
+    /// 为提交帧的前提；本例钉住这条契约的另一半：归零期间代际水位、可呈现判定、像素单槽和视图
+    /// 激活入口全部保持原样，因此窗口恢复可见后同一目标仍然照常走到 `Present`。
+    #[test]
+    fn minimized_viewport_suppresses_frames_without_stranding_the_target() -> Result<()> {
+        let (shared, _event) = test_shared()?;
+        shared.resize(1200, 800);
+        shared.set_image_generation(7);
+        let image = Arc::new(crate::image::DecodedImage {
+            source: crate::image::SourceIdentity::read(std::path::Path::new("Cargo.toml"))?,
+            width: 64,
+            height: 64,
+            format: crate::image::PixelFormat::Bgra8Premultiplied,
+            stride: 256,
+            pixels: vec![0; 64 * 256],
+            animation_poster: None,
+            _charge: None,
+        });
+        // 与窗口过程处理最小化时完全相同的一次发布：客户区归零。
+        shared.resize(0, 0);
+        let minimized = shared.current_snapshot();
+        assert_eq!(
+            (minimized.width, minimized.height),
+            (0, 0),
+            "最小化必须把视口归零，渲染线程据此不再提交帧"
+        );
+        assert!(shared.can_present_image_generation(7));
+        assert!(shared.claim_image_generation(7));
+        shared.set_image(7, Arc::clone(&image), Instant::now(), false);
+        assert_eq!(
+            shared.take_pending().image.map(|(g, _, _)| g),
+            Some(7),
+            "归零视口不得丢弃已发布的目标像素"
+        );
+        // 恢复可见：同一个目标仍是渲染线程愿意接受的选择，视图激活入口照旧放行。
+        shared.resize(1200, 800);
+        let restored = shared.current_snapshot();
+        assert_eq!((restored.width, restored.height), (1200, 800));
+        assert!(shared.can_present_image_generation(7));
+        assert!(
+            shared
+                .activate_view(7, (64, 64), ViewOrientation::IDENTITY)
+                .is_some()
+        );
+        assert_eq!(shared.viewed_image(), Some((7, (64, 64))));
         Ok(())
     }
 
@@ -2104,7 +2812,7 @@ pub(crate) mod tests {
             format: crate::image::PixelFormat::Bgra8Premultiplied,
             stride: 4,
             pixels: vec![0; 4],
-            gif_poster: None,
+            animation_poster: None,
             _charge: None,
         });
         shared.set_image(1, Arc::clone(&image), Instant::now(), false);
@@ -2112,6 +2820,100 @@ pub(crate) mod tests {
         shared.set_image(2, image, Instant::now(), false);
         assert_eq!(shared.take_pending().image.unwrap().0, 2);
         Ok(())
+    }
+
+    /// 阶段 3 · 任务 1 的结案断言。
+    ///
+    /// 渲染线程在 GPU 探测快路径里遇到 `claim_image_generation` 返回 false 时直接 `continue`
+    /// （`src/renderer/d3d11.rs`），连带跳过本帧的 resize 检查、`tiles.pump`、`needs_render`
+    /// 合并、动画泵与一个预加载槽。这条分支会不会吞帧，不靠"探针里计数为 0"结案，而靠下面这条
+    /// 不变量：**只要 `image_generation` 单调不减，探测代际就不可能被拒**。
+    ///
+    /// 推理（同一份 `PendingState` 的三个判据）：能走到认领那一步，说明
+    /// `is_image_generation_current` 已成立，即 `selection.generation == image_generation`；
+    /// 而 `accepted_image_generation` 只在 `claim_image_generation` 与 `set_image` 里写，两处
+    /// 都先要求 `generation <= image_generation`（`candidate_allowed`），且写入后
+    /// `image_generation` 不会变小，故 `accepted <= image_generation` 恒成立；拒绝条件
+    /// `generation < accepted` 与之矛盾。生产里代际只由三处
+    /// `navigation.generation.wrapping_add(1).max(1)` 推进，全部不减（u64 回绕除外）。
+    #[test]
+    fn monotonic_generations_make_the_probe_claim_unrejectable() -> Result<()> {
+        let (shared, _event) = test_shared()?;
+        let identity = crate::image::SourceIdentity::read(std::path::Path::new("Cargo.toml"))?;
+        let image = Arc::new(crate::image::DecodedImage {
+            source: identity,
+            width: 1,
+            height: 1,
+            format: crate::image::PixelFormat::Bgra8Premultiplied,
+            stride: 4,
+            pixels: vec![0; 4],
+            animation_poster: None,
+            _charge: None,
+        });
+        // 正向：按生产节奏推进代际，并交替走两条会写 accepted 的路径（探测认领 / 解码发布）。
+        let mut claimed = 0usize;
+        let mut published = 0usize;
+        for generation in 1..=64u64 {
+            shared.set_image_generation(generation);
+            assert!(
+                shared.is_image_generation_current(generation),
+                "第 {generation} 代际刚发布就被判为过期"
+            );
+            if generation % 2 == 0 {
+                assert!(
+                    shared.claim_image_generation(generation),
+                    "第 {generation} 代际的探测认领被拒：accepted 跑到了当前代际之前，单调性已破"
+                );
+                claimed += 1;
+            } else {
+                shared.set_image(generation, Arc::clone(&image), Instant::now(), false);
+                assert_eq!(
+                    shared.take_pending().image.map(|(seen, _, _)| seen),
+                    Some(generation),
+                    "第 {generation} 代际的解码结果被丢弃：set_image 看到的 accepted 已越界"
+                );
+                published += 1;
+            }
+            assert!(shared.can_present_image_generation(generation));
+        }
+        // 两条路径都必须真的被走到，否则上面那一串断言只是在原地空转。
+        assert_eq!((claimed, published), (32, 32));
+
+        // 否证对照：只有人为让 image_generation 倒退，探测认领才会失败。
+        // 这不是生产的形状，它存在的意义是证明正向那 64 次绿不是恒真。
+        shared.set_image_generation(200);
+        assert!(shared.claim_image_generation(200));
+        shared.set_image_generation(150);
+        assert!(shared.is_image_generation_current(150));
+        assert!(
+            !shared.claim_image_generation(150),
+            "代际倒退后仍能认领，说明这条判据根本没承重，正向那 64 次断言是空转出来的"
+        );
+        Ok(())
+    }
+
+    /// 观察循环的前置条件修复：探针窗口被外部最小化时按不抢焦点的方式恢复显示。
+    ///
+    /// 桌面"显示桌面"（Win+D）、任务栏右键最小化一类的动作会让窗口收到 `WM_SIZE` +
+    /// `SIZE_MINIMIZED`，`src/window.rs` 据此把客户区报成 0×0，渲染线程随即不再提交帧
+    /// （`src/renderer/d3d11.rs` 的 `needs_render` 与 `draw` 都以非零视口为前提）。对不可见的
+    /// 窗口不画是正确行为，恢复可见后同一目标会照常 Present；但观察循环等的是 `Present`，
+    /// 于是把环境的动作报成"应用卡死"。量具只能量自己看得见的东西，所以这里由量具自己把
+    /// 前提补回来：恢复用 `SW_SHOWNOACTIVATE`，与正式启动路径一样不激活窗口，不抢用户焦点。
+    ///
+    /// 返回 `true` 表示本次调用确实恢复了一个被最小化的窗口。
+    fn restore_minimized_probe_window(hwnd: windows::Win32::Foundation::HWND) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{IsIconic, SW_SHOWNOACTIVATE, ShowWindow};
+        // SAFETY: 只查询并改变当前测试线程自有 HWND 的显示状态，不触碰其他进程的窗口；
+        // `SW_SHOWNOACTIVATE` 只恢复显示而不激活，前台窗口与用户焦点保持不变。
+        if !unsafe { IsIconic(hwnd).as_bool() } {
+            return false;
+        }
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        eprintln!("探针窗口被外部最小化，观察循环已按不激活的方式恢复其可见，继续本轮观察");
+        true
     }
 
     pub(super) fn pump(
@@ -2128,6 +2930,8 @@ pub(crate) mod tests {
             if Instant::now() >= deadline {
                 anyhow::bail!("诊断等待超时");
             }
+            // 每轮先补回"窗口可见"这一观察前提，再等事件；本循环已经按 20 ms 取整，检查成本可忽略。
+            restore_minimized_probe_window(hwnd);
             // SAFETY: 当前测试持有 ImageLoader，等待的事件在测试收尾 join 后才关闭；20 ms 超时只用于检查诊断期限。
             unsafe {
                 let _ = WaitForSingleObject(loader.ready_handle(), 20);
@@ -2169,6 +2973,165 @@ pub(crate) mod tests {
     #[ignore = "Windows Release：全屏 GIF 长按、反向、KeyUp 与关闭"]
     fn release_fullscreen_gif_hold_navigation() -> Result<()> {
         hold_navigation_probe(true, true)
+    }
+
+    /// 长按途中桌面把探针窗口最小化（Win+D、任务栏右键、"显示桌面"滑动），最终目标是否还能上图。
+    ///
+    /// 最小化让窗口过程收到 `WM_SIZE`+`SIZE_MINIMIZED` 并把视口归零，渲染线程据此不再提交帧——
+    /// 对看不见的窗口不画是对的，恢复可见后同一目标会照常 Present。但观察循环等的是 `Present`，
+    /// 于是把环境的动作报成应用卡死。本诊断用同步注入的最小化把这条现场钉死：旧实现在这里必然
+    /// 等到 `pump` 的 10 秒期限（实测注入 1/1 复现，报错与门禁里 1/10 的偶发失败同一指纹），
+    /// 修复后由观察循环自己按不激活的方式恢复可见。
+    #[test]
+    #[ignore = "Release 外部最小化存活诊断，需要 HWND、D3D11 与仓库外 PIXSTRIDE_TEST_ROOT"]
+    fn release_minimized_window_liveness_probe() -> Result<()> {
+        use crate::{
+            diagnostics::Counter,
+            image::{ImageBudget, worker::ImageLoader},
+            window,
+        };
+        use windows::Win32::{
+            Foundation::WPARAM,
+            UI::{
+                Input::KeyboardAndMouse::VK_RIGHT,
+                WindowsAndMessaging::{
+                    DestroyWindow, GetForegroundWindow, IsIconic, SW_MINIMIZE, SendMessageW,
+                    ShowWindow, WM_KEYUP,
+                },
+            },
+        };
+
+        let root = std::env::var_os("PIXSTRIDE_TEST_ROOT")
+            .map(std::path::PathBuf::from)
+            .context("设置 PIXSTRIDE_TEST_ROOT 指向仓库外诊断目录")?
+            .join(format!("minimize-probe-{}", std::process::id()));
+        std::fs::create_dir_all(&root)?;
+        // 64×64 单色 BMP，手写文件头即可被 WIC 读出，不需要 COM 编码，也不读任何用户文件。
+        let write_bmp = |seed: u8| -> Result<std::path::PathBuf> {
+            let size = 54 + 64 * 64 * 4;
+            let mut bmp = vec![seed; size];
+            bmp[..54].fill(0);
+            bmp[..2].copy_from_slice(b"BM");
+            bmp[2..6].copy_from_slice(&(size as u32).to_le_bytes());
+            bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+            bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+            bmp[18..22].copy_from_slice(&64i32.to_le_bytes());
+            bmp[22..26].copy_from_slice(&64i32.to_le_bytes());
+            bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+            bmp[28..30].copy_from_slice(&32u16.to_le_bytes());
+            let path = root.join(format!("{seed}.bmp"));
+            std::fs::write(&path, bmp)?;
+            Ok(path)
+        };
+        let first = write_bmp(0)?;
+        let neighbour = write_bmp(2)?;
+        // 目标必须是一张从未解码过的新文件，否则 GPU 命中直接绕过 WIC，解码闸门也就永远不会被触发。
+        let slow = root.join("slow.bmp");
+        std::fs::copy(&first, &slow)?;
+
+        let (shared, _event) = test_shared()?;
+        let mut loader = ImageLoader::start(ImageBudget::default(), Arc::clone(&shared))?;
+        shared.set_ui_ready_event(loader.ready_handle());
+        let mut context = window_context(Arc::clone(&shared));
+        let hwnd = window::create_main_window(&mut context)?;
+        window::show_main_window(hwnd);
+        let render_shared = Arc::clone(&shared);
+        let raw_hwnd = hwnd.0 as isize;
+        let render_thread =
+            std::thread::spawn(move || crate::renderer::render_thread(raw_hwnd, render_shared));
+        let count = |counter| shared.metrics.lock().unwrap().counter(counter);
+        let result = (|| -> Result<()> {
+            super::request_open(&mut context, &loader, hwnd, first.clone())?;
+            pump(&mut context, &loader, hwnd, || {
+                count(Counter::ImageSelectionPresented) > 0
+            })?;
+            // 目录固定成三张，目标夹在中间，长按方向与既有探针保持一致。
+            context.navigation.directory = Some(crate::image::navigation::ImageDirectory {
+                files: vec![first.clone(), slow.clone(), neighbour.clone()],
+                selected: 1,
+            });
+            // 把当前解码停在 CopyPixels 内，模拟"目标已定、像素还在路上"的长按瞬间。
+            let (copy_started, copy_release) = loader.hold_copy_for_test();
+            context.navigation.direction = Some(1);
+            context.navigation.progress_floor = Some(context.navigation.generation + 1);
+            super::schedule_selection(&mut context, &loader, slow.clone());
+            let target = context.navigation.generation;
+            pump(&mut context, &loader, hwnd, || {
+                copy_started.try_recv().is_ok()
+            })?;
+            // 环境动作：桌面"显示桌面"。`ShowWindow` 在同一线程内同步走完 `WM_SIZE`，不靠时序运气。
+            // SAFETY: 只查询并改变当前测试线程自有 HWND 的显示状态，不触碰其他进程的窗口，
+            // 也不接收或解引用任何指针。
+            assert!(
+                unsafe { !IsIconic(hwnd) }.as_bool(),
+                "注入前探针窗口本应可见"
+            );
+            let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
+            // SAFETY: 同上，只读自有 HWND 的显示状态。
+            assert!(
+                unsafe { IsIconic(hwnd) }.as_bool(),
+                "注入的最小化没有生效，本诊断没有复现现场"
+            );
+            assert_eq!(
+                (
+                    shared.current_snapshot().width,
+                    shared.current_snapshot().height
+                ),
+                (0, 0),
+                "窗口过程没有把视口归零，渲染线程的提交前提没有被改变"
+            );
+            copy_release.send(())?;
+            // 松键走真实路径：WM_KEYUP → navigation_key_released → WindowAction::NavigationReleased。
+            // SAFETY: 只向本测试线程自有的 HWND 同步发送键盘消息，wParam 是真实虚拟键码。
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_KEYUP,
+                    Some(WPARAM(usize::from(VK_RIGHT.0))),
+                    Some(windows::Win32::Foundation::LPARAM(0xC000_0001)),
+                );
+            }
+            super::process_window_action(&mut context, &loader, hwnd);
+            assert_eq!(context.navigation.direction, None, "松键没有结束长按方向");
+            pump(&mut context, &loader, hwnd, || {
+                shared.metrics.lock().unwrap().presented_generation() == target
+            })?;
+            // SAFETY: 只读自有 HWND 的显示状态与系统当前前台窗口，用于断言恢复动作确实生效且没有
+            // 抢焦点；两个调用都不接收指针，返回的 HWND 只与本测试自有 HWND 比较。
+            let (restored, foreground) = unsafe { (IsIconic(hwnd), GetForegroundWindow()) };
+            assert!(
+                !restored.as_bool(),
+                "观察循环没有把被外部最小化的探针窗口恢复成可见"
+            );
+            assert_ne!(
+                foreground, hwnd,
+                "恢复可见时抢占了前台焦点，量具在用户桌面上不该有这样的副作用"
+            );
+            assert_eq!(
+                shared.viewed_image(),
+                Some((target, (64, 64))),
+                "最小化后最终目标没有真正上图"
+            );
+            assert_eq!(context.navigation.current_path.as_ref(), Some(&slow));
+            Ok(())
+        })();
+        shared.request_shutdown();
+        loader.request_stop();
+        let render_result = render_thread
+            .join()
+            .map_err(|_| anyhow::anyhow!("最小化诊断渲染线程 panic"))?;
+        loader.join()?;
+        // SAFETY: 渲染线程与两个 Worker 已退出，HWND 仍由当前测试线程持有，WindowContext 尚未释放。
+        unsafe {
+            DestroyWindow(hwnd)?;
+        }
+        // 窗口类是进程级资源；注销它，同一进程里后续建窗的诊断才能重新注册。
+        window::unregister_main_window_class()?;
+        println!("{}", shared.metrics_report());
+        result?;
+        render_result?;
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     fn hold_navigation_probe(gif: bool, fullscreen: bool) -> Result<()> {
@@ -2815,6 +3778,744 @@ pub(crate) mod tests {
         result?;
         render?;
         std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// 一次长按翻图请求，以及观察循环记下的 Present 回填时刻。
+    struct FlipObservation {
+        generation: u64,
+        path: std::path::PathBuf,
+        scheduled_at: Instant,
+        presented_at: Option<Instant>,
+        pass: usize,
+        direction: isize,
+        step: usize,
+    }
+
+    /// 两档配置对比需要的汇总值，用于灵敏度自检。`cold_*` 取第一趟向右那段：此前没有任何缓存，
+    /// 量具只有在真实解码参与的段落里才应该拉开两档差距。
+    struct FlipRunStats {
+        step_p50_us: u64,
+        step_p95_us: u64,
+        cold_step_p50_us: u64,
+        decode_service_p50_us: u64,
+    }
+
+    /// 取满足条件的那批翻图的"排入到上图"耗时样本（微秒）；从未上图的记录不贡献样本。
+    fn flip_step_us(
+        flips: &[FlipObservation],
+        keep: impl Fn(&FlipObservation) -> bool,
+    ) -> Vec<u64> {
+        flips
+            .iter()
+            .filter(|flip| keep(flip))
+            .filter_map(|flip| {
+                flip.presented_at
+                    .map(|at| at.saturating_duration_since(flip.scheduled_at).as_micros() as u64)
+            })
+            .collect()
+    }
+
+    /// 渲染线程当前已经 Present 返回的图片代际。Present 返回不是上屏时刻，只是翻图节奏的观测点。
+    fn presented_generation(shared: &Shared) -> u64 {
+        shared
+            .metrics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .presented_generation()
+    }
+
+    /// 最近秩百分位，与 `diagnostics::percentile` 同口径；调用方传入已排序样本，空样本返回 0。
+    fn flip_percentile_us(sorted: &[u64], percentile: usize) -> u64 {
+        if sorted.is_empty() {
+            return 0;
+        }
+        let rank = (sorted.len() * percentile).div_ceil(100).saturating_sub(1);
+        sorted[rank.min(sorted.len() - 1)]
+    }
+
+    /// 长按期间的观察循环：推进窗口消息（含按键动作）、Loader 回信与 GPU 探测答复，并把渲染线程
+    /// 刚 Present 的代际回填到对应翻图记录上。节奏与观测都靠短时间忙等保证亚毫秒精度。
+    fn pump_flip(
+        context: &mut super::WindowContext,
+        loader: &crate::image::worker::ImageLoader,
+        hwnd: windows::Win32::Foundation::HWND,
+        shared: &Shared,
+        flips: &mut [FlipObservation],
+        deadline: Instant,
+        mut stop: impl FnMut(&mut super::WindowContext) -> bool,
+    ) -> Result<()> {
+        use windows::Win32::{
+            System::Threading::WaitForSingleObject,
+            UI::WindowsAndMessaging::{
+                DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+            },
+        };
+        // 渲染线程 Present 之后不会唤醒 UI，而 WaitForSingleObject 的超时粒度约 15.6 ms：
+        // 用它等待会把"排入选择到上图"整体多算十几毫秒，也会把 16 ms 的按键节奏推到 30 ms。
+        // 因此先忙等 200 ms 把观测抖动和节奏误差压到亚毫秒，超预算再退回 1 ms 等待，
+        // 避免异常情况下长时间空转。忙等期间仍按正式消息循环的顺序推进消息与回信。
+        const SPIN_BUDGET: Duration = Duration::from_millis(200);
+        let spin_until = Instant::now() + SPIN_BUDGET;
+        // "窗口可见"是本循环量 Present 的前提（见 `restore_minimized_probe_window`），但忙等阶段一轮
+        // 只有几微秒，逐轮查询会给微秒级测量本身叠加系统调用成本；按 20 ms 轮询，相对 10 秒期限
+        // 足够快，也不会把 16 ms 的按键节奏拖开。
+        const VISIBILITY_POLL: Duration = Duration::from_millis(20);
+        let mut next_visibility_check = Instant::now();
+        let mut last_seen = presented_generation(shared);
+        loop {
+            if Instant::now() >= next_visibility_check {
+                next_visibility_check = Instant::now() + VISIBILITY_POLL;
+                restore_minimized_probe_window(hwnd);
+            }
+            if Instant::now() < spin_until {
+                std::hint::spin_loop();
+            } else {
+                // SAFETY: 测试线程持有 ImageLoader，ready 事件在 loader join 之后才关闭；1 ms 超时只用于观察节奏。
+                unsafe {
+                    let _ = WaitForSingleObject(loader.ready_handle(), 1);
+                }
+            }
+            let mut message = MSG::default();
+            // SAFETY: 测试线程拥有 HWND 并独占其消息队列，只分发本线程取出的有效消息。
+            unsafe {
+                while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                    super::process_window_action(context, loader, hwnd);
+                }
+            }
+            super::process_loader_messages(context, loader, hwnd);
+            super::process_gpu_probe_reply(context, loader, hwnd);
+            // 每轮都读一次已上图代际。渲染线程两次记录之间至少隔一次绘制与一次 Present，
+            // 忙等窗口内本轮循环只有几微秒，因此不会把两次上图看成一次。
+            let presented = presented_generation(shared);
+            if presented != last_seen {
+                last_seen = presented;
+                // 记的是观察时刻，比渲染线程 Present 返回晚几微秒。
+                let now = Instant::now();
+                if let Some(flip) = flips
+                    .iter_mut()
+                    .rev()
+                    .find(|flip| flip.generation == presented && flip.presented_at.is_none())
+                {
+                    flip.presented_at = Some(now);
+                }
+            }
+            if stop(context) {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                // 超时必须自带现场：光报"没等到"无法区分"渲染线程卡住"、"目标被后续按键顶替"
+                // 和"窗口失焦导致长按提前结束"这三种情况，而这三者的处置完全不同。
+                let metrics = shared.metrics.lock().unwrap();
+                let shown = metrics.counter(crate::diagnostics::Counter::ImageSelectionPresented);
+                let progress =
+                    metrics.counter(crate::diagnostics::Counter::NavigationProgressPresented);
+                let changed = metrics.counter(crate::diagnostics::Counter::NavigationTargetChanged);
+                let cancelled = metrics.counter(crate::diagnostics::Counter::DecodeCancelled);
+                drop(metrics);
+                anyhow::bail!(
+                    "长按翻图观察超时，最后 Present 代际={last_seen}，UI 侧当前代际={}，\
+                     导航方向={:?}，已上图={shown}，长按进度上图={progress}，目标变化={changed}，\
+                     解码取消={cancelled}",
+                    context.navigation.generation,
+                    context.navigation.direction
+                );
+            }
+        }
+    }
+
+    /// 单档翻图长按测量：生成 30 张合成图片，按约 16 ms 的键盘重复节奏按住右方向键 30 次，松键后
+    /// 再用同样节奏按住左方向键回到起点，共三趟；随后打印 PERF_METRIC 行并核对不变量。
+    fn flip_throughput_probe(label: &'static str, width: u32, height: u32) -> Result<FlipRunStats> {
+        use crate::{
+            diagnostics::{Counter, Metric},
+            image::{ComMta, ImageBudget, orientation_tests, worker::ImageLoader},
+            window,
+        };
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            Graphics::Imaging::GUID_ContainerFormatJpeg,
+            UI::{
+                Input::KeyboardAndMouse::{VK_LEFT, VK_RIGHT},
+                WindowsAndMessaging::{DestroyWindow, SendMessageW, WM_KEYDOWN, WM_KEYUP},
+            },
+        };
+
+        const FIXTURES: usize = 30;
+        const PASSES: usize = 3;
+        const STEPS: usize = 30;
+        const KEY_REPEAT_GAP: Duration = Duration::from_millis(16);
+        const SETTLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+        let root = crate::large::stream::tests::root(&format!("flip-{label}"));
+        let fixture_started = Instant::now();
+        let mut files = Vec::with_capacity(FIXTURES);
+        {
+            let _com = ComMta::initialize()?;
+            for index in 0..FIXTURES as u32 {
+                // 文件名零填充并按索引交替 JPEG/PNG：目录按名称排序后两种解码路径依次出现。
+                let is_jpeg = index % 2 == 0;
+                let path = root.join(format!(
+                    "img-{index:02}.{}",
+                    if is_jpeg { "jpg" } else { "png" }
+                ));
+                if is_jpeg {
+                    orientation_tests::encode_wic_file(
+                        &path,
+                        width,
+                        height,
+                        &orientation_tests::synthetic_bgr(width, height, index),
+                        &GUID_ContainerFormatJpeg,
+                    )?;
+                } else {
+                    crate::large::stream::tests::generate(&path, width, height)?;
+                }
+                files.push(path);
+            }
+        }
+        let fixture_bytes: u64 = files
+            .iter()
+            .map(|path| std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0))
+            .sum();
+        println!(
+            "FIXTURES label={label} count={} size={width}x{height} bytes={fixture_bytes} generate_ms={}",
+            files.len(),
+            fixture_started.elapsed().as_millis()
+        );
+
+        let (shared, _event) = test_shared()?;
+        let mut loader = ImageLoader::start(ImageBudget::default(), Arc::clone(&shared))?;
+        shared.set_ui_ready_event(loader.ready_handle());
+        let mut context = window_context(Arc::clone(&shared));
+        let hwnd = window::create_main_window(&mut context)?;
+        window::show_main_window(hwnd);
+        let render_shared = Arc::clone(&shared);
+        let raw_hwnd = hwnd.0 as isize;
+        let render_thread =
+            std::thread::spawn(move || crate::renderer::render_thread(raw_hwnd, render_shared));
+        let count = |counter| shared.metrics.lock().unwrap().counter(counter);
+        let samples = |metric| shared.metrics.lock().unwrap().samples_us(metric);
+        let file_name = |path: &std::path::Path| -> String {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("?")
+                .to_owned()
+        };
+        let emit = |name: &str, values: &[u64], extra: &str| {
+            let mut sorted = values.to_vec();
+            sorted.sort_unstable();
+            let min = sorted.first().copied().unwrap_or(0);
+            let max = sorted.last().copied().unwrap_or(0);
+            let p50 = flip_percentile_us(&sorted, 50);
+            let p95 = flip_percentile_us(&sorted, 95);
+            println!(
+                "PERF_METRIC name={name} n={} min_us={min} p50_us={p50} p95_us={p95} max_us={max} {extra}",
+                sorted.len()
+            );
+        };
+        // 这一行承载的是计数而不是延迟分布：n 即 GPU 当前选择命中次数。
+        let emit_counter = |name: &str, value: u64, extra: &str| {
+            println!(
+                "PERF_METRIC name={name} n={value} min_us=0 p50_us=0 p95_us=0 max_us=0 {extra}"
+            );
+        };
+
+        let mut flips: Vec<FlipObservation> = Vec::new();
+        let mut presses = 0usize;
+        let mut pending_at_release = 0usize;
+        let mut settle_us: Vec<u64> = Vec::new();
+        let result = (|| -> Result<FlipRunStats> {
+            // 先打开第一张并等它上图：GPU 缓存由此变热，长按节奏从真实的首图之后开始。
+            super::request_open(&mut context, &loader, hwnd, files[0].clone())?;
+            let opened = context.navigation.generation;
+            let watch = Arc::clone(&shared);
+            pump_flip(
+                &mut context,
+                &loader,
+                hwnd,
+                &shared,
+                &mut flips,
+                Instant::now() + SETTLE_TIMEOUT,
+                |_| presented_generation(&watch) == opened,
+            )?;
+            let presents_at_hold_start = count(Counter::ImageSelectionPresented);
+
+            for pass in 1..=PASSES {
+                for direction in [1isize, -1] {
+                    let key = if direction > 0 { VK_RIGHT } else { VK_LEFT };
+                    for step in 1..=STEPS {
+                        let before = context.navigation.generation;
+                        // 第一条 WM_KEYDOWN 的 bit30 为 0，其后是系统自动重复，与真人长按一致。
+                        let lparam = if step == 1 {
+                            LPARAM(1)
+                        } else {
+                            LPARAM(0x4000_0001)
+                        };
+                        // SAFETY: 只向本测试线程自有的 HWND 同步发送键盘消息；wParam 是真实虚拟键码，
+                        // lParam 仅被窗口过程按位读取，不会被当成指针解引用。
+                        unsafe {
+                            SendMessageW(
+                                hwnd,
+                                WM_KEYDOWN,
+                                Some(WPARAM(usize::from(key.0))),
+                                Some(lparam),
+                            );
+                        }
+                        super::process_window_action(&mut context, &loader, hwnd);
+                        presses += 1;
+                        if context.navigation.generation != before {
+                            let scheduled_at =
+                                context.navigation.requested_at.unwrap_or_else(Instant::now);
+                            flips.push(FlipObservation {
+                                generation: context.navigation.generation,
+                                path: context.navigation.current_path.clone().unwrap_or_default(),
+                                scheduled_at,
+                                presented_at: None,
+                                pass,
+                                direction,
+                                step,
+                            });
+                        }
+                        // 不跳过这段间隔：16 ms 是真人按住方向键的重复节奏，也是解码可用的服务窗口。
+                        let pressed_at = Instant::now();
+                        pump_flip(
+                            &mut context,
+                            &loader,
+                            hwnd,
+                            &shared,
+                            &mut flips,
+                            pressed_at + SETTLE_TIMEOUT,
+                            |_| pressed_at.elapsed() >= KEY_REPEAT_GAP,
+                        )?;
+                    }
+                    // 松键走真实路径：WM_KEYUP → navigation_key_released → WindowAction::NavigationReleased。
+                    let released_at = Instant::now();
+                    // SAFETY: 与按键消息相同，只向自有 HWND 同步发送，wParam 是同一虚拟键码。
+                    unsafe {
+                        SendMessageW(
+                            hwnd,
+                            WM_KEYUP,
+                            Some(WPARAM(usize::from(key.0))),
+                            Some(LPARAM(0xC000_0001)),
+                        );
+                    }
+                    super::process_window_action(&mut context, &loader, hwnd);
+                    let target = context.navigation.generation;
+                    // 松键瞬间是否还有没上图的选择。没有则 KeyReleaseToPresent 不会留下样本，
+                    // 这本身就是长按节奏与解码吞吐的结论，不能靠人为拖慢负载去凑数据。
+                    if presented_generation(&shared) != target {
+                        pending_at_release += 1;
+                    }
+                    let watch = Arc::clone(&shared);
+                    pump_flip(
+                        &mut context,
+                        &loader,
+                        hwnd,
+                        &shared,
+                        &mut flips,
+                        Instant::now() + SETTLE_TIMEOUT,
+                        |_| presented_generation(&watch) == target,
+                    )?;
+                    assert_eq!(
+                        presented_generation(&shared),
+                        target,
+                        "第 {pass} 趟 direction={direction:+} 松键后最终目标没有上图"
+                    );
+                    // 松键到最终正确画面真正上图的收尾时间；为 0 量级说明松键时画面已经就位。
+                    settle_us.push(released_at.elapsed().as_micros() as u64);
+                    assert_eq!(
+                        shared.viewed_image(),
+                        Some((target, (width, height))),
+                        "第 {pass} 趟 direction={direction:+} 松键后画面仍停留在旧选择"
+                    );
+                    assert!(
+                        shared.pending().progress_floor.is_none(),
+                        "第 {pass} 趟松键后长按进度区间没有清除"
+                    );
+                    assert_eq!(
+                        context.navigation.direction, None,
+                        "第 {pass} 趟松键后长按方向没有结束"
+                    );
+                    let expected = if direction > 0 {
+                        &files[STEPS - 1]
+                    } else {
+                        &files[0]
+                    };
+                    assert_eq!(
+                        context.navigation.current_path.as_ref(),
+                        Some(expected),
+                        "第 {pass} 趟 direction={direction:+} 的最终选择不是期望文件"
+                    );
+                    let last = flips.last().expect("长按至少排入一次选择");
+                    assert_eq!(last.generation, target, "最终代际应是最后一次排入的选择");
+                    assert_eq!(&last.path, expected, "最后一次排入的选择与导航状态不一致");
+                }
+            }
+
+            // 30 张夹具下每趟只有 29 次成功翻页，第 30 次按在目录边界上是空操作。
+            assert_eq!(
+                flips.len(),
+                PASSES * 2 * (STEPS - 1),
+                "每趟应有 29 次向右 + 29 次向左选择"
+            );
+            assert_eq!(presses, PASSES * 2 * STEPS, "按键次数应等于每趟 60 次");
+            let step_us: Vec<u64> = flips
+                .iter()
+                .filter_map(|flip| {
+                    flip.presented_at.map(|at| {
+                        at.saturating_duration_since(flip.scheduled_at).as_micros() as u64
+                    })
+                })
+                .collect();
+            // 键盘重复节奏由量具自己保证，这里核对它真的跑在约 16 ms：同一段长按内相邻两次
+            // 排入选择的间隔就是实际节奏，偏离目标值说明量具本身在掉帧而不是 App 在掉帧。
+            let repeat_gap_us: Vec<u64> = flips
+                .windows(2)
+                .filter(|pair| {
+                    pair[0].pass == pair[1].pass && pair[0].direction == pair[1].direction
+                })
+                .map(|pair| {
+                    pair[1]
+                        .scheduled_at
+                        .saturating_duration_since(pair[0].scheduled_at)
+                        .as_micros() as u64
+                })
+                .collect();
+            let mut sorted_gaps = repeat_gap_us.clone();
+            sorted_gaps.sort_unstable();
+            let gap_p50_us = flip_percentile_us(&sorted_gaps, 50);
+            assert!(
+                (15_000..=25_000).contains(&gap_p50_us),
+                "长按节奏偏离 16 ms（实测 p50={gap_p50_us} µs），量具没有按人类节奏翻图"
+            );
+            let superseded_us: Vec<u64> = flips
+                .iter()
+                .enumerate()
+                .filter(|(_, flip)| flip.presented_at.is_none())
+                .filter_map(|(index, flip)| {
+                    // 只有排在它后面的那一次按键才是它被顶替的时刻；段末选择总会上图，不参与。
+                    let replaced_at = flips.get(index + 1)?.scheduled_at;
+                    Some(
+                        replaced_at
+                            .saturating_duration_since(flip.scheduled_at)
+                            .as_micros() as u64,
+                    )
+                })
+                .collect();
+            // 已经排到下一次按键之后才上图的翻图：它确实露过脸，但用户已经把目标换掉了，
+            // 属于长按进度帧。它与"从未上图"分开计，才看得出解码吞吐究竟差多少。
+            let presented_late = flips
+                .iter()
+                .enumerate()
+                .filter(|(index, flip)| {
+                    flip.presented_at.is_some_and(|at| {
+                        flips
+                            .get(index + 1)
+                            .is_some_and(|next| at > next.scheduled_at)
+                    })
+                })
+                .count();
+            // 上图次数以 `ImageSelectionPresented` 为准：渲染线程每接受一个新的选择代际才加一，
+            // 观察循环只负责给看得见的代际补时间戳，两者允许差出漏看的那几次。
+            let presented_flips = step_us.len();
+            let hold_presents = count(Counter::ImageSelectionPresented) - presents_at_hold_start;
+            assert!(
+                presented_flips as u64 <= hold_presents,
+                "观察到的上图次数 {presented_flips} 超过 ImageSelectionPresented 计数 {hold_presents}"
+            );
+            assert!(
+                hold_presents <= flips.len() as u64,
+                "上图次数 {hold_presents} 超过被排入的翻图次数 {}",
+                flips.len()
+            );
+            let missed_observations = hold_presents as usize - presented_flips;
+            assert!(
+                missed_observations <= 2,
+                "观察循环漏掉 {missed_observations} 次上图，量具观测粒度已不足以逐次记录，指标不可信"
+            );
+            assert_eq!(
+                presented_flips + superseded_us.len(),
+                flips.len(),
+                "每次翻图要么记到上图耗时、要么计入被顶替，不得静默丢弃"
+            );
+            let superseded_flips = flips.len() - hold_presents as usize;
+            let cancelled = count(Counter::DecodeCancelled);
+            let preload_jobs = samples(Metric::PreloadDecode).len();
+            // 一个被顶替的选择最多留下一个当前任务，一个预加载任务最多取消一次，故为上界。
+            assert!(
+                cancelled <= (superseded_flips + preload_jobs) as u64,
+                "DecodeCancelled={cancelled} 与顶替次数 {superseded_flips}、预加载任务数 {preload_jobs} 不一致"
+            );
+            assert_eq!(count(Counter::ImageDecodeFailed), 0, "合成夹具不得解码失败");
+            assert_eq!(
+                count(Counter::ImageLoadFailed),
+                0,
+                "长按翻图不得出现读取失败提示"
+            );
+
+            let budget = ImageBudget::default();
+            let (cpu_bytes, gpu_bytes, cpu_peak, gpu_peak) =
+                shared.metrics.lock().unwrap().cache_bytes();
+            assert!(
+                cpu_bytes <= budget.cpu_cache_bytes,
+                "CPU 常驻缓存 {cpu_bytes} 超出文档预算 {}",
+                budget.cpu_cache_bytes
+            );
+            assert!(
+                gpu_bytes <= budget.gpu_cache_bytes,
+                "GPU 常驻缓存 {gpu_bytes} 超出文档预算 {}",
+                budget.gpu_cache_bytes
+            );
+            assert!(
+                gpu_peak <= budget.gpu_cache_bytes,
+                "GPU 峰值缓存 {gpu_peak} 超出文档预算 {}",
+                budget.gpu_cache_bytes
+            );
+            assert!(
+                cpu_peak <= budget.cpu_cache_bytes + budget.max_decoded_bytes,
+                "CPU 峰值缓存 {cpu_peak} 超出“512 MiB 常驻 + 单次解码最多 256 MiB”的文档口径"
+            );
+
+            for flip in &flips {
+                let outcome = match flip.presented_at {
+                    Some(at) => format!(
+                        "step_to_present_us={}",
+                        at.saturating_duration_since(flip.scheduled_at).as_micros()
+                    ),
+                    None => "superseded".to_owned(),
+                };
+                println!(
+                    "FLIP pass={} dir={:+} step={:02} file={} gen={} {outcome}",
+                    flip.pass,
+                    flip.direction,
+                    flip.step,
+                    file_name(&flip.path),
+                    flip.generation,
+                );
+            }
+            for pass in 1..=PASSES {
+                for direction in [1isize, -1] {
+                    let values = flip_step_us(&flips, |flip| {
+                        flip.pass == pass && flip.direction == direction
+                    });
+                    let mut sorted = values.clone();
+                    sorted.sort_unstable();
+                    println!(
+                        "PASS label={label} pass={pass} dir={direction:+} flips={} presented={} superseded={} p50_us={} p95_us={} max_us={}",
+                        STEPS - 1,
+                        values.len(),
+                        (STEPS - 1) - values.len(),
+                        flip_percentile_us(&sorted, 50),
+                        flip_percentile_us(&sorted, 95),
+                        sorted.last().copied().unwrap_or(0),
+                    );
+                }
+            }
+            let worker_service = samples(Metric::ImageWorkerService);
+            let release_us = samples(Metric::KeyReleaseToPresent);
+            emit(
+                &format!("flip_{label}_step_to_present"),
+                &step_us,
+                &format!(
+                    "presses={presses} flips={} presented={presented_flips} missed={missed_observations} presents_counted={hold_presents} superseded={superseded_flips} presented_late={presented_late}",
+                    flips.len()
+                ),
+            );
+            emit(
+                &format!("flip_{label}_superseded"),
+                &superseded_us,
+                &format!(
+                    "count={superseded_flips} unobserved={} flips={} note=scheduled_to_next_press",
+                    superseded_us.len(),
+                    flips.len()
+                ),
+            );
+            emit(
+                &format!("flip_{label}_decode_service"),
+                &worker_service,
+                &format!(
+                    "current_jobs={} cancelled={cancelled} preload_jobs={preload_jobs} preload_decoded={}",
+                    worker_service.len(),
+                    count(Counter::PreloadDecoded)
+                ),
+            );
+            emit(
+                &format!("flip_{label}_release_to_present"),
+                &release_us,
+                &format!(
+                    "releases={} pending_at_release={pending_at_release}",
+                    PASSES * 2
+                ),
+            );
+            emit(
+                &format!("flip_{label}_settle_after_release"),
+                &settle_us,
+                &format!(
+                    "releases={} pending_at_release={pending_at_release}",
+                    PASSES * 2
+                ),
+            );
+            emit(
+                &format!("flip_{label}_key_repeat_gap"),
+                &repeat_gap_us,
+                &format!("target_ms={}", KEY_REPEAT_GAP.as_millis()),
+            );
+            emit_counter(
+                &format!("flip_{label}_gpu_hit"),
+                count(Counter::GpuCurrentHit),
+                &format!(
+                    "gpu_hit={} gpu_miss={} cpu_hit={} cpu_miss={} cpu_cache_hit={} cpu_cache_miss={} preload_decoded={} decode_cancelled={} progress_presents={} fixtures={FIXTURES} decoded_fixtures={FIXTURES}",
+                    count(Counter::GpuCurrentHit),
+                    count(Counter::GpuCurrentMiss),
+                    count(Counter::CpuCurrentHit),
+                    count(Counter::CpuCurrentMiss),
+                    count(Counter::CpuCacheHit),
+                    count(Counter::CpuCacheMiss),
+                    count(Counter::PreloadDecoded),
+                    cancelled,
+                    count(Counter::NavigationProgressPresented),
+                ),
+            );
+            for pass in 1..=PASSES {
+                emit(
+                    &format!("flip_{label}_step_to_present_pass{pass}"),
+                    &flip_step_us(&flips, |flip| flip.pass == pass),
+                    "",
+                );
+            }
+            emit(
+                &format!("flip_{label}_step_to_present_jpeg"),
+                &flip_step_us(&flips, |flip| {
+                    flip.path.extension().is_some_and(|ext| ext == "jpg")
+                }),
+                "",
+            );
+            emit(
+                &format!("flip_{label}_step_to_present_png"),
+                &flip_step_us(&flips, |flip| {
+                    flip.path.extension().is_some_and(|ext| ext == "png")
+                }),
+                "",
+            );
+
+            // 复核扫描：逐张清空 GPU 缓存后重走缓存命中路径。任一夹具没在长按阶段真正解码过，
+            // 这里就会出现一次 CPU 未命中，从而把“30 张夹具都解码过”变成可失败的断言。
+            // 命中可能落在 CPU 缓存，也可能落在还没来得及清掉的 GPU 纹理；后者同样只能由一次
+            // 真实解码产生，因此两侧命中数之和也必须正好等于夹具数。
+            let sweep_misses_before = count(Counter::CpuCacheMiss);
+            let sweep_cpu_hits_before = count(Counter::CpuCurrentHit);
+            let sweep_gpu_hits_before = count(Counter::GpuCurrentHit);
+            for path in &files {
+                shared.pending().clear_gpu_cache = true;
+                super::schedule_selection(&mut context, &loader, path.clone());
+                let generation = context.navigation.generation;
+                let watch = Arc::clone(&shared);
+                pump_flip(
+                    &mut context,
+                    &loader,
+                    hwnd,
+                    &shared,
+                    &mut flips,
+                    Instant::now() + SETTLE_TIMEOUT,
+                    |_| presented_generation(&watch) == generation,
+                )?;
+                assert_eq!(
+                    shared.viewed_image(),
+                    Some((generation, (width, height))),
+                    "复核扫描在 {} 处留在旧画面",
+                    file_name(path)
+                );
+            }
+            let sweep_cpu_hits = count(Counter::CpuCurrentHit) - sweep_cpu_hits_before;
+            let sweep_gpu_hits = count(Counter::GpuCurrentHit) - sweep_gpu_hits_before;
+            assert_eq!(
+                count(Counter::CpuCacheMiss),
+                sweep_misses_before,
+                "30 个生成的夹具必须全部在长按阶段解码过一次"
+            );
+            assert_eq!(
+                sweep_cpu_hits + sweep_gpu_hits,
+                FIXTURES as u64,
+                "复核扫描的 30 次翻页都必须由已有缓存服务，不得重新解码"
+            );
+            println!(
+                "SWEEP fixtures={FIXTURES} cpu_hits={sweep_cpu_hits} gpu_hits={sweep_gpu_hits}"
+            );
+
+            let mut sorted = step_us.clone();
+            sorted.sort_unstable();
+            let mut service = worker_service;
+            service.sort_unstable();
+            let mut cold = flip_step_us(&flips, |flip| flip.pass == 1 && flip.direction == 1);
+            cold.sort_unstable();
+            Ok(FlipRunStats {
+                step_p50_us: flip_percentile_us(&sorted, 50),
+                step_p95_us: flip_percentile_us(&sorted, 95),
+                cold_step_p50_us: flip_percentile_us(&cold, 50),
+                decode_service_p50_us: flip_percentile_us(&service, 50),
+            })
+        })();
+        shared.request_shutdown();
+        loader.request_stop();
+        let render_result = render_thread
+            .join()
+            .map_err(|_| anyhow::anyhow!("翻图探针渲染线程 panic"))?;
+        loader.join()?;
+        // SAFETY: 渲染线程与两个 Worker 已 join，HWND 仍由当前测试线程持有，WindowContext 尚未释放。
+        unsafe {
+            DestroyWindow(hwnd)?;
+        }
+        // 窗口类是进程级资源，正式程序每个进程只注册一次；两档配置共用同一测试进程，
+        // 因此第一档收尾时注销它，第二档才能重新建窗。类名封装在 window 模块内。
+        anyhow::ensure!(
+            window::unregister_main_window_class()?,
+            "注销主窗口类失败，下一档配置无法重新建窗"
+        );
+        println!("{}", shared.metrics_report());
+        let stats = result?;
+        render_result?;
+        std::fs::remove_dir_all(&root)?;
+        Ok(stats)
+    }
+
+    /// 连续快速翻图的吞吐探针。仓库已有 2 邻居投机预加载，但长按时每次按键重复都会取消它，
+    /// 同一时刻只有一个解码在跑；在有界解码池与方向预读立项之前，先用本量具量出真实长按负载。
+    ///
+    /// 每档跑 3 趟"按住 → 松键 → 反向按住 → 松键"，输出四类 `PERF_METRIC` 行：
+    /// `step_to_present`（排入选择到该图 Present 返回）、`superseded`（被后续按键顶替、从未上图的
+    /// 次数与其可用服务窗口）、`decode_service`（Worker 服务一张图的耗时）、`release_to_present`
+    /// （沿用正式 `KeyReleaseToPresent` 指标，松键到最终正确上图）。另附缓存命中、键盘节奏、
+    /// 松键收尾与冷段落/分格式切片。30 张夹具下每个方向的第 30 次按键落在目录边界上，是真实
+    /// 长按到头后的空操作，因此每段记录 29 次翻页、60 次按键。
+    /// 只用自行生成的合成 JPEG/PNG 与真实 D3D11，不读取任何用户文件。
+    #[test]
+    #[ignore = "Release 连续长按翻图吞吐诊断，需要 HWND、D3D11 与仓库外 PIXSTRIDE_TEST_ROOT"]
+    fn release_flip_throughput_profile() -> Result<()> {
+        let full = flip_throughput_probe("1080p", 1920, 1080)?;
+        let tiny = flip_throughput_probe("tiny", 64, 64)?;
+        println!(
+            "SENSITIVITY step_to_present_p50_us 1080p={} tiny={} | step_to_present_p95_us 1080p={} tiny={} | cold_forward_p50_us 1080p={} tiny={} | decode_service_p50_us 1080p={} tiny={}",
+            full.step_p50_us,
+            tiny.step_p50_us,
+            full.step_p95_us,
+            tiny.step_p95_us,
+            full.cold_step_p50_us,
+            tiny.cold_step_p50_us,
+            full.decode_service_p50_us,
+            tiny.decode_service_p50_us
+        );
+        // 缓存被命中时两档的 step_to_present 中位数几乎相同，这不是量具失效：真正把两档分开的是
+        // 首次向右那段的冷解码。灵敏度断言因此盯住冷段落与 Worker 服务时间两个口径。
+        assert!(
+            full.decode_service_p50_us > tiny.decode_service_p50_us.saturating_mul(2),
+            "1920×1080 与 64×64 的解码服务时间没有拉开，说明本量具测的不是翻图工作量"
+        );
+        assert!(
+            full.cold_step_p50_us > tiny.cold_step_p50_us.saturating_mul(2),
+            "冷段落里 1920×1080 与 64×64 的翻图耗时没有拉开，说明本量具测的不是翻图工作量"
+        );
         Ok(())
     }
 

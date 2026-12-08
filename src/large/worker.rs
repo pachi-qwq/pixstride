@@ -25,6 +25,12 @@ pub(crate) enum Reply {
         preview: Arc<TilePixels>,
         started: Instant,
     },
+    /// 构建期粗览预览增量：`rows` 为概览已完成的行数。像素本体走 Shared 单槽信箱，
+    /// 这里只发信号，渲染线程收到后按当前代际读取最新快照；过期代际在 publish 处即被丢弃。
+    PreviewGrow {
+        generation: u64,
+        rows: u32,
+    },
     Tile {
         generation: u64,
         pixels: Arc<TilePixels>,
@@ -177,7 +183,8 @@ impl Worker {
         self.control.changed.notify_all();
         Ok(())
     }
-    /// 覆盖视口需求，序号来自现有 Render Snapshot；调用方最多传 MAX_VISIBLE 个索引。
+    /// 覆盖视口需求，序号来自现有 Render Snapshot；调用方最多传 `MAX_VISIBLE` 个视口索引，
+    /// 其后可以追加少量方向预取索引。Worker 按传入顺序读取，因此视口块永远先完成、先答复。
     pub(crate) fn view(
         &self,
         generation: u64,
@@ -281,7 +288,31 @@ fn run(control: &Control) {
             cache_key.clear();
             let result = (|| -> Result<_> {
                 let (root, budget) = configuration()?;
-                let (cache, r) = cache::build_or_open_with_progress(
+                // 粗览增量发布：字节本体走 Shared 单槽信箱，信号走既有有界 Reply 通道；不开新线程。
+                // sink 返回 false 时 Builder 的采集器立即静默，取消/换图后不会再发布过期代际。
+                // 闭包只捕获 Copy 状态与 &Control（Control: Sync），因此满足 sink 的 Send 约束。
+                let generation = job.generation;
+                let started = job.started;
+                let first_preview = std::cell::Cell::new(true);
+                let sink = Box::new(move |frame: Arc<super::overview::OverviewFrame>| -> bool {
+                    if !control.valid(generation) {
+                        return false;
+                    }
+                    if first_preview.replace(false) {
+                        println!(
+                            "Big image overview preview: first grow rows={} elapsed_us={}",
+                            frame.rows,
+                            started.elapsed().as_micros()
+                        );
+                    }
+                    let rows = frame.rows;
+                    if let Some(shared) = control.shared.upgrade() {
+                        shared.publish_overview(generation, frame);
+                    }
+                    control.publish(generation, Reply::PreviewGrow { generation, rows });
+                    true
+                });
+                let (cache, r) = cache::build_or_open_with_overview(
                     &job.path,
                     &root,
                     budget,
@@ -295,14 +326,22 @@ fn run(control: &Control) {
                             );
                         }
                     },
+                    sink,
                 )?;
                 if let Some(scan) = &r.scan {
+                    // 容器名取自实际判定的行来源，不是扩展名：`convert_rows` 在 PNG 上是逐行
+                    // 预乘累计，在 JPEG/TIFF 上是一次性的 WIC 打开+转换器初始化，两侧口径不同。
                     println!(
-                        "PNG scan: {}x{}, rows={}, owned_row_bytes={}",
-                        scan.size.width, scan.size.height, scan.rows, scan.owned_row_bytes
+                        "{} scan: {}x{}, rows={}, owned_row_bytes={}",
+                        scan.container.label(),
+                        scan.size.width,
+                        scan.size.height,
+                        scan.rows,
+                        scan.owned_row_bytes
                     );
                     println!(
-                        "PNG phases us: read_rows={} convert_rows={} pyramid_visitor={} (visitor includes writes); build phases={:?}",
+                        "{} phases us: read_rows={} convert_rows={} pyramid_visitor={} (visitor includes writes); build phases={:?}",
+                        scan.container.label(),
                         scan.decode_rows.as_micros(),
                         scan.convert_rows.as_micros(),
                         scan.visitor.as_micros(),
@@ -323,14 +362,15 @@ fn run(control: &Control) {
                     .first;
                 let pixels = Arc::new(cache.read_tile(preview)?);
                 println!(
-                    "Tile cache: hit={} build_or_open_us={} scan_us={:?} data_bytes={} tiles={} builder_owned_estimate={} decoder_allowance={}",
+                    "Tile cache: hit={} build_or_open_us={} scan_us={:?} data_bytes={} tiles={} builder_owned_estimate={} decoder_allowance={} preview_publishes={}",
                     r.cache_hit,
                     r.elapsed.as_micros(),
                     r.scan.as_ref().map(|s| s.elapsed.as_micros()),
                     cache.plan.bytes,
                     cache.plan.tiles.len(),
                     r.builder_owned_bytes,
-                    super::stream::StreamBudget::default().decoder_bytes
+                    super::stream::StreamBudget::default().decoder_bytes,
+                    r.preview_publishes
                 );
                 Ok((Arc::new(cache), pixels))
             })();
@@ -364,8 +404,10 @@ fn run(control: &Control) {
                 cpu.clear();
                 cache_key = job.cache.directory.clone();
             }
+            let mut disk_misses = Vec::new();
             for id in job.ids {
                 if !control.valid(job.generation) || control.lock().sequence != job.sequence {
+                    disk_misses.clear();
                     break;
                 }
                 let at = Instant::now();
@@ -373,22 +415,87 @@ fn run(control: &Control) {
                 if let Some(s) = control.shared.upgrade() {
                     s.record(crate::diagnostics::Metric::TileWorkerQueue, queue);
                 }
-                let found = cpu
+                if let Some(pixels) = cpu
                     .iter()
                     .position(|p| p.id == id)
-                    .and_then(|i| cpu.remove(i));
-                let cpu_hit = found.is_some();
-                let mut read = cache::ReadProfile::default();
-                if cpu_hit {
+                    .and_then(|i| cpu.remove(i))
+                {
                     hits += 1;
+                    if let Some(s) = control.shared.upgrade() {
+                        s.record(crate::diagnostics::Metric::TileRead, at.elapsed());
+                        s.record(crate::diagnostics::Metric::TileCpuHit, at.elapsed());
+                    }
+                    cpu.push_back(Arc::clone(&pixels));
+                    while cpu.iter().map(|p| p.bytes.len()).sum::<usize>() > 64 * 1024 * 1024 {
+                        cpu.pop_front();
+                    }
+                    peak_cpu = peak_cpu.max(cpu.iter().map(|p| p.bytes.len()).sum());
+                    if control.valid(job.generation) && control.lock().sequence == job.sequence {
+                        control.publish(
+                            job.generation,
+                            Reply::Tile {
+                                generation: job.generation,
+                                pixels,
+                                sequence: job.sequence,
+                                ready_at: Instant::now(),
+                                read: cache::ReadProfile::default(),
+                                cpu_hit: true,
+                                queue,
+                                backpressure: Duration::ZERO,
+                            },
+                        );
+                    }
                 } else {
-                    misses += 1;
+                    disk_misses.push(id);
                 }
-                let pixels = match found {
-                    Some(p) => p,
-                    None => match job.cache.read_tile_profiled(id) {
+            }
+            // 对未命中的多块视口需求采用最多 4 路有界并发读取，共享无锁 seek_read，显著压缩冷盘平移长尾。
+            const PARALLEL_TILE_READERS: usize = 4;
+            let mut aborted = false;
+            for chunk in disk_misses.chunks(PARALLEL_TILE_READERS) {
+                if aborted
+                    || !control.valid(job.generation)
+                    || control.lock().sequence != job.sequence
+                {
+                    break;
+                }
+                let queue = job.queued_at.elapsed();
+                let results = if chunk.len() == 1 {
+                    let id = chunk[0];
+                    let t0 = Instant::now();
+                    let r = job.cache.read_tile_profiled(id);
+                    vec![(id, t0.elapsed(), r)]
+                } else {
+                    let cache_ref = &job.cache;
+                    thread::scope(|scope| {
+                        let handles: Vec<_> = chunk
+                            .iter()
+                            .map(|&id| {
+                                scope.spawn(move || {
+                                    let t0 = Instant::now();
+                                    let r = cache_ref.read_tile_profiled(id);
+                                    (id, t0.elapsed(), r)
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|h| {
+                                h.join().unwrap_or_else(|_| {
+                                    (
+                                        0,
+                                        Duration::ZERO,
+                                        Err(anyhow::anyhow!("并行 Tile 读取线程 panic")),
+                                    )
+                                })
+                            })
+                            .collect()
+                    })
+                };
+                for (_id, read_elapsed, outcome) in results {
+                    misses += 1;
+                    match outcome {
                         Ok((p, profile)) => {
-                            read = profile;
                             if let Some(s) = control.shared.upgrade() {
                                 s.record(
                                     crate::diagnostics::Metric::TileAllocation,
@@ -399,8 +506,34 @@ fn run(control: &Control) {
                                     profile.file_read,
                                 );
                                 s.record(crate::diagnostics::Metric::TileCrc, profile.crc);
+                                s.record(crate::diagnostics::Metric::TileRead, read_elapsed);
+                                s.record(crate::diagnostics::Metric::TileDiskRead, read_elapsed);
                             }
-                            Arc::new(p)
+                            let pixels = Arc::new(p);
+                            cpu.push_back(Arc::clone(&pixels));
+                            while cpu.iter().map(|p| p.bytes.len()).sum::<usize>()
+                                > 64 * 1024 * 1024
+                            {
+                                cpu.pop_front();
+                            }
+                            peak_cpu = peak_cpu.max(cpu.iter().map(|p| p.bytes.len()).sum());
+                            if control.valid(job.generation)
+                                && control.lock().sequence == job.sequence
+                            {
+                                control.publish(
+                                    job.generation,
+                                    Reply::Tile {
+                                        generation: job.generation,
+                                        pixels,
+                                        sequence: job.sequence,
+                                        ready_at: Instant::now(),
+                                        read: profile,
+                                        cpu_hit: false,
+                                        queue,
+                                        backpressure: Duration::ZERO,
+                                    },
+                                );
+                            }
                         }
                         Err(e) => {
                             control.publish(
@@ -410,40 +543,10 @@ fn run(control: &Control) {
                                     message: format!("{e:#}"),
                                 },
                             );
+                            aborted = true;
                             break;
                         }
-                    },
-                };
-                if let Some(s) = control.shared.upgrade() {
-                    s.record(crate::diagnostics::Metric::TileRead, at.elapsed());
-                    s.record(
-                        if cpu_hit {
-                            crate::diagnostics::Metric::TileCpuHit
-                        } else {
-                            crate::diagnostics::Metric::TileDiskRead
-                        },
-                        at.elapsed(),
-                    );
-                }
-                cpu.push_back(Arc::clone(&pixels));
-                while cpu.iter().map(|p| p.bytes.len()).sum::<usize>() > 64 * 1024 * 1024 {
-                    cpu.pop_front();
-                }
-                peak_cpu = peak_cpu.max(cpu.iter().map(|p| p.bytes.len()).sum());
-                if control.valid(job.generation) && control.lock().sequence == job.sequence {
-                    control.publish(
-                        job.generation,
-                        Reply::Tile {
-                            generation: job.generation,
-                            pixels,
-                            sequence: job.sequence,
-                            ready_at: Instant::now(),
-                            read,
-                            cpu_hit,
-                            queue,
-                            backpressure: Duration::ZERO,
-                        },
-                    );
+                    }
                 }
             }
         }
@@ -514,6 +617,71 @@ mod tests {
         assert!(!control.valid(2));
         Ok(())
     }
+    /// 取消/换图路径不发布过期代际：Reply::PreviewGrow 走 publish 的代际过滤，
+    /// Shared 概览信箱按代际拒绝写入，读取也只认当前代际。
+    #[test]
+    fn preview_grow_reply_and_overview_slot_reject_stale_generations() -> Result<()> {
+        let (shared, _event) = crate::app::tests::test_shared()?;
+        shared.set_image_generation(1);
+        let control = Arc::new(Control {
+            state: Mutex::new(State::default()),
+            changed: Condvar::new(),
+            shared: Arc::downgrade(&shared),
+        });
+        let frame = |rows: u32| {
+            Arc::new(super::super::overview::OverviewFrame {
+                source: super::super::stream::StreamSize::new(4, 8),
+                factor: 1,
+                width: 4,
+                height: 8,
+                rows,
+                bytes: vec![0; 4 * rows as usize * 4],
+            })
+        };
+        // 代际 1 在位：信号与字节都能送达渲染线程。
+        shared.publish_overview(1, frame(3));
+        control.publish(
+            1,
+            Reply::PreviewGrow {
+                generation: 1,
+                rows: 3,
+            },
+        );
+        assert_eq!(control.lock().replies.len(), 1);
+        assert!(shared.read_overview(1).is_some());
+        control.lock().replies.clear();
+        // 切图后代际 2：过期信号不进答复队列，过期快照不进信箱，任何旧代际读取都为空。
+        shared.set_image_generation(2);
+        shared.publish_overview(1, frame(5));
+        control.publish(
+            1,
+            Reply::PreviewGrow {
+                generation: 1,
+                rows: 5,
+            },
+        );
+        assert!(control.lock().replies.is_empty());
+        assert!(shared.read_overview(1).is_none());
+        assert!(shared.read_overview(2).is_none());
+        // 新代际的第一次发布覆盖信箱内容；旧代帧随 Arc 一起释放。
+        shared.publish_overview(2, frame(4));
+        assert_eq!(shared.read_overview(2).as_ref().map(|f| f.rows), Some(4));
+        // 关闭路径：与 Reply::Error 相同，publish 与信箱都立即拒收，读侧随代际失效一起变空。
+        control.lock().replies.clear();
+        shared.request_shutdown();
+        control.publish(
+            2,
+            Reply::PreviewGrow {
+                generation: 2,
+                rows: 7,
+            },
+        );
+        shared.publish_overview(2, frame(7));
+        assert!(control.lock().replies.is_empty());
+        assert!(shared.read_overview(2).is_none());
+        Ok(())
+    }
+
     #[test]
     fn latest_build_slot_replaces_old_work_and_idle_shutdown_joins() -> Result<()> {
         let (shared, _event) = crate::app::tests::test_shared()?;

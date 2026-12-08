@@ -1,4 +1,4 @@
-//! 回读正式绘制的 Render Target；独立按屏幕像素中心计算双线性采样与预乘混合。
+//! 回读正式绘制的 Render Target；独立按屏幕像素中心计算双线性采样、预乘混合与屏幕空间棋盘背景。
 use super::*;
 use crate::image::{
     ComMta,
@@ -9,9 +9,8 @@ use crate::image::{
     gif_tests::{Directory, decode},
     memory::CpuMemory,
 };
-use windows::Win32::{
-    Graphics::Direct3D11::*,
-    UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_OVERLAPPEDWINDOW},
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DestroyWindow, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::w;
 
@@ -93,44 +92,7 @@ fn release_frame_admission_survives_stale_selection() -> Result<()> {
     Ok(())
 }
 
-fn target_pixels(r: &Renderer) -> Result<Vec<u8>> {
-    // SAFETY: Render Target 由本 Renderer 持有；引用在只读 staging 复制结束前保持有效。
-    let source: ID3D11Texture2D =
-        unsafe { r.render_target.as_ref().unwrap().GetResource() }?.cast()?;
-    let mut desc = D3D11_TEXTURE2D_DESC::default();
-    // SAFETY: source 存活；desc 指向本栈帧可写结构。
-    unsafe { source.GetDesc(&mut desc) };
-    desc.Usage = D3D11_USAGE_STAGING;
-    desc.BindFlags = 0;
-    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-    let mut staging = None;
-    // SAFETY: 沿用 Render Target 的尺寸/格式，当前测试只创建小缓冲，无外部初始化指针。
-    unsafe { r.device.CreateTexture2D(&desc, None, Some(&mut staging)) }?;
-    let staging = staging.context("缺少几何回读 staging")?;
-    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-    // SAFETY: 同一线程独占 Context；Map(READ) 等待复制完成，不以 Present 或帧延迟事件代替同步。
-    unsafe {
-        r.context.CopyResource(&staging, &source);
-        r.context
-            .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-    }
-    let mut bytes = Vec::new();
-    for y in 0..desc.Height as usize {
-        // SAFETY: Map 已成功，行数/宽度来自同一纹理；RowPitch 保证有效行容量，借用不越过 Unmap。
-        bytes.extend_from_slice(unsafe {
-            std::slice::from_raw_parts(
-                (mapped.pData as *const u8).add(y * mapped.RowPitch as usize),
-                desc.Width as usize * 4,
-            )
-        });
-    }
-    // SAFETY: 所有行切片均已复制并结束借用，配对成功的 Map。
-    unsafe { r.context.Unmap(&staging, 0) };
-    Ok(bytes)
-}
-
-// 参考公式不调用 ViewTransform，也不读取 GPU 常量作为预期。
-// 仅在矩形内采样；线性纹理位置为 u-0.5，边界使用 CLAMP，最后与固定查看器背景预乘混合。
+// `compare` 按屏幕像素中心独立复算一遍应有颜色：图像矩形之外必须逐位等于棋盘，矩形之内按预乘混合给容差。
 fn compare(
     actual: &[u8],
     pixels: &[u8],
@@ -138,40 +100,88 @@ fn compare(
     client: (u32, u32),
     scale: f64,
     offset: (f64, f64),
-) {
-    let background = [0.035, 0.045, 0.065, 1.0];
+) -> CheckerStats {
+    // 参考公式不调用 ViewTransform，也不读取 GPU 常量作为预期；scale/offset 由用例表手写给出，
+    // 只用于算图像矩形在哪。背景是 `crate::checker` 的 CPU 棋盘：与 `PSChecker` 同公式、同 f32
+    // 量化，只取决于屏幕像素坐标，因此 `offset` 根本不进背景的期望值。
+    let mut stats = CheckerStats::default();
     for y in 0..client.1 {
         for x in 0..client.0 {
             let u = (f64::from(x) + 0.5 - offset.0) / scale;
             let v = (f64::from(y) + 0.5 - offset.1) / scale;
             let mut sample = [0.0; 4];
-            if u >= 0.0 && v >= 0.0 && u < f64::from(size.0) && v < f64::from(size.1) {
-                let tx = u - 0.5;
-                let ty = v - 0.5;
-                let fx = tx - tx.floor();
-                let fy = ty - ty.floor();
-                for (dy, wy) in [(0, 1.0 - fy), (1, fy)] {
-                    for (dx, wx) in [(0, 1.0 - fx), (1, fx)] {
-                        let sx = (tx.floor() as i64 + dx).clamp(0, i64::from(size.0) - 1) as usize;
-                        let sy = (ty.floor() as i64 + dy).clamp(0, i64::from(size.1) - 1) as usize;
-                        let p = &pixels[(sy * size.0 as usize + sx) * 4..][..4];
-                        for (c, source) in [2, 1, 0, 3].into_iter().enumerate() {
-                            sample[c] += f64::from(p[source]) / 255.0 * wx * wy;
-                        }
+            let inside = u >= 0.0 && v >= 0.0 && u < f64::from(size.0) && v < f64::from(size.1);
+            // 背景按屏幕像素中心取格。图像矩形之外没有任何混合，回读必须与棋盘逐位相同；
+            // 兜底清屏色只有暗格，因此亮格出现即证明背景 quad 真的画上了。
+            let byte = crate::checker::byte_at(x as f32 + 0.5, y as f32 + 0.5);
+            if !inside {
+                let pixel = &actual[((y * client.0 + x) * 4) as usize..][..4];
+                assert_eq!(
+                    pixel,
+                    &[byte, byte, byte, 255][..],
+                    "棋盘背景逐位不符 pixel=({x},{y}) scale={scale} offset={offset:?}",
+                );
+                stats.background += 1;
+                stats.light += usize::from(byte == crate::checker::CHECKER_LIGHT_BYTE);
+                continue;
+            }
+            let tx = u - 0.5;
+            let ty = v - 0.5;
+            let fx = tx - tx.floor();
+            let fy = ty - ty.floor();
+            for (dy, wy) in [(0, 1.0 - fy), (1, fy)] {
+                for (dx, wx) in [(0, 1.0 - fx), (1, fx)] {
+                    let sx = (tx.floor() as i64 + dx).clamp(0, i64::from(size.0) - 1) as usize;
+                    let sy = (ty.floor() as i64 + dy).clamp(0, i64::from(size.1) - 1) as usize;
+                    let p = &pixels[(sy * size.0 as usize + sx) * 4..][..4];
+                    for (c, source) in [2, 1, 0, 3].into_iter().enumerate() {
+                        sample[c] += f64::from(p[source]) / 255.0 * wx * wy;
                     }
                 }
             }
+            // 预乘 alpha 与棋盘混合；棋盘三通道相同，Alpha 恒为 1。
+            let level = f64::from(byte) / 255.0;
             let pixel = &actual[((y * client.0 + x) * 4) as usize..][..4];
-            for c in 0..4 {
-                let expected =
-                    ((sample[c] + background[c] * (1.0 - sample[3])) * 255.0).round() as i32;
+            if sample[3] == 0.0 {
+                // 全透明源像素（GIF 画布恢复区、透明 poster）不参与混合，回读必须逐位等于棋盘。
+                assert_eq!(
+                    pixel,
+                    &[byte, byte, byte, 255][..],
+                    "透明像素没有露出棋盘 pixel=({x},{y}) scale={scale} offset={offset:?}",
+                );
+                stats.background += 1;
+                stats.light += usize::from(byte == crate::checker::CHECKER_LIGHT_BYTE);
+                continue;
+            }
+            for c in 0..3 {
+                let expected = ((sample[c] + level * (1.0 - sample[3])) * 255.0).round() as i32;
                 // 8-bit UNORM 量化与硬件双线性系数允许最多两个通道单位；坐标错误不能靠放宽容差通过。
                 assert!(
                     (i32::from(pixel[c]) - expected).abs() <= 2,
                     "pixel=({x},{y}) channel={c} actual={pixel:?} expected={expected} sample={sample:?} scale={scale} offset={offset:?}",
                 );
             }
+            // 背景 alpha 恒为 1，预乘混合后仍然不透明；沿用原来的两通道容差。
+            assert!(
+                (i32::from(pixel[3]) - 255).abs() <= 2,
+                "pixel=({x},{y}) alpha actual={pixel:?} scale={scale} offset={offset:?}",
+            );
         }
+    }
+    stats
+}
+
+/// `compare` 顺带统计的棋盘证据：逐位命中的背景像素数，以及其中落在亮格上的数量。
+#[derive(Clone, Copy, Default)]
+struct CheckerStats {
+    background: usize,
+    light: usize,
+}
+
+impl CheckerStats {
+    fn absorb(&mut self, other: Self) {
+        self.background += other.background;
+        self.light += other.light;
     }
 }
 
@@ -196,7 +206,7 @@ fn release_view_transform_gpu_pixels() -> Result<()> {
         stride: 32,
         format: PixelFormat::Bgra8Premultiplied,
         pixels,
-        gif_poster: None,
+        animation_poster: None,
         _charge: None,
     });
     let (shared, _wake) = crate::app::tests::test_shared()?;
@@ -221,10 +231,11 @@ fn release_view_transform_gpu_pixels() -> Result<()> {
     shared.set_image_generation(1);
     r.upload_image(Arc::clone(&image), true, &shared)?;
     r.selection_generation = Some(1);
-    shared.activate_view(1, (8, 6));
+    shared.activate_view(1, (8, 6), ViewOrientation::IDENTITY);
     let srv = r.image_cache[&image.source].0.as_raw();
     let uploads = shared.metrics_report();
     let mut checked = 0usize;
+    let mut checker = CheckerStats::default();
     // 首次绑定使用 Swap Chain 的 HWND 初始尺寸；下一次 ResizeBuffers 才明确指定
     // 本专项的客户区。回读必须按资源真实行宽读取，不能把窗口初始行宽当成测试行宽。
     r.resize_resources(1, 1, false, &shared)?;
@@ -275,9 +286,10 @@ fn release_view_transform_gpu_pixels() -> Result<()> {
         let mut s = shared.current_snapshot();
         (s.width, s.height, s.view_mode, s.zoom, s.pan) = (client.0, client.1, mode, zoom, pan);
         r.draw_content(&s)?;
-        let actual = target_pixels(&r)?;
+        let actual = r.target_pixels()?;
         assert_eq!(actual.len(), client.0 as usize * client.1 as usize * 4);
-        compare(&actual, &image.pixels, (8, 6), client, scale, offset);
+        let stats = compare(&actual, &image.pixels, (8, 6), client, scale, offset);
+        checker.absorb(stats);
         assert_eq!(r.image_cache[&image.source].0.as_raw(), srv);
         assert_eq!(r.gpu_cache_bytes, 8 * 6 * 4);
         checked += (client.0 * client.1) as usize;
@@ -294,7 +306,7 @@ fn release_view_transform_gpu_pixels() -> Result<()> {
     shared.set_image_generation(2);
     r.upload_image(Arc::clone(&poster), true, &shared)?;
     r.selection_generation = Some(2);
-    shared.activate_view(2, (4, 3));
+    shared.activate_view(2, (4, 3), ViewOrientation::IDENTITY);
     let pool = CpuMemory::new(ImageBudget::default().cpu_cache_bytes);
     let mut worker = AnimationWorker::new(pool.clone());
     let key = worker.start(Request {
@@ -325,14 +337,15 @@ fn release_view_transform_gpu_pixels() -> Result<()> {
                 pixel.fill(0);
             }
         }
-        compare(
-            &target_pixels(&r)?,
+        let stats = compare(
+            &r.target_pixels()?,
             &expected,
             (4, 3),
             (20, 16),
             3.0,
             (5.0, 1.0),
         );
+        checker.absorb(stats);
         assert_eq!(shared.image_generation(), 2);
         assert_eq!(s.pan, (1.0, -2.0));
         checked += 320;
@@ -341,8 +354,18 @@ fn release_view_transform_gpu_pixels() -> Result<()> {
     stop(&mut worker)?;
     assert_eq!(pool.usage().total, 0);
     assert_eq!(worker.snapshot().credits, 0);
+    // 这里不断言两档灰同时出现：多数用例的视口比一格还小，单一色也符合参考公式。
+    // 但要知道这一行的判别力有多弱：棋盘锚定到屏幕空间之后，本探针的背景像素实测全落在暗格
+    // （checker_light_cells=0），而暗格恰好等于清屏色，所以只看这一行无法区分“画上去了”与
+    // “只有 ClearRenderTargetView”。“背景 quad 确实画上了”由三条逐像素证据支撑：
+    // `release_checker_background_gpu_pixels`（24000 像素，亮 11968）、
+    // `release_gif_poster_gpu`（3007 像素，亮 1496）和门禁内的 `release_fullscreen_gpu_pixels`
+    // （亮 11,468,748 / 暗 11,468,562）——最后一条在 12 步门禁里，因此删掉背景绘制会让门禁变红。
     println!(
-        "VIEW GPU pixels_checked={checked} ordinary_cases=6 gif_frames=10 native_integer_alignment=true channel_tolerance=2 (not screen/display timing)"
+        "VIEW GPU pixels_checked={checked} ordinary_cases=6 gif_frames=10 native_integer_alignment=true channel_tolerance=2 checker_exact_pixels={} checker_light_cells={} checker_dark_cells={} (not screen/display timing)",
+        checker.background,
+        checker.light,
+        checker.background - checker.light,
     );
     drop(r);
     Ok(())
@@ -367,7 +390,7 @@ fn release_fullscreen_gpu_pixels() -> Result<()> {
         stride: 8,
         format: PixelFormat::Bgra8Premultiplied,
         pixels,
-        gif_poster: None,
+        animation_poster: None,
         _charge: None,
     });
     let (shared, _wake) = crate::app::tests::test_shared()?;
@@ -392,7 +415,7 @@ fn release_fullscreen_gpu_pixels() -> Result<()> {
     shared.set_image_generation(1);
     r.upload_image(Arc::clone(&image), true, &shared)?;
     r.selection_generation = Some(1);
-    shared.activate_view(1, (2, 2));
+    shared.activate_view(1, (2, 2), ViewOrientation::IDENTITY);
     let device = r.device.as_raw();
     let chain = r.swap_chain.as_raw();
     let srv = r.image_cache[&image.source].0.as_raw();
@@ -422,6 +445,7 @@ fn release_fullscreen_gpu_pixels() -> Result<()> {
     assert!(!context.fullscreen.is_fullscreen());
     assert!(!is_exclusive(&r)?);
     let mut checked = 0u64;
+    let mut checker = CheckerStats::default();
     for mode in [ViewMode::Fit, ViewMode::NativePixels] {
         shared.set_view_mode(mode);
         shared.zoom_at(
@@ -449,14 +473,15 @@ fn release_fullscreen_gpu_pixels() -> Result<()> {
                     ((size.1 as f64 - 2.0) / 2.0).floor() + 1.0,
                 )
             };
-            compare(
-                &target_pixels(&r)?,
+            let stats = compare(
+                &r.target_pixels()?,
                 &image.pixels,
                 (2, 2),
                 size,
                 scale,
                 (center.0 - scale + s.pan.0, center.1 - scale + s.pan.1),
             );
+            checker.absorb(stats);
             checked += u64::from(size.0) * u64::from(size.1);
             r.draw(&s, &shared)?;
             assert_eq!(r.device.as_raw(), device);
@@ -478,7 +503,269 @@ fn release_fullscreen_gpu_pixels() -> Result<()> {
         assert!(!context.fullscreen.is_fullscreen());
     }
     println!(
-        "FULLSCREEN GPU pixels_checked={checked} cases=8 tolerance=2 device_swap_chain_srv_reused=true dxgi_exclusive=false alt_enter_ignored=true static_payload=16 bytes"
+        "FULLSCREEN GPU pixels_checked={checked} cases=8 tolerance=2 checker_exact_pixels={} checker_light_cells={} checker_dark_cells={} device_swap_chain_srv_reused=true dxgi_exclusive=false alt_enter_ignored=true static_payload=16 bytes",
+        checker.background,
+        checker.light,
+        checker.background - checker.light,
+    );
+    drop(r);
+    drop(window);
+    Ok(())
+}
+
+/// 棋盘背景自己的四条硬断言：任意缩放下格宽恒为 32 屏幕像素、平移后整幅回读逐字节相同、
+/// 三档缩放（视图偏移互不相同）的整幅回读逐字节相同、resize 后格子仍以客户区左上为原点。
+/// 探针用全透明 2×2 图，使整个视口都必须是纯棋盘，逐位（容差 0）比较，不靠放宽容差过关。
+///
+/// 这里断言的是"棋盘不跟视图"：平移一格之后同一屏幕点必须仍是同一格色。P08-F 之前这条正好相反
+/// （要求格色翻转），语义反转必须由断言反转体现，不留旧语义。
+#[test]
+#[ignore = "Windows Release：棋盘格宽恒 32 屏幕像素——平移不改相位、缩放不改格宽、resize 后原点稳定"]
+fn release_checker_background_gpu_pixels() -> Result<()> {
+    let _com = ComMta::initialize()?;
+    let dir = Directory::new()?;
+    let path = dir.0.join("checker-bg.bmp");
+    std::fs::write(&path, b"checker-background-probe")?;
+    let image = Arc::new(DecodedImage {
+        source: SourceIdentity::read(&path)?,
+        width: 2,
+        height: 2,
+        stride: 8,
+        format: PixelFormat::Bgra8Premultiplied,
+        // 预乘全透明：图像矩形之内也必须露出棋盘，透明像素下面不是纯色这一点在这里逐位验证。
+        pixels: vec![0u8; 16],
+        animation_poster: None,
+        _charge: None,
+    });
+    let (shared, _wake) = crate::app::tests::test_shared()?;
+    let client = (200, 120);
+    // SAFETY: STATIC 为系统类，隐藏窗口由当前线程创建，guard 在 Renderer 之后释放。
+    let window = Window(unsafe {
+        CreateWindowExW(
+            Default::default(),
+            w!("STATIC"),
+            w!("Pixstride checker background"),
+            WS_OVERLAPPEDWINDOW,
+            0,
+            0,
+            client.0 as i32,
+            client.1 as i32,
+            None,
+            None,
+            None,
+            None,
+        )
+    }?);
+    let mut r = Renderer::new(window.0, &shared, Instant::now())?;
+    // 首次绑定使用 Swap Chain 的 HWND 初始尺寸，之后才明确指定探针客户区。
+    r.resize_resources(1, 1, false, &shared)?;
+    shared.set_image_generation(1);
+    r.upload_image(Arc::clone(&image), true, &shared)?;
+    r.selection_generation = Some(1);
+    shared.activate_view(1, (2, 2), ViewOrientation::IDENTITY);
+    r.resize_resources(client.0, client.1, false, &shared)?;
+    let shot =
+        |r: &mut Renderer, client: (u32, u32), zoom: f64, pan: (f64, f64)| -> Result<Vec<u8>> {
+            r.resize_resources(client.0, client.1, false, &shared)?;
+            let mut s = shared.current_snapshot();
+            (s.width, s.height, s.view_mode, s.zoom, s.pan) =
+                (client.0, client.1, ViewMode::NativePixels, zoom, pan);
+            r.draw_content(&s)?;
+            r.target_pixels()
+        };
+    // 棋盘公式里没有视图量：期望格色只由屏幕像素坐标给出，探针因此既不调用 ViewTransform，
+    // 也不需要知道视图偏移。NativePixels 下的偏移本是 (100 - zoom + pan.x, 60 - zoom + pan.y)，
+    // 下面三档缩放与四种平移给出互不相同的偏移，而回读必须完全一致——这就是"不跟视图"的
+    // 可证伪形式。
+    // 一次取回完整 BGRA 四字节，而不是只看一个通道：只比 R 会让"红通道恰好等于暗格灰、但 B/G 或
+    // Alpha 画错了"的输出蒙混过关，而清屏色与暗格在单通道上本来就分不开。
+    let px = |bytes: &[u8], width: u32, x: u32, y: u32| {
+        let offset = ((y * width + x) * 4) as usize;
+        [
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+        ]
+    };
+    // 期望值同样是四字节：棋盘不透明且自身不参与混合，所以 Alpha 必须是 255。
+    let want = |x: u32, y: u32| -> [u8; 4] {
+        let level = crate::checker::byte_at(x as f32 + 0.5, y as f32 + 0.5);
+        [level, level, level, 255]
+    };
+    let base = shot(&mut r, client, 1.0, (0.0, 0.0))?;
+    let (dark, light) = (
+        crate::checker::CHECKER_DARK_BYTE,
+        crate::checker::CHECKER_LIGHT_BYTE,
+    );
+    let mut light_cells = 0usize;
+    let mut dark_cells = 0usize;
+    for y in 0..client.1 {
+        for x in 0..client.0 {
+            assert_eq!(
+                px(&base, client.0, x, y),
+                want(x, y),
+                "棋盘 BGRA 逐位不符 pixel=({x},{y})",
+            );
+            light_cells += usize::from(want(x, y)[0] == light);
+            dark_cells += usize::from(want(x, y)[0] == dark);
+        }
+    }
+    // 两档灰都出现才说明背景 quad 真的画上去了；只有暗格无法与清屏色区分。
+    assert!(
+        light_cells > 0 && dark_cells > 0,
+        "棋盘只出现一档灰: light={light_cells} dark={dark_cells}"
+    );
+    // 四字节期望本身也要钉住：三通道同灰、Alpha 必须不透明，且两档灰必须真的不同，
+    // 否则上面那条"BGRA 逐位"会因为期望值退化而变成空判据。
+    assert_eq!(want(0, 0), [dark, dark, dark, 255]);
+    assert_eq!(want(32, 0), [light, light, light, 255]);
+    assert_ne!(want(0, 0), want(32, 0));
+
+    // (b) 任意缩放下格宽恒为 32 屏幕像素：100%/150%/200% 各取一张快照，pan 一律 0，因此三档的
+    // 视图偏移互不相同（(99,59)、(98.5,58.5)、(98,58)）。缩放与视图偏移都不进棋盘公式，
+    // 所以整幅回读必须逐字节相同。游宽用跨格边界扫描实测，不靠常量自证。
+    let runs = |bytes: &[u8], width: u32, row: u32| -> Vec<usize> {
+        let mut lengths = Vec::new();
+        let mut current = 1;
+        for x in 1..width {
+            if px(bytes, width, x, row) == px(bytes, width, x - 1, row) {
+                current += 1;
+            } else {
+                lengths.push(current);
+                current = 1;
+            }
+        }
+        lengths.push(current);
+        lengths
+    };
+    let column_runs = |bytes: &[u8], width: u32, height: u32, column: u32| -> Vec<usize> {
+        let mut lengths = Vec::new();
+        let mut current = 1;
+        for y in 1..height {
+            if px(bytes, width, column, y) == px(bytes, width, column, y - 1) {
+                current += 1;
+            } else {
+                lengths.push(current);
+                current = 1;
+            }
+        }
+        lengths.push(current);
+        lengths
+    };
+    let cell_px = 32usize;
+    let row_runs = runs(&base, client.0, 10);
+    let base_column_runs = column_runs(&base, client.0, client.1, 10);
+    // 原点稳定性：第一格必须正好从客户区 x=0 起算，即首个游程就是完整的一格。
+    assert_eq!(
+        row_runs[0], cell_px,
+        "第一格没有锚在客户区左上角: {row_runs:?}"
+    );
+    let mut measured = Vec::new();
+    for (label, zoom) in [("100%", 1.0), ("150%", 1.5), ("200%", 2.0)] {
+        let bytes = if label == "100%" {
+            base.clone()
+        } else {
+            shot(&mut r, client, zoom, (0.0, 0.0))?
+        };
+        let rows = runs(&bytes, client.0, 10);
+        let columns = column_runs(&bytes, client.0, client.1, 10);
+        for lengths in [&rows, &columns] {
+            let interior = &lengths[1..lengths.len() - 1];
+            assert!(
+                !interior.is_empty() && interior.iter().all(|&n| n == cell_px),
+                "{label} 格宽不是 {cell_px} 屏幕像素: {lengths:?}"
+            );
+            assert!(
+                lengths[0] <= cell_px && *lengths.last().unwrap() <= cell_px,
+                "{label} 视口边缘出现超长格: {lengths:?}"
+            );
+        }
+        let differing = base
+            .iter()
+            .zip(bytes.iter())
+            .filter(|(actual, expected)| actual != expected)
+            .count();
+        assert_eq!(
+            differing, 0,
+            "{label} 与 100% 的棋盘回读不再相同（缩放仍然改变格宽或相位）",
+        );
+        measured.push(format!("{label}:{}x{}", rows[1], columns[1],));
+    }
+
+    // (c) 平移不变性（P08-G 反转后的判据）：任意平移之后同一屏幕点的格色必须完全不变，
+    // 也就是整幅回读逐字节相同。四种平移量里 (32,0) 与 (0,32) 是整周期，(37,-11) 不是，
+    // (1000,-987.5) 既大又非整周期——“相位跟平移走”的上一版读法在四条上都会立刻变红。
+    let mut pan_labels = Vec::new();
+    for (label, pan) in [
+        ("横移一格", (32.0, 0.0)),
+        ("纵移一格", (0.0, 32.0)),
+        ("非整周期", (37.0, -11.0)),
+        ("远距", (1000.0, -987.5)),
+    ] {
+        let panned = shot(&mut r, client, 1.0, pan)?;
+        let differing = panned
+            .iter()
+            .zip(base.iter())
+            .filter(|(actual, expected)| actual != expected)
+            .count();
+        assert_eq!(
+            differing, 0,
+            "{label} pan={pan:?} 之后同一屏幕点格色变了（棋盘仍跟视图跑）"
+        );
+        pan_labels.push(label);
+    }
+    // 判别力自证：base 自己错开一格的图案必须与 base 不同，否则上面四条“逐字节相同”是空断言。
+    let shift_is_distinguishable = (32..client.0)
+        .any(|x| px(&base, client.0, x, 10) != px(&base, client.0, x - 32, 10))
+        && (32..client.1).any(|y| px(&base, client.0, 10, y) != px(&base, client.0, 10, y - 32));
+    assert!(
+        shift_is_distinguishable,
+        "视口里没有可分辨的格边界，平移不变性等于没有断言"
+    );
+    // 200% 下平移一格同样必须逐字节不变。图像空间的旧读法要移 64 屏幕像素才对得上，
+    // “相位跟平移”的读法则根本对不上，所以这条同时区分三种语义。
+    let zoom2_panned = shot(&mut r, client, 2.0, (32.0, 0.0))?;
+    let zoom2_differs = zoom2_panned
+        .iter()
+        .zip(base.iter())
+        .filter(|(actual, expected)| actual != expected)
+        .count();
+    assert_eq!(zoom2_differs, 0, "200% 平移一格后棋盘回读改变");
+
+    // (d) resize：格子锚在客户区左上角，所以改变视口之后，重叠区域必须逐字节不变，
+    // 游程边界也仍留在原处（(b) 里已经断言首个游程就是完整一格）。顺带带上一个非零 pan。
+    let resized = (164, 100);
+    let small = shot(&mut r, resized, 1.0, (37.0, -11.0))?;
+    let mut overlap_differs = 0usize;
+    for y in 0..resized.1 {
+        for x in 0..resized.0 {
+            overlap_differs +=
+                usize::from(px(&small, resized.0, x, y) != px(&base, client.0, x, y));
+        }
+    }
+    assert_eq!(
+        overlap_differs, 0,
+        "resize 到 {resized:?} 之后客户区左上的格子原点漂移了"
+    );
+    let small_runs = runs(&small, resized.0, 10);
+    assert_eq!(
+        &small_runs[..small_runs.len() - 1],
+        &row_runs[..small_runs.len() - 1],
+        "resize 后格边界没有留在原处: {small_runs:?} vs {row_runs:?}"
+    );
+    // 原 (c) 段“负相位坐标按 floor 取格”在这里删除：屏幕像素中心恒为非负，GPU 路径已经不可能
+    // 出现负坐标，这条判据失去可观测对象（P08-F 时代 offset 会让相位坐标变负）。公式本身的
+    // 完备性留在 `checker::tests::negative_coordinates_keep_floor_semantics`。
+    println!(
+        "CHECKER GPU viewport={}x{} exact_pixels={} light_cells={} dark_cells={} cell_screen_px_measured={} row_runs={row_runs:?} column_runs={base_column_runs:?} pan_invariant=[{}] zoom2_pan32_identical=true resize_overlap_identical=true resize_runs={small_runs:?}",
+        client.0,
+        client.1,
+        client.0 as usize * client.1 as usize,
+        light_cells,
+        dark_cells,
+        measured.join(" "),
+        pan_labels.join(","),
     );
     drop(r);
     drop(window);

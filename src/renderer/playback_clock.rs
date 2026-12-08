@@ -12,10 +12,16 @@ pub(super) fn delay(raw_cs: u16) -> Duration {
 }
 
 /// 缺失扩展播放一轮，0 无限，正整数表示首次播放后的重复次数。
-pub(super) fn passes(raw_loop: Option<u16>) -> Option<u32> {
+///
+/// 入参是 u32 而不是 u16：APNG 的 acTL `num_plays` 字段本身就是 4 字节
+/// （<https://www.w3.org/TR/png-3/#acTL-structure>），70000 这类值不该被夹成 65535。
+/// GIF 与 WebP 产出的值域不变，三条分支的政策一字未改。`saturating_add` 只在
+/// `raw_loop == u32::MAX` 时才不精确，而 APNG 预检已按规范把 num_plays 限制在 2^31-1 以内；
+/// 保留它是为了不依赖调用方的自律。
+pub(super) fn passes(raw_loop: Option<u32>) -> Option<u32> {
     match raw_loop {
         Some(0) => None,
-        Some(n) => Some(u32::from(n) + 1),
+        Some(n) => Some(n.saturating_add(1)),
         None => Some(1),
     }
 }
@@ -117,7 +123,10 @@ mod tests {
         assert_eq!(passes(None), Some(1));
         assert_eq!(passes(Some(0)), None);
         assert_eq!(passes(Some(1)), Some(2));
-        assert_eq!(passes(Some(u16::MAX)), Some(65536));
+        assert_eq!(passes(Some(u32::from(u16::MAX))), Some(65536));
+        // APNG 的 acTL num_plays 是 4 字节：70000 必须原样进到轮次里，不许被夹成 65535。
+        // 容器侧的同一条判据在 `image::animation::apng_tests` 用真实夹具再验一遍。
+        assert_eq!(passes(Some(70_000)), Some(70_001));
     }
     #[test]
     fn pause_saves_remaining_and_does_not_catch_up() {

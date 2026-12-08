@@ -1,6 +1,6 @@
 [English](stage-d3a1.md) | [简体中文](../zh-CN/stage-d3a1.md)
 
-<!-- doc-id: view-transform; revision: 3; status: view-transform-merged -->
+<!-- doc-id: view-transform; revision: 6; status: view-transform-merged -->
 
 # D3-a1: shared zoom, pan and view geometry
 
@@ -65,8 +65,69 @@ call this method. Static GPU cache hits use it without decoding or uploading the
 The existing Render Thread still owns every D3D11 object. Geometry updates only change Quad constants;
 they do not replace the current SRV or introduce a new worker, timer or render loop. Ordinary-image
 limits remain 256 MiB per image and shared CPU/GPU limits remain 512 MiB each. Animation still uses
-256 MiB CPU and 128 MiB GPU subquotas within those totals. Stage C budgets and cache format are unchanged.
-The fixed 32-byte pipeline buffer is not an image-payload allocation.
+256 MiB CPU and 128 MiB GPU subquotas within those totals. Stage C budgets and cache format are unchanged
+*by this change*: the view work touched neither. Later work in this repository did change the Stage C disk
+layout, and [Stage C](stage-c.md#c2-disk-pyramid) is the authority for the current format. The fixed 32-byte
+pipeline buffer is not an image-payload allocation.
+
+## Presentation during a continuous pan gesture
+
+The two-buffer Flip Discard Swap Chain, the frame-latency waitable object, and maximum frame latency 1 were
+already in place before this round; nothing about them is new. What changed is which `Present` arguments a
+frame uses.
+
+At creation the renderer queries `DXGI_FEATURE_PRESENT_ALLOW_TEARING`. When the factory reports support, the
+Swap Chain is created with `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING`, and `ResizeBuffers` re-passes the negotiated
+creation flags so the waitable-object and tearing bits survive a resize. A frame inside a continuous pan
+gesture then calls `Present(0, DXGI_PRESENT_ALLOW_TEARING)`. Every other frame still calls `Present(1, 0)`, so
+zoom, image switching, GIF scheduling, and the first frame present at vsync. The gesture test is a pure
+predicate: tearing must be supported, a previous content `Present` must exist, the Snapshot sequence must have
+advanced, `pan` must have changed since that Present, and no more than `PAN_GESTURE_GAP` (100 ms, about a 10 fps
+floor) may have elapsed. When the movement stops, the next change is discrete and returns to vsync. Where
+tearing was not negotiated the flag is never passed, because passing it without support returns
+`DXGI_ERROR_INVALID_CALL`, and presentation is identical to the previous behaviour. The run's negotiation
+result is printed as `DXGI tearing negotiation: supported=...`.
+
+The gain is one blanking interval. With a waitable object at maximum frame latency 1, a vsync-presented change
+can wait up to one vblank between input and photons. While the image is moving a tear is not visible, so
+presenting out of vsync removes that wait. This is a negotiated option, not a guarantee: this round measured no
+displayed-frame timing and no Input-to-Photon latency, and `Present` return remains an application-side event.
+
+## Viewer transparency background
+
+Transparent client regions used to be cleared to a single solid color, so a pan or zoom over them gave no
+visual feedback. The renderer now fills the viewport with a checkerboard before any content is drawn: one
+full-screen triangle through `PSChecker`, no texture, no SRV or sampler change and no constant buffer, in two
+dark grays (`#262626` and `#2e2e2e`) so the pattern does not compete with the image for contrast. The clear
+color is the dark checker level, so no frame can expose undefined content.
+
+The cell is a constant 32 screen pixels (`CHECKER_CELL_SCREEN_PX`) anchored at the top-left corner of the
+client area, and the shader reads nothing except `SV_Position`: panning does not shift the pattern and zooming
+does not scale it. The board only answers "this pixel is transparent"; it deliberately does not track the
+view. That is the final semantics, and every step to it was measured rather than argued: the first version
+anchored the pattern to image space and measured 32 screen pixels at 100% against 64 at 200%, i.e. cells grew
+with zoom, so it was replaced by a fixed screen-space size that still followed the pan; the remaining pan
+coupling was then dropped as well, because a checkerboard that moves with the image competes with the image.
+Removing the coupling removed code rather than adding it — `CheckerAffine`, its `cbuffer`, the buffer, the
+per-frame `UpdateSubresource` and the "geometry is invalid, fall back to a solid clear" branch are all gone,
+the three touched files lost 147 lines net, 106 of them implementation and 41 test, and the background draw
+is now unconditional. The accepted cost
+is that the checkerboard is no longer a feedback channel for pan or zoom at all; the image's own motion and
+scaling carry that signal.
+
+The background is drawn, not baked. Transparent areas of a GIF keep alpha 0 and are composited over the
+checkerboard on the GPU, and `CanvasBackground::Viewer` is the composition state that means “leave this to
+the viewer background”: it must not carry a solid color. The Logical Screen background, the GIF transparent index,
+and this viewer background remain three separate concepts, as [D1-b1](stage-d1b1.md) already states. The CPU
+reference formula in `src/checker.rs` mirrors the shader so readback tests do not each keep a private copy,
+and assertions pin the HLSL constants to the Rust ones and forbid any view quantity from re-entering
+`PSChecker`. GPU readback over a 200 × 120 viewport is byte-identical after pans of (32, 0), (0, 32),
+(37, −11) and (1000, −987.5), after 100% / 150% / 200% zoom (whose view offsets all differ), and after a
+resize to 164 × 100; the cell boundaries stay on multiples of 32 from the client origin. What the draw costs
+was measured by a paired A/B on the same binary: skipping it entirely moved warm GPU-reuse pan by −4 µs at a
+0 ms read delay and by −22 µs at 20 ms, against a per-pair spread of ±50 µs, so this extra `Draw(3)` is not
+the cause of the warm-pan gap recorded in
+[development](development.md#synthetic-performance-suite-results).
 
 ## Verification evidence
 
@@ -118,6 +179,11 @@ The separate 8193 × 4097 Tile probe traverses five positions twice. Its five wa
 complete at 113/123 µs P50/P95 without additional Tile reads/uploads. Peak Tile CPU residency is
 63,197,532 bytes and GPU payload 93,206,000 bytes, within existing limits. This run includes a cold
 build and is not a strict comparison with historical Stage C timings.
+
+This round's synthetic pan comparison, cold pan included, is recorded with its warm GPU-reuse regression in
+[development](development.md#synthetic-performance-suite-results). The real-sample 53-viewport pan figure was
+not re-measured after these changes, so neither the historical 4.433 ms P50 nor the sub-1.5 ms target is
+updated here; [Stage C](stage-c.md#re-measured-extreme-sample-build) states that boundary.
 
 ## Manual acceptance and remaining limits
 

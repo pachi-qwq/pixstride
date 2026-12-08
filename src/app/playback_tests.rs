@@ -331,17 +331,15 @@ fn release_animation_stale_underflow() -> Result<()> {
 }
 
 #[test]
-#[ignore = "Windows Release 独立进程播放性能，先生成 animation-fixtures 并设置 PIXSTRIDE_PLAYBACK_CASE"]
+#[ignore = "Windows Release 独立进程播放性能，设置 PIXSTRIDE_PLAYBACK_CASE；夹具缺失时自行补齐"]
 fn release_gif_playback_profile() -> Result<()> {
-    let root = PathBuf::from(
-        std::env::var_os("PIXSTRIDE_TEST_ROOT").context("设置仓库外 PIXSTRIDE_TEST_ROOT")?,
-    )
-    .join("animation-fixtures");
     let name = std::env::var("PIXSTRIDE_PLAYBACK_CASE").unwrap_or_else(|_| "small".into());
     anyhow::ensure!(
         ["small", "medium", "large", "partial", "short"].contains(&name.as_str()),
         "未知合成样本"
     );
+    // 与动画测量共用同一座内容标签仓库：谁都不覆盖别人正在解码的文件。
+    let sample = crate::image::animation::fixture::case_file(&name)?;
     let goal = if name == "large" { 3 } else { 60 };
     memory("playback-before")?;
     let (shared, _event) = tests::test_shared()?;
@@ -363,7 +361,7 @@ fn release_gif_playback_profile() -> Result<()> {
     let render =
         thread::spawn(move || crate::renderer::render_thread_with_animation(raw, rs, animation));
     let result = (|| -> Result<()> {
-        schedule_selection(&mut context, &loader, root.join(format!("{name}.gif")));
+        schedule_selection(&mut context, &loader, sample);
         tests::pump(&mut context, &loader, hwnd, || {
             count(&shared, Counter::AnimationPresented) >= goal
         })?;

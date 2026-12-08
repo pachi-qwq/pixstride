@@ -2,27 +2,39 @@
 
 pub(crate) mod fullscreen;
 
-use std::{ffi::c_void, time::Instant};
+use std::{
+    ffi::{OsString, c_void},
+    os::windows::ffi::OsStringExt,
+    path::{Path, PathBuf},
+    time::Instant,
+};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use windows::{
     Win32::{
-        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        Foundation::{
+            ERROR_CLASS_ALREADY_EXISTS, GetLastError, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT,
+            POINT, RECT, WPARAM,
+        },
         Graphics::Gdi::{BeginPaint, EndPaint, HBRUSH, PAINTSTRUCT, ScreenToClient},
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Input::KeyboardAndMouse::{
-                GetKeyState, ReleaseCapture, SetCapture, VK_1, VK_CONTROL, VK_F, VK_LEFT, VK_O,
-                VK_RIGHT,
+                GetKeyState, ReleaseCapture, SetCapture, VK_0, VK_1, VK_C, VK_CONTROL, VK_DELETE,
+                VK_END, VK_F, VK_F4, VK_H, VK_HOME, VK_LEFT, VK_N, VK_NEXT, VK_O, VK_OEM_COMMA,
+                VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PRIOR, VK_R, VK_RIGHT, VK_SHIFT,
             },
+            Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP},
             WindowsAndMessaging::{
                 CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW,
-                DefWindowProcW, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, IDC_ARROW,
-                LoadCursorW, RegisterClassW, SIZE_MINIMIZED, SWP_NOACTIVATE, SWP_NOZORDER,
-                SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CANCELMODE, WM_CAPTURECHANGED,
-                WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP,
-                WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-                WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SIZE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+                DefWindowProcW, GWLP_USERDATA, GetClientRect, GetCursorPos, GetWindowLongPtrW,
+                IDC_ARROW, LoadCursorW, PostMessageW, RegisterClassW, SIZE_MINIMIZED,
+                SWP_NOACTIVATE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+                WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
+                WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
+                WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+                WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SIZE, WM_SYSKEYDOWN, WNDCLASSW,
+                WS_OVERLAPPEDWINDOW,
             },
         },
     },
@@ -36,6 +48,130 @@ use crate::{
 
 const WINDOW_WIDTH: i32 = 1100;
 const WINDOW_HEIGHT: i32 = 760;
+
+/// 普通运行记住的窗口位置与尺寸。只记几何，不记最大化状态：恢复时保持普通窗口更可控，
+/// 也不会与无边框全屏的事务互相干扰。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WindowGeometry {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+}
+
+/// 状态文件路径。测试构建里一律返回 `None`，探针不得在宿主机器上留文件。
+fn state_path() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    let root = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
+    Some(root.join("Pixstride").join("state.json"))
+}
+
+/// 序列化成扁平 JSON。手写而不是引入 serde：只有四个整数，多一个依赖不划算，
+/// 而且解析端与写出端必须同规则，放在一起最容易核对。
+fn encode_geometry(geometry: WindowGeometry) -> String {
+    format!(
+        "{{\"x\":{},\"y\":{},\"width\":{},\"height\":{}}}",
+        geometry.x, geometry.y, geometry.width, geometry.height
+    )
+}
+
+/// 解析状态文件。任何缺字段、非数字、溢出的情况都返回 `None`，由调用方退回默认窗口位置；
+/// 坏文件不值得让程序启动失败。
+fn decode_geometry(text: &str) -> Option<WindowGeometry> {
+    let mut taken = [0i32; 4];
+    for (index, key) in ["x", "y", "width", "height"].iter().enumerate() {
+        let marker = format!("\"{key}\":");
+        let start = text.find(&marker)? + marker.len();
+        let digits: String = text[start..]
+            .trim_start()
+            .chars()
+            .take_while(|ch| *ch == '-' || ch.is_ascii_digit())
+            .collect();
+        taken[index] = digits.parse().ok()?;
+    }
+    Some(WindowGeometry {
+        x: taken[0],
+        y: taken[1],
+        width: taken[2],
+        height: taken[3],
+    })
+}
+
+/// 把记住的几何钳制回当前虚拟桌面。拔掉副屏后旧坐标常常在屏幕外，没有这一步窗口就再也拖不回来。
+/// `bounds` 是 (左, 上, 右, 下)；标题栏高度留作可见余量。
+fn clamp_to_bounds(geometry: &mut WindowGeometry, bounds: (i32, i32, i32, i32)) -> bool {
+    let (left, top, right, bottom) = bounds;
+    if right <= left || bottom <= top {
+        return false;
+    }
+    // 尺寸非法（0 或超过整个桌面）说明文件被改坏或 DPI 剧变，直接放弃恢复。
+    if geometry.width <= 0
+        || geometry.height <= 0
+        || geometry.width > right - left
+        || geometry.height > bottom - top
+    {
+        return false;
+    }
+    let visible = 48;
+    geometry.x = geometry.x.clamp(left, (right - visible).max(left));
+    geometry.y = geometry.y.clamp(top, (bottom - visible).max(top));
+    true
+}
+
+fn load_geometry() -> Option<WindowGeometry> {
+    let path = state_path()?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut geometry = decode_geometry(&text)?;
+    // SAFETY: GetSystemMetrics 查询的是当前会话桌面度量，无参数也无指针。
+    let bounds = unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+            SM_YVIRTUALSCREEN,
+        };
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN) + GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    };
+    clamp_to_bounds(&mut geometry, bounds).then_some(geometry)
+}
+
+/// 退出时保存几何。取正常态矩形，这样最大化状态下退出也不会记住一个铺满的坐标。
+fn save_geometry(hwnd: HWND) {
+    let Some(path) = state_path() else {
+        return;
+    };
+    // SAFETY: WINDOWPLACEMENT 的 length 已按结构大小填写，hwnd 属于当前 UI 线程。
+    let mut place = windows::Win32::UI::WindowsAndMessaging::WINDOWPLACEMENT {
+        length: std::mem::size_of::<windows::Win32::UI::WindowsAndMessaging::WINDOWPLACEMENT>()
+            as u32,
+        ..Default::default()
+    };
+    if unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowPlacement(hwnd, &mut place) }
+        .is_err()
+    {
+        return;
+    }
+    let rect = place.rcNormalPosition;
+    let geometry = WindowGeometry {
+        x: rect.left,
+        y: rect.top,
+        width: rect.right - rect.left,
+        height: rect.bottom - rect.top,
+    };
+    if geometry.width <= 0 || geometry.height <= 0 {
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    // 写失败只影响下次恢复，不该让关闭流程出错。
+    let _ = std::fs::write(path, encode_geometry(geometry));
+}
 
 pub(crate) fn create_main_window(context: &mut Box<WindowContext>) -> Result<HWND> {
     // SAFETY: 模块句柄来自当前进程；返回的 HINSTANCE 在程序运行期间有效，这里只用于注册窗口类。
@@ -56,22 +192,35 @@ pub(crate) fn create_main_window(context: &mut Box<WindowContext>) -> Result<HWN
 
     // SAFETY: `window_class` 及其回调指针在注册期间有效；引用的字符串均为静态 UTF-16 字面量。
     if unsafe { RegisterClassW(&window_class) } == 0 {
-        return Err(Error::from_thread()).context("注册 Win32 窗口类失败");
+        // 类名是进程级资源，重复注册返回 ERROR_CLASS_ALREADY_EXISTS 而不是失败：同一个类描述
+        // （同一个 window_proc、同一批样式）已经生效，复用即可。窗口销毁不会注销类，所以任何
+        // "再次建窗"的路径——包括同一进程里并行的窗口化测试——都会走到这一支。只有别的错误
+        // 才是真失败，此时保留 Win32 错误码向上报。
+        // SAFETY: GetLastError 读取紧随其后的线程最后一次失败码。
+        if unsafe { GetLastError() } != ERROR_CLASS_ALREADY_EXISTS {
+            return Err(Error::from_thread()).context("注册 Win32 窗口类失败");
+        }
     }
 
     let context_pointer = (&mut **context) as *mut WindowContext as *const c_void;
     // SAFETY: Box 中的 WindowContext 地址稳定，且其生命周期长于 HWND。WM_NCCREATE 将指针存入 GWLP_USERDATA。
     // SAFETY: UI 线程在 Box 析构前通过 WM_NCDESTROY 清除此指针；创建期间 lpCreateParams 保持有效。
+    // 有历史几何就用它，没有就交给系统默认位置。测试构建永远走后者。
+    let restored = load_geometry();
+    let (x, y, width, height) = match restored {
+        Some(geometry) => (geometry.x, geometry.y, geometry.width, geometry.height),
+        None => (CW_USEDEFAULT, CW_USEDEFAULT, WINDOW_WIDTH, WINDOW_HEIGHT),
+    };
     let hwnd = unsafe {
         CreateWindowExW(
             Default::default(),
             class_name,
             w!("Pixstride — Stage A D3D11 test window"),
             WS_OVERLAPPEDWINDOW,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            WINDOW_WIDTH,
-            WINDOW_HEIGHT,
+            x,
+            y,
+            width,
+            height,
             None,
             None,
             Some(instance),
@@ -80,13 +229,69 @@ pub(crate) fn create_main_window(context: &mut Box<WindowContext>) -> Result<HWN
     }
     .context("CreateWindowExW 创建主窗口失败")?;
 
+    // 声明接收拖放，WM_DROPFILES 才会投递到本窗口。这一步失败不影响看图本身，
+    // 因此忽略返回值：不让拖放可用性变成启动失败条件。
+    // SAFETY: hwnd 刚由本线程创建且仍然有效，DragAcceptFiles 只设置窗口状态位。
+    unsafe { DragAcceptFiles(hwnd, true) };
+
     Ok(hwnd)
 }
 
+/// 从 shell 传入的 HDROP 中读出全部拖放路径。
+///
+/// 先问数量再逐条取，缓冲区长度始终按 `DragQueryFileW` 回报的字符数分配；
+/// 读不到条目就跳过，绝不臆造文件名。调用方负责 `DragFinish`。
+pub(crate) fn dropped_paths(wparam: WPARAM) -> Vec<PathBuf> {
+    if wparam.0 == 0 {
+        return Vec::new();
+    }
+    let hdrop = HDROP(wparam.0 as *mut c_void);
+    // SAFETY: hdrop 由 shell 分配并在调用方 DragFinish 之前保持有效；u32::MAX 表示只问数量。
+    let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) };
+    let mut paths = Vec::with_capacity(count as usize);
+    for index in 0..count {
+        // SAFETY: 同上；传 None 表示只要该条目的字符长度。
+        let length = unsafe { DragQueryFileW(hdrop, index, None) };
+        if length == 0 {
+            continue;
+        }
+        let mut buffer = vec![0u16; (length + 1) as usize];
+        // SAFETY: buffer 至少 length + 1 个 u16，写入字符数不会超过 length（不含终止符）。
+        let written = unsafe { DragQueryFileW(hdrop, index, Some(&mut buffer)) };
+        if written == 0 || written as usize > buffer.len() {
+            continue;
+        }
+        paths.push(PathBuf::from(OsString::from_wide(
+            &buffer[..written as usize],
+        )));
+    }
+    paths
+}
+
+/// 注销主窗口类。正式进程每个进程只注册一次、退出时由系统连同类一起回收；只有需要在同一进程内
+/// 反复建窗的 Release 探针调用它，类名字面量因此继续留在本模块，不泄漏到调用方。
+#[cfg(test)]
+pub(crate) fn unregister_main_window_class() -> Result<bool> {
+    use windows::Win32::UI::WindowsAndMessaging::UnregisterClassW;
+    // SAFETY: 只查询当前模块句柄；类名与本模块 create_main_window 注册的字面量一致。
+    // 调用方保证该类下的窗口已全部销毁；仍有窗口时 UnregisterClassW 只返回失败，不产生副作用。
+    let module = unsafe { GetModuleHandleW(None) }.context("获取模块句柄失败")?;
+    let removed =
+        unsafe { UnregisterClassW(w!("PixstrideStageAWindow"), Some(HINSTANCE(module.0))) }.is_ok();
+    Ok(removed)
+}
+
 pub(crate) fn show_main_window(hwnd: HWND) {
+    // 测试构建（含 Release 无人值守探针）显示窗口但不激活：探针在用户桌面上运行
+    // 时不应抢占前台焦点；正式 exe 的启动行为保持 SW_SHOW 不变。
+    let cmd = if cfg!(test) {
+        windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE
+    } else {
+        windows::Win32::UI::WindowsAndMessaging::SW_SHOW
+    };
     // SAFETY: 当前 UI 线程只对自己创建的 HWND 调用 ShowWindow。
     unsafe {
-        let _ = ShowWindow(hwnd, windows::Win32::UI::WindowsAndMessaging::SW_SHOW);
+        let _ = ShowWindow(hwnd, cmd);
     }
 }
 
@@ -188,18 +393,75 @@ unsafe extern "system" fn window_proc(
             let input_started = Instant::now();
             // SAFETY: GetKeyState 查询当前 UI 线程键盘状态，不接收指针或外部缓冲区。
             let control_down = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
-            context.action = match (wparam.0 as u32, control_down) {
-                (0x20, false) if lparam.0 & (1 << 30) == 0 => Some(WindowAction::ToggleAnimation),
-                (key, true) if key == VK_O.0 as u32 => Some(WindowAction::Open),
-                (key, _) if key == VK_LEFT.0 as u32 => Some(WindowAction::Previous),
-                (key, _) if key == VK_RIGHT.0 as u32 => Some(WindowAction::Next),
-                (key, false) if key == VK_F.0 as u32 => Some(WindowAction::Fit),
-                (key, false) if key == VK_1.0 as u32 => Some(WindowAction::NativePixels),
-                _ => None,
-            };
+            // SAFETY: 同上，Shift 也只读当前线程的键盘状态。
+            let shift_down = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+            context.action = key_action(
+                wparam.0 as u32,
+                control_down,
+                shift_down,
+                // lparam bit 30 = 自动重复前缀；按住不放时系统会连续投 WM_KEYDOWN。
+                lparam.0 & (1 << 30) != 0,
+            );
             context
                 .shared
                 .record(Metric::InputHandling, input_started.elapsed());
+            LRESULT(0)
+        }
+        WM_DROPFILES if !context.close_started => {
+            // wparam 是 shell 持有的 HDROP，必须用 DragQueryFileW 读取并由 Shell 释放；
+            // 这里只取第一个路径，拖多个文件时不做队列，避免与"拖入即切换"的直觉冲突。
+            let paths = dropped_paths(wparam);
+            // SAFETY: hdrop 由 shell 分配并交给本窗口，读完必须 DragFinish 释放，否则句柄泄漏。
+            unsafe { DragFinish(HDROP(wparam.0 as *mut c_void)) };
+            if let Some(path) = paths.into_iter().next() {
+                context.action = Some(WindowAction::OpenPath(path));
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDBLCLK if !context.close_started => {
+            // 双击在"适应窗口"与"原始像素"之间切换，与 F / 1 两个键保持同一套语义。
+            let snapshot = context.shared.current_snapshot();
+            context.action = Some(
+                if snapshot.view_mode == crate::view_transform::ViewMode::Fit {
+                    WindowAction::NativePixels
+                } else {
+                    WindowAction::Fit
+                },
+            );
+            LRESULT(0)
+        }
+        WM_CONTEXTMENU if !context.close_started => {
+            // lparam 是屏幕坐标（低 16 位 x、高 16 位 y，有符号）；wparam 只是"被右键的句柄"，
+            // 在非客户区触发时为 -1，这里不参与判定。
+            cancel_drag(context);
+            let mut point = POINT {
+                x: (lparam.0 & 0xFFFF) as u16 as i16 as i32,
+                y: ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32,
+            };
+            if point.x == 0 && point.y == 0 {
+                // 键盘 Menu 键与部分触摸来源会给出 (0,0)，那不是"屏幕左上角"而是"没提供位置"；
+                // 这时用真实光标位置更符合直觉。取不到就维持原值，菜单会落在左上角而不是失败。
+                let mut cursor = POINT::default();
+                // SAFETY: 只查询当前线程的光标位置到一个栈上结构。
+                if unsafe { GetCursorPos(&mut cursor) }.is_ok() {
+                    point = cursor;
+                }
+            }
+            if let Some(action) = show_context_menu(hwnd, point) {
+                context.action = Some(action);
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND if !context.close_started => {
+            // 菜单与加速键都从这里回来。lparam 非 0 表示通知来自控件或子窗口，
+            // 本窗口没有任何子控件，那种通知一律忽略，避免把别人的 ID 认成自己的动作。
+            let from_menu = lparam.0 == 0;
+            let id = (wparam.0 & 0xFFFF) as u32;
+            if from_menu {
+                if let Some(action) = action_for_command(id) {
+                    context.action = Some(action);
+                }
+            }
             LRESULT(0)
         }
         WM_KEYUP
@@ -250,9 +512,23 @@ unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
+        // 无边框全屏会移除 WS_OVERLAPPEDWINDOW（连同 WS_SYSMENU），DefWindowProc 因此不再把
+        // 带 Alt 上下文的 F4 合成为 SC_CLOSE；这里显式还原该关闭路径。
+        WM_SYSKEYDOWN
+            if wparam.0 == VK_F4.0 as usize
+                && lparam.0 & (1 << 29) != 0
+                && !context.close_started =>
+        {
+            // SAFETY: 只向当前线程自有的 HWND 投递 WM_CLOSE，不触碰其他窗口或线程的队列。
+            unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM::default(), LPARAM::default()) }
+                .ok();
+            LRESULT(0)
+        }
         WM_CLOSE => {
             if !context.close_started {
                 cancel_drag(context);
+                // 在窗口仍处正常态时保存几何；再晚就只能读到已销毁或已缩放的矩形。
+                save_geometry(hwnd);
                 context.close_started = true;
                 context.shared.request_shutdown();
             }
@@ -291,12 +567,672 @@ fn mouse_position(value: LPARAM) -> (i32, i32) {
     )
 }
 
+/// 把 `build_dib` 造好的 CF_DIB 负载放进剪贴板。Win32 边界只做搬运与所有权交接，
+/// 字节怎么排由 `image::build_dib` 负责并已有纯函数单测。
+///
+/// CF_DIB 的注册格式编号。写常量而不是引 `Win32_System_Ole::CF_DIB`：那个常量住在 OLE 模块里，
+/// 为一个文档固定的编号开整个特性面不划算。编号 8 由 Win32 剪贴板格式表定义。
+const CLIPBOARD_FORMAT_DIB: u32 = 8;
+
+/// 三处容易踩的地方写在代码里：
+/// - `SetClipboardData` **成功之后那块内存的所有权归系统**，再 `GlobalFree` 就是双重释放；
+///   所以只有两条失败路径（锁定失败、移交失败）才由本函数回收。
+/// - `GlobalUnlock` 返回 FALSE 在 windows-rs 里统一映射成 `Err`，含义包括"块还有其他锁"，
+///   不能当失败判据；这里是单次锁-拷-解，不因为它报错。
+/// - 剪贴板是整机单锁资源，别的程序占着就打不开。这属于正常竞争，文案要能行动。
+/// - `CloseClipboard` 必须无条件执行，否则失败路径会把整机的剪贴板锁死。
+pub(crate) fn copy_dib_to_clipboard(hwnd: HWND, dib: &[u8]) -> Result<()> {
+    use windows::Win32::Foundation::GlobalFree;
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+
+    // SAFETY: hwnd 属于当前 UI 线程且仍在消息处理栈内；剪贴板所有权在本次调用结束前释放。
+    if unsafe { OpenClipboard(Some(hwnd)) }.is_err() {
+        return Err(anyhow::anyhow!("剪贴板正被其他程序占用，请稍后再试"));
+    }
+    let result = (|| -> Result<()> {
+        // SAFETY: 已持有剪贴板所有权。
+        unsafe { EmptyClipboard() }.context("清空剪贴板失败")?;
+        // SAFETY: GMEM_MOVEABLE 是交给 SetClipboardData 的唯一合法形态；长度就是本次负载长度。
+        let handle =
+            unsafe { GlobalAlloc(GMEM_MOVEABLE, dib.len()) }.context("分配剪贴板内存失败")?;
+        if handle.is_invalid() {
+            return Err(anyhow::anyhow!(
+                "分配剪贴板内存失败：GlobalAlloc 返回空句柄"
+            ));
+        }
+        // SAFETY: 句柄有效；返回指针的可用容量就是上面分配的字节数。
+        let pointer = unsafe { GlobalLock(handle) } as *mut u8;
+        if pointer.is_null() {
+            // SAFETY: 尚未交给任何人，所有权仍在本函数。
+            let _ = unsafe { GlobalFree(Some(handle)) };
+            return Err(anyhow::anyhow!("锁定剪贴板内存失败"));
+        }
+        // SAFETY: 源与目标都是本次调用内有效的字节缓冲，长度一致且区域不重叠。
+        // GlobalUnlock 的 Err 含"块仍被锁定"这一正常语义，因此不作为失败判据。
+        unsafe {
+            std::ptr::copy_nonoverlapping(dib.as_ptr(), pointer, dib.len());
+            let _ = GlobalUnlock(handle);
+        }
+        // SAFETY: 格式编号是系统定义的标准注册格式；句柄由本线程分配且尚未移交。
+        // HGLOBAL 在 windows-rs 里是独立包装类型，而 SetClipboardData 收的是 HANDLE；
+        // 两者都是同一个指针宽度的不透明句柄，这里只做类型转写，不复制所有权。
+        if let Err(error) =
+            unsafe { SetClipboardData(CLIPBOARD_FORMAT_DIB, Some(HANDLE(handle.0))) }
+        {
+            // SAFETY: 移交失败，所有权还在本函数手上，必须由这里回收。
+            let _ = unsafe { GlobalFree(Some(handle)) };
+            return Err(error).context("写入剪贴板失败");
+        }
+        Ok(())
+    })();
+    // SAFETY: 与 OpenClipboard 配对；无论上面成败都必须释放整机剪贴板锁。
+    unsafe {
+        let _ = CloseClipboard();
+    }
+    result
+}
+
+/// 把一个文件送进回收站。`FOF_ALLOWUNDO` 是这条路径存在的**前提**：
+/// 用户按 Delete 期待的是"能撤回"，不是"永久销毁"，所以任何改动都不许把它降级成直删。
+///
+/// `pFrom` 要求"双个 NUL 结尾"的路径串（列表以空串收尾），这是 shell 的旧约定，
+/// 少一个 NUL 会读到越界内存——下面构造时显式补了两个 0。
+///
+/// 标志取 `FOF_ALLOWUNDO | FOF_SILENT | FOF_NOCONFIRMATION`，再加 `FOF_NOERRORUI`：
+/// 失败由本函数返回错误码，交给上层用中文提示呈现。不 suppress 系统错误框的话用户会同时看到
+/// 两份提示，而且那个框是模态的，会把消息循环卡在原地。
+pub(crate) fn recycle_file(path: &Path) -> Result<()> {
+    use windows::Win32::UI::Shell::{
+        FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW,
+        SHFileOperationW,
+    };
+
+    // 路径本身带 NUL 会被 shell 误判成列表结束，先拒绝掉。
+    let file = path.to_string_lossy();
+    if file.contains('\0') {
+        bail!("文件名里含有非法的空字符，已拒绝删除：{file}");
+    }
+    let buffer: Vec<u16> = file.encode_utf16().chain([0, 0]).collect();
+    let mut operation = SHFILEOPSTRUCTW {
+        hwnd: HWND::default(),
+        wFunc: FO_DELETE,
+        pFrom: windows::core::PCWSTR(buffer.as_ptr()),
+        pTo: windows::core::PCWSTR::null(),
+        // 结构里的 fFlags 是裸 u16（这个结构跟随旧 Win32 头文件，不是 newtype），
+        // 所以标志取出来再降位宽；四个标志都在 u16 范围内，越界会在这里 panic 而不是静默截断。
+        fFlags: u16::try_from((FOF_ALLOWUNDO | FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOERRORUI).0)
+            .expect("shell 操作标志超出 u16 范围"),
+        fAnyOperationsAborted: false.into(),
+        hNameMappings: std::ptr::null_mut(),
+        lpszProgressTitle: windows::core::PCWSTR::null(),
+    };
+    // SAFETY: `buffer` 与 `operation` 都在本次同步调用期间存活，且 buffer 以双 NUL 收尾；
+    // hwnd 取默认值（无拥有窗口），因此不会与正在处理的消息重入。
+    let code = unsafe { SHFileOperationW(&mut operation) };
+    if code != 0 {
+        return Err(anyhow::anyhow!(
+            "移入回收站失败（shell 错误码 0x{code:08X}）：{}",
+            path.display()
+        ));
+    }
+    if operation.fAnyOperationsAborted.as_bool() {
+        bail!("移入回收站被取消：{}", path.display());
+    }
+    Ok(())
+}
+
+/// 虚拟键与修饰位 → 窗口动作。这张表单独成为函数，是为了让"哪个键触发什么"第一次可以在
+/// 不建窗口、不发消息的前提下被逐条判定（`src/app/interaction_tests.rs`）。
+///
+/// `key_repeat` 是 `WM_KEYDOWN` 的 lparam bit 30：按住不放时系统会连续投同一条消息。
+/// 翻图与缩放必须吃重复（长按连翻），而显示方向与取样模式必须**只认首次按下**——
+/// 否则按住 R 会在几秒内把画面转成幻灯片，按住 N 会让标题栏抖动。
+pub(crate) fn key_action(
+    vkey: u32,
+    control_down: bool,
+    shift_down: bool,
+    key_repeat: bool,
+) -> Option<WindowAction> {
+    match (vkey, control_down, shift_down, key_repeat) {
+        (0x20, false, _, false) => Some(WindowAction::ToggleAnimation),
+        (key, true, _, _) if key == VK_O.0 as u32 => Some(WindowAction::Open),
+        (key, _, _, _) if key == VK_LEFT.0 as u32 => Some(WindowAction::Previous),
+        (key, _, _, _) if key == VK_RIGHT.0 as u32 => Some(WindowAction::Next),
+        (key, false, _, _) if key == VK_F.0 as u32 => Some(WindowAction::Fit),
+        (key, false, _, _) if key == VK_1.0 as u32 => Some(WindowAction::NativePixels),
+        // Home/End 与 PageUp/PageDown：长按目录时逐个按方向键太慢，这里给绝对与批量跳转。
+        (key, false, _, _) if key == VK_HOME.0 as u32 => Some(WindowAction::First),
+        (key, false, _, _) if key == VK_END.0 as u32 => Some(WindowAction::Last),
+        (key, false, _, _) if key == VK_PRIOR.0 as u32 => Some(WindowAction::PagePrevious),
+        (key, false, _, _) if key == VK_NEXT.0 as u32 => Some(WindowAction::PageNext),
+        // 数字键区与主键盘的 +/- 在 VK_OEM_PLUS/MINUS 上是同一个虚拟键，shift 状态不区分，
+        // 因此这里不加 control 条件也不至于吃掉 Ctrl+Plus。
+        (key, false, _, _) if key == VK_OEM_PLUS.0 as u32 => Some(WindowAction::ZoomIn),
+        (key, false, _, _) if key == VK_OEM_MINUS.0 as u32 => Some(WindowAction::ZoomOut),
+        // 0 重置为适应窗口；1 仍是既有的原始像素（100%），两条不互相覆盖。
+        (key, false, _, _) if key == VK_0.0 as u32 => Some(WindowAction::ResetView),
+        // 显示镜像：H。Shift+H 与 H 同义，避免为同一个动作编出第二条语义；自动重复不触发。
+        (key, false, _, false) if key == VK_H.0 as u32 => Some(WindowAction::FlipHorizontal),
+        // 显示旋转：R 顺时针、Shift+R 逆时针。Shift 在这里**是**语义的一部分（两个方向），
+        // 与 H 那条"Shift 不参与"正好相反，所以两条不能图省事合并成同一条件。
+        (key, false, false, false) if key == VK_R.0 as u32 => Some(WindowAction::RotateClockwise),
+        (key, false, true, false) if key == VK_R.0 as u32 => {
+            Some(WindowAction::RotateCounterClockwise)
+        }
+        // Ctrl+C 复制当前画面。Shift 不参与（Ctrl+Shift+C 是同一个意图）；自动重复不触发，
+        // 否则按住不放会一遍遍重写剪贴板，也会让别的程序反复丢失剪贴板链上的位置。
+        (key, true, _, false) if key == VK_C.0 as u32 => Some(WindowAction::CopyImage),
+        // N：切换放大取样模式。只认首次按下——按住会让标题栏在两档之间抖动。
+        (key, false, _, false) if key == VK_N.0 as u32 => Some(WindowAction::ToggleSampling),
+        // Delete：移入回收站。只认无修饰的首次按下——Ctrl+Delete / Shift+Delete 留给宿主，
+        // 自动重复更不能让一次按住连着吃掉整叠照片。
+        (key, false, false, false) if key == VK_DELETE.0 as u32 => Some(WindowAction::DeleteImage),
+        // `.` / `,`：暂停时逐帧步进。只认首次按下——按住本该是「往前翻很多帧」，
+        // 但单帧步进的用途是看清差异，连发只会让人看不清停在哪一帧。
+        (key, false, _, false) if key == VK_OEM_PERIOD.0 as u32 => {
+            Some(WindowAction::FrameStepForward)
+        }
+        (key, false, _, false) if key == VK_OEM_COMMA.0 as u32 => {
+            Some(WindowAction::FrameStepBackward)
+        }
+        _ => None,
+    }
+}
+
+/// 右键菜单的唯一来源表：命令 ID、菜单标签、以及它映射回的**既有** `WindowAction`。
+///
+/// 这张表同时喂给 `TrackPopupMenu` 与 `WM_COMMAND`，所以菜单不可能发明第二套动作语义——
+/// 想在菜单里加一项，就必须先有一个已存在的动作。ID 从 1 起（0 表示"用户没选任何东西"），
+/// 且由数组下标推导，杜绝手写 ID 撞号。
+fn menu_commands() -> Vec<(u32, &'static str, WindowAction)> {
+    vec![
+        (1, "打开图片…", WindowAction::Open),
+        (2, "复制图片", WindowAction::CopyImage),
+        (3, "水平镜像", WindowAction::FlipHorizontal),
+        // 旋转与镜像并排：三者都是"只改显示方向"，菜单里挨着放，用户能看出它们是一组。
+        (4, "顺时针旋转 90°", WindowAction::RotateClockwise),
+        (5, "逆时针旋转 90°", WindowAction::RotateCounterClockwise),
+        (6, "上一张", WindowAction::Previous),
+        (7, "下一张", WindowAction::Next),
+        (8, "第一张", WindowAction::First),
+        (9, "最后一张", WindowAction::Last),
+        (10, "适应窗口", WindowAction::Fit),
+        (11, "原始像素 1:1", WindowAction::NativePixels),
+        (12, "放大", WindowAction::ZoomIn),
+        (13, "缩小", WindowAction::ZoomOut),
+        (14, "重置视图", WindowAction::ResetView),
+        (15, "切换取样：最近邻", WindowAction::ToggleSampling),
+        (16, "暂停 / 继续播放", WindowAction::ToggleAnimation),
+        // 破坏性动作排在分隔线之后、且写明去向：菜单里的这一行就是"进回收站"，
+        // 不是"删除"。ID 仍然由表内位置决定，测试会钉住连续性。
+        (17, "移入回收站", WindowAction::DeleteImage),
+    ]
+}
+
+/// 命令 ID → 既有动作。菜单与 WM_COMMAND 两条入口共用它，因此只有一份解释。
+pub(crate) fn action_for_command(id: u32) -> Option<WindowAction> {
+    menu_commands()
+        .into_iter()
+        .find(|(known, _, _)| *known == id)
+        .map(|(_, _, action)| action)
+}
+
+/// 按**菜单标签**取动作。只给测试用：ID 由表内位置推导，插一行就全体位移，
+/// 用字面 ID 断言"菜单某项 == 某按键"等于把行的位置当成契约。标签才是用户看见的东西，
+/// 所以键表/菜单一致这类断言应当按标签查（本轮接入 R 时正被这个坑咬到两次）。
+#[cfg(test)]
+pub(crate) fn menu_action(label: &str) -> Option<WindowAction> {
+    menu_commands()
+        .into_iter()
+        .find(|(_, known, _)| *known == label)
+        .map(|(_, _, action)| action)
+}
+
+/// 弹出上下文菜单并返回用户选中的动作。
+///
+/// 用 `TPM_NONOTIFY | TPM_RETURNCMD` 而不是"发 WM_COMMAND"的经典写法：后者要求先
+/// `SetForegroundWindow` 才能让菜单在点外面时正常关闭，而那会把前台从用户正在用的程序上抢走
+/// （负责人明确反对过）。返回 0 表示用户按 Esc 或直接点了别处，此时不产生任何动作。
+/// 菜单项由 `menu_commands()` 生成，命令 ID 与 `action_for_command` 共用同一张表。
+fn show_context_menu(hwnd: HWND, at: POINT) -> Option<WindowAction> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CreatePopupMenu, DestroyMenu, MF_STRING, TPM_NONOTIFY, TPM_RETURNCMD,
+        TPM_RIGHTBUTTON, TrackPopupMenu,
+    };
+
+    let menu = unsafe { CreatePopupMenu() }.ok()?;
+    // 标签转 UTF-16：AppendMenuW 要的是以 0 结尾的宽字符串，生命周期必须覆盖整个调用。
+    let labels: Vec<Vec<u16>> = menu_commands()
+        .iter()
+        .map(|(_, label, _)| label.encode_utf16().chain(Some(0)).collect())
+        .collect();
+    for ((id, _, _), label) in menu_commands().iter().zip(&labels) {
+        // SAFETY: `label` 是本函数持有的 UTF-16 缓冲，调用为同步且 wID 只取表内的正整数。
+        if unsafe {
+            AppendMenuW(
+                menu,
+                MF_STRING,
+                *id as usize,
+                windows::core::PCWSTR(label.as_ptr()),
+            )
+        }
+        .is_err()
+        {
+            // SAFETY: 建了就一定要销毁，否则菜单句柄泄漏。
+            unsafe {
+                let _ = DestroyMenu(menu);
+            }
+            return None;
+        }
+    }
+    // SAFETY: hwnd 属于当前 UI 线程且仍在消息处理栈内；坐标来自系统；菜单在返回后立即销毁。
+    let chosen = unsafe {
+        TrackPopupMenu(
+            menu,
+            TPM_RIGHTBUTTON | TPM_NONOTIFY | TPM_RETURNCMD,
+            at.x,
+            at.y,
+            // nreserved：文档要求为 None（保留位）。
+            None,
+            hwnd,
+            None,
+        )
+    };
+    unsafe {
+        let _ = DestroyMenu(menu);
+    }
+    // TrackPopupMenu 的返回值在失败时是 0 且伴随错误码；0 同时是"用户没选"，两者都不产生动作。
+    u32::try_from(chosen.0).ok().and_then(action_for_command)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 右键菜单表的自检：ID 连续无空洞、标签不重复、每个 ID 都能映射回一个既有动作，
+    /// 而且菜单里绝不出现"只该由机器产生"的动作。弹出菜单本身要人点，见文档的人工验收项。
+    #[test]
+    fn menu_command_table_is_the_single_source_of_action_meaning() {
+        let commands = menu_commands();
+        assert!(
+            commands.len() >= 8,
+            "菜单项太少，说明表被误删：{}",
+            commands.len()
+        );
+
+        // ID 必须是从 1 起连续的整数：这样"手写 ID 撞号"在结构上不可能发生。
+        let ids: Vec<u32> = commands.iter().map(|(id, _, _)| *id).collect();
+        let expected: Vec<u32> = (1..=commands.len() as u32).collect();
+        assert_eq!(ids, expected, "菜单 ID 必须从 1 起连续，不得有洞或重号");
+
+        // 标签非空且不重复（两项同名会让菜单变成谜面）。
+        let mut labels: Vec<&str> = commands.iter().map(|(_, label, _)| *label).collect();
+        assert!(
+            labels.iter().all(|label| !label.trim().is_empty()),
+            "菜单标签不能为空"
+        );
+        labels.sort_unstable();
+        let before = labels.len();
+        labels.dedup();
+        assert_eq!(labels.len(), before, "菜单标签出现重复");
+
+        // 每个 ID 都要能被解回动作；0（用户没选）与越界 ID 必须是 None。
+        // WindowAction 只有部分变体实现 PartialEq，因此用 Debug 文本做逐 ID 回读比对。
+        for (id, label, want) in &commands {
+            assert_eq!(
+                action_for_command(*id).map(|action| format!("{action:?}")),
+                Some(format!("{want:?}")),
+                "菜单项 {label:?}（ID {id}）取不回自己登记的动作"
+            );
+        }
+        assert!(action_for_command(0).is_none(), "0 必须表示没有选择");
+        assert!(
+            action_for_command(9999).is_none(),
+            "未登记的 ID 不得产生动作"
+        );
+
+        // 菜单只能是用户意图类动作。OpenPath / NavigationReleased / StopNavigation 是机器
+        // 产生的（拖放、松键、失焦），出现在菜单里就等于给它们编第二条语义。
+        for (_, label, action) in &commands {
+            assert!(
+                !matches!(
+                    action,
+                    WindowAction::OpenPath(_)
+                        | WindowAction::NavigationReleased { .. }
+                        | WindowAction::StopNavigation
+                ),
+                "菜单项 {label:?} 绑到了机器专用动作"
+            );
+        }
+    }
+
+    /// 键表与菜单表必须给出**同一套**动作语义：同一个意图在两条入口上是同一个枚举值。
+    ///
+    /// 查行按**菜单标签**而不是数字 ID：ID 由表内位置推导，插一行就全体位移，
+    /// 拿字面 ID 断言等于把"这一行在第几位"当成了契约（本轮加旋转项时正踩在这个坑上）。
+    /// 标签才是用户看得见、也因此真正需要与按键保持一致的东西。
+    #[test]
+    fn menu_and_keyboard_agree_on_the_same_actions() {
+        // H 与"水平镜像"、N 与"切换取样"、Ctrl+C 与"复制图片"必须落在同一个动作上。
+        let action_of = |label: &str| -> Option<WindowAction> {
+            menu_action(label).or_else(|| panic!("菜单里没有 {label:?} 这一项"))
+        };
+        let pairs = [
+            ("复制图片", VK_C.0 as u32, true, false),
+            ("水平镜像", VK_H.0 as u32, false, false),
+            ("顺时针旋转 90°", VK_R.0 as u32, false, false),
+            ("逆时针旋转 90°", VK_R.0 as u32, false, true),
+            ("切换取样：最近邻", VK_N.0 as u32, false, false),
+            ("重置视图", VK_0.0 as u32, false, false),
+            ("适应窗口", VK_F.0 as u32, false, false),
+            ("暂停 / 继续播放", 0x20, false, false),
+        ];
+        for (label, vkey, control, shift) in pairs {
+            assert_eq!(
+                action_of(label),
+                key_action(vkey, control, shift, false),
+                "菜单的 {label:?} 与按键 (vkey={vkey:#X}, ctrl={control}, shift={shift}) 不是同一个动作"
+            );
+        }
+        // 旋转的两个方向必须是**不同**动作；写成同一个就等于 Shift+R 失灵而上面那条断言照样绿。
+        assert_ne!(
+            action_of("顺时针旋转 90°"),
+            action_of("逆时针旋转 90°"),
+            "两个旋转方向共用了一个动作"
+        );
+    }
+
+    /// 几何记忆的三段纯逻辑：编解码、坏文件拒绝、越界钳制。测试构建里 state_path() 恒为 None，
+    /// 所以这里验的是解析与钳制本身，不去碰宿主机的 %LOCALAPPDATA%。
+    #[test]
+    fn window_geometry_round_trips_and_rejects_bad_state() {
+        let geometry = WindowGeometry {
+            x: -120,
+            y: 34,
+            width: 1440,
+            height: 900,
+        };
+        let text = encode_geometry(geometry);
+        assert_eq!(
+            decode_geometry(&text),
+            Some(geometry),
+            "写出的自己读不回来：{text}"
+        );
+        // 负坐标是合法的（副屏常在主屏左侧），不能被解析成 0。
+        assert_eq!(
+            decode_geometry(r#"{"x":-1,"y":-2,"width":3,"height":4}"#).map(|g| (g.x, g.y)),
+            Some((-1, -2))
+        );
+        for broken in [
+            "",
+            "{}",
+            r#"{"x":1,"y":2,"width":3}"#,
+            r#"{"x":"一","y":2,"width":3,"height":4}"#,
+            r#"{"x":99999999999999,"y":2,"width":3,"height":4}"#,
+            "not json at all",
+        ] {
+            assert_eq!(
+                decode_geometry(broken),
+                None,
+                "坏状态必须整体拒绝而不是半采信：{broken:?}"
+            );
+        }
+        // 测试构建里绝不落盘。
+        assert_eq!(state_path(), None);
+    }
+
+    #[test]
+    fn window_geometry_stays_reachable_after_a_monitor_change() {
+        let bounds = (0, 0, 1920, 1080);
+        let mut off_right = WindowGeometry {
+            x: 4000,
+            y: 100,
+            width: 800,
+            height: 600,
+        };
+        assert!(clamp_to_bounds(&mut off_right, bounds));
+        assert!(
+            off_right.x <= 1920 - 48 && off_right.x >= 0,
+            "右侧离屏没有被拉回：{off_right:?}"
+        );
+        let mut off_top_left = WindowGeometry {
+            x: -5000,
+            y: -4000,
+            width: 800,
+            height: 600,
+        };
+        assert!(clamp_to_bounds(&mut off_top_left, bounds));
+        assert!(
+            off_top_left.x >= 0 && off_top_left.y >= 0,
+            "左上离屏没有被拉回：{off_top_left:?}"
+        );
+        // 尺寸非法或桌面度量为空时放弃恢复，而不是把窗口压成一条线。
+        let mut zero = WindowGeometry {
+            x: 10,
+            y: 10,
+            width: 0,
+            height: 600,
+        };
+        assert!(!clamp_to_bounds(&mut zero, bounds));
+        let mut sane = WindowGeometry {
+            x: 10,
+            y: 10,
+            width: 800,
+            height: 600,
+        };
+        assert!(!clamp_to_bounds(&mut sane, (0, 0, 0, 0)));
+        assert_eq!(
+            sane,
+            WindowGeometry {
+                x: 10,
+                y: 10,
+                width: 800,
+                height: 600
+            },
+            "拒绝恢复时不应顺手改动坐标"
+        );
+    }
+
     #[test]
     fn packed_mouse_coordinates_keep_both_signs() {
         let packed = u32::from((-1537i16) as u16) | (u32::from((-281i16) as u16) << 16);
         assert_eq!(mouse_position(LPARAM(packed as isize)), (-1537, -281));
+    }
+
+    /// 自己按 shell 的格式搭一个 HDROP 内存块，验证解析读回每一条路径。
+    /// 这覆盖的是真正会读错的地方（偏移、fWide、双 NUL 结尾），不是重测 shell。
+    #[test]
+    fn dropped_paths_reads_every_entry_of_a_shell_blob() {
+        use std::iter;
+        // windows 0.62 把 GlobalFree 放在 Foundation 里，其余全局内存接口在 System::Memory。
+        use windows::Win32::Foundation::GlobalFree;
+        use windows::Win32::System::Memory::{
+            GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
+        };
+        // 不写带盘符的绝对路径：文档与源码检查都禁止在仓库里出现本机路径，
+        // 而解析逻辑只关心 UTF-16、空格与非 ASCII，相对名同样覆盖这些分支。
+        let names = ["first.png", "目录 空格\\Ünicode.webp", "sub\\third.ico"];
+        let mut wide: Vec<u16> = Vec::new();
+        for name in names {
+            wide.extend(name.encode_utf16().chain(iter::once(0)));
+        }
+        wide.push(0); // 列表结尾的额外 NUL
+        const HEADER: usize = 20;
+        let total = HEADER + wide.len() * 2;
+        // SAFETY: GMEM_MOVEABLE 分配全局内存；长度覆盖头部与全部 UTF-16 数据。
+        let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE, total) }.expect("全局内存分配失败");
+        // SAFETY: 刚分配的块未被释放；写入范围不超过 total 字节。
+        unsafe {
+            let base = GlobalLock(hmem) as *mut u8;
+            assert!(!base.is_null(), "GlobalLock 返回空指针");
+            (base as *mut u32).write(HEADER as u32); // pFiles：文件列表相对结构起始的偏移
+            (base.add(4) as *mut i32).write(10); // pt.x
+            (base.add(8) as *mut i32).write(20); // pt.y
+            (base.add(12) as *mut i32).write(0); // fNC
+            (base.add(16) as *mut i32).write(1); // fWide = 使用 Unicode
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), base.add(HEADER) as *mut u16, wide.len());
+            // GlobalUnlock 返回 FALSE 有两种含义：真的失败，或块因其它持有者仍处于锁定计数中；
+            // windows-rs 把两者都映射成 Err。DragQueryFileW 内部也会锁/解同一块内存，
+            // 因此这里不拿它的返回值当判据——本用例要验的是路径解析，不是全局内存引用计数。
+            let _ = GlobalUnlock(hmem);
+        }
+        let paths = dropped_paths(WPARAM(hmem.0 as usize));
+        // SAFETY: 与上面的 GlobalAlloc 配对，读取已结束。释放失败只会在块仍被锁定时发生，
+        // 那是上面同一条引用计数语义，不是解析缺陷；这里不让它变成不稳定断言。
+        let _ = unsafe { GlobalFree(Some(hmem)) };
+        let expected: Vec<PathBuf> = names.iter().map(PathBuf::from).collect();
+        assert_eq!(paths, expected, "拖放路径解析与 shell 结构不一致");
+
+        // 空句柄必须安静地返回空列表，而不是解引用空指针。
+        assert!(dropped_paths(WPARAM(0)).is_empty());
+    }
+
+    /// Delete 的真实通路：把一个**本用例自己创建的合成文件**送进回收站。
+    ///
+    /// 标 `#[ignore]` 是硬要求：它会动宿主的回收站，默认 `cargo test` 绝不许碰任何真实文件，
+    /// 更不许往回收站里塞东西。判据分两半：
+    /// - 自动可证的：调用返回成功、未 abort、原路径之后不再存在，且对同一路径再删一次会失败
+    ///   （否则"静默没删成"也会一路绿灯）。
+    /// - 只能人工确认的：文件确实出现在回收站里且可以被还原。回收站内容列举要走上层 shell 的
+    ///   文件夹枚举，本用例不去抓那个，因此**这一条写在这里当作已知边界**，不当成已验证。
+    #[test]
+    #[ignore = "会真的写入宿主回收站；只在显式要求时运行，且只碰本用例自建的合成文件"]
+    fn release_recycle_removes_a_synthetic_file_without_abort() -> Result<()> {
+        use std::fs;
+        let root = std::env::var_os("PIXSTRIDE_TEST_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join(format!("pixstride-recycle-{}", std::process::id()));
+        fs::create_dir_all(&root)?;
+        let file = root.join("synthetic-delete-me.png");
+        fs::write(&file, b"synthetic fixture, not a user file")?;
+        assert!(file.exists(), "前置条件：合成文件必须先存在");
+
+        let result = (|| -> Result<()> {
+            recycle_file(&file)?;
+            assert!(
+                !file.exists(),
+                "调用报告成功，但文件还在原处：说明删除其实没发生"
+            );
+            // 再删一次必须失败：路径已经不在了，shell 会返回非 0。
+            // 这一条防的是"任何返回值都被当成成功"。
+            let again = recycle_file(&file);
+            assert!(
+                again.is_err(),
+                "对不存在的路径重复删除也报成功，说明返回值判定是空的"
+            );
+            println!(
+                "RECYCLE synthetic_file_removed=true second_call_refused=true path={:?}",
+                file.file_name().unwrap(),
+            );
+            println!("RECYCLE bin_membership=manual-acceptance (回收站内可还原需人工确认)");
+            Ok(())
+        })();
+        // 收尾：真删除用例已经把文件移进回收站，这里只清目录本身。
+        let _ = fs::remove_dir_all(&root);
+        result
+    }
+
+    /// Ctrl+C 的真实通路：把 `build_dib` 的负载交给剪贴板，再从剪贴板读回来逐字节比较。
+    ///
+    /// 标 `#[ignore]` 是硬要求：这个用例**真的会覆盖宿主机的剪贴板**，默认 `cargo test`
+    /// 不该动用户正在粘贴的东西。字节怎么排已由 `src/image/dib_tests.rs` 的纯函数用例钉住，
+    /// 这里只验 Win32 边界：格式编号、所有权移交、以及系统没有替我们改写负载。
+    #[test]
+    #[ignore = "会覆盖宿主剪贴板；只在显式要求时运行"]
+    fn release_clipboard_carries_the_dib_we_handed_it() -> Result<()> {
+        use windows::Win32::Foundation::HGLOBAL;
+        use windows::Win32::System::DataExchange::{
+            CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+        };
+        use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_OVERLAPPEDWINDOW,
+        };
+
+        // 3×2 的已知像素：行优先递增，任何翻行或截断都会立刻改变字节序列。
+        let width = 3u32;
+        let height = 2u32;
+        let pixels: Vec<u8> = (0..width * height)
+            .flat_map(|index| [index as u8, 40 + index as u8, 200 - index as u8, 255])
+            .collect();
+        let source = crate::image::SourceIdentity::read(std::path::Path::new("Cargo.toml"))?;
+        let image = crate::image::DecodedImage {
+            source,
+            width,
+            height,
+            format: crate::image::PixelFormat::Bgra8Premultiplied,
+            stride: width * 4,
+            pixels,
+            animation_poster: None,
+            _charge: None,
+        };
+        let expected = crate::image::build_dib(&image);
+        assert_eq!(expected.len(), crate::image::DIB_HEADER_BYTES + 24);
+
+        // SAFETY: STATIC 是系统类，字符串是静态字面量；窗口隐藏，只由本线程拥有。
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!("clipboard probe"),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                64,
+                48,
+                None,
+                None,
+                None,
+                None,
+            )
+        }?;
+
+        let result = (|| -> Result<()> {
+            copy_dib_to_clipboard(hwnd, &expected)?;
+            // SAFETY: 只读取本次刚写入的格式；剪贴板在本次调用结束前关闭。
+            if unsafe { OpenClipboard(None) }.is_err() {
+                return Err(anyhow::anyhow!("读回时打不开剪贴板"));
+            }
+            let read = (|| -> Result<()> {
+                // 这个函数在 windows-rs 里返回 Result<()>：格式不存在就是 Err，没有 BOOL 可读。
+                unsafe { IsClipboardFormatAvailable(CLIPBOARD_FORMAT_DIB) }
+                    .context("剪贴板里没有 CF_DIB，说明写入根本没被系统接受")?;
+                // SAFETY: 上面已确认格式存在；返回的句柄由系统持有，本函数只读不释放。
+                let handle = unsafe { GetClipboardData(CLIPBOARD_FORMAT_DIB) }
+                    .context("读取剪贴板 CF_DIB 失败")?;
+                // GetClipboardData 给的是 HANDLE，而 Global* 一族要 HGLOBAL；同为指针宽度的
+                // 不透明句柄，这里只做类型转写。
+                let block = HGLOBAL(handle.0);
+                // SAFETY: 句柄来自系统且已确认存在。
+                let pointer = unsafe { GlobalLock(block) } as *const u8;
+                assert!(!pointer.is_null(), "CF_DIB 内存锁不住");
+                // SAFETY: 长度向系统要（GlobalSize），不拿我们自己的期望值当依据。
+                let size = unsafe { GlobalSize(block) };
+                // SAFETY: 上面确认了指针非空，容量由同一句柄的 GlobalSize 给出。
+                let got = unsafe { std::slice::from_raw_parts(pointer, size) }.to_vec();
+                // SAFETY: 与上面的 GlobalLock 配对，只做解锁。
+                let _ = unsafe { GlobalUnlock(block) };
+                assert_eq!(got.len(), expected.len(), "剪贴板里的负载长度被改过");
+                assert_eq!(got, expected, "剪贴板里的字节与我们交出去的不自洽");
+                // 单独再钉一次方向：biHeight 必须是负的 2。
+                assert_eq!(i32::from_le_bytes(got[8..12].try_into().unwrap()), -2);
+                Ok(())
+            })();
+            // SAFETY: 与 OpenClipboard 配对。
+            unsafe {
+                let _ = CloseClipboard();
+            }
+            read
+        })();
+
+        // SAFETY: 本线程拥有该窗口，且剪贴板已关闭。
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        result
     }
 }

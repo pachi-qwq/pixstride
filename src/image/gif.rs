@@ -11,7 +11,7 @@ use windows::Win32::{
     Graphics::Imaging::{
         IWICBitmapDecoder, IWICBitmapFrameDecode, IWICMetadataQueryReader, WICRect,
     },
-    System::Com::StructuredStorage::PropVariantToUInt32,
+    System::Com::StructuredStorage::{PROPVARIANT, PropVariantClear, PropVariantToUInt32},
 };
 
 const MAX_SCAN: u64 = 64 * 1024 * 1024;
@@ -467,7 +467,7 @@ pub(super) fn decode_poster(
         format: PixelFormat::Bgra8Premultiplied,
         stride,
         pixels,
-        gif_poster: Some(super::GifPoster {
+        animation_poster: Some(super::AnimationPoster {
             frames: checked.info.frames,
             delay_cs: checked.info.first.delay,
         }),

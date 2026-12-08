@@ -96,6 +96,44 @@ fn release_gif_poster_gpu() -> Result<()> {
     let mut oracle = vec![0; 48];
     oracle[20..24].copy_from_slice(&[0, 0, 255, 255]);
     assert_eq!(pixels, oracle);
+    // poster 只有一个不透明像素，其余全是 alpha 0：走正式 draw_content 回读，
+    // 除该像素的双线性影响范围外，每个屏幕像素都必须逐位等于屏幕空间棋盘，透明区下面不是纯色。
+    shared.resize(64, 64);
+    r.resize_resources(1, 1, false, &shared)?;
+    r.resize_resources(64, 64, false, &shared)?;
+    let mut view = shared.current_snapshot();
+    (view.width, view.height, view.view_mode, view.zoom, view.pan) =
+        (64, 64, ViewMode::Fit, 1.0, (0.0, 0.0));
+    r.draw_content(&view)?;
+    let target = r.target_pixels()?;
+    // Fit 下 scale = min(64/4, 64/3) = 16，offset = (32-32, 32-24) = (0, 8)；探针自己算，不调 ViewTransform。
+    // 这个 scale/offset 只决定图像矩形落在哪儿，跟棋盘无关：棋盘既不跟平移也不跟缩放，
+    // 格子恒为 32 屏幕像素、原点钉在客户区左上，所以期望格色只需要屏幕坐标。
+    // 唯一不透明像素在画布 (1,1)，双线性采样让它影响到屏幕上的 [8,40]×[16,48]，其余必须见棋盘。
+    let blurred = 8..=40;
+    let blurred_rows = 16..=48;
+    let mut verified = 0usize;
+    let mut lit = 0usize;
+    for y in 0..64u32 {
+        for x in 0..64u32 {
+            if blurred.contains(&x) && blurred_rows.contains(&y) {
+                continue;
+            }
+            let want = crate::checker::byte_at(x as f32 + 0.5, y as f32 + 0.5);
+            let pixel = &target[((y * 64 + x) * 4) as usize..][..4];
+            assert_eq!(
+                pixel,
+                &[want, want, want, 255][..],
+                "GIF poster 透明区没有露出棋盘 pixel=({x},{y})"
+            );
+            verified += 1;
+            lit += usize::from(want == crate::checker::CHECKER_LIGHT_BYTE);
+        }
+    }
+    assert!(
+        lit > 0 && lit < verified,
+        "棋盘两档灰未同时出现: verified={verified} light={lit}"
+    );
     assert_eq!(fit_viewport(4, 3, 1000, 600, ViewMode::Fit), (800.0, 600.0));
     assert_eq!(
         fit_viewport(4, 3, 1000, 600, ViewMode::NativePixels),
@@ -115,7 +153,9 @@ fn release_gif_poster_gpu() -> Result<()> {
     assert_eq!(peak, 8 * 1024 * 1024 + 48);
     assert_eq!(peak, r.gpu_cache_bytes);
     println!(
-        "GIF GPU poster: 12 pixels exact, SRV reused, peak_payload_bytes={peak} (8 MiB poster plus 48 bytes); Fit/100% passed (not displayed-frame timing)"
+        "GIF GPU poster: 12 pixels exact, SRV reused, peak_payload_bytes={peak} (8 MiB poster plus 48 bytes); \
+         transparent_area_checker_exact={verified} light_cells={lit} dark_cells={} (not displayed-frame timing)",
+        verified - lit,
     );
     // SAFETY: 解除当前线程的 Context 绑定，再释放 Renderer 和隐藏 HWND。
     unsafe { r.context.ClearState() };

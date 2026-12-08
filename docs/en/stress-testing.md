@@ -1,6 +1,6 @@
 [English](stress-testing.md) | [简体中文](../zh-CN/stress-testing.md)
 
-<!-- doc-id: stress; revision: 3; status: proposal -->
+<!-- doc-id: stress; revision: 4; status: proposal -->
 
 # Cross-format stress test plan
 
@@ -98,6 +98,10 @@ including first partial preview, full preview, first 100% region, arbitrary bott
 verified build completion, cancellation at several progress points, and close/reopen.
 The 1024 Tile and 512 MiB builder budget are experiment inputs. A non-interlaced first build may need
 a full scan; a valid disk cache can serve independently stored Tiles on reopen. Do not merge those timings.
+A coarse overview now grows during the first scan, so “first partial preview” has a defined meaning: the
+overview is nearest-neighbor, may differ from a Tile or the published preview, and is not a complete
+preview. Report overview-first-frame, complete-preview-publication, and first-100%-region timings as three
+separate events.
 
 Record owned allocations, process private bytes/working set, OS cache, VRAM and disk usage separately.
 Apply CPU/GPU/disk failures, corrupt only generated cache records, and verify source revision checks,
@@ -137,10 +141,24 @@ not displayed-frame latency promises. Collect at least 10,000 input events for t
 as sample-insufficient below 1000 observations. For expensive first builds, report each run and range
 instead of claiming stable P95/P99 from a few trials. Record failures and trace loss.
 
+Cold process start has become measurable instead of hand-read. `scripts/bench_cold_start.ps1` repeats the
+real process launch and, on this host, shows about ±8.8 ms run-to-run noise; one recorded profile puts
+`D3D11CreateDevice` at 91.2% of the cold-start total. Both are measured results for that machine and sample,
+not new targets. A 25–40 ms cold-start figure carried in this round's handoff list is therefore not adopted
+here: it assumed application-side trimming dominates the total, and the measured share does not support that
+premise. No cold-start target has been met, and none is restated as a result.
+
 Every L3 capability needs correct preview/regions or an explicit unsupported/over-budget result,
 responsive input, bounded queues/resources, cancellation/failure recovery and cleanup evidence.
 Re-run the ordinary-image baseline after adding an extreme path.
 
-Stage C executable row/cache/viewport probes are listed in [Stage C](stage-c.md). Small generated
-fixtures run in Rust CI; explicit GPU and private-image probes remain opt-in. The actual extreme
-image is never a CI input. Cache budgets are independent of the ordinary 256 MiB image limit.
+Stage C executable row/cache/viewport probes are listed in [Stage C](stage-c.md). Small generated fixtures run
+in Rust CI and inside the unattended gate: `pwsh7 scripts/gate_nofocus.ps1` is the single entry, holds
+`LSFW_LOCK` so probe windows cannot take the foreground, and runs `scripts/verify_pr.ps1` with its
+`RequireTested` guard, which fails a probe step that executes zero cases. Explicit GPU and private-image
+probes beyond that gate remain opt-in. The actual extreme image is never a CI input. Cache budgets are
+independent of the ordinary 256 MiB image limit. Decoder substitution was evaluated and rejected on measured
+grounds, recorded in [Stage C dependencies](stage-c.md#dependencies-and-evidence); the libjpeg-turbo
+`JPEG_MAX_DIMENSION` boundary in
+[Format limits are not interchangeable](#format-limits-are-not-interchangeable) still applies to any future
+JPEG adapter.

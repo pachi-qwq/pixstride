@@ -1,6 +1,6 @@
 [English](../en/stage-d1b2.md) | [简体中文](stage-d1b2.md)
 
-<!-- doc-id: animation-playback; revision: 3; status: implemented -->
+<!-- doc-id: animation-playback; revision: 6; status: implemented -->
 
 # D1-b2：在 D3D11 渲染线程播放 GIF
 
@@ -103,6 +103,41 @@ CopyPixels 后的门控测试证明 Worker 被阻塞时 Render 仍能退出。Cr
 WIC 同步调用不能强制返回，原有 2 秒关闭宽限到期后，仍可能为进程退出安全分离唯一 Worker，
 这不构成固定的 WIC 取消时限保证。
 
+## 第三个容器：动画 APNG
+
+容器无关的那套接缝现在服务第三个生产者。`.apng` 扩展名选中 `src/image/animation/apng.rs`，
+它自带一份合成器，不借用 GIF 或 WebP 的分支。`ImageContent::ApngAnimationV1` 是独立的内容标签，
+APNG 帧不可能顶替 GIF 或 WebP 帧被接受；`Metadata`、`FrameOutput`、`Request`、`Snapshot`、`Phase`
+仍然不带任何容器专属字段。
+
+APNG 是语义三角形里的第三格，不是前两格的复制：
+
+| 判据 | GIF | WebP | APNG |
+|---|---|---|---|
+| 混合默认值 | 二值 alpha 选择性覆盖 | 关闭=source-over，开启=覆盖 | `BLEND_OP` 0 = SOURCE 覆盖，1 = source-over。**默认 0，方向与 WebP 相反** |
+| 恢复参照 | disposal 2 → 文件底色，3 → 区域快照 | 只有"恢复成 ANIM 背景" | `DISPOSE_OP_NONE` 不动 / `DISPOSE_OP_BACKGROUND` 把该帧矩形清成全透明黑 `[0,0,0,0]` / `DISPOSE_OP_PREVIOUS` 回退到该区域的快照。BACKGROUND 既不是 `CanvasBackground::pixel()` 也不是 `bKGD` |
+| 帧矩形 | 局部 Patch；WebP ANMF 以 2 像素为单位 | 2 像素为单位 | `fcTL` 的纯像素偏移 |
+| 入口像素 | WIC 交回预乘 PBGRA | WIC 交回预乘 PBGRA | `png` 交回直通 alpha，由本模块预乘并换通道序 |
+| 时长 | 百分之一秒 | 毫秒，向上取整 | `delay_num/delay_den` 是秒的分数：`den == 0` 按 100 处理，`num == 0` 记 0 并由既有播放时钟给下限，其余四舍五入后夹到 `u16::MAX` |
+| 循环计数 | NETSCAPE `u16` | ANIM `u16` | acTL `num_plays`，`u32` |
+
+三条结论值得写明白。`Metadata.raw_loop` 从 `Option<u16>` 拓宽成 `Option<u32>`，因为 acTL 的
+`num_plays` 是 4 字节；GIF 与 WebP 产出的值域不变，播放策略（`None` → 一轮、`Some(0)` → 无限、
+`Some(n)` → n + 1）一字未改，而 `num_plays = 70000` 的夹具证明它没被夹。存在 `DISPOSE_OP_PREVIOUS`
+帧时，一整幅画布要进最坏预算（`3 × canvas + max_patch + max_restore`，有该帧时 max_restore 按一整幅
+画布计，没有则计 0），并且快照必须"先释放上一份再申请当前的"，两份恢复缓冲不能共存。恢复快照
+不复用队列槽位：槽位元素是整幅画布的 `Arc<FrameOutput>`、像素在 Arc 内不可变而快照必须可写、
+计费与 Drop 顺序契约不同、预卷阶段不申领 Credit 而恢复链必须已在推进。
+
+解码用仓库里已经钉住的 `png` 依赖而不是 WIC：本仓库从没实测过 WIC 的 PNG 解码器面对真实 APNG 会给
+什么，而该依赖的 APNG 块模型公开且双向稳定——夹具因此全部在测试内生成。依赖比规范松的地方在这里补严：
+`acTL` 的 `num_frames == 0`、`num_frames > 0x7FFFFFFF` 或 `num_plays > 0x7FFFFFFF` 会以中文错误被拒绝，
+而不是静默丢掉 acTL 当成静态 PNG 显示。
+
+本轮刻意不做的部分：带 `.png` 后缀的 APNG **不嗅探**。按 PNG 自己的后向兼容定义，它走普通单帧路径、
+标签是 `Static`、显示为静态默认图。大图路径仍然拒绝 acTL（`large::stream`），所以超大的动画 PNG 在那里
+得到"暂不支持"的提示，而不是落进这条动画流水线。
+
 ## 自动化证据与测量
 
 默认测试通过 95 项，另有 31 项显式诊断不在默认运行中。播放新增虚拟时钟、Session/顺序、暂停意图和非法状态测试。
@@ -186,7 +221,7 @@ D1-b1 数据只提供背景，不能当作受控的前后对照。
 
 ## 复现与评审
 
-将 `PIXSTRIDE_TEST_ROOT` 设置为仓库外独立本地目录，准备自制样本，再分别运行诊断：
+将 `PIXSTRIDE_TEST_ROOT` 设置为仓库外独立本地目录；准备步骤报告整套自制样本（每个探针也会自己补齐缺的那一份），诊断仍分别用独立进程运行：
 
 ```powershell
 cargo test --release --locked release_animation_prepare -- --ignored --nocapture
@@ -196,7 +231,9 @@ cargo test --release --locked release_animation_stale_underflow -- --ignored --n
 $env:PIXSTRIDE_PLAYBACK_CASE = 'medium'
 cargo test --release --locked release_gif_playback_profile -- --ignored --nocapture
 cargo build --release --locked
-& '.\target\release\pixstride.exe' (Join-Path $env:PIXSTRIDE_TEST_ROOT 'animation-fixtures\medium.gif')
+$medium = Get-ChildItem (Join-Path $env:PIXSTRIDE_TEST_ROOT 'animation-fixtures') -Recurse -Filter medium.gif |
+    Select-Object -First 1
+& '.\target\release\pixstride.exe' $medium.FullName
 ```
 
 其他已准备的播放场景为 `small`、`large`、`partial`。已准备的 `short` 样本将自制 GCE Delay 设为 0/1/2/3/10 个百分之一秒，没有使用外部 GIF。
@@ -223,6 +260,8 @@ cargo build --release --locked
 
 广泛编码器兼容性、User Input Flag 语义、阻塞存储/codec、Device Lost、真实分配失败、长期稳定性及 Input-to-Photon
 仍未全面验证。不支持 Seek、调速、倒放、APNG/WebP 动画，本轮没有 HDR/ICC 或 Stage C 缓存改动。
+最后一句只记录本阶段：动图 WebP 播放在本分支后续一轮落地，用的是自己的整幅画布合成器；GIF 的行为、
+Credit 与实测峰值与本文记录完全一致，没有改动。见[开发状态与检查](development.md#动图-webp-播放)。
 GIF 文件准入仍为 64 MiB，结构预检不能保证 LZW 正确性。
 Poster/动画画布和 Disposal 2 使用已显式测试的透明清除策略，全局背景与查看器背景仍是不同概念。
 人工验收不能证明所有真实 GIF 编码器的背景或时序行为均一致。

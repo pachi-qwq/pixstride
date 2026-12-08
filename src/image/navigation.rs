@@ -16,9 +16,18 @@ pub(crate) struct ImageDirectory {
     pub(crate) selected: usize,
 }
 
+/// `remove_selected` 的结果：被摘掉的条目，以及目录是否因此空了。
+/// 空目录要单独说清楚——它和"当前图片被外部删除"是两件事，混起来会让人以为程序丢了文件。
+#[derive(Debug)]
+pub(crate) struct RemovedEntry {
+    pub(crate) path: PathBuf,
+    pub(crate) became_empty: bool,
+}
+
 impl ImageDirectory {
-    /// 扫描目录，按 Unicode 小写文件名排序，并以原始 `OsString` 打破同名大小写平局。
-    pub(crate) fn scan(directory: &Path, current: &Path) -> Result<Self> {
+    /// 列出目录内受支持的图片并按浏览顺序排序。`scan` 与拖放取首张共用这条顺序，
+    /// 避免两处各写一遍过滤和排序而日后分叉。
+    fn collect(directory: &Path) -> Result<Vec<PathBuf>> {
         let entries = fs::read_dir(directory)
             .with_context(|| format!("无法扫描图片目录：{}", directory.display()))?;
         let mut files = Vec::new();
@@ -41,12 +50,37 @@ impl ImageDirectory {
             let name = path.file_name().unwrap_or_default();
             (name.to_string_lossy().to_lowercase(), name.to_os_string())
         });
+        Ok(files)
+    }
+
+    /// 返回目录里第一张可浏览图片，供拖放整个文件夹时使用。空目录给出可读中文错误。
+    pub(crate) fn first_image(directory: &Path) -> Result<PathBuf> {
+        Self::collect(directory)?
+            .into_iter()
+            .next()
+            .with_context(|| format!("目录里没有可浏览的图片：{}", directory.display()))
+    }
+
+    /// 扫描目录，按 Unicode 小写文件名排序，并以原始 `OsString` 打破同名大小写平局。
+    pub(crate) fn scan(directory: &Path, current: &Path) -> Result<Self> {
+        let files = Self::collect(directory)?;
 
         let current_key = path_key(current);
+        // 空目录与"当前文件不见了"是两件事，混成一句会让人以为程序丢了文件。
+        anyhow::ensure!(
+            !files.is_empty(),
+            "该目录里没有可显示的图片：{}",
+            directory.display()
+        );
         let selected = files
             .iter()
             .position(|path| path_key(path) == current_key)
-            .context("当前图片在目录扫描期间已被删除或改名")?;
+            .with_context(|| {
+                format!(
+                    "当前图片已被删除、改名，或格式不再受支持：{}",
+                    current.display()
+                )
+            })?;
         Ok(Self { files, selected })
     }
 
@@ -64,6 +98,45 @@ impl ImageDirectory {
 
     pub(crate) fn current(&self) -> &Path {
         &self.files[self.selected]
+    }
+
+    /// 当前序号（从 1 开始）与总数，供标题栏显示。空目录返回 `None`，不编造 `0/0`。
+    pub(crate) fn position(&self) -> Option<(usize, usize)> {
+        (!self.files.is_empty()).then(|| (self.selected + 1, self.files.len()))
+    }
+
+    /// 直接跳到给定序号，越界钳制到首尾；选择没变时返回 `false`，调用方据此避免重复调度。
+    pub(crate) fn jump_to(&mut self, index: usize) -> bool {
+        if self.files.is_empty() {
+            return false;
+        }
+        let target = index.min(self.files.len() - 1);
+        if target == self.selected {
+            return false;
+        }
+        self.selected = target;
+        true
+    }
+
+    /// 从浏览列表里移除当前项。返回被移除的路径，以及目录是否因此变空。
+    ///
+    /// 位置留给**下一张；本来就删的是最后一张就留给上一张**——这正是删除后用户该看到的：
+    /// 往前翻的人删完接着看下一张，已经看到末尾的人退一张，而不是跳到目录开头。
+    /// 索引在新列表里天然还是"下一张"，只有越过尾端才需要退一位。
+    ///
+    /// 这里只改内存里的列表，**不碰磁盘**：真正删除文件由调用方决定，两者分开才能单测。
+    pub(crate) fn remove_selected(&mut self) -> Option<RemovedEntry> {
+        if self.files.is_empty() || self.selected >= self.files.len() {
+            return None;
+        }
+        let path = self.files.remove(self.selected);
+        let became_empty = self.files.is_empty();
+        if became_empty {
+            self.selected = 0;
+        } else if self.selected >= self.files.len() {
+            self.selected = self.files.len() - 1;
+        }
+        Some(RemovedEntry { path, became_empty })
     }
 
     /// 返回至多两个相邻项，顺序固定为下一张、上一张。
@@ -165,10 +238,92 @@ mod tests {
     }
 
     #[test]
+    fn position_and_jump_to_drive_home_end_and_page_moves() {
+        let directory = TestDirectory::new();
+        let names = ["n01.jpg", "n02.jpg", "n03.jpg", "n04.jpg", "n05.jpg"];
+        let files: Vec<PathBuf> = names.iter().map(|name| directory.file(name)).collect();
+        let mut result = ImageDirectory::scan(&directory.0, &files[2]).unwrap();
+        // 序号从 1 开始，标题栏直接可显示。
+        assert_eq!(result.position(), Some((3, 5)));
+        assert!(result.jump_to(0));
+        assert_eq!(
+            (result.current(), result.position()),
+            (files[0].as_path(), Some((1, 5)))
+        );
+        // End：越界钳制到最后一张，而不是失败或溢出。
+        assert!(result.jump_to(usize::MAX));
+        assert_eq!(result.position(), Some((5, 5)));
+        // 位置没变时返回 false，调用方据此不重复调度一次解码。
+        assert!(!result.jump_to(usize::MAX));
+        // 空目录既不 panic 也不给出假序号。
+        let empty = TestDirectory::new();
+        let lone = empty.file("only.png");
+        let mut single = ImageDirectory::scan(&empty.0, &lone).unwrap();
+        assert_eq!(single.position(), Some((1, 1)));
+        assert!(!single.jump_to(99));
+    }
+
+    #[test]
+    fn first_image_of_a_dropped_directory_follows_the_browsing_order() {
+        let directory = TestDirectory::new();
+        // 乱序创建，验证返回的是排序后的第一张而不是文件系统返回的第一条。
+        let second = directory.file("beta.png");
+        let third = directory.file("gamma.bmp");
+        directory.file("notes.txt"); // 不受支持，必须被过滤掉
+        let first = directory.file("alpha.jpg");
+        let picked = ImageDirectory::first_image(&directory.0).unwrap();
+        assert_eq!(picked, first);
+        // 与 scan 的顺序一致，避免拖放与键盘浏览给出两套顺序。
+        let result = ImageDirectory::scan(&directory.0, &second).unwrap();
+        assert_eq!(result.files, vec![first, second, third]);
+        // 没有图片的目录要给出可读中文错误，而不是 panic 或空路径。
+        let barren = TestDirectory::new();
+        barren.file("readme.txt");
+        let error = ImageDirectory::first_image(&barren.0).expect_err("空图片目录必须报错");
+        assert!(
+            format!("{error:#}").contains("没有可浏览的图片"),
+            "提示应说明目录里没有图片：{error:#}"
+        );
+    }
+
+    #[test]
     fn missing_selected_file_is_reported() {
         let directory = TestDirectory::new();
         directory.file("present.png");
-        assert!(ImageDirectory::scan(&directory.0, Path::new("missing.png")).is_err());
+        let error = ImageDirectory::scan(&directory.0, Path::new("missing.png"))
+            .expect_err("当前文件不在目录里必须报错");
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("已被删除、改名") || text.contains("格式不再受支持"),
+            "应说明是当前文件的问题而不是目录空：{text}"
+        );
+    }
+
+    /// 空目录与"当前文件不见了"必须报不同的话：把前者说成后者会让人以为程序弄丢了自己的图片。
+    #[test]
+    fn empty_directory_is_reported_as_empty_not_as_a_lost_file() {
+        let barren = TestDirectory::new();
+        barren.file("notes.txt");
+        barren.file("video.mp4");
+        let error = ImageDirectory::scan(&barren.0, &barren.0.join("notes.txt"))
+            .expect_err("没有任何图片的目录不该扫描成功");
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("没有可显示的图片"),
+            "空目录要说清是没有图片：{text}"
+        );
+        assert!(
+            !text.contains("已被删除"),
+            "不该把空目录误报成文件丢失：{text}"
+        );
+        // 目录真的不存在时仍走原来的读目录错误，不被空态分支吞掉。
+        let ghost = TestDirectory::new().0.join("never-existed");
+        let other =
+            ImageDirectory::scan(&ghost, &ghost.join("a.png")).expect_err("不存在的目录必须报错");
+        assert!(
+            format!("{other:#}").contains("无法扫描图片目录"),
+            "目录不存在的提示应指向扫描失败：{other:#}"
+        );
     }
 
     #[test]
@@ -176,5 +331,95 @@ mod tests {
         let absolute = absolute_path(Path::new("folder name\u{00e9}.png")).unwrap();
         assert!(absolute.is_absolute());
         assert!(absolute.ends_with(OsString::from("folder name\u{00e9}.png")));
+    }
+
+    /// 构造一个纯内存目录：`remove_selected` 只动列表，因此这些用例**不删任何文件**，
+    /// 也就不需要真实磁盘（真实回收站通路另有一个 `#[ignore]` 的用例）。
+    fn listing(names: &[&str], selected: usize) -> ImageDirectory {
+        ImageDirectory {
+            files: names.iter().map(PathBuf::from).collect(),
+            selected,
+        }
+    }
+
+    /// 删中间、删首、删尾、删唯一一张：四种位置各自的落点都不同，必须逐个钉住。
+    /// 这是"删除后该看到哪张"的全部语义，也是不许跳回目录开头的具体说法。
+    #[test]
+    fn removing_the_current_entry_hands_the_position_to_the_next_or_the_previous() {
+        // 删中间 → 下一张顶上（索引不变，但因为少了一个，语义自动后移）。
+        let mut directory = listing(&["a.jpg", "b.jpg", "c.jpg", "d.jpg"], 1);
+        let removed = directory.remove_selected().expect("有四项且选中合法");
+        assert_eq!(removed.path, PathBuf::from("b.jpg"), "摘掉的必须是当前那张");
+        assert!(!removed.became_empty);
+        assert_eq!(directory.files.len(), 3);
+        assert_eq!(
+            directory.current(),
+            Path::new("c.jpg"),
+            "删中间之后应停在下一张"
+        );
+        assert_eq!(directory.position(), Some((2, 3)), "序号与总数都得跟着走");
+
+        // 删最后一张 → 退回上一张，而不是越界或跳到开头。
+        let mut directory = listing(&["a.jpg", "b.jpg", "c.jpg"], 2);
+        let removed = directory.remove_selected().expect("三项且选中末项");
+        assert_eq!(removed.path, PathBuf::from("c.jpg"));
+        assert_eq!(
+            directory.current(),
+            Path::new("b.jpg"),
+            "删末尾那张之后应停在上一张"
+        );
+        assert_eq!(directory.position(), Some((2, 2)));
+
+        // 删第一张 → 第二张顶到位置 0。
+        let mut directory = listing(&["a.jpg", "b.jpg"], 0);
+        directory.remove_selected().expect("两项且选中首项");
+        assert_eq!(directory.current(), Path::new("b.jpg"));
+        assert_eq!(directory.position(), Some((1, 1)));
+
+        // 删唯一一张 → 空目录，selected 归零，became_empty 为真（调用方据此走"目录已空"分支）。
+        let mut directory = listing(&["only.jpg"], 0);
+        let removed = directory.remove_selected().expect("一项");
+        assert!(removed.became_empty, "删掉最后一张必须报告目录变空");
+        assert_eq!(removed.path, PathBuf::from("only.jpg"));
+        assert!(directory.files.is_empty());
+        assert_eq!(directory.selected, 0, "空列表里索引只能归零");
+        assert_eq!(directory.position(), None, "空目录不编造 0/0");
+    }
+
+    /// 两种"没有可删的"必须返回 `None` 而不是 panic 或误报：空列表、索引越界。
+    #[test]
+    fn removing_from_an_empty_or_inconsistent_listing_is_refused_not_panicking() {
+        let mut empty = listing(&[], 0);
+        assert!(empty.remove_selected().is_none(), "空列表里没有可删的条目");
+        assert!(empty.files.is_empty());
+
+        // 越界选中是外部改坏的状态（正常路径不会产生）；这里宁可拒绝，也不能索引 panic。
+        let mut stale = listing(&["a.jpg"], 5);
+        assert!(
+            stale.remove_selected().is_none(),
+            "索引越界时必须拒绝，而不是替用户删一张"
+        );
+        assert_eq!(stale.files.len(), 1, "拒绝之后列表一字未动");
+    }
+
+    /// 预加载必须跟着新位置走：删掉当前张之后，邻居是相对**新**位置算的。
+    /// 否则用户删一张会立刻把刚成为当前张的图再解一遍码。
+    #[test]
+    fn neighbors_follow_the_position_after_a_removal() {
+        let mut directory = listing(&["a.jpg", "b.jpg", "c.jpg", "d.jpg"], 1);
+        directory.remove_selected().expect("删 b.jpg");
+        // 现在 current = c.jpg（索引 1），邻居应是 d.jpg 与 b? 不，b 已被摘走 → d 与 a。
+        assert_eq!(directory.current(), Path::new("c.jpg"));
+        let neighbors = directory
+            .neighbors()
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(neighbors, vec!["d.jpg".to_string(), "a.jpg".to_string()],);
+        // 被摘走的那张不得再出现在任何邻居里。
+        assert!(
+            !neighbors.iter().any(|name| name == "b.jpg"),
+            "已删除的条目还在邻居列表中：{neighbors:?}"
+        );
     }
 }

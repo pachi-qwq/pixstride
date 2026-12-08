@@ -76,7 +76,9 @@ impl Decoder {
             width,
             height,
             frames: info.frames,
-            raw_loop: info.loops,
+            // NETSCAPE 的循环计数本来就是 u16，这里只是把 `Metadata::raw_loop` 的容器无关
+            // 类型拓宽到 u32（APNG 的 acTL num_plays 是 4 字节），值域与播放政策一字未改。
+            raw_loop: info.loops.map(u32::from),
             logical_background: info.background,
             worst_pixels,
         };

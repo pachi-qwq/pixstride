@@ -28,7 +28,7 @@ use super::{
     cache::CpuCache, check_decode_current, decode_wic_reserved, navigation::ImageDirectory,
 };
 
-const PRELOAD_IDLE_DELAY: Duration = Duration::from_millis(120);
+const PRELOAD_IDLE_DELAY: Duration = Duration::from_millis(10);
 
 #[derive(Debug)]
 pub(crate) enum LoaderMessage {
@@ -509,6 +509,7 @@ impl ImageLoader {
 
     /// GPU 未命中后提交一次解码；调用者和 Worker 都必须使用同一选择代际。
     pub(crate) fn request_decode(&self, selection: ResolvedSelection) {
+        crate::diagnostics::cold_start_mark("decode_queued");
         let mut state = self.control.lock();
         if state.stopping || state.generation != selection.generation {
             return;
@@ -657,7 +658,9 @@ fn worker_loop(
                 let _ = release.recv_timeout(Duration::from_secs(5));
             }
             Work::Current(job) => {
+                crate::diagnostics::cold_start_mark("decode_started");
                 let result = service_image_job(&mut cache, &job, control, budget, shared, true);
+                crate::diagnostics::cold_start_mark("decode_done");
                 shared.set_cpu_cache_bytes(cache.byte_cost());
                 shared.record(Metric::ImageRequestToWorker, job.requested_at.elapsed());
                 if control.can_finish_current(job.generation)
@@ -667,7 +670,7 @@ fn worker_loop(
                         .as_ref()
                         .err()
                         .is_some_and(|e| e.is::<BudgetRejection>())
-                        && is_png(&job.path)
+                        && is_large_stream_candidate(&job.path)
                         && shared.is_image_generation_current(job.generation);
                     let message = if large {
                         LoaderMessage::Large {
@@ -692,7 +695,9 @@ fn worker_loop(
                     continue;
                 }
                 let started = Instant::now();
+                crate::diagnostics::cold_start_mark("scan_started");
                 let result = ImageDirectory::scan(&job.directory, &job.current);
+                crate::diagnostics::cold_start_mark("scan_done");
                 shared.record(Metric::DirectoryScan, started.elapsed());
                 if control.is_current(job.generation) {
                     send(
@@ -823,18 +828,20 @@ fn service_image_job(
     result
 }
 
-/// PNG 普通预算拒绝是路由决定；预加载不启动 Builder，其他错误仍保留错误标签。
+/// 超大图（PNG/JPEG/TIFF）的普通预算拒绝是路由决定；预加载不启动 Builder，其他错误仍保留错误标签。
 fn task_outcome(result: &Result<(Arc<DecodedImage>, bool)>, path: &Path, current: bool) -> String {
     match result {
         Ok((_, true)) => "cpu-hit".to_owned(),
         Ok((_, false)) => "decoded".to_owned(),
         Err(error) if error.is::<DecodeCancelled>() => "cancelled-stale".to_owned(),
-        Err(error) if is_png(path) && error.is::<BudgetRejection>() => if current {
-            "route-to-tiles"
-        } else {
-            "skip-large-preload"
+        Err(error) if is_large_stream_candidate(path) && error.is::<BudgetRejection>() => {
+            if current {
+                "route-to-tiles"
+            } else {
+                "skip-large-preload"
+            }
+            .to_owned()
         }
-        .to_owned(),
         Err(error) => format!("error: {}", error.root_cause())
             .chars()
             .take(512)
@@ -857,6 +864,7 @@ fn identity_loop(
         let identity_started = Instant::now();
         let result = SourceIdentity::read(&job.path);
         shared.record(Metric::SourceIdentityRead, identity_started.elapsed());
+        crate::diagnostics::cold_start_mark("identity_read");
         if control.is_current(job.generation) {
             send(
                 sender,
@@ -873,9 +881,27 @@ fn identity_loop(
     }
 }
 
+/// 只按扩展名判断 PNG；用于"云端占位一律先拒绝"这条 PNG 既有硬门槛。
 fn is_png(path: &Path) -> bool {
     path.extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+}
+
+/// 超大图流式路径的候选，按扩展名筛。
+///
+/// 这里刻意不看魔术字节：路由发生在每次解码之前，`stream::inspect` 才是魔术字节的判定处（它
+/// 按内容决定用哪条行来源，扩展名与内容不符时以内容为准）。扩展名比较是零 I/O 的前筛，好处是
+/// 一个改名成 `.png` 的 JPEG 也进得来、随后在 `inspect` 里被正确判成 JPEG；如果反过来在这里
+/// 读文件头，等于给每张普通图片多加一次打开开销。
+fn is_large_stream_candidate(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "tif" | "tiff"
+            )
+        })
 }
 
 fn load_with_cache(
@@ -920,8 +946,20 @@ fn load_with_cache(
         shared.increment(Counter::BudgetRejectionHit);
         return Err(error.into());
     }
-    if is_png(path) {
-        crate::large::cache::ensure_local(path)?;
+    // 大图路由前筛，两条分支的门槛不同，都是有意保留的差异：
+    //
+    // * PNG 维持既有硬门槛——云端占位文件直接以中文提示失败，绝不自动取回。
+    // * JPEG/TIFF 是这次新接的容器。普通尺寸的云端 JPEG 今天可以打开（WIC 按需取回），
+    //   不能因为扩展名进了候选集合就凭空多出一条拒绝；所以只在文件已本地驻留时做几何前筛。
+    //   真在云上又确实超大时，构建入口的 `ensure_local` 会用同一句中文门槛挡住，不会偷偷下载。
+    //
+    // 前筛只决定"要不要提前给出预算拒绝"，`stream::inspect` 按魔术字节判容器；扩展名与内容
+    // 不符时以内容为准，前筛失败则退回普通 WIC 路径，行为与今天一致。
+    if is_png(path) || (is_large_stream_candidate(path) && crate::large::cache::resides_local(path))
+    {
+        if is_png(path) {
+            crate::large::cache::ensure_local(path)?;
+        }
         if let Ok(size) = crate::large::stream::inspect(path) {
             if let Err(e) = super::checked_layout(size.width, size.height, budget) {
                 if let Some(rejection) = e.downcast_ref::<BudgetRejection>() {
@@ -992,7 +1030,21 @@ mod tests {
             super::task_outcome(&result, Path::new("large.png"), false),
             "skip-large-preload"
         );
-        assert!(super::task_outcome(&result, Path::new("large.jpg"), true).starts_with("error:"));
+        // 超大 JPEG/TIFF 与 PNG 共用同一条路由：预算拒绝是路由决定，不是加载失败。
+        for name in ["large.jpg", "large.JPEG", "large.tif", "large.TIFF"] {
+            assert_eq!(
+                super::task_outcome(&result, Path::new(name), true),
+                "route-to-tiles",
+                "{name} 应路由到瓦片路径"
+            );
+            assert_eq!(
+                super::task_outcome(&result, Path::new(name), false),
+                "skip-large-preload",
+                "{name} 的预加载不应启动 Builder"
+            );
+        }
+        // 不在这条路径上的容器仍然算真正的加载错误；WebP 由 WIC 普通路径负责。
+        assert!(super::task_outcome(&result, Path::new("large.webp"), true).starts_with("error:"));
         let failed = Err(anyhow::anyhow!("file unavailable"));
         assert!(super::task_outcome(&failed, Path::new("missing.png"), true).starts_with("error:"));
     }

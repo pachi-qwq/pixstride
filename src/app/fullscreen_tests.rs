@@ -48,7 +48,7 @@ fn quiet(context: &mut WindowContext, loader: &ImageLoader, hwnd: HWND) -> Resul
 fn duplicate_client_size_does_not_publish_work_or_reset_view() -> Result<()> {
     let (shared, _wake) = tests::test_shared()?;
     shared.resize(800, 600);
-    shared.activate_view(0, (601, 301));
+    shared.activate_view(0, (601, 301), ViewOrientation::IDENTITY);
     shared.zoom_at(3.0, (123.0, 77.0));
     shared.pan_by(27.0, -16.0);
     let before = shared.current_snapshot();
@@ -105,7 +105,7 @@ fn release_fullscreen_viewer() -> Result<()> {
             shared.zoom_at(2.0, (130.0, 100.0));
             shared.pan_by(13.0, -17.0);
             // a.jpg 的最终尺寸从正式已接受视图确认，后续检查使用相同尺寸。
-            let image_size = shared.pending().view_image.unwrap().1;
+            let image_size = shared.pending().view_image.unwrap().source;
             let observed = |s: RenderSnapshot| {
                 ViewTransform::new(image_size, (s.width, s.height), s.view_mode, s.zoom, s.pan)
                     .unwrap()
@@ -251,4 +251,208 @@ fn release_fullscreen_viewer() -> Result<()> {
         Err(p) => std::panic::resume_unwind(p),
     }
     rr
+}
+
+fn owned_tile_entries(cache_root: &std::path::Path) -> Result<Vec<PathBuf>> {
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(cache_root)? {
+        let entry = entry?;
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("cache-") {
+            continue;
+        }
+        anyhow::ensure!(
+            entry.file_type()?.is_dir(),
+            "缓存条目应为普通目录：{}",
+            path.display()
+        );
+        let owner = std::fs::read(path.join("owner"))?;
+        anyhow::ensure!(
+            owner == b"PXSTILE1",
+            "缓存归属标记不匹配：{}",
+            path.display()
+        );
+        for member in std::fs::read_dir(&path)? {
+            let member = member?;
+            let member_name = member.file_name().to_string_lossy().into_owned();
+            anyhow::ensure!(
+                matches!(member_name.as_str(), "owner" | "index.bin" | "pixels.bin")
+                    && member.file_type()?.is_file(),
+                "缓存条目包含未知成员：{}",
+                member.path().display()
+            );
+        }
+        entries.push(path);
+    }
+    entries.sort();
+    Ok(entries)
+}
+
+fn run_a1_viewer_session<F>(initial: &std::path::Path, check: F) -> Result<()>
+where
+    F: FnOnce(&mut WindowContext, &ImageLoader, HWND, &Arc<Shared>) -> Result<()>,
+{
+    let (shared, _wake) = tests::test_shared()?;
+    let mut loader = ImageLoader::start(ImageBudget::default(), Arc::clone(&shared))?;
+    shared.set_ui_ready_event(loader.ready_handle());
+    let animation = loader.take_animation();
+    let mut context = tests::window_context(Arc::clone(&shared));
+    let hwnd = window::create_main_window(&mut context)?;
+    window::show_main_window(hwnd);
+    let rs = Arc::clone(&shared);
+    let raw = hwnd.0 as isize;
+    let render = thread::spawn(move || renderer::render_thread_with_animation(raw, rs, animation));
+    let result = catch_unwind(AssertUnwindSafe(|| -> Result<()> {
+        request_open(&mut context, &loader, hwnd, initial.to_path_buf())?;
+        check(&mut context, &loader, hwnd, &shared)
+    }));
+    // SAFETY: 正式 WM_CLOSE 只请求停止，Render/Worker 退出后才销毁 HWND。
+    unsafe { SendMessageW(hwnd, WM_CLOSE, None, None) };
+    loader.request_stop();
+    let render_result = render
+        .join()
+        .map_err(|_| anyhow!("A1 无人值守 Render Thread panic"))?;
+    loader.join()?;
+    if let Some(done) = shared.animation_done_handle() {
+        // SAFETY: Shared 持有完成事件，等待动画线程在销毁窗口前退出。
+        assert_eq!(unsafe { WaitForSingleObject(done, 5000) }, WAIT_OBJECT_0);
+    }
+    shared.report_animation_completion();
+    shared.join_completed_animation()?;
+    // SAFETY: 所有使用 HWND 的线程均已 join。
+    unsafe { DestroyWindow(hwnd) }?;
+    // SAFETY: 本步骤主窗口已销毁，注销同类以便同进程后续步骤重新创建干净窗口。
+    if let Ok(module) = unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None) } {
+        let _ = unsafe {
+            UnregisterClassW(
+                windows::core::w!("PixstrideStageAWindow"),
+                Some(windows::Win32::Foundation::HINSTANCE(module.0)),
+            )
+        };
+    }
+    match result {
+        Ok(r) => r?,
+        Err(p) => std::panic::resume_unwind(p),
+    }
+    render_result
+}
+
+/// 在独立隔离目录与真实 HWND/D3D11 上无人值守复现 A1 全部十项恢复与导航场景。
+#[test]
+#[ignore = "A1 Release 无人值守真窗口恢复验收；需要独立 PIXSTRIDE_TEST_ROOT 与空 PIXSTRIDE_TILE_CACHE"]
+fn release_a1_unattended_viewer_recovery() -> Result<()> {
+    let _dpi = window::fullscreen::tests::Dpi::new();
+    let test_root = std::env::var_os("PIXSTRIDE_TEST_ROOT")
+        .map(PathBuf::from)
+        .context("设置仓库外 PIXSTRIDE_TEST_ROOT")?;
+    let cache_root = std::env::var_os("PIXSTRIDE_TILE_CACHE")
+        .map(PathBuf::from)
+        .context("设置独立 PIXSTRIDE_TILE_CACHE")?;
+    std::fs::create_dir_all(&cache_root)?;
+    anyhow::ensure!(
+        std::fs::read_dir(&cache_root)?.next().is_none(),
+        "A1 无人值守验收要求空的 PIXSTRIDE_TILE_CACHE：{}",
+        cache_root.display()
+    );
+    let samples_dir = test_root.join("a1-unattended-samples");
+    samples(&samples_dir)?;
+    let large = samples_dir.join("large.png");
+    let other = samples_dir.join("large-copy.png");
+    std::fs::copy(&large, &other)?;
+
+    let check_large = |ctx: &mut WindowContext,
+                       loader: &ImageLoader,
+                       hwnd: HWND,
+                       shared: &Arc<Shared>|
+     -> Result<()> {
+        let n = |m| shared.metrics.lock().unwrap().sample_count(m);
+        tests::pump(ctx, loader, hwnd, || {
+            n(Metric::LargePreview) >= 1 && n(Metric::TileViewport) >= 1
+        })?;
+        let before = n(Metric::TileViewport);
+        shared.set_view_mode(ViewMode::NativePixels);
+        tests::pump(ctx, loader, hwnd, || n(Metric::TileViewport) > before)?;
+        let before = n(Metric::TileViewport);
+        shared.zoom_at(1.5, (160.0, 90.0));
+        shared.pan_by(1200.0, 0.0);
+        tests::pump(ctx, loader, hwnd, || n(Metric::TileViewport) > before)?;
+        let before = n(Metric::TileViewport);
+        shared.set_view_mode(ViewMode::Fit);
+        tests::pump(ctx, loader, hwnd, || n(Metric::TileViewport) > before)?;
+        Ok(())
+    };
+
+    println!("A1 STEP 01-cold");
+    run_a1_viewer_session(&large, check_large)?;
+    let entries = owned_tile_entries(&cache_root)?;
+    anyhow::ensure!(entries.len() == 1, "冷构建后应恰好有一条归属缓存");
+    let target = entries[0].clone();
+
+    println!("A1 STEP 02-warm");
+    run_a1_viewer_session(&large, check_large)?;
+    anyhow::ensure!(owned_tile_entries(&cache_root)? == vec![target.clone()]);
+
+    println!("A1 STEP 03-other-after-missing-pixels");
+    std::fs::remove_file(target.join("pixels.bin"))?;
+    run_a1_viewer_session(&other, check_large)?;
+    anyhow::ensure!(!target.exists(), "缺失 pixels.bin 的归属旧条目未被回收");
+    let after_other = owned_tile_entries(&cache_root)?;
+    anyhow::ensure!(after_other.len() == 1, "回收残缺条目后应只保留副本缓存");
+
+    println!("A1 STEP 04-reopen-original");
+    run_a1_viewer_session(&large, check_large)?;
+    anyhow::ensure!(target.exists(), "原图应能重新构建缓存");
+    anyhow::ensure!(owned_tile_entries(&cache_root)?.len() == 2);
+
+    println!("A1 STEP 05-bad-index-rebuild");
+    std::fs::write(target.join("index.bin"), b"BADINDEX")?;
+    run_a1_viewer_session(&large, check_large)?;
+    anyhow::ensure!(
+        std::fs::read(target.join("index.bin"))? != b"BADINDEX",
+        "损坏索引未完成重建"
+    );
+
+    println!("A1 STEP 06-recovered-warm");
+    run_a1_viewer_session(&large, check_large)?;
+
+    println!("A1 STEP 07-ordinary-and-gif");
+    run_a1_viewer_session(&samples_dir.join("a.jpg"), |ctx, loader, hwnd, shared| {
+        let count = |c| shared.metrics.lock().unwrap().counter(c);
+        tests::pump(ctx, loader, hwnd, || {
+            shared.metrics.lock().unwrap().presented_generation() == 1
+        })?;
+        for name in ["b.png", "c.bmp", "a.jpg"] {
+            schedule_selection(ctx, loader, samples_dir.join(name));
+            let generation = shared.image_generation();
+            tests::pump(ctx, loader, hwnd, || {
+                shared.metrics.lock().unwrap().presented_generation() == generation
+            })?;
+        }
+        schedule_selection(ctx, loader, samples_dir.join("infinite.gif"));
+        tests::pump(ctx, loader, hwnd, || {
+            count(Counter::AnimationPresented) >= 3
+        })?;
+        key(hwnd, ctx, loader, 0x20);
+        tests::pump(ctx, loader, hwnd, || count(Counter::AnimationPaused) > 0)?;
+        let before = count(Counter::AnimationPresented);
+        key(hwnd, ctx, loader, 0x20);
+        tests::pump(ctx, loader, hwnd, || {
+            count(Counter::AnimationPresented) > before
+        })?;
+        Ok(())
+    })?;
+
+    let mut payload = 0u64;
+    for entry in owned_tile_entries(&cache_root)? {
+        payload = payload
+            .checked_add(std::fs::metadata(entry.join("index.bin"))?.len())
+            .and_then(|v| v.checked_add(std::fs::metadata(entry.join("pixels.bin")).ok()?.len()))
+            .context("受管理缓存字节数统计溢出")?;
+    }
+    anyhow::ensure!(payload > 0 && payload <= 2 * 1024 * 1024 * 1024);
+    println!(
+        "A1 UNATTENDED_VIEWER_RECOVERY status=passed steps=10 managed_payload_bytes={payload}"
+    );
+    Ok(())
 }

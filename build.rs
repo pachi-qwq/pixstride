@@ -1,5 +1,7 @@
 use std::{
-    env, fs,
+    env,
+    fs::{self, File},
+    io::Write,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -35,6 +37,50 @@ fn main() {
         "PSMain",
         "ps_4_0",
     );
+    // Tile 图集走独立的实例化 VS/PS：vs_4_1 与 ps_4_1 成对，覆盖 11_0/11_1 两个特性等级。
+    compile_shader(
+        &fxc,
+        shader,
+        &out_dir.join("tile_inst_vs.cso"),
+        "VSTileArray",
+        "vs_4_1",
+    );
+    compile_shader(
+        &fxc,
+        shader,
+        &out_dir.join("tile_ps.cso"),
+        "PSTile",
+        "ps_4_1",
+    );
+    // 棋盘背景只用 SV_Position，VS 复用 VSMain（test_vs.cso）的全屏三角形，因此只额外产出一个 PS。
+    compile_shader(
+        &fxc,
+        shader,
+        &out_dir.join("checker_ps.cso"),
+        "PSChecker",
+        "ps_4_1",
+    );
+
+    // 源摘要守卫：本脚本一旦被 cargo 判为"新鲜"而跳过（跨 worktree 共用 target 时真发生过，
+    // 结果是 GPU 按旧 shader 回读报红，而源码级断言与 cargo build 全绿），生成的 .cso 就会比
+    // 源文件旧。测试用 include_str! 现读同一份源重算摘要并与这里写出的值比对：脚本不重跑，
+    // 两边就对不上，测试直接失败。摘要算法必须与 checker.rs 里的副本逐字节一致。
+    let source = fs::read(shader).unwrap_or_else(|error| panic!("读取 {shader:?} 失败：{error}"));
+    let mut digest = File::create(out_dir.join("shader_source_digest.txt"))
+        .unwrap_or_else(|error| panic!("创建源摘要文件失败：{error}"));
+    digest
+        .write_all(format!("{:016x}", fnv1a64(&source)).as_bytes())
+        .unwrap_or_else(|error| panic!("写入源摘要失败：{error}"));
+}
+
+/// FNV-1a 64 位散列。与 `src/checker.rs` 里的同名副本必须完全一致，两边任何改动都要同步。
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 fn find_fxc() -> Option<PathBuf> {

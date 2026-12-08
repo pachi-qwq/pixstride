@@ -3,11 +3,38 @@ use super::{Pixels, decoder::Patch};
 use crate::image::{check_decode_current, memory::CpuMemory};
 use anyhow::{Result, ensure};
 
+/// Disposal 2 与空画布要"恢复"成什么。
+///
+/// 这里刻意不接受任意观看器底色：可见背景是渲染层那张屏幕空间棋盘（尺寸恒 32 屏幕像素、锚在客户区
+/// 左上角，既不跟平移也不跟缩放），
+/// 唯一真相源在 `shaders/test_pattern.hlsl` 的 `PSChecker`。CPU 侧一旦把某个纯色压进画布，就会与棋盘形成
+/// 两套背景，所以 `Viewer` 只能写成 alpha 0，让 GPU 背景原样透出；
+/// 逐位一致性由 `renderer::d3d11::view_tests::release_checker_background_gpu_pixels` 回读证明。
+#[derive(Clone, Copy)]
+pub(super) enum CanvasBackground {
+    /// 观看器背景：完全透明，透出屏幕空间棋盘；不写入任何纯色。
+    Viewer,
+    /// 文件自带的背景色：GIF 的 Logical Screen Background，或 WebP ANIM 块的 Background Color。
+    /// 属于文件内容而非观看器背景。
+    Solid([u8; 4]),
+}
+
+impl CanvasBackground {
+    /// 恢复像素时写入的值。WebP 合成器（`webp.rs`）用同一个枚举处理 disposal，
+    /// 所以这里的可见性是整个 animation 模块共享的。
+    pub(super) fn pixel(self) -> [u8; 4] {
+        match self {
+            Self::Viewer => [0; 4],
+            Self::Solid(color) => color,
+        }
+    }
+}
+
 pub(super) struct Composer {
     pub(super) pixels: Pixels,
     width: u32,
     height: u32,
-    background: [u8; 4],
+    background: CanvasBackground,
     previous: Option<([u32; 4], u8, Option<Pixels>)>,
 }
 impl Composer {
@@ -15,7 +42,7 @@ impl Composer {
         pool: &CpuMemory,
         width: u32,
         height: u32,
-        background: [u8; 4],
+        background: CanvasBackground,
     ) -> Result<Self> {
         let (_, len, _) = crate::image::checked_layout(width, height, Default::default())?;
         Ok(Self {
@@ -47,6 +74,8 @@ impl Composer {
             "局部帧布局非法"
         );
         if let Some((rect, disposal, saved)) = self.previous.take() {
+            // 恢复色只取一次：Viewer 是 alpha 0（棋盘由 GPU 画），Solid 是文件自带的背景色。
+            let restore = self.background.pixel();
             for row in 0..rect[3] {
                 check_decode_current(current)?;
                 let at = (((rect[1] + row) * self.width + rect[0]) * 4) as usize;
@@ -54,7 +83,7 @@ impl Composer {
                 match disposal {
                     2 => {
                         for pixel in target.chunks_exact_mut(4) {
-                            pixel.copy_from_slice(&self.background);
+                            pixel.copy_from_slice(&restore);
                         }
                     }
                     3 => {

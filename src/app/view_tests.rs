@@ -7,12 +7,12 @@ fn accepted_selection_resets_view_but_frames_and_stale_results_do_not() -> Resul
     let (shared, _wake) = tests::test_shared()?;
     shared.resize(1001, 601);
     shared.set_image_generation(1);
-    shared.activate_view(1, (400, 200));
+    shared.activate_view(1, (400, 200), ViewOrientation::IDENTITY);
     shared.set_view_mode(ViewMode::NativePixels);
     shared.zoom_at(2.0, (123.0, 77.0));
     shared.pan_by(13.0, -17.0);
     let before = shared.current_snapshot();
-    shared.activate_view(1, (400, 200));
+    shared.activate_view(1, (400, 200), ViewOrientation::IDENTITY);
     let after = shared.current_snapshot();
     assert_eq!(
         (before.zoom, before.pan, before.sequence),
@@ -21,9 +21,13 @@ fn accepted_selection_resets_view_but_frames_and_stale_results_do_not() -> Resul
     assert_eq!(shared.image_generation(), 1);
     shared.set_image_generation(2);
     // 加载期间旧图仍有原视图；过期结果无权重置它。
-    assert!(shared.activate_view(1, (400, 200)).is_none());
+    assert!(
+        shared
+            .activate_view(1, (400, 200), ViewOrientation::IDENTITY)
+            .is_none()
+    );
     assert_eq!(shared.current_snapshot().pan, before.pan);
-    shared.activate_view(2, (200, 400));
+    shared.activate_view(2, (200, 400), ViewOrientation::IDENTITY);
     let s = shared.current_snapshot();
     assert_eq!(s.view_mode, ViewMode::NativePixels);
     assert_eq!((s.zoom, s.pan), (1.0, (0.0, 0.0)));
@@ -38,7 +42,7 @@ fn resize_and_minimize_preserve_source_center_and_user_mode() -> Result<()> {
     for mode in [ViewMode::Fit, ViewMode::NativePixels] {
         let (shared, _wake) = tests::test_shared()?;
         shared.resize(1000, 600);
-        shared.activate_view(0, (701, 1400));
+        shared.activate_view(0, (701, 1400), ViewOrientation::IDENTITY);
         shared.set_view_mode(mode);
         shared.zoom_at(3.0, (123.0, 77.0));
         shared.pan_by(37.0, -59.0);
@@ -77,17 +81,25 @@ fn progress_geometry_uses_existing_generation_watermark() -> Result<()> {
     shared.resize(800, 600);
     shared.set_navigation_generation(3, Some(1));
     assert!(shared.claim_image_generation(1));
-    shared.activate_view(1, (100, 200));
+    shared.activate_view(1, (100, 200), ViewOrientation::IDENTITY);
     shared.pan_by(37.0, 13.0);
     assert!(shared.claim_image_generation(2));
-    shared.activate_view(2, (500, 300));
+    shared.activate_view(2, (500, 300), ViewOrientation::IDENTITY);
     assert_eq!(shared.current_snapshot().pan, (0.0, 0.0));
     shared.pan_by(27.0, 19.0);
-    assert!(shared.activate_view(1, (100, 200)).is_none());
+    assert!(
+        shared
+            .activate_view(1, (100, 200), ViewOrientation::IDENTITY)
+            .is_none()
+    );
     assert_eq!(shared.current_snapshot().pan, (27.0, 19.0));
     shared.end_navigation_progress();
-    assert!(shared.activate_view(2, (500, 300)).is_none());
-    shared.activate_view(3, (400, 200));
+    assert!(
+        shared
+            .activate_view(2, (500, 300), ViewOrientation::IDENTITY)
+            .is_none()
+    );
+    shared.activate_view(3, (400, 200), ViewOrientation::IDENTITY);
     assert_eq!(shared.image_generation(), 3);
     assert_eq!(shared.current_snapshot().pan, (0.0, 0.0));
     Ok(())

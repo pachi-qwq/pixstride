@@ -1,6 +1,6 @@
 [English](stage-d3a2.md) | [简体中文](../zh-CN/stage-d3a2.md)
 
-<!-- doc-id: borderless-fullscreen; revision: 5; status: fullscreen-review -->
+<!-- doc-id: borderless-fullscreen; revision: 6; status: fullscreen-review -->
 
 # D3-a2: borderless fullscreen and window restoration
 
@@ -55,8 +55,13 @@ and [SetWindowPlacement](https://learn.microsoft.com/en-us/windows/win32/api/win
 
 F11 toggles fullscreen. Its auto-repeat messages are consumed without toggling again. Esc restores
 only an active fullscreen/recovery state; it does not add a windowed exit command. Direction-key
-release, F/1, Ctrl+O and Space keep their existing semantics. Alt+F4 uses `DefWindowProc` and the
-ordinary asynchronous WM_CLOSE path. Starting a fullscreen transaction cancels a current drag.
+release, F/1, Ctrl+O and Space keep their existing semantics. Alt+F4 closes the window through the ordinary
+asynchronous WM_CLOSE path, but not in the way a windowed app does it. Entry clears `WS_OVERLAPPEDWINDOW`,
+which also removes `WS_SYSMENU`; with no system menu, `DefWindowProc` stops translating the Alt-context F4
+keystroke into `SC_CLOSE`, and a fullscreen window could not be closed from the keyboard. The procedure now
+recognizes that keystroke itself and posts `WM_CLOSE` to its own HWND when a close is not already in progress,
+so the existing shutdown sequence runs unchanged. Before this fix the native fullscreen state test failed
+deterministically on `main`. Starting a fullscreen transaction cancels a current drag.
 
 ## Displays, DPI and view continuity
 
@@ -84,11 +89,13 @@ remain unchanged: ordinary single-image 256 MiB, shared CPU/GPU 512 MiB each, an
 Fixtures use `PIXSTRIDE_TEST_ROOT` outside Git. The private extreme PNG and its existing cache were untouched.
 The complete Rust suite passes 108 tests; 40 explicit diagnostics remain ignored by default.
 All 23 selected Windows Release diagnostics pass when run separately, including six new fullscreen
-probes/preparation commands and the 17 D3-a1 regression probes.
+probes/preparation commands and the 17 D3-a1 regression probes. Those counts are this checkpoint's record;
+the Alt+F4 fix above is covered by the existing native fullscreen state test rather than by a recount here.
+These probes now run inside the [unattended verification gate](development.md#unattended-verification-gate).
 
 | Check | Result |
 |---|---|
-| Native transactions | Normal/resized/maximized restoration; F11 repeat/Esc; same-rectangle notification deduplication; actual fullscreen client size; injected style/placement/position/frame failures, rollback and retry. |
+| Native transactions | Normal/resized/maximized restoration; F11 repeat/Esc; same-rectangle notification deduplication; actual fullscreen client size; injected style/placement/position/frame failures, rollback and retry; the Alt-context F4 keystroke reaching `WM_CLOSE` while fullscreen. |
 | Display fallback | Negative/overflow/zero geometry, simulated lost monitor identity and obsolete placement, and native movement/DPI notifications. These do not prove physical hotplug or DPI migration. |
 | GPU output | 33,644,544 pixels across eight actual window/fullscreen Swap Chain cases, independent bilinear/alpha oracle, channel tolerance 2. Device, Swap Chain and SRV identities stay unchanged; static fixture payload is 16 bytes. |
 | Viewer | 12 static and eight playing-GIF transitions, observed-center continuity, no extra static decode/upload, stable Session/Generation, pause/minimize/dialog flags, finite-loop stability, GIF/ordinary/Tile navigation and fullscreen close during playback. |
@@ -163,6 +170,10 @@ establish visual flicker, taskbar/Alt+Tab behavior, or coverage of every physica
 11. Where equipment permits, check 100%/150%/200%, mixed DPI, different resolutions, negative coordinates and monitor removal.
 12. Closing fullscreen leaves no orphan process or apparent resource growth.
 
+Item 8 predates the fullscreen close-path fix: after the frame style was cleared, Alt+F4 once failed to close
+the window, as described under “Entry, exit and input”. That report did not separately record whether Alt+F4
+was pressed while fullscreen, so this line is not manual acceptance of the fullscreen close path.
+
 The progress follow-up adds [phase and row/Tile counts](stage-c.md#first-build-feedback-on-the-d3-a2-branch)
 to the title and console, and clears the stale building title after preview acceptance. Four new default
 tests cover real phase transitions/cache hits, cancellation cleanup, deterministic notification
@@ -192,6 +203,9 @@ large-PNG build progress as separate review topics; no technical blocker requiri
 was found. The four implementation/evidence commits are retained, followed by acceptance documentation.
 
 WIC non-preemption/internal allocations, full Device
-Lost recovery, real exhaustion and long-term stability remain existing limitations. Stage C first-build
-speed/no progressive preview and historical viewport tails remain separate work. Reproduction commands
-and retained generated samples are in [development](development.md#d3-a2-fullscreen-regression).
+Lost recovery, real exhaustion and long-term stability remain existing limitations. Stage C first-build speed
+and the missing progressive preview were separate work items at this checkpoint; both were later addressed,
+and [Stage C](stage-c.md#re-measured-extreme-sample-build) records the measured outcome, including that a
+coarse overview is not a complete preview. The historical viewport tail, including the 53-sample pan figure
+that this round did not re-measure, remains separate work. Reproduction commands and retained generated
+samples are in [development](development.md#d3-a2-fullscreen-regression).

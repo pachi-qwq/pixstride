@@ -2,11 +2,82 @@
 
 use std::{
     collections::VecDeque,
+    path::PathBuf,
+    sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
 const MAX_SAMPLES_PER_METRIC: usize = 4096;
 const MAX_SLOW_IMAGE_TASKS: usize = 16;
+
+/// 冷启动探针的结果文件环境变量。值为仓库外的结果文件路径；未设置时探针整体关闭，
+/// 正式运行不写文件、不额外分配。供 `scripts/bench_cold_start.ps1` 反复启动真实进程采集。
+pub(crate) const COLD_START_ENV: &str = "PIXSTRIDE_COLD_START_PROBE";
+
+/// 进程锚点与关键节点的时间线标记。首帧延迟由多个线程共同构成（UI 建窗、Render Thread
+/// 建 Device、Loader 线程读身份与解码），单个 `Metric` 分不到进程起点上，因此这里只记录
+/// "自锚点起的微秒数"，段间差由外部脚本推导。
+struct ColdStartTrace {
+    anchor: Instant,
+    marker_path: PathBuf,
+    /// 标记按记录顺序追加；三个线程共用同一 `Instant` 锚点，故只需对 Vec 加锁。
+    marks: Mutex<Vec<(&'static str, u64)>>,
+}
+
+/// 进程级单例。`Option` 区分"探针未启用"（None）与"已启用但尚无标记"（Some）。
+static COLD_START: OnceLock<Option<ColdStartTrace>> = OnceLock::new();
+
+/// 在 `app::run` 入口登记探针并返回进程锚点；锚点同时用作原 `process_started`。
+pub(crate) fn cold_start_begin(marker_path: Option<PathBuf>) -> Instant {
+    let anchor = Instant::now();
+    let trace = marker_path.map(|marker_path| ColdStartTrace {
+        anchor,
+        marker_path,
+        marks: Mutex::new(Vec::new()),
+    });
+    // OnceLock 只接受首次登记；重复调用（多模态测试夹具）保持首个锚点不变。
+    let _ = COLD_START.set(trace);
+    anchor
+}
+
+/// 探针是否启用。调用方据此决定是否执行退出等副作用。
+pub(crate) fn cold_start_active() -> bool {
+    matches!(COLD_START.get(), Some(Some(_)))
+}
+
+/// 记录一个时间线标记（自锚点起的微秒）。探针关闭时为空操作。
+pub(crate) fn cold_start_mark(name: &'static str) {
+    let Some(Some(trace)) = COLD_START.get() else {
+        return;
+    };
+    let elapsed_us = trace.anchor.elapsed().as_micros().min(u64::MAX as u128) as u64;
+    trace
+        .marks
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((name, elapsed_us));
+}
+
+/// 把时间线写成 `COLDSTART key=value` 行。返回是否写出成功。
+pub(crate) fn cold_start_dump() -> bool {
+    let Some(Some(trace)) = COLD_START.get() else {
+        return false;
+    };
+    let marks = trace
+        .marks
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let total_us = trace.anchor.elapsed().as_micros().min(u64::MAX as u128) as u64;
+    let mut text = format!("COLDSTART total_us={total_us}\n");
+    for (name, elapsed_us) in marks {
+        let _ = std::fmt::Write::write_fmt(
+            &mut text,
+            format_args!("COLDSTART {name}_us={elapsed_us}\n"),
+        );
+    }
+    std::fs::write(&trace.marker_path, text).is_ok()
+}
 
 /// 最多保留 16 条关联记录，包含最近 8 条及更早记录中最慢的 8 条；只在退出时输出。
 #[derive(Default)]
@@ -672,6 +743,28 @@ impl Metrics {
     #[cfg(test)]
     pub(crate) fn last_sample_us(&self, metric: Metric) -> Option<u64> {
         self.samples[metric.index()].values_us.back().copied()
+    }
+
+    /// 供 Release 性能探针读取一条指标的完整样本分布。窗口有界（每条指标最多 4096 个样本），
+    /// 探针自身的样本数远低于该上界，因此读到的就是本次运行的全部记录。
+    #[cfg(test)]
+    pub(crate) fn samples_us(&self, metric: Metric) -> Vec<u64> {
+        self.samples[metric.index()]
+            .values_us
+            .iter()
+            .copied()
+            .collect()
+    }
+
+    /// 当前与峰值的 CPU/GPU 缓存驻留字节，供探针核对文档化的 512 MiB 预算口径。
+    #[cfg(test)]
+    pub(crate) fn cache_bytes(&self) -> (u64, u64, u64, u64) {
+        (
+            self.cpu_cache_bytes,
+            self.gpu_cache_bytes,
+            self.peak_cpu_cache_bytes,
+            self.peak_gpu_cache_bytes,
+        )
     }
 
     pub(crate) fn increment(&mut self, counter: Counter) {

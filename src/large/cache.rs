@@ -1,30 +1,51 @@
-//! 顺序扫描一次 PNG，构建带边框的原始 PBGRA8 分块金字塔；只有完整校验并原子发布的缓存可复用。
+//! 顺序扫描一次超大图片（PNG / JPEG / TIFF 首页），构建带边框的原始 PBGRA8 分块金字塔；
+//! 只有完整校验并原子发布的缓存可复用。
 
-use super::stream::{self, PngSize, StreamBudget};
+use super::overview::{self, OverviewSink};
+use super::stream::{self, StreamBudget, StreamSize};
 use anyhow::{Context, Result, ensure};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     os::windows::{
         ffi::OsStrExt,
-        fs::{MetadataExt, OpenOptionsExt},
+        fs::{FileExt, MetadataExt, OpenOptionsExt},
+        io::AsRawHandle,
     },
     path::{Path, PathBuf},
-    sync::Mutex,
     time::{Duration, Instant, UNIX_EPOCH},
 };
 
 const MAGIC: &[u8; 8] = b"PXSTILE1";
-const VERSION: u32 = 1;
+/// v2：`pixels.bin` 是纯追加日志，Tile 用有序 run 表定位字节；v1 的预分配单段布局不能复用。
+/// v3：index 固定头新增源图原生 EXIF 方向（u32，1..=8）。v2 没有这个字段，头部布局也不同，
+/// 复用旧索引就等于按"方向 1"画一张本该旋转的图——所以旧版本一律按格式不兼容处理并重建。
+const VERSION: u32 = 3;
 const MAX_TILES: usize = 262_144;
 const MAX_INDEX: u64 = 16 * 1024 * 1024;
+/// index 里 run 数的前缀：小于 0xFF 直接写 u8，否则写 0xFF 逃逸再加 u16。
+const RUN_COUNT_ESCAPE: u8 = u8::MAX;
+/// 每瓦片固定字段：level/x/y/width/height/crc，各 u32。
+const TILE_ENTRY_FIXED: usize = 6 * 4;
+/// 每段固定字段：offset u64 + len u32。
+const RUN_ENTRY: usize = 8 + 4;
+/// index 固定头：magic + version/edge/width/height/orientation/tile 数/路径长度
+/// + 源长度 + 修改时间 + 三处采样。`orientation` 是 v3 新增的原生 EXIF 方向（1..=8）。
+const INDEX_HEADER_FIXED: usize = 8 + 7 * 4 + 8 + 16 + 3 * 4;
 
 /// 磁盘和 Builder 有独立预算；超过 2 GiB 的覆盖值只能在负责人批准后配置。
+///
+/// builder_bytes 的口径（`price_build` 计费与 `CacheReport::builder_owned_bytes` 同一条线）：
+/// 解码器 allowance（`StreamBudget::decoder_bytes`）+ 行/瓦片自有缓冲 + index 与 run 表 +
+/// 4 MiB 安全余量 + 构建期粗览预览缓冲（`overview::OVERVIEW_BUDGET_BYTES` 为硬上界，实际按
+/// 当前几何 = ceil(长边/f)² ×4 ≤ 4 MiB 计费；仅冷构建路径分配，暖命中与测试路径留空占位）。
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CacheBudget {
     pub(crate) disk_bytes: u64,
     pub(crate) builder_bytes: usize,
     pub(crate) tile_edge: u32,
+    /// 单个 run 允许缓冲的 Tile 行数上限；实际行批由 strip_budget 反推，不会超过它。
+    run_rows: u32,
 }
 impl Default for CacheBudget {
     fn default() -> Self {
@@ -32,6 +53,7 @@ impl Default for CacheBudget {
             disk_bytes: 2 * 1024 * 1024 * 1024,
             builder_bytes: 128 * 1024 * 1024,
             tile_edge: 1024,
+            run_rows: 256,
         }
     }
 }
@@ -46,7 +68,14 @@ pub(crate) struct Level {
     pub(crate) rows: u32,
 }
 
-/// 固定索引条目；offset/length 均为 u64，像素包含四边各一个采样边框。
+/// 追加日志中的一段连续字节；同一 Tile 的 run 按写入顺序排列，全局偏移只增不减。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Run {
+    pub(crate) offset: u64,
+    pub(crate) len: u32,
+}
+
+/// 固定索引条目；像素包含四边各一个采样边框，`length` 恒等于 run 表各段长度之和。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Tile {
     pub(crate) level: u32,
@@ -54,25 +83,32 @@ pub(crate) struct Tile {
     pub(crate) y: u32,
     pub(crate) width: u32,
     pub(crate) height: u32,
-    pub(crate) offset: u64,
     pub(crate) length: u64,
+    /// 瓦片像素在 `pixels.bin` 里的分段位置；构建期由 RowWriter 顺序追加，暖打开时从 index 还原。
+    pub(crate) runs: Vec<Run>,
     pub(crate) crc: u32,
 }
 
-/// 只含有界索引与几何信息，不含整层像素。
+/// 只含有界索引与几何信息，不含整层像素。`size` 连同源图原生 EXIF 方向一起被携带，
+/// 金字塔本身永远是**解码序**的瓦片网格：方向不改层级、瓦片数量与像素字节，只随索引落盘，
+/// 由渲染侧复合。
 #[derive(Clone, Debug)]
 pub(crate) struct Plan {
-    pub(crate) size: PngSize,
+    pub(crate) size: StreamSize,
     pub(crate) edge: u32,
     pub(crate) levels: Vec<Level>,
     pub(crate) tiles: Vec<Tile>,
+    /// 全部瓦片字节之和，也就是 `pixels.bin` 应有的长度：既用于磁盘准入，也用于"未写满即失败"断言。
     pub(crate) bytes: u64,
 }
 impl Plan {
-    /// 只生成有界索引，检查尺寸、Tile 数和 u64 偏移；不分配图片像素。
-    pub(crate) fn new(size: PngSize, edge: u32) -> Result<Self> {
+    /// 只生成有界索引与几何，检查尺寸、Tile 数和 u64 总长度；不分配图片像素，也不预先决定文件偏移。
+    pub(crate) fn new(size: StreamSize, edge: u32) -> Result<Self> {
         ensure!([512, 1024, 2048].contains(&edge), "不支持的 Tile 尺寸");
-        stream::row_layout(size, StreamBudget::default())?;
+        // 索引只保存几何与原生方向，不保存容器种类，所以这里的越界提示只能说"大图"：真正的容器
+        // 文案在 `stream::inspect` 里给出，那条一定先于本函数运行（构建路径先 inspect 再建 Plan）。
+        // 行预算按原生宽度算：方向只改显示而不改解码序的行形状。
+        stream::layout_any(size, StreamBudget::default())?;
         let mut levels = Vec::new();
         let mut tiles = Vec::new();
         let mut bytes = 0u64;
@@ -110,8 +146,8 @@ impl Plan {
                         y,
                         width: w,
                         height: h,
-                        offset: bytes,
                         length,
+                        runs: Vec::new(),
                         crc: 0,
                     });
                     bytes = bytes.checked_add(length).context("缓存大小溢出")?;
@@ -195,19 +231,32 @@ pub(crate) fn ensure_local(path: &Path) -> Result<()> {
 }
 
 /// 属性预检不打开像素流，供源身份检查在 canonicalize 之前共用。
+///
+/// 文案不再写 PNG：超大图流式路径现在同时接 PNG、JPEG 与 TIFF，同一句门槛提示对三种容器
+/// 都必须是真的。
 pub(crate) fn check_local_attributes(attrs: u32) -> Result<()> {
     ensure!(
         attrs & (0x1000 | 0x40000 | 0x400000) == 0,
-        "PNG 不在本地或需要云端取回；请先自行确认下载，不会自动读取"
+        "大图不在本地或需要云端取回；请先自行确认下载，不会自动读取"
     );
     Ok(())
 }
 
-/// 已发布缓存持有只读 File，拒绝其他实例删除该数据文件；Mutex 只在 Tile I/O 线程使用。
+/// 只回答"文件是否已经驻留在本地"，不产生错误。
+///
+/// 路由预检用它来决定要不要读容器头：云端占位文件的句柄访问会触发按需取回，`ensure_local`
+/// 的硬门槛对本来就能被 WIC 正常打开的普通 JPEG/TIFF 是新增加的限制，所以那些文件继续走
+/// 普通路径，这里只做布尔判断。
+pub(crate) fn resides_local(path: &Path) -> bool {
+    fs::metadata(path)
+        .is_ok_and(|metadata| metadata.file_attributes() & (0x1000 | 0x40000 | 0x400000) == 0)
+}
+
+/// 已发布缓存持有只读 File，拒绝其他实例删除该数据文件；通过 Windows `seek_read` 支持无锁并发读取。
 #[derive(Debug)]
 pub(crate) struct DiskCache {
     pub(crate) plan: Plan,
-    file: Mutex<File>,
+    file: File,
     pub(crate) directory: PathBuf,
 }
 
@@ -225,10 +274,17 @@ impl DiskCache {
         self.read_tile_profiled(id).map(|(pixels, _)| pixels)
     }
     /// 分离分配、文件锁/Seek/Read 和 CRC；文件阶段仍包含 OS 缓存与调度等待。
+    /// 瓦片在追加日志里可能跨多段，逐段各做一次无锁 `seek_read`，段间仍可与其他 Tile 的读取并行。
     pub(crate) fn read_tile_profiled(&self, id: usize) -> Result<(TilePixels, ReadProfile)> {
         let t = self.plan.tiles.get(id).context("Tile 索引越界")?;
+        let length = usize::try_from(t.length)?;
         let at = Instant::now();
-        let mut bytes = stream::allocated(usize::try_from(t.length)?)?;
+        // 预留容量但跳过 4 MiB 级零填充：每个字节都会被下面的分段读取原样覆盖，
+        // memset 只会立即被冲掉，纯属浪费一次全瓦片带宽。
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(length)
+            .context("像素/缓存内存分配失败")?;
         let allocation = at.elapsed();
         let at = Instant::now();
         #[cfg(test)]
@@ -239,17 +295,39 @@ impl DiskCache {
             // 只供独立 Release 诊断模拟慢存储，不存在于正式可执行文件，也不冒充真实磁盘耗时。
             std::thread::sleep(Duration::from_millis(delay.min(100)));
         }
-        let mut file = self
-            .file
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Tile 文件锁已损坏"))?;
-        file.seek(SeekFrom::Start(t.offset))?;
-        file.read_exact(&mut bytes)?;
-        drop(file);
+        let spare = bytes.spare_capacity_mut();
+        ensure!(spare.len() >= length, "Tile 预留容量不足");
+        // SAFETY: 循环保证先把 spare[..length] 的每个字节用磁盘数据完整初始化，才在下方
+        // set_len 之前不暴露给任何读取方；任一 read_exact_at 失败都会提前返回，Vec 的 len
+        // 保持 0，未初始化容量从未成为可见内容，Drop 也不读取字节。指针只把
+        // MaybeUninit<u8> 切片按 run 边界切成互不重叠的 &mut [u8]，不越界、无别名。
+        let buffer =
+            unsafe { std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<u8>(), length) };
+        let mut rest = buffer;
+        for run in &t.runs {
+            let len = usize::try_from(run.len)?;
+            ensure!(len <= rest.len(), "Tile 分段长度与索引不符");
+            let (head, tail) = rest.split_at_mut(len);
+            read_exact_at(&self.file, run.offset, head)?;
+            rest = tail;
+        }
+        ensure!(rest.is_empty(), "Tile 分段总长与瓦片字节数不符");
+        // SAFETY: 到这里 buffer 的全部 length 个字节都已由 read_exact_at 写入磁盘数据。
+        unsafe { bytes.set_len(length) };
         let file_read = at.elapsed();
         let at = Instant::now();
+        // 行内 CRC 语义不变：一次校验覆盖瓦片全部字节，这里按 run 表逐段累计。
+        let mut hasher = crc32fast::Hasher::new();
+        let mut rest = bytes.as_slice();
+        for run in &t.runs {
+            let len = usize::try_from(run.len)?;
+            ensure!(len <= rest.len(), "Tile 分段长度与索引不符");
+            let (head, tail) = rest.split_at(len);
+            hasher.update(head);
+            rest = tail;
+        }
         ensure!(
-            crc32fast::hash(&bytes) == t.crc,
+            hasher.finalize() == t.crc,
             "Tile CRC 校验失败，请清理该图片缓存后重建"
         );
         let crc = at.elapsed();
@@ -296,10 +374,431 @@ pub(crate) struct WriteProfile {
     pub(crate) elapsed: Duration,
 }
 
-/// 借用单个输出流，统计每行 Seek/Write；不增加缓存或改变持久化语义。
+/// 单个活动 Tile 的行批缓冲；攒满一个行批就整体追加到日志末尾。
+struct TileSlot {
+    /// 下一条期望写入的 Tile 行号，用于守住严格单调的行序。
+    next_row: u32,
+    /// 当前缓冲内已有的行数。
+    rows: u32,
+    buf: Vec<u8>,
+}
+
+/// 借用单个输出流，把每个 Tile 已积累的行批按写入顺序纯追加到 EOF，并在行内累计 CRC32。
+///
+/// v2 布局取消了预分配偏移：run 表边写边记录，构建期只剩顺序写，机械盘不再为每次刷盘寻道。
+/// 行批 `run_rows` 由 strip_budget 反推，缓冲峰值 = Σ 每层并发列数 ×（行批 + 交接余量）× 该层最宽行字节。
 struct RowWriter<'a, W> {
     output: &'a mut W,
     profile: WriteProfile,
+    slots: Vec<Option<TileSlot>>,
+    hashers: Vec<crc32fast::Hasher>,
+    /// 每瓦片已落盘的分段表，写入顺序即文件顺序；finalize 时搬进 Plan 供 index 编码。
+    runs: Vec<Vec<Run>>,
+    /// 每层一个缓冲池：同层槽位容量一致，瓦片写完后缓冲直接回池复用。
+    pool: Vec<Vec<Vec<u8>>>,
+    /// 每层单个行批缓冲的字节上界。
+    batch_bytes: Vec<usize>,
+    strip_budget: usize,
+    live_bytes: usize,
+    run_rows: u32,
+    /// 追加写游标，恒等于已落盘像素字节数，也就是下一次追加的偏移。
+    append_at: u64,
+    padded: Vec<u8>,
+    previous: Vec<Vec<u8>>,
+    has_previous: Vec<bool>,
+    smaller: Vec<Vec<u8>>,
+}
+
+/// 每层最宽 Tile 的行字节数；最后一列更窄，按上界预留才能让整批始终装得下。
+fn level_row_bytes(plan: &Plan) -> Vec<usize> {
+    plan.levels
+        .iter()
+        .map(|l| (l.width.min(plan.edge) as usize + 2) * 4)
+        .collect()
+}
+
+/// 同一层的所有列同进同退（每条源行都会推进本层当前带的每一列），所以峰值只是一列一个缓冲，
+/// 再加上新旧两条带交接时那条带里尚未刷掉的过渡行；按并发列数分摊才不会把行批压成几 KB 的碎片。
+fn buffer_peak(run_rows: u32, columns: &[u32], row_bytes: &[usize]) -> usize {
+    columns
+        .iter()
+        .zip(row_bytes)
+        .map(|(cols, rb)| {
+            (run_rows as usize + 2)
+                .saturating_mul(*cols as usize)
+                .saturating_mul(*rb)
+        })
+        .sum()
+}
+
+/// 瓦片会被切成几段：满一个行批追加一次，写完最后一行再追加尾批，所以是行数向上取整。
+fn runs_per_tile(rows: u32, run_rows: u32) -> usize {
+    u64::from(rows).div_ceil(u64::from(run_rows.max(1))) as usize
+}
+
+/// run 数前缀长度：小于逃逸值写 u8，否则 u8 + u16。
+fn run_prefix_len(runs: usize) -> usize {
+    if runs < RUN_COUNT_ESCAPE as usize {
+        1
+    } else {
+        3
+    }
+}
+
+/// 由行批算 index 字节数与 run 表堆占用；字段宽度与 `encode` 共用同一套常量。
+fn cost_of_run_rows(plan: &Plan, stamp: &Stamp, run_rows: u32) -> (u64, usize) {
+    let mut index = (INDEX_HEADER_FIXED + stamp.path.len() + 4) as u64;
+    let mut run_heap = 0usize;
+    for l in &plan.levels {
+        // 同一层只有满带和最后一条短带两种行高，按带分组计费即可覆盖全部瓦片。
+        let full_rows = plan.edge + 2;
+        let last_rows = l.height - (l.rows - 1) * plan.edge + 2;
+        for (tiles, rows) in [
+            (u64::from(l.columns) * u64::from(l.rows - 1), full_rows),
+            (u64::from(l.columns), last_rows),
+        ] {
+            if tiles == 0 {
+                continue;
+            }
+            // 计费比理论值多留一段：缓冲升级失败时允许提前追加，发布时按零补齐到计费字节，
+            // 落盘载荷就恒等于准入需求，不会因为分段略多而突破磁盘预算。
+            let runs = runs_per_tile(rows, run_rows) + 1;
+            let entry = TILE_ENTRY_FIXED as u64
+                + run_prefix_len(runs) as u64
+                + RUN_ENTRY as u64 * runs as u64;
+            index += entry * tiles;
+            run_heap += (runs * size_of::<Run>()) * tiles as usize;
+        }
+    }
+    (index, run_heap)
+}
+
+/// 一次构建的定价：行批、含 run 表的 index 字节数、Builder 自有内存与行批缓冲预算。
+/// 磁盘准入和恢复测试必须共用它，否则"落盘载荷恰好等于准入需求"这类断言会和实际发布尺寸脱节。
+#[derive(Clone, Copy, Debug)]
+struct Pricing {
+    run_rows: u32,
+    index_bytes: u64,
+    builder_owned: usize,
+    strip_budget: usize,
+}
+
+/// 按几何与预算定价。index 的 run 表大小依赖行批，行批又依赖预算，所以三者一起算出来。
+fn price_build(plan: &Plan, stamp: &Stamp, budget: &CacheBudget) -> Result<Pricing> {
+    let owned_rows: usize = plan.levels.iter().map(|l| l.width as usize * 4 * 8).sum();
+    let max_tile = plan
+        .tiles
+        .iter()
+        .map(|t| t.length as usize)
+        .max()
+        .unwrap_or(0);
+    // 不含 index 与 run 表的自有内存：两者大小都取决于行批，这里先按几何与索引数组计费。
+    let fixed_owned = owned_rows
+        .checked_add(max_tile)
+        .and_then(|v| {
+            v.checked_add(
+                plan.tiles
+                    .capacity()
+                    .checked_mul(std::mem::size_of::<Tile>() * 2)?,
+            )
+        })
+        .and_then(|v| {
+            v.checked_add(
+                plan.levels
+                    .capacity()
+                    .checked_mul(std::mem::size_of::<Level>() * 2)?,
+            )
+        })
+        .context("Builder 内存溢出")?;
+    // 留出 4 MiB 安全余量；其余可用于行批缓冲、run 表与 index，严格不突破 Builder 预算。
+    let strip_ceiling = budget
+        .builder_bytes
+        .saturating_sub(StreamBudget::default().decoder_bytes)
+        .saturating_sub(4 * 1024 * 1024);
+    // 构建期粗览预览的固定 CPU 缓冲按当前几何的实际上界计费（≤ overview::OVERVIEW_BUDGET_BYTES）；
+    // 该缓冲只在带 sink 的冷构建路径真正分配，此处统一计费保证测试与生产共用同一预算口径。
+    let overview_bytes = overview::budget_bytes(plan.size);
+    let run_rows = fit_run_rows(
+        plan,
+        stamp,
+        strip_ceiling,
+        fixed_owned,
+        budget.run_rows,
+        overview_bytes,
+    );
+    let (index_bytes, run_heap) = cost_of_run_rows(plan, stamp, run_rows);
+    let builder_owned = fixed_owned
+        .checked_add(index_bytes as usize)
+        .and_then(|v| v.checked_add(run_heap))
+        .and_then(|v| v.checked_add(overview_bytes))
+        .context("Builder 内存溢出")?;
+    let strip_budget = strip_ceiling.saturating_sub(builder_owned);
+    Ok(Pricing {
+        run_rows,
+        index_bytes,
+        builder_owned,
+        strip_budget,
+    })
+}
+
+/// 反推行批：行批越大写块越大，但缓冲峰值、run 表、index 和粗览预览缓冲都要留在 Builder 预算内。
+/// 从上限往下取第一个装得下的行批；更小的行批只会减少缓冲，逐项试下去必然收敛。
+/// `overview_bytes` 与 `price_build` 的 builder_owned 同一口径，保证定价行批不会被
+/// `RowWriter::new` 的 strip_budget 二次收紧——两者不一致时 index 会超过准入计费。
+#[allow(clippy::too_many_arguments)]
+fn fit_run_rows(
+    plan: &Plan,
+    stamp: &Stamp,
+    strip_ceiling: usize,
+    fixed_owned: usize,
+    limit: u32,
+    overview_bytes: usize,
+) -> u32 {
+    let columns: Vec<u32> = plan.levels.iter().map(|l| l.columns).collect();
+    let row_bytes = level_row_bytes(plan);
+    let cap = limit.clamp(1, plan.edge + 2);
+    for run_rows in (1..=cap).rev() {
+        let (index_bytes, run_heap) = cost_of_run_rows(plan, stamp, run_rows);
+        let peak = buffer_peak(run_rows, &columns, &row_bytes);
+        if peak
+            .saturating_add(run_heap)
+            .saturating_add(fixed_owned)
+            .saturating_add(index_bytes as usize)
+            .saturating_add(overview_bytes)
+            <= strip_ceiling
+        {
+            return run_rows;
+        }
+    }
+    1
+}
+
+impl<'a, W: Write> RowWriter<'a, W> {
+    fn new(
+        plan: &Plan,
+        output: &'a mut W,
+        strip_budget: usize,
+        run_rows_limit: u32,
+    ) -> Result<Self> {
+        let count = plan.tiles.len();
+        let columns: Vec<u32> = plan.levels.iter().map(|l| l.columns).collect();
+        let row_bytes = level_row_bytes(plan);
+        // 调用方给出行批上限；若缓冲峰值装不进 strip_budget，就在更小的行批处收紧，绝不超支。
+        let mut run_rows = run_rows_limit.max(1).clamp(1, plan.edge + 2);
+        while run_rows > 1 && buffer_peak(run_rows, &columns, &row_bytes) > strip_budget {
+            run_rows -= 1;
+        }
+        let batch_bytes: Vec<usize> = row_bytes
+            .iter()
+            .map(|rb| (*rb).max(1) * run_rows as usize)
+            .collect();
+        let mut slots = Vec::new();
+        slots
+            .try_reserve_exact(count)
+            .context("Tile 写入槽分配失败")?;
+        slots.resize_with(count, || None);
+        let mut hashers = Vec::new();
+        hashers
+            .try_reserve_exact(count)
+            .context("Tile 行内 CRC 分配失败")?;
+        hashers.resize_with(count, crc32fast::Hasher::new);
+        let mut runs = Vec::new();
+        runs.try_reserve_exact(count)
+            .context("Tile 分段表分配失败")?;
+        runs.resize_with(count, Vec::new);
+        let mut pool = Vec::with_capacity(plan.levels.len());
+        pool.resize_with(plan.levels.len(), Vec::new);
+        let max_stride = (plan.edge as usize + 2) * 4;
+        let padded = stream::allocated(max_stride)?;
+        let mut previous = Vec::with_capacity(plan.levels.len());
+        let mut smaller = Vec::with_capacity(plan.levels.len());
+        for (i, l) in plan.levels.iter().enumerate() {
+            if i + 1 < plan.levels.len() {
+                previous.push(stream::allocated(l.width as usize * 4)?);
+                smaller.push(stream::allocated(plan.levels[i + 1].width as usize * 4)?);
+            } else {
+                previous.push(Vec::new());
+                smaller.push(Vec::new());
+            }
+        }
+        Ok(Self {
+            output,
+            profile: WriteProfile::default(),
+            slots,
+            hashers,
+            runs,
+            pool,
+            batch_bytes,
+            strip_budget,
+            live_bytes: 0,
+            run_rows,
+            append_at: 0,
+            padded,
+            previous,
+            has_previous: vec![false; plan.levels.len()],
+            smaller,
+        })
+    }
+
+    /// 把一个瓦片已积累的行批整体追加到 EOF，并在 run 表记下这一段。
+    /// 瓦片写完最后一行时顺带把缓冲回收到本层池内，活动缓冲数因此不会超过 buffer_peak 的并发上界。
+    fn flush_slot(&mut self, id: usize, level: usize, last_row: u32) -> Result<()> {
+        let Some(slot) = self.slots[id].as_mut() else {
+            return Ok(());
+        };
+        if slot.buf.is_empty() {
+            return Ok(());
+        }
+        let len = slot.buf.len();
+        ensure!(len <= u32::MAX as usize, "单个 run 长度超过索引上限");
+        let at = Instant::now();
+        self.output.write_all(&slot.buf)?;
+        self.profile.elapsed += at.elapsed();
+        self.profile.calls += 1;
+        self.profile.bytes += len as u64;
+        self.runs[id].push(Run {
+            offset: self.append_at,
+            len: len as u32,
+        });
+        self.append_at += len as u64;
+        slot.buf.clear();
+        slot.rows = 0;
+        if slot.next_row >= last_row {
+            if let Some(slot) = self.slots[id].take() {
+                if slot.buf.capacity() > 0 {
+                    self.pool[level].push(slot.buf);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 取一个本层缓冲：优先接管池里的整批缓冲；池空时只先占一行。带末交接会让新旧两条带同时存在，
+    /// 新带先按单行占位，等上一带在同一源行里刷完回池后再升级成整批，峰值就压回"每层一条带"的量级。
+    fn take_buffer(&mut self, level: usize, stride: usize) -> Vec<u8> {
+        if let Some(buf) = self.pool[level].pop() {
+            return buf;
+        }
+        let mut buf = Vec::new();
+        if buf.try_reserve_exact(stride).is_ok() {
+            self.live_bytes = self.live_bytes.saturating_add(buf.capacity());
+        }
+        buf
+    }
+
+    /// 把单行缓冲升级成整批缓冲：接管池里的整批缓冲，或按剩余预算就地扩容。返回 false 表示拿不到容量。
+    fn promote_buffer(&mut self, id: usize, level: usize) -> bool {
+        let batch = self.batch_bytes[level];
+        let Some(slot) = self.slots[id].as_mut() else {
+            return false;
+        };
+        if slot.buf.capacity() >= batch {
+            return false;
+        }
+        if let Some(mut big) = self.pool[level].pop() {
+            big.extend_from_slice(&slot.buf);
+            self.live_bytes = self
+                .live_bytes
+                .saturating_add(big.capacity())
+                .saturating_sub(slot.buf.capacity());
+            slot.buf = big;
+            return true;
+        }
+        let old = slot.buf.capacity();
+        // 已经计入预算的容量可以先扣掉，只有新增部分才受 strip_budget 约束。
+        if batch.saturating_sub(old) > self.strip_budget.saturating_sub(self.live_bytes) {
+            return false;
+        }
+        let extra = batch.saturating_sub(slot.buf.len());
+        if slot.buf.try_reserve_exact(extra).is_err() {
+            return false;
+        }
+        self.live_bytes = self
+            .live_bytes
+            .saturating_add(slot.buf.capacity())
+            .saturating_sub(old);
+        true
+    }
+
+    fn write_row(&mut self, plan: &Plan, id: usize, y: u32, row: &[u8]) -> Result<()> {
+        let tile = &plan.tiles[id];
+        let stride = (tile.width as usize + 2) * 4;
+        ensure!(
+            row.len() == stride && y < tile.height + 2,
+            "Tile 行布局错误"
+        );
+        let level = tile.level as usize;
+        let last_row = tile.height + 2;
+
+        // 严格验证单调行序，保证行内 CRC32 与整块落盘字节完全一致，run 边界也只落在整行上。
+        match self.slots[id].as_ref() {
+            Some(slot) => ensure!(slot.next_row == y, "Tile 行写入顺序非法"),
+            None => ensure!(y == 0, "Tile 首行必须从 0 开始"),
+        }
+        self.hashers[id].update(row);
+        if self.slots[id].is_none() {
+            let buf = self.take_buffer(level, stride);
+            self.slots[id] = Some(TileSlot {
+                next_row: y,
+                rows: 0,
+                buf,
+            });
+        }
+        // 缓冲装不下下一行就先升级成整批；实在拿不到容量才提前追加，宁可写小块也不能突破 Builder 预算。
+        let short = self.slots[id]
+            .as_ref()
+            .is_some_and(|s| s.buf.len() + stride > s.buf.capacity());
+        if short && !self.promote_buffer(id, level) {
+            self.flush_slot(id, level, last_row)?;
+            let slot = self.slots[id].as_mut().expect("写入槽刚建立");
+            if slot.buf.capacity() < stride {
+                slot.buf
+                    .try_reserve_exact(stride)
+                    .context("Tile 行批缓冲内存分配失败")?;
+                self.live_bytes = self.live_bytes.saturating_add(slot.buf.capacity());
+            }
+        }
+        {
+            let slot = self.slots[id].as_mut().expect("写入槽刚建立");
+            slot.buf.extend_from_slice(row);
+            slot.rows += 1;
+            slot.next_row += 1;
+        }
+        // 攒满一个行批、或写完最后一行，就把缓冲整段追加到 EOF：追加布局不需要回写，也就没有空洞。
+        let flush_now = self.slots[id]
+            .as_ref()
+            .is_some_and(|s| s.next_row >= last_row || s.rows >= self.run_rows);
+        if flush_now {
+            self.flush_slot(id, level, last_row)?;
+        }
+        Ok(())
+    }
+
+    /// 刷掉残留行批，把 run 表与整块 CRC 写回 Plan，并断言每块瓦片和整条日志都写满计划字节。
+    fn finalize_crcs(mut self, plan: &mut Plan) -> Result<WriteProfile> {
+        for (id, tile) in plan.tiles.iter_mut().enumerate() {
+            let (level, last_row) = (tile.level as usize, tile.height + 2);
+            if self.slots[id].is_some() {
+                self.flush_slot(id, level, last_row)?;
+            }
+            let written: u64 = self.runs[id].iter().map(|r| u64::from(r.len)).sum();
+            ensure!(
+                written == tile.length,
+                "Tile {id} 未完整写入所有行：已写 {written}/{} 字节",
+                tile.length
+            );
+            let hasher = std::mem::take(&mut self.hashers[id]);
+            tile.crc = hasher.finalize();
+            tile.runs = std::mem::take(&mut self.runs[id]);
+        }
+        ensure!(
+            self.append_at == plan.bytes,
+            "像素日志只写入 {} 字节，与计划的 {} 字节不符",
+            self.append_at,
+            plan.bytes
+        );
+        Ok(self.profile)
+    }
 }
 
 /// 本次构建或复用的应用侧测量。cache_hit 不表示所有 Tile 已载入 RAM/VRAM。
@@ -310,16 +809,21 @@ pub(crate) struct CacheReport {
     pub(crate) scan: Option<stream::StreamReport>,
     pub(crate) builder_owned_bytes: usize,
     pub(crate) phases: BuildProfile,
+    /// 构建期粗览预览的成功发布次数；未挂 sink 或暖命中路径为 0。
+    pub(crate) preview_publishes: u32,
 }
 
 fn encode(stamp: &Stamp, plan: &Plan) -> Result<Vec<u8>> {
     let mut b = Vec::new();
     b.extend_from_slice(MAGIC);
+    // 头部字段的**顺序与数量**就是 `INDEX_HEADER_FIXED` 计的那一段，`open_cache` 按同一顺序读回；
+    // `orientation` 是 v3 新增的原生 EXIF 方向，读回时再硬校验一次 1..=8。
     for n in [
         VERSION,
         plan.edge,
         plan.size.width,
         plan.size.height,
+        u32::from(plan.size.exif_orientation()),
         plan.tiles.len() as u32,
         stamp.path.len() as u32,
     ] {
@@ -335,14 +839,40 @@ fn encode(stamp: &Stamp, plan: &Plan) -> Result<Vec<u8>> {
         for n in [t.level, t.x, t.y, t.width, t.height] {
             b.extend_from_slice(&n.to_le_bytes());
         }
-        b.extend_from_slice(&t.offset.to_le_bytes());
-        b.extend_from_slice(&t.length.to_le_bytes());
         b.extend_from_slice(&t.crc.to_le_bytes());
+        // run 数小于 0xFF 时直接写 u8，否则写逃逸字节再跟 u16；每段是 (offset u64, len u32)。
+        let runs = t.runs.len();
+        ensure!(runs <= u16::MAX as usize, "Tile 分段数超过索引上限");
+        if runs < RUN_COUNT_ESCAPE as usize {
+            b.push(runs as u8);
+        } else {
+            b.push(RUN_COUNT_ESCAPE);
+            b.extend_from_slice(&(runs as u16).to_le_bytes());
+        }
+        for r in &t.runs {
+            b.extend_from_slice(&r.offset.to_le_bytes());
+            b.extend_from_slice(&r.len.to_le_bytes());
+        }
     }
     ensure!(b.len() as u64 <= MAX_INDEX, "缓存索引过大");
     let crc = crc32fast::hash(&b);
     b.extend_from_slice(&crc.to_le_bytes());
     Ok(b)
+}
+
+/// 把索引补齐到准入字节再重新封 CRC：分段数只会不比预估多，补齐让落盘载荷与准入计费严格一致。
+fn seal_index(index: Vec<u8>, total: usize) -> Result<Vec<u8>> {
+    ensure!(
+        index.len() <= total,
+        "缓存索引 {} 字节超过准入计费 {total} 字节",
+        index.len()
+    );
+    let mut body = index;
+    body.truncate(body.len() - 4);
+    body.resize(total - 4, 0);
+    let crc = crc32fast::hash(&body);
+    body.extend_from_slice(&crc.to_le_bytes());
+    Ok(body)
 }
 
 struct Cursor<'a>(&'a [u8]);
@@ -353,6 +883,12 @@ impl<'a> Cursor<'a> {
         self.0 = b;
         Ok(a)
     }
+    fn u8(&mut self) -> Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+    fn u16(&mut self) -> Result<u16> {
+        Ok(u16::from_le_bytes(self.take(2)?.try_into()?))
+    }
     fn u32(&mut self) -> Result<u32> {
         Ok(u32::from_le_bytes(self.take(4)?.try_into()?))
     }
@@ -361,7 +897,14 @@ impl<'a> Cursor<'a> {
     }
 }
 
-fn open_cache(directory: &Path, expected: &Stamp) -> Result<DiskCache> {
+/// 打开并逐字段校验一个已发布的索引。任何不符都返回 Err，调用方据此当作未命中去重建，
+/// 绝不带着对不上的几何或方向去画像素。
+///
+/// `expected_size` 是同一份源文件刚 `stream::inspect` 出来的几何与**原生方向**。索引里的这两个
+/// 字段必须与它完全一致才算可复用：方向对不上说明磁盘条目与源文件已经不是同一件事（格式漂移、
+/// 或源被换而 Stamp 没变），静默复用就会按旧方向画一张本该旋转的图。读回时还单独硬校验一次
+/// 1..=8（`StreamSize::oriented`），0 与 9+ 一律拒绝而不是默认成"正常方向"。
+fn open_cache(directory: &Path, expected: &Stamp, expected_size: StreamSize) -> Result<DiskCache> {
     let meta = directory.join("index.bin");
     ensure!(fs::metadata(&meta)?.len() <= MAX_INDEX, "缓存索引超过上限");
     let b = fs::read(meta)?;
@@ -372,15 +915,24 @@ fn open_cache(directory: &Path, expected: &Stamp) -> Result<DiskCache> {
         "缓存索引 CRC 错误"
     );
     let mut c = Cursor(&b[..end]);
+    // 版本位是旧格式的唯一门槛：v2 头部没有方向字段、布局也不同，这里必须让整条索引按
+    // "格式版本不兼容"失败（→ 冷重建），而不是把后面 4 字节当成方向读出一个错值继续画。
     ensure!(
         c.take(8)? == MAGIC && c.u32()? == VERSION,
         "缓存格式版本不兼容"
     );
     let edge = c.u32()?;
-    let size = PngSize {
-        width: c.u32()?,
-        height: c.u32()?,
-    };
+    let (width, height) = (c.u32()?, c.u32()?);
+    let orientation = c.u32()?;
+    ensure!(
+        orientation <= u32::from(u16::MAX),
+        "缓存索引的 EXIF 方向字段超出 u16 范围"
+    );
+    let size = StreamSize::oriented(width, height, orientation as u16)?;
+    ensure!(
+        size == expected_size,
+        "缓存索引的几何或原生方向与源文件不符"
+    );
     let count = c.u32()? as usize;
     let path_len = c.u32()? as usize;
     ensure!(path_len <= 65536, "缓存源路径过长");
@@ -402,14 +954,48 @@ fn open_cache(directory: &Path, expected: &Stamp) -> Result<DiskCache> {
     for t in &mut plan.tiles {
         ensure!(
             [c.u32()?, c.u32()?, c.u32()?, c.u32()?, c.u32()?]
-                == [t.level, t.x, t.y, t.width, t.height]
-                && c.u64()? == t.offset
-                && c.u64()? == t.length,
-            "缓存 Tile 几何或偏移非法"
+                == [t.level, t.x, t.y, t.width, t.height],
+            "缓存 Tile 几何非法"
         );
         t.crc = c.u32()?;
+        let flag = c.u8()?;
+        let runs = if flag == RUN_COUNT_ESCAPE {
+            c.u16()? as usize
+        } else {
+            flag as usize
+        };
+        // 每段至少一整行、至多整块，段数不会超过瓦片行数：索引尺寸与读回次数都有硬上界。
+        let stride = (t.width as usize + 2) * 4;
+        ensure!(
+            runs >= 1 && runs <= t.height as usize + 2,
+            "缓存 Tile 分段数非法"
+        );
+        let mut table: Vec<Run> = Vec::new();
+        table.try_reserve(runs).context("缓存索引内存分配失败")?;
+        let mut covered = 0u64;
+        let mut previous_end = 0u64;
+        for _ in 0..runs {
+            let offset = c.u64()?;
+            let len = c.u32()?;
+            let end = offset
+                .checked_add(u64::from(len))
+                .context("缓存分段偏移溢出")?;
+            ensure!(
+                len as usize >= stride
+                    && len as usize % stride == 0
+                    && offset >= previous_end
+                    && end <= plan.bytes,
+                "缓存 Tile 分段非法"
+            );
+            covered += u64::from(len);
+            previous_end = end;
+            table.push(Run { offset, len });
+        }
+        ensure!(covered == t.length, "缓存 Tile 分段长度与瓦片不符");
+        t.runs = table;
     }
-    ensure!(c.0.is_empty(), "缓存索引存在尾部数据");
+    // 准入按预估分段计费，实际分段更少时补齐的都是零字节；出现其它尾部数据仍然拒绝复用。
+    ensure!(c.0.iter().all(|&b| b == 0), "缓存索引存在尾部数据");
     let file = OpenOptions::new()
         .read(true)
         .share_mode(1)
@@ -417,9 +1003,26 @@ fn open_cache(directory: &Path, expected: &Stamp) -> Result<DiskCache> {
     ensure!(file.metadata()?.len() == plan.bytes, "缓存数据长度不符");
     Ok(DiskCache {
         plan,
-        file: Mutex::new(file),
+        file,
         directory: directory.to_owned(),
     })
+}
+
+fn read_exact_at(file: &File, mut offset: u64, mut buf: &mut [u8]) -> io::Result<()> {
+    while !buf.is_empty() {
+        let n = file.seek_read(buf, offset)?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "Tile 像素文件读取提前结束",
+            ));
+        }
+        offset = offset
+            .checked_add(n as u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Tile 读取偏移溢出"))?;
+        buf = &mut buf[n..];
+    }
+    Ok(())
 }
 
 /// 返回该缓存所在卷的可用字节；只查询空间，不修改文件或系统设置。
@@ -439,75 +1042,338 @@ pub(crate) fn free_bytes(path: &Path) -> Result<u64> {
 }
 
 struct PartialBuild(PathBuf);
+impl PartialBuild {
+    /// 初始化期间以本次原子创建的句柄证明归属；短 owner 尚不能交给后续扫描回收。
+    fn create(path: &Path, write_owner: impl FnOnce(&mut File) -> io::Result<()>) -> Result<Self> {
+        fs::create_dir(path)?;
+        let directory = pin_directory(path, true)?;
+        let result = (|| -> Result<Self> {
+            let mut owner = OpenOptions::new()
+                .write(true)
+                .access_mode(GENERIC_WRITE_ACCESS | DELETE_ACCESS)
+                .create_new(true)
+                .share_mode(0)
+                .custom_flags(OPEN_REPARSE_POINT)
+                .open(path.join("owner"))?;
+            if let Err(error) = write_owner(&mut owner) {
+                // create_new 与存活的排他句柄证明该文件由本次创建，不依赖尚未写完整的标记。
+                let _ = delete_handle(owner);
+                return Err(error.into());
+            }
+            Ok(Self(path.to_owned()))
+        })();
+        if result.is_err() {
+            // 只尝试删除同一句柄指向的空目录；外来成员或清理被拒绝时保留，原始错误继续返回。
+            let _ = delete_handle(directory);
+        }
+        result
+    }
+}
 impl Drop for PartialBuild {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        // 只回收有 owner 的平面半成品；失败留待下一次 miss，不递归删除外来内容。
+        let _ = remove_inactive(&self.0);
     }
 }
 
-fn remove_inactive(path: &Path) -> Result<()> {
-    ensure!(
-        fs::symlink_metadata(path)?.file_attributes() & 0x400 == 0,
-        "拒绝清理重解析目录"
-    );
-    // 调用者持有整个缓存根的独占 lease，其他实例不能在检查后打开新缓存。
-    // 活动读者的只读句柄拒绝写共享，只有没有读者时才能先独占检查，再释放并删除。
-    let exclusive = OpenOptions::new()
+const REPARSE_POINT: u32 = 0x400;
+const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+const DELETE_ACCESS: u32 = 0x0001_0000;
+const GENERIC_READ_ACCESS: u32 = 0x8000_0000;
+const GENERIC_WRITE_ACCESS: u32 = 0x4000_0000;
+
+/// 句柄拒绝共享删除，固定检查中的目录名称；不跟随最后一段的 junction/symlink。
+fn pin_directory(path: &Path, delete: bool) -> io::Result<File> {
+    let file = OpenOptions::new()
         .read(true)
-        .write(true)
-        .share_mode(0)
-        .open(path.join("pixels.bin"))?;
-    drop(exclusive);
-    fs::remove_dir_all(path)?;
+        .access_mode(GENERIC_READ_ACCESS | if delete { DELETE_ACCESS } else { 0 })
+        .share_mode(3)
+        .custom_flags(OPEN_REPARSE_POINT | BACKUP_SEMANTICS)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_dir() || metadata.file_attributes() & REPARSE_POINT != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "拒绝操作重解析或非目录缓存",
+        ));
+    }
+    Ok(file)
+}
+
+fn optional_file(result: io::Result<File>) -> io::Result<Option<File>> {
+    match result {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn is_owner(file: &mut File) -> io::Result<bool> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.file_attributes() & REPARSE_POINT != 0 || metadata.len() != 8
+    {
+        return Ok(false);
+    }
+    let mut bytes = [0; 8];
+    file.read_exact(&mut bytes)?;
+    Ok(&bytes == MAGIC)
+}
+
+/// 仅给已验证的同一个句柄设置删除状态；调用返回后由 File 的析构关闭句柄。
+fn delete_handle(file: File) -> Result<()> {
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{
+            FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+        },
+    };
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: File 独占拥有有效的 DELETE 句柄，直到同步调用完成后才关闭；
+    // disposition 的类型、大小与 FileDispositionInfo 匹配，不通过路径重新解析对象。
+    unsafe {
+        SetFileInformationByHandle(
+            HANDLE(file.as_raw_handle()),
+            FileDispositionInfo,
+            (&disposition as *const FILE_DISPOSITION_INFO).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    }?;
     Ok(())
 }
 
-fn clean_for_build(root: &Path, needed: u64, cap: u64) -> Result<()> {
+fn known_children(path: &Path) -> Result<()> {
+    for (count, entry) in fs::read_dir(path)?.enumerate() {
+        let entry = entry?;
+        if count >= 3
+            || !["owner", "index.bin", "pixels.bin"]
+                .iter()
+                .any(|n| entry.file_name() == *n)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "缓存含未知成员，保留目录",
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+fn remove_inactive(path: &Path) -> Result<()> {
+    remove_inactive_with(path, delete_handle)
+}
+
+// delete 取得 File 所有权；失败时仍由 RAII 关闭，测试可精确注入部分删除失败。
+fn remove_inactive_with(path: &Path, delete: impl Fn(File) -> Result<()>) -> Result<()> {
+    // 根 lease 串行化合作实例；目录固定到删除结束。所有文件先取得排他句柄，
+    // 活动 Reader 导致共享冲突时还未删除任何成员，索引和 owner 均保持完整。
+    let directory = pin_directory(path, true)?;
+    let mut owner = OpenOptions::new()
+        .read(true)
+        .access_mode(GENERIC_READ_ACCESS | DELETE_ACCESS)
+        .share_mode(0)
+        .custom_flags(OPEN_REPARSE_POINT)
+        .open(path.join("owner"))?;
+    if !is_owner(&mut owner)? || owner.metadata()?.permissions().readonly() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "不能证明缓存归属或 owner 不可删除",
+        )
+        .into());
+    }
+    known_children(path)?;
+    let mut files = Vec::with_capacity(2);
+    for name in ["index.bin", "pixels.bin"] {
+        if let Some(file) = optional_file(
+            OpenOptions::new()
+                .read(true)
+                .access_mode(GENERIC_READ_ACCESS | DELETE_ACCESS)
+                .share_mode(0)
+                .custom_flags(OPEN_REPARSE_POINT | BACKUP_SEMANTICS)
+                .open(path.join(name)),
+        )? {
+            let metadata = file.metadata()?;
+            if !metadata.is_file()
+                || metadata.file_attributes() & REPARSE_POINT != 0
+                || metadata.permissions().readonly()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "缓存成员不可安全删除",
+                )
+                .into());
+            }
+            files.push(file);
+        }
+    }
+    for file in files {
+        delete(file)?;
+    }
+    // 即使删除发生部分失败，也尽量保留 owner，后续扫描仍能计费残留载荷。
+    known_children(path)?;
+    delete(owner)?;
+    delete(directory)?;
+    Ok(())
+}
+
+struct ManagedEntry {
+    path: PathBuf,
+    bytes: u64,
+    modified: std::time::SystemTime,
+    incomplete: bool,
+}
+
+/// 只统计可证明归属的直接子目录；未知目录不受该载荷预算管理，也不得自动删除。
+fn managed_entries(root: &Path, valid: &impl Fn() -> bool) -> Result<Vec<ManagedEntry>> {
+    managed_entries_with(root, valid, payload_length)
+}
+
+fn payload_length(path: &Path) -> Result<Option<u64>> {
+    let Some(file) = optional_file(
+        OpenOptions::new()
+            .read(true)
+            .access_mode(0x80)
+            .custom_flags(OPEN_REPARSE_POINT | BACKUP_SEMANTICS)
+            .open(path),
+    )?
+    else {
+        return Ok(None);
+    };
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file() && metadata.file_attributes() & REPARSE_POINT == 0,
+        "自有缓存成员不是普通文件，无法可靠计费"
+    );
+    Ok(Some(metadata.len()))
+}
+
+// 长度查询独立于索引解析；测试可在此注入 I/O 错误，不允许用零长度吞掉错误。
+fn managed_entries_with(
+    root: &Path,
+    valid: &impl Fn() -> bool,
+    length: impl Fn(&Path) -> Result<Option<u64>>,
+) -> Result<Vec<ManagedEntry>> {
     let mut entries = Vec::new();
-    let mut used = 0u64;
     for (scanned, entry) in fs::read_dir(root)?.enumerate() {
         ensure!(scanned < 4096, "专用缓存根目录条目超过清理上限");
+        ensure!(valid(), "大图任务已取消");
         let entry = entry?;
-        if !entry.file_type()?.is_dir() || entry.metadata()?.file_attributes() & 0x400 != 0 {
+        let metadata = fs::symlink_metadata(entry.path())?;
+        if !metadata.is_dir() || metadata.file_attributes() & REPARSE_POINT != 0 {
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with(".build-")
-            && fs::read(entry.path().join("owner")).ok().as_deref() == Some(MAGIC)
-        {
-            fs::remove_dir_all(entry.path())?;
+        if !name.starts_with("cache-") && !name.starts_with(".build-") {
             continue;
         }
-        if name.starts_with("cache-") && entry.path().join("index.bin").is_file() {
-            let mut header = [0u8; 8];
-            if File::open(entry.path().join("index.bin"))?
-                .read_exact(&mut header)
-                .is_err()
-                || &header != MAGIC
-            {
-                continue;
+        let directory = pin_directory(&entry.path(), false)?;
+        let Some(mut owner) = optional_file(
+            OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .custom_flags(OPEN_REPARSE_POINT | BACKUP_SEMANTICS)
+                .open(entry.path().join("owner")),
+        )?
+        else {
+            continue;
+        };
+        if !is_owner(&mut owner)? {
+            continue;
+        }
+        let mut bytes = 0u64;
+        let mut incomplete = name.starts_with(".build-");
+        for name in ["index.bin", "pixels.bin"] {
+            // 属性句柄不请求像素读写，不与活动 Reader 冲突；不跟随成员链接。
+            if let Some(n) = length(&entry.path().join(name))? {
+                bytes = bytes.checked_add(n).context("缓存用量溢出")?;
+            } else {
+                incomplete = true;
             }
-            let n = fs::metadata(entry.path().join("pixels.bin"))?
-                .len()
-                .checked_add(fs::metadata(entry.path().join("index.bin"))?.len())
-                .context("缓存用量溢出")?;
-            used = used.checked_add(n).context("缓存用量溢出")?;
-            entries.push((entry.metadata()?.modified()?, entry.path(), n));
         }
+        entries.push(ManagedEntry {
+            path: entry.path(),
+            bytes,
+            modified: directory.metadata()?.modified()?,
+            incomplete,
+        });
     }
-    entries.sort_by_key(|e| e.0);
-    for (_, path, n) in entries {
-        if used.checked_add(needed).is_some_and(|v| v <= cap) {
-            break;
-        }
-        // 活动缓存的像素文件拒绝删除；清理失败时保留它并继续尝试其他旧条目。
-        if remove_inactive(&path).is_ok() {
-            used -= n;
+    Ok(entries)
+}
+
+fn managed_bytes(entries: &[ManagedEntry]) -> Result<u64> {
+    entries
+        .iter()
+        .try_fold(0u64, |n, e| n.checked_add(e.bytes).context("缓存用量溢出"))
+}
+
+fn clean_for_build(
+    root: &Path,
+    target: &Path,
+    needed: u64,
+    cap: u64,
+    valid: &impl Fn() -> bool,
+) -> Result<()> {
+    let mut entries = managed_entries(root, valid)?;
+    let mut used = managed_bytes(&entries)?;
+    let target_exists = fs::symlink_metadata(target).map_or_else(
+        |e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                Ok(false)
+            } else {
+                Err(e)
+            }
+        },
+        |_| Ok(true),
+    )?;
+    ensure!(
+        !target_exists || entries.iter().any(|e| e.path == target),
+        "无效目标缓存无法安全替换：不能证明归属或目录类型不安全"
+    );
+    // 先恢复当前无效目标，再清理半成品；有效旧缓存仍按目录时间淘汰。
+    entries.sort_by_key(|e| (e.path != target, !e.incomplete, e.modified));
+    for entry in entries {
+        ensure!(valid(), "大图任务已取消");
+        if entry.incomplete
+            || entry.path == target
+            || used.checked_add(needed).is_none_or(|v| v > cap)
+        {
+            match remove_inactive(&entry.path) {
+                Ok(()) => used = used.checked_sub(entry.bytes).context("缓存用量下溢")?,
+                Err(error) => {
+                    if entry.path == target {
+                        return Err(error.context("无效目标缓存无法安全替换"));
+                    }
+                    let retained = error.downcast_ref::<io::Error>().is_some_and(|e| {
+                        e.kind() == io::ErrorKind::PermissionDenied
+                            || matches!(e.raw_os_error(), Some(32 | 33))
+                    }) || error.downcast_ref::<windows::core::Error>().is_some_and(
+                        |e| matches!(e.code().0 as u32, 0x80070005 | 0x80070020 | 0x80070021),
+                    );
+                    if !retained {
+                        return Err(error.context("缓存清理 I/O 失败"));
+                    }
+                    eprintln!("Tile 缓存保留未能安全清理的条目：{error:#}");
+                }
+            }
         }
     }
     ensure!(
+        !fs::symlink_metadata(target).map_or_else(
+            |e| if e.kind() == io::ErrorKind::NotFound {
+                Ok(false)
+            } else {
+                Err(e)
+            },
+            |_| Ok(true)
+        )?,
+        "无效目标缓存无法安全替换：归属不明、正在使用或不可删除"
+    );
+    // 删除可能只完成一部分。重新读取实际长度后再准入，不把失败当作已释放预算。
+    let used = managed_bytes(&managed_entries(root, valid)?)?;
+    ensure!(
         used.checked_add(needed).is_some_and(|v| v <= cap),
-        "磁盘缓存容量不足，活动缓存无法淘汰"
+        "磁盘缓存容量不足，保留的自有缓存无法淘汰"
     );
     Ok(())
 }
@@ -524,6 +1390,8 @@ pub(crate) fn build_or_open(
 }
 
 /// 通知只描述已经到达的阶段；不改变缓存格式、文件发布顺序及取消点。
+/// 生产构建走 `build_or_open_with_overview`；此入口仅供测试与将来无预览路径使用。
+#[cfg(test)]
 pub(crate) fn build_or_open_with_progress(
     source: &Path,
     root: &Path,
@@ -531,7 +1399,28 @@ pub(crate) fn build_or_open_with_progress(
     valid: impl Fn() -> bool,
     progress: impl FnMut(super::progress::Stage),
 ) -> Result<(DiskCache, CacheReport)> {
-    build_reporting(source, root, budget, valid, free_bytes, progress)
+    build_reporting(source, root, budget, valid, free_bytes, progress, None)
+}
+
+/// 大图 Worker 专用：在进度通知之外，扫描期间把粗览预览快照交给 `overview` sink 增量发布。
+/// sink 返回 false 表示代际过期；除发布之外不改变缓存格式、文件发布顺序及取消点。
+pub(crate) fn build_or_open_with_overview(
+    source: &Path,
+    root: &Path,
+    budget: CacheBudget,
+    valid: impl Fn() -> bool,
+    progress: impl FnMut(super::progress::Stage),
+    overview: OverviewSink<'_>,
+) -> Result<(DiskCache, CacheReport)> {
+    build_reporting(
+        source,
+        root,
+        budget,
+        valid,
+        free_bytes,
+        progress,
+        Some(overview),
+    )
 }
 
 #[cfg(test)]
@@ -542,7 +1431,7 @@ fn build_with_space(
     valid: impl Fn() -> bool,
     available: impl Fn(&Path) -> Result<u64>,
 ) -> Result<(DiskCache, CacheReport)> {
-    build_reporting(source, root, budget, valid, available, |_| {})
+    build_reporting(source, root, budget, valid, available, |_| {}, None)
 }
 
 fn build_reporting(
@@ -552,6 +1441,7 @@ fn build_reporting(
     valid: impl Fn() -> bool,
     available: impl Fn(&Path) -> Result<u64>,
     progress: impl FnMut(super::progress::Stage),
+    overview_sink: Option<OverviewSink<'_>>,
 ) -> Result<(DiskCache, CacheReport)> {
     use super::progress::{Reporter, Stage};
     let mut progress = Reporter::new(progress);
@@ -563,6 +1453,7 @@ fn build_reporting(
     let mut plan = Plan::new(size, budget.tile_edge)?;
     fs::create_dir_all(root)?;
     let root = fs::canonicalize(root)?;
+    let _root_pin = pin_directory(&root, false)?;
     ensure!(
         !fs::canonicalize(source)?.starts_with(&root),
         "原图不能存放在专用缓存目录中"
@@ -576,7 +1467,9 @@ fn build_reporting(
         .share_mode(0)
         .open(root.join("builder.lock"))
         .context("缓存 Builder 正忙，请稍后重试")?;
-    if let Ok(cache) = open_cache(&target, &stamp) {
+    // 命中与否由 `open_cache` 判定：MAGIC/VERSION、几何与原生方向、Stamp、逐瓦片几何任一不符
+    // 都返回 Err，这里就当成未命中继续往下冷重建——旧格式的缓存因此是"重建"而不是"画错"。
+    if let Ok(cache) = open_cache(&target, &stamp, size) {
         ensure!(
             cache.plan.edge == budget.tile_edge && cache.plan.bytes <= budget.disk_bytes,
             "缓存配置超过当前预算"
@@ -589,10 +1482,20 @@ fn build_reporting(
                 scan: None,
                 builder_owned_bytes: 0,
                 phases: BuildProfile::default(),
+                preview_publishes: 0,
             },
         ));
     }
-    let index_bytes = encode(&stamp, &plan)?.len() as u64;
+    let pricing = price_build(&plan, &stamp, &budget)?;
+    let run_rows = pricing.run_rows;
+    let index_bytes = pricing.index_bytes;
+    let builder_owned = pricing.builder_owned;
+    ensure!(
+        builder_owned
+            .checked_add(StreamBudget::default().decoder_bytes)
+            .is_some_and(|n| n <= budget.builder_bytes),
+        "Builder 内存预算不足"
+    );
     let needed = plan
         .bytes
         .checked_add(index_bytes)
@@ -602,38 +1505,7 @@ fn build_reporting(
         "预计缓存需要 {needed} 字节，超过磁盘预算 {}；大于 2 GiB 的首次缓存须负责人批准",
         budget.disk_bytes
     );
-    let owned_rows: usize = plan.levels.iter().map(|l| l.width as usize * 4 * 8).sum();
-    let max_tile = plan
-        .tiles
-        .iter()
-        .map(|t| t.length as usize)
-        .max()
-        .unwrap_or(0);
-    let builder_owned = owned_rows
-        .checked_add(max_tile)
-        .and_then(|v| v.checked_add(index_bytes as usize))
-        .and_then(|v| {
-            v.checked_add(
-                plan.tiles
-                    .capacity()
-                    .checked_mul(std::mem::size_of::<Tile>() * 2)?,
-            )
-        })
-        .and_then(|v| {
-            v.checked_add(
-                plan.levels
-                    .capacity()
-                    .checked_mul(std::mem::size_of::<Level>() * 2)?,
-            )
-        })
-        .context("Builder 内存溢出")?;
-    ensure!(
-        builder_owned
-            .checked_add(StreamBudget::default().decoder_bytes)
-            .is_some_and(|n| n <= budget.builder_bytes),
-        "Builder 内存预算不足"
-    );
-    clean_for_build(&root, needed, budget.disk_bytes)?;
+    clean_for_build(&root, &target, needed, budget.disk_bytes, &valid)?;
     ensure!(
         available(&root)?
             > needed
@@ -641,9 +1513,6 @@ fn build_reporting(
                 .context("空间计算溢出")?,
         "缓存卷可用空间不足，需另保留 1 GiB 余量"
     );
-    if target.exists() {
-        remove_inactive(&target).context("无效缓存正在使用，不能替换")?;
-    }
     let temporary = root.join(format!(
         ".build-{}-{}",
         std::process::id(),
@@ -651,53 +1520,55 @@ fn build_reporting(
             .duration_since(UNIX_EPOCH)?
             .as_nanos()
     ));
-    fs::create_dir(&temporary)?;
-    let guard = PartialBuild(temporary.clone());
-    fs::write(temporary.join("owner"), MAGIC)?;
+    let guard = PartialBuild::create(&temporary, |owner| owner.write_all(MAGIC))?;
     // 原图只读，在整个扫描期间拒绝写入/删除，避免构建中途被替换；作用域结束释放共享限制。
     let _source_guard = OpenOptions::new().read(true).share_mode(1).open(source)?;
+    let mut phases = BuildProfile::default();
+    let at = Instant::now();
+    progress.report(Stage::Reserving);
+    // v2 不再 set_len 预分配：预分配会让 NTFS 先把整段写成零，反而多出一次 8 GiB 级写入。
+    // plan.bytes 只用于上面的磁盘准入和"未写满即失败"断言，像素文件从第 0 字节起纯追加。
     let mut data = OpenOptions::new()
         .read(true)
         .write(true)
         .create_new(true)
         .open(temporary.join("pixels.bin"))?;
-    let mut phases = BuildProfile::default();
-    let at = Instant::now();
-    progress.report(Stage::Reserving);
-    data.set_len(plan.bytes)?;
+    let mut writer = RowWriter::new(&plan, &mut data, pricing.strip_budget, run_rows)?;
     phases.reserve = at.elapsed();
-    let mut previous: Vec<Option<Vec<u8>>> = vec![None; plan.levels.len()];
-    let mut writer = RowWriter {
-        output: &mut data,
-        profile: WriteProfile::default(),
-    };
     progress.report(Stage::Scanning {
         rows: 0,
         total: size.height,
     });
+    // 粗览预览仅在挂有 sink 时启用；分配失败只降级为"无预览"，绝不失败主构建路径。
+    let mut overview = match overview_sink {
+        Some(sink) => overview::OverviewCollector::new(size, sink)
+            .map(Some)
+            .unwrap_or_else(|error| {
+                eprintln!("大图粗览缓冲分配失败，本次构建不发布预览：{error:#}");
+                None
+            }),
+        None => None,
+    };
     let report = stream::scan(source, StreamBudget::default(), &valid, |y, row, _| {
-        push_row(&plan, &mut writer, &mut previous, 0, y, row, &valid)?;
+        push_row(&plan, &mut writer, 0, y, row, &valid)?;
+        // 挂在 push_row 旁：row 已是 convert 后的预乘 BGRA，逐行最近邻采样不引入额外行缓冲。
+        if let Some(collector) = overview.as_mut() {
+            collector.on_row(y, row);
+        }
         progress.report(Stage::Scanning {
             rows: y + 1,
             total: size.height,
         });
         Ok(())
     })?;
-    phases.writes = writer.profile;
     let at = Instant::now();
     let total = plan.tiles.len();
     progress.report(Stage::Checksumming { tiles: 0, total });
-    for (i, t) in plan.tiles.iter_mut().enumerate() {
-        ensure!(valid(), "大图任务已取消");
-        let mut bytes = stream::allocated(t.length as usize)?;
-        data.seek(SeekFrom::Start(t.offset))?;
-        data.read_exact(&mut bytes)?;
-        t.crc = crc32fast::hash(&bytes);
-        progress.report(Stage::Checksumming {
-            tiles: i + 1,
-            total,
-        });
-    }
+    phases.writes = writer.finalize_crcs(&mut plan)?;
+    progress.report(Stage::Checksumming {
+        tiles: total,
+        total,
+    });
     phases.checksum = at.elapsed();
     ensure!(Stamp::read(source)? == stamp, "原图在缓存构建期间发生变化");
     ensure!(valid(), "大图任务已取消");
@@ -709,14 +1580,14 @@ fn build_reporting(
     let at = Instant::now();
     progress.report(Stage::Publishing);
     let mut index = File::create(temporary.join("index.bin"))?;
-    index.write_all(&encode(&stamp, &plan)?)?;
+    index.write_all(&seal_index(encode(&stamp, &plan)?, index_bytes as usize)?)?;
     index.sync_all()?;
     drop(index);
     phases.index_sync = at.elapsed();
     let at = Instant::now();
     fs::rename(&temporary, &target).context("原子发布 Tile Cache 失败")?;
     drop(guard);
-    let cache = open_cache(&target, &stamp)?;
+    let cache = open_cache(&target, &stamp, size)?;
     phases.publish = at.elapsed();
     Ok((
         cache,
@@ -726,14 +1597,124 @@ fn build_reporting(
             scan: Some(report),
             builder_owned_bytes: builder_owned,
             phases,
+            preview_publishes: overview.as_ref().map_or(0, |c| c.publishes()),
         },
     ))
 }
 
+fn pad_tile_row(row: &[u8], x_origin: usize, tile_width: usize, dst: &mut [u8]) {
+    let start = x_origin * 4;
+    let inner = tile_width * 4;
+    let left_off = start.saturating_sub(4);
+    dst[0..4].copy_from_slice(&row[left_off..left_off + 4]);
+    dst[4..4 + inner].copy_from_slice(&row[start..start + inner]);
+    let right_off = if start + inner < row.len() {
+        start + inner
+    } else {
+        row.len() - 4
+    };
+    dst[4 + inner..8 + inner].copy_from_slice(&row[right_off..right_off + 4]);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn downsample_2x2_avx2(top: &[u8], bottom: &[u8], out: &mut [u8], pairs: usize) {
+    use std::arch::x86_64::*;
+
+    let c2 = _mm256_set1_epi16(2);
+    let mut x = 0usize;
+    let vec_pairs = pairs & !3usize;
+    while x < vec_pairs {
+        let src_off = x * 8;
+        let dst_off = x * 4;
+        // SAFETY: x + 4 <= pairs，故 src_off + 32 <= top.len() 且 dst_off + 16 <= out.len()。
+        let t_raw = unsafe { _mm256_loadu_si256(top.as_ptr().add(src_off).cast()) };
+        // SAFETY: 同上，bottom 与 top 等长。
+        let b_raw = unsafe { _mm256_loadu_si256(bottom.as_ptr().add(src_off).cast()) };
+
+        let t_lo = _mm256_cvtepu8_epi16(_mm256_castsi256_si128(t_raw));
+        let b_lo = _mm256_cvtepu8_epi16(_mm256_castsi256_si128(b_raw));
+        let sum_lo = _mm256_add_epi16(t_lo, b_lo);
+        let pair_lo = _mm256_add_epi16(sum_lo, _mm256_srli_si256::<8>(sum_lo));
+        let avg_lo = _mm256_srli_epi16::<2>(_mm256_add_epi16(pair_lo, c2));
+
+        let t_hi = _mm256_cvtepu8_epi16(_mm256_extracti128_si256::<1>(t_raw));
+        let b_hi = _mm256_cvtepu8_epi16(_mm256_extracti128_si256::<1>(b_raw));
+        let sum_hi = _mm256_add_epi16(t_hi, b_hi);
+        let pair_hi = _mm256_add_epi16(sum_hi, _mm256_srli_si256::<8>(sum_hi));
+        let avg_hi = _mm256_srli_epi16::<2>(_mm256_add_epi16(pair_hi, c2));
+
+        // avg_lo 低 64 位含 [p0 | p1]（分别在 128 位通道 0 和 1），avg_hi 含 [p2 | p3]。
+        // unpacklo_epi64 得到 lane0=[p0, p2], lane1=[p1, p3]，permute4x64(0xD8) 重排为 [p0, p1 | p2, p3]。
+        let merged = _mm256_permute4x64_epi64::<0xD8>(_mm256_unpacklo_epi64(avg_lo, avg_hi));
+        let packed = _mm256_packus_epi16(merged, merged);
+        let p01 = _mm256_castsi256_si128(packed);
+        let p23 = _mm256_extracti128_si256::<1>(packed);
+        let out_px = _mm_unpacklo_epi64(p01, p23);
+        // SAFETY: dst_off + 16 <= out.len()，未对齐 16 字节写入 4 个输出像素。
+        unsafe { _mm_storeu_si128(out.as_mut_ptr().add(dst_off).cast(), out_px) };
+        x += 4;
+    }
+    for i in vec_pairs..pairs {
+        let l = i * 8;
+        let r = l + 4;
+        let d = i * 4;
+        for c in 0..4 {
+            let sum = u32::from(top[l + c])
+                + u32::from(top[r + c])
+                + u32::from(bottom[l + c])
+                + u32::from(bottom[r + c]);
+            out[d + c] = ((sum + 2) >> 2) as u8;
+        }
+    }
+}
+
+fn downsample_2x2_row(top: &[u8], bottom: &[u8], out: &mut [u8], src_width: usize) {
+    let pairs = src_width / 2;
+    #[cfg(target_arch = "x86_64")]
+    if pairs >= 4 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: 已检测 CPU 支持 AVX2，且 top/bottom 长度至少为 src_width * 4 >= pairs * 8。
+        unsafe { downsample_2x2_avx2(top, bottom, out, pairs) };
+    } else {
+        for x in 0..pairs {
+            let l = x * 8;
+            let r = l + 4;
+            let d = x * 4;
+            for c in 0..4 {
+                let sum = u32::from(top[l + c])
+                    + u32::from(top[r + c])
+                    + u32::from(bottom[l + c])
+                    + u32::from(bottom[r + c]);
+                out[d + c] = ((sum + 2) >> 2) as u8;
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    for x in 0..pairs {
+        let l = x * 8;
+        let r = l + 4;
+        let d = x * 4;
+        for c in 0..4 {
+            let sum = u32::from(top[l + c])
+                + u32::from(top[r + c])
+                + u32::from(bottom[l + c])
+                + u32::from(bottom[r + c]);
+            out[d + c] = ((sum + 2) >> 2) as u8;
+        }
+    }
+    if src_width % 2 == 1 {
+        let last = (src_width - 1) * 4;
+        let d = pairs * 4;
+        for c in 0..4 {
+            let sum = (u32::from(top[last + c]) + u32::from(bottom[last + c])) * 2;
+            out[d + c] = ((sum + 2) >> 2) as u8;
+        }
+    }
+}
+
 fn push_row(
     plan: &Plan,
-    data: &mut RowWriter<'_, impl Write + Seek>,
-    previous: &mut [Option<Vec<u8>>],
+    data: &mut RowWriter<'_, impl Write>,
     level: usize,
     y: u32,
     row: &[u8],
@@ -742,89 +1723,235 @@ fn push_row(
     ensure!(valid(), "大图任务已取消");
     let l = &plan.levels[level];
     let ty = y / plan.edge;
+    let local = y % plan.edge;
+    // 先按列顺序完成并刷出上一条带（ty - 1），再写本条带，避免跳过未写块触发 NTFS 同步清零空洞。
+    if local == 0 && ty > 0 {
+        for x in 0..l.columns {
+            let above_id = plan.tile_id(level, x, ty - 1).context("上邻 Tile 越界")?;
+            let tile = &plan.tiles[above_id];
+            let stride = (tile.width as usize + 2) * 4;
+            let mut padded = std::mem::take(&mut data.padded);
+            pad_tile_row(
+                row,
+                (x * plan.edge) as usize,
+                tile.width as usize,
+                &mut padded[..stride],
+            );
+            let res = data.write_row(plan, above_id, tile.height + 1, &padded[..stride]);
+            data.padded = padded;
+            res?;
+        }
+    }
     for x in 0..l.columns {
         let id = plan.tile_id(level, x, ty).context("Tile 坐标越界")?;
         let tile = &plan.tiles[id];
-        let mut padded = stream::allocated((tile.width as usize + 2) * 4)?;
-        for px in 0..tile.width + 2 {
-            let global = (i64::from(x * plan.edge) + i64::from(px) - 1)
-                .clamp(0, i64::from(l.width) - 1) as usize;
-            padded[px as usize * 4..px as usize * 4 + 4]
-                .copy_from_slice(&row[global * 4..global * 4 + 4]);
-        }
-        let local = y % plan.edge;
-        write_tile_row(data, tile, local + 1, &padded)?;
-        if local == 0 {
-            if ty == 0 {
-                write_tile_row(data, tile, 0, &padded)?;
-            } else {
-                let above =
-                    &plan.tiles[plan.tile_id(level, x, ty - 1).context("上邻 Tile 越界")?];
-                write_tile_row(data, above, above.height + 1, &padded)?;
+        let stride = (tile.width as usize + 2) * 4;
+        let mut padded = std::mem::take(&mut data.padded);
+        pad_tile_row(
+            row,
+            (x * plan.edge) as usize,
+            tile.width as usize,
+            &mut padded[..stride],
+        );
+        let write_result = (|| -> Result<()> {
+            let slice = &padded[..stride];
+            // 严格保持单调行序 0..tile.height+2，使行内 CRC32 无需回读磁盘。
+            if local == 0 && ty == 0 {
+                data.write_row(plan, id, 0, slice)?;
             }
-        }
-        if local == tile.height - 1 {
-            if ty + 1 == l.rows {
-                write_tile_row(data, tile, tile.height + 1, &padded)?;
-            } else {
-                let below =
-                    &plan.tiles[plan.tile_id(level, x, ty + 1).context("下邻 Tile 越界")?];
-                write_tile_row(data, below, 0, &padded)?;
+            data.write_row(plan, id, local + 1, slice)?;
+            if local == tile.height - 1 {
+                if ty + 1 == l.rows {
+                    data.write_row(plan, id, tile.height + 1, slice)?;
+                } else {
+                    let below_id = plan.tile_id(level, x, ty + 1).context("下邻 Tile 越界")?;
+                    data.write_row(plan, below_id, 0, slice)?;
+                }
             }
-        }
+            Ok(())
+        })();
+        data.padded = padded;
+        write_result?;
     }
     if level + 1 == plan.levels.len() {
         return Ok(());
     }
     if y % 2 == 0 && y + 1 < l.height {
-        let mut saved = stream::allocated(row.len())?;
-        saved.copy_from_slice(row);
-        previous[level] = Some(saved);
+        data.previous[level].copy_from_slice(row);
+        data.has_previous[level] = true;
         return Ok(());
     }
-    let top = previous[level].take();
-    let top = top.as_deref().unwrap_or(row);
-    let next = &plan.levels[level + 1];
-    let mut smaller = stream::allocated(next.width as usize * 4)?;
-    for x in 0..next.width as usize {
-        let left = x * 2;
-        let right = (left + 1).min(l.width as usize - 1);
-        for c in 0..4 {
-            let sum = u32::from(top[left * 4 + c])
-                + u32::from(top[right * 4 + c])
-                + u32::from(row[left * 4 + c])
-                + u32::from(row[right * 4 + c]);
-            smaller[x * 4 + c] = ((sum + 2) / 4) as u8;
-        }
+    let has_prev = std::mem::replace(&mut data.has_previous[level], false);
+    let mut smaller = std::mem::take(&mut data.smaller[level]);
+    {
+        let top = if has_prev {
+            data.previous[level].as_slice()
+        } else {
+            row
+        };
+        downsample_2x2_row(top, row, &mut smaller, l.width as usize);
     }
-    push_row(plan, data, previous, level + 1, y / 2, &smaller, valid)
-}
-
-fn write_tile_row(
-    data: &mut RowWriter<'_, impl Write + Seek>,
-    tile: &Tile,
-    y: u32,
-    row: &[u8],
-) -> Result<()> {
-    ensure!(
-        row.len() == (tile.width as usize + 2) * 4 && y < tile.height + 2,
-        "Tile 行布局错误"
-    );
-    let at = Instant::now();
-    data.output.seek(SeekFrom::Start(
-        tile.offset + u64::from(y) * row.len() as u64,
-    ))?;
-    data.output.write_all(row)?;
-    data.profile.elapsed += at.elapsed();
-    data.profile.calls += 1;
-    data.profile.bytes += row.len() as u64;
-    Ok(())
+    let next_result = push_row(plan, data, level + 1, y / 2, &smaller, valid);
+    data.smaller[level] = smaller;
+    next_result
 }
 
 #[cfg(test)]
+#[path = "cache_recovery_tests.rs"]
+mod recovery_tests;
+
+#[cfg(test)]
 mod tests {
-    use super::super::stream::tests::{generate, root};
+    use super::super::stream::tests::{
+        generate, generate_jpeg, generate_jpeg_oriented, generate_tiff, root,
+    };
     use super::*;
+    use crate::image::decode_wic;
+
+    /// P08-C 渐进粗览探针（合成小图、无私人样本）：f=1 下发布次数 ≥2、行号单调递增到全高、
+    /// 每帧字节 ≤ 预算常量，末帧与源行转换结果逐字节一致；builder 预算必须含概览缓冲。
+    #[test]
+    fn progressive_overview_publishes_grow_to_full_height_within_budget() -> Result<()> {
+        use super::super::overview::{OVERVIEW_BUDGET_BYTES, OverviewFrame};
+        let root = root("overview");
+        let image = root.join("own.png");
+        // 67×137：f=1，137 条概览行，跨越首行 + 4 个 32 行阈值 + 末行，共 6 次发布。
+        generate(&image, 67, 137)?;
+        type Published = std::sync::Arc<std::sync::Mutex<Vec<(u32, Vec<u8>)>>>;
+        let log: Published = Default::default();
+        let sink_log = std::sync::Arc::clone(&log);
+        let sink = Box::new(move |frame: std::sync::Arc<OverviewFrame>| {
+            sink_log
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((frame.rows, frame.bytes.clone()));
+            true
+        });
+        let (cache, report) = build_or_open_with_overview(
+            &image,
+            &root.join("tiles"),
+            CacheBudget::default(),
+            || true,
+            |_| {},
+            sink,
+        )?;
+        let frames = std::mem::take(
+            &mut *log
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        let rows: Vec<u32> = frames.iter().map(|(rows, _)| *rows).collect();
+        assert!(rows.len() >= 2, "预览发布次数不足：{rows:?}");
+        assert!(
+            rows.windows(2).all(|w| w[0] < w[1]),
+            "行号必须单调递增：{rows:?}"
+        );
+        assert_eq!(*rows.last().unwrap(), 137, "末帧必须到全高");
+        assert_eq!(report.preview_publishes as usize, rows.len());
+        for (rows_seen, bytes) in &frames {
+            assert!(
+                bytes.len() <= OVERVIEW_BUDGET_BYTES,
+                "概览缓冲 {bytes} 字节超过预算",
+                bytes = bytes.len()
+            );
+            assert_eq!(
+                bytes.len(),
+                *rows_seen as usize * 67 * 4,
+                "帧行数与字节长度必须一致"
+            );
+        }
+        assert!(
+            report.builder_owned_bytes >= 67 * 137 * 4,
+            "builder_owned 必须计入概览缓冲"
+        );
+        // f=1 时概览就是转换后的源行本身：末帧与 stream::scan 逐行拼接结果逐字节一致。
+        let mut expected = Vec::new();
+        stream::scan(
+            &image,
+            StreamBudget::default(),
+            || true,
+            |_, row, _| {
+                expected.extend_from_slice(row);
+                Ok(())
+            },
+        )?;
+        assert_eq!(frames.last().unwrap().1, expected);
+        drop(cache);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// 超大 JPEG/TIFF 与 PNG 共用同一条磁盘金字塔：冷构建 → 暖命中 → 瓦片像素等于 WIC 全幅 →
+    /// 换掉源修订后必须重建。顺带钉住 `CacheReport::scan` 报出的容器不是 PNG。
+    #[test]
+    fn jpeg_and_tiff_pyramids_build_reuse_and_invalidate() -> Result<()> {
+        use crate::image::{ComMta, SourceIdentity};
+        let _com = ComMta::initialize()?;
+        let root = root("container-cache");
+        for (file, container, build) in [
+            (
+                "own.jpg",
+                super::super::stream::Container::Jpeg,
+                Box::new(|path: &Path| generate_jpeg(path, 513, 311))
+                    as Box<dyn Fn(&Path) -> Result<()>>,
+            ),
+            (
+                "own.tif",
+                super::super::stream::Container::Tiff,
+                Box::new(|path: &Path| generate_tiff(path, &[(401, 301), (151, 97)])),
+            ),
+        ] {
+            let image = root.join(file);
+            let cache_root = root.join(format!("tiles-{file}"));
+            build(&image)?;
+            let reference = {
+                let source = SourceIdentity::read(&image)?;
+                decode_wic(
+                    &image,
+                    &source,
+                    crate::image::ImageBudget::default(),
+                    |_, _| {},
+                    || true,
+                )?
+            };
+            let (cache, report) =
+                build_or_open(&image, &cache_root, CacheBudget::default(), || true)?;
+            assert!(!report.cache_hit, "{file} 首次构建不应命中缓存");
+            let scan = report.scan.expect("{file} 冷构建应带回扫描诊断");
+            assert_eq!(scan.container, container, "{file} 的行来源容器判定不符");
+            assert_eq!(scan.rows, reference.height);
+            // `TilePixels::width` 已经把 1 像素边框算进去，所以内侧 (1,1) 的偏移是
+            // `(width + 1) * 4`，那正是源图 (0,0)。瓦片读的是磁盘字节，这条断言因此覆盖
+            // "WIC 条带 → 磁盘 → 回读"整条链路，不只是解码那一段。
+            let tile = cache.read_tile(cache.plan.levels[0].first)?;
+            let at = (tile.width as usize + 1) * 4;
+            let inner = &tile.bytes[at..at + 4];
+            anyhow::ensure!(
+                inner[..4]
+                    .iter()
+                    .zip(&reference.pixels[..4])
+                    .all(|(a, b)| a.abs_diff(*b) <= 1),
+                "{file} 的瓦片像素与 WIC 全幅不符：{:?} vs {:?}",
+                &inner[..4],
+                &reference.pixels[..4]
+            );
+            let bytes = cache.plan.bytes;
+            drop(cache);
+            let (cache, report) =
+                build_or_open(&image, &cache_root, CacheBudget::default(), || true)?;
+            assert!(report.cache_hit, "{file} 重开应命中已发布缓存");
+            assert_eq!(cache.plan.bytes, bytes);
+            assert!(report.scan.is_none(), "暖命中不应重新扫描");
+            drop(cache);
+            // 同一扩展名换成另一份源修订：缓存键变了，必须冷构建，不能把旧金字塔当命中端出来。
+            std::fs::remove_dir_all(&cache_root)?;
+            build(&image)?;
+            let (_, report) = build_or_open(&image, &cache_root, CacheBudget::default(), || true)?;
+            assert!(!report.cache_hit, "{file} 重建不应命中被清掉的缓存");
+        }
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
 
     #[test]
     fn build_progress_reports_real_phases_and_cache_hits_skip_scanning() -> Result<()> {
@@ -955,38 +2082,16 @@ mod tests {
                 Ok(())
             }
         }
-        impl Seek for Fails {
-            fn seek(&mut self, _: SeekFrom) -> std::io::Result<u64> {
-                Ok(0)
-            }
-        }
         let root = root("write-failure");
         let temporary = root.join(".build-test");
         fs::create_dir(&temporary)?;
-        let plan = Plan::new(
-            PngSize {
-                width: 3,
-                height: 3,
-            },
-            512,
-        )?;
+        fs::write(temporary.join("owner"), MAGIC)?;
+        let plan = Plan::new(StreamSize::new(3, 3), 512)?;
         {
             let _guard = PartialBuild(temporary.clone());
             let mut sink = Fails;
-            let mut writer = RowWriter {
-                output: &mut sink,
-                profile: WriteProfile::default(),
-            };
-            let error = push_row(
-                &plan,
-                &mut writer,
-                &mut vec![None; plan.levels.len()],
-                0,
-                0,
-                &[0; 12],
-                &|| true,
-            )
-            .unwrap_err();
+            let mut writer = RowWriter::new(&plan, &mut sink, 0, 256)?;
+            let error = push_row(&plan, &mut writer, 0, 0, &[0; 12], &|| true).unwrap_err();
             assert_eq!(
                 error
                     .downcast_ref::<std::io::Error>()
@@ -1012,19 +2117,11 @@ mod tests {
                 Ok(())
             }
         }
-        impl Seek for Discard {
-            fn seek(&mut self, at: SeekFrom) -> std::io::Result<u64> {
-                match at {
-                    SeekFrom::Start(n) => Ok(n),
-                    _ => unreachable!(),
-                }
-            }
-        }
         let root = root("phases");
         for (width, height) in [(1025, 769), (4097, 2049)] {
             let source = root.join(format!("{width}.png"));
             generate(&source, width, height)?;
-            let plan = Plan::new(PngSize { width, height }, 1024)?;
+            let plan = Plan::new(StreamSize::new(width, height), 1024)?;
             for round in 0..3 {
                 // 交替顺序，减少顺序造成的缓存/调度偏差；不声称清除了 OS 缓存。
                 for disk in if round % 2 == 0 {
@@ -1056,26 +2153,22 @@ mod tests {
                         drop(cache);
                     } else {
                         let mut sink = Discard;
-                        let mut writer = RowWriter {
-                            output: &mut sink,
-                            profile: WriteProfile::default(),
-                        };
-                        let mut previous = vec![None; plan.levels.len()];
+                        let mut writer = RowWriter::new(&plan, &mut sink, 32 * 1024 * 1024, 256)?;
                         let scan = stream::scan(
                             &source,
                             StreamBudget::default(),
                             || true,
-                            |y, row, _| {
-                                push_row(&plan, &mut writer, &mut previous, 0, y, row, &|| true)
-                            },
+                            |y, row, _| push_row(&plan, &mut writer, 0, y, row, &|| true),
                         )?;
+                        let mut discard_plan = plan.clone();
+                        let profile = writer.finalize_crcs(&mut discard_plan)?;
                         println!(
                             "BUILD size={width}x{height} round={round} disk=false scan_us={} decode_us={} convert_us={} visitor_us={} writes={:?}",
                             scan.elapsed.as_micros(),
                             scan.decode_rows.as_micros(),
                             scan.convert_rows.as_micros(),
                             scan.visitor.as_micros(),
-                            writer.profile
+                            profile
                         );
                     }
                 }
@@ -1267,16 +2360,7 @@ mod tests {
         let (cache, _) = build_or_open(&image, &c, CacheBudget::default(), || true)?;
         assert!(!incomplete.exists());
         drop(cache);
-        assert!(
-            Plan::new(
-                PngSize {
-                    width: u32::MAX,
-                    height: u32::MAX
-                },
-                1024
-            )
-            .is_err()
-        );
+        assert!(Plan::new(StreamSize::new(u32::MAX, u32::MAX), 1024).is_err());
         fs::remove_dir_all(root)?;
         Ok(())
     }
@@ -1290,7 +2374,8 @@ mod tests {
         let index = cache.directory.join("index.bin");
         drop(cache);
         let mut bytes = fs::read(&index)?;
-        bytes[8] = 2;
+        // 翻转 version 最低位，保证与当前 VERSION 不一致；旧版本头必须当作 miss 重建。
+        bytes[8] ^= 1;
         let end = bytes.len() - 4;
         let crc = crc32fast::hash(&bytes[..end]);
         bytes[end..].copy_from_slice(&crc.to_le_bytes());
@@ -1313,6 +2398,192 @@ mod tests {
         assert_eq!(before.modified, after.modified);
         assert_ne!(before.samples, after.samples);
         assert!(build_or_open(&image, &c, CacheBudget::default(), || true).is_err());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// index 固定头里 EXIF 方向的字节位置：magic(8) + version/edge/width/height(16) = 24。
+    /// 写侧（`encode`）与读侧（`open_cache`）都按这个顺序，测试也按同一个偏移核对，
+    /// 这样"字段被挪走但仍能自洽往返"这种改版会被立刻发现。
+    const ORIENTATION_FIELD_AT: usize = 8 + 4 * 4;
+
+    /// 把手上的 v3 索引改写回**字节精确的 v2 布局**（去掉 orientation 字段、版本号退回 2、
+    /// 重算 CRC），用来证明旧格式缓存走的是"格式版本不兼容 → 重建"，而不是把后面 4 字节
+    /// 当成方向读出一个错值继续画。
+    fn downgrade_index_to_v2(bytes: &[u8]) -> Result<Vec<u8>> {
+        let field =
+            |at: usize| -> Result<u32> { Ok(u32::from_le_bytes(bytes[at..at + 4].try_into()?)) };
+        anyhow::ensure!(&bytes[..8] == MAGIC, "索引不是本仓库写的格式");
+        anyhow::ensure!(field(8)? == VERSION, "只有当前版本可以被降级成判据");
+        anyhow::ensure!(bytes.len() > INDEX_HEADER_FIXED + 4, "索引短于固定头");
+        let mut out = Vec::with_capacity(bytes.len());
+        out.extend_from_slice(&bytes[..8]);
+        for value in [
+            2u32,
+            field(12)?,
+            field(16)?,
+            field(20)?,
+            field(ORIENTATION_FIELD_AT + 4)?,
+            field(ORIENTATION_FIELD_AT + 8)?,
+        ] {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        // v2 头之后紧跟源长度 / 修改时间 / 三处采样（v3 里就在偏移 36 起），再是瓦片表与补齐。
+        out.extend_from_slice(&bytes[8 + 7 * 4..bytes.len() - 4]);
+        let crc = crc32fast::hash(&out);
+        out.extend_from_slice(&crc.to_le_bytes());
+        Ok(out)
+    }
+
+    /// 原地改写 index 的方向字段并重封 CRC；模拟"索引里的方向与源文件对不上"。
+    fn rewrite_orientation(index: &Path, code: u32) -> Result<()> {
+        let mut bytes = fs::read(index)?;
+        bytes[ORIENTATION_FIELD_AT..ORIENTATION_FIELD_AT + 4].copy_from_slice(&code.to_le_bytes());
+        let end = bytes.len() - 4;
+        let crc = crc32fast::hash(&bytes[..end]);
+        bytes[end..].copy_from_slice(&crc.to_le_bytes());
+        fs::write(index, bytes)?;
+        Ok(())
+    }
+
+    /// 原生 EXIF 方向随金字塔一起落盘、一起读回：冷构建 → 校验头字段 → 暖命中仍带同一方向 →
+    /// 瓦片像素仍等于按定义式映射后的静态整帧。
+    #[test]
+    fn pyramid_index_round_trips_the_native_orientation() -> Result<()> {
+        let root = root("oriented-index");
+        let image = root.join("exif6.jpg");
+        let cache_root = root.join("tiles");
+        generate_jpeg_oriented(&image, 513, 311, 6)?;
+        let size = stream::inspect(&image)?;
+        assert_eq!(size.exif_orientation(), 6);
+        let (cache, report) = build_or_open(&image, &cache_root, CacheBudget::default(), || true)?;
+        assert!(!report.cache_hit, "首次构建不应命中");
+        assert_eq!(
+            cache.plan.size, size,
+            "金字塔必须记住源图的原生方向，而不是只记几何"
+        );
+        let directory = cache.directory.clone();
+        let bytes = cache.plan.bytes;
+        drop(cache);
+        let index = fs::read(directory.join("index.bin"))?;
+        assert_eq!(
+            u32::from_le_bytes(index[ORIENTATION_FIELD_AT..][..4].try_into()?),
+            6,
+            "方向没有按约定的偏移写进固定头"
+        );
+        assert_eq!(
+            u32::from_le_bytes(index[8..12].try_into()?),
+            VERSION,
+            "带方向的索引必须是新格式版本，旧读者不能复用"
+        );
+        // 暖命中：方向从磁盘读回，不重新扫描也不把命中打成未命中。
+        let (cache, report) = build_or_open(&image, &cache_root, CacheBudget::default(), || true)?;
+        assert!(report.cache_hit, "同一修订的带方向索引应当命中");
+        assert!(report.scan.is_none(), "命中路径不应重新扫描");
+        assert_eq!(cache.plan.size, size);
+        assert_eq!(cache.plan.bytes, bytes);
+        drop(cache);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// 粗览缓冲的带序语义：EXIF 5..8 的超大 JPEG，概览仍然按**解码序**逐行生长，
+    /// 概览尺寸按原生几何算。方向只进视图，不许偷偷烘焙进粗览——那需要整幅帧，
+    /// 而且会让"构建期预览"与"就绪后瓦片"对同一行给出不同内容。
+    #[test]
+    fn overview_grows_in_decode_order_for_an_oriented_jpeg() -> Result<()> {
+        use super::super::overview::OverviewFrame;
+        let root = root("oriented-overview");
+        let image = root.join("exif6.jpg");
+        // 513×311 ⇒ 采样因子 f=1，概览就是整幅原生像素，逐字节可比。
+        generate_jpeg_oriented(&image, 513, 311, 6)?;
+        let size = stream::inspect(&image)?;
+        assert_eq!(size.exif_orientation(), 6);
+        let log: std::sync::Arc<std::sync::Mutex<Vec<std::sync::Arc<OverviewFrame>>>> =
+            Default::default();
+        let sink_log = std::sync::Arc::clone(&log);
+        let sink = Box::new(move |frame: std::sync::Arc<OverviewFrame>| {
+            sink_log
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(frame);
+            true
+        });
+        let (cache, report) = build_or_open_with_overview(
+            &image,
+            &root.join("tiles"),
+            CacheBudget::default(),
+            || true,
+            |_| {},
+            sink,
+        )?;
+        assert!(report.preview_publishes > 0, "带方向的 JPEG 也应发布粗览");
+        // 概览几何按**原生**尺寸：换向后是 311×513，若那里出现换向就说明方向被烘焙了。
+        let frames = std::mem::take(&mut *log.lock().unwrap());
+        let last = frames.last().expect("至少发布过一帧");
+        assert_eq!((last.width, last.height), (513, 311));
+        assert_eq!((last.source.width, last.source.height), (513, 311));
+        assert_eq!(last.source.exif_orientation(), 6, "概览快照要带上原生方向");
+        assert_eq!(last.rows, 311);
+        // 末帧逐字节等于按解码序拼接的源行；显示序的话第一个字节就会不同。
+        let mut expected = Vec::new();
+        stream::scan(
+            &image,
+            StreamBudget::default(),
+            || true,
+            |_, row, _| {
+                expected.extend_from_slice(row);
+                Ok(())
+            },
+        )?;
+        assert_eq!(last.bytes, expected, "粗览不再按解码序生长");
+        assert_eq!(cache.plan.size, size);
+        drop(cache);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// 旧 v2 索引与"方向被改坏"的索引都必须走**重建**，绝不静默复用：
+    /// v2 缺少方向字段（格式版本不兼容），非法方向（0/9）与和源文件不一致的方向（2）都不匹配。
+    #[test]
+    fn stale_and_inconsistent_orientation_records_are_rebuilt_not_reused() -> Result<()> {
+        let root = root("orientation-invalid-index");
+        let image = root.join("exif8.jpg");
+        let cache_root = root.join("tiles");
+        generate_jpeg_oriented(&image, 401, 263, 8)?;
+        let size = stream::inspect(&image)?;
+        let (cache, _) = build_or_open(&image, &cache_root, CacheBudget::default(), || true)?;
+        let directory = cache.directory.clone();
+        let tiles = cache.plan.tiles.len();
+        let payload = std::fs::read(directory.join("pixels.bin"))?.len();
+        drop(cache);
+        let published = fs::read(directory.join("index.bin"))?;
+
+        // 1) 字节精确的 v2 头：版本号不兼容 → 未命中 → 冷重建，重建后方向又回到 8。
+        let downgraded = downgrade_index_to_v2(&published)?;
+        fs::write(directory.join("index.bin"), &downgraded)?;
+        let (cache, report) = build_or_open(&image, &cache_root, CacheBudget::default(), || true)?;
+        assert!(!report.cache_hit, "v2 索引必须按格式不兼容重建，而不是复用");
+        assert_eq!(report.scan.expect("重建应带回扫描诊断").rows, 263);
+        assert_eq!(cache.plan.size, size);
+        assert_eq!(cache.plan.tiles.len(), tiles);
+        drop(cache);
+
+        let index = directory.join("index.bin");
+        for code in [0u32, 9, 2] {
+            // 2) 非法方向（0、9）与合法但不一致的方向（2）：读回硬校验/一致性检查都得挡住。
+            rewrite_orientation(&index, code)?;
+            let (cache, report) =
+                build_or_open(&image, &cache_root, CacheBudget::default(), || true)?;
+            assert!(
+                !report.cache_hit,
+                "索引里写着方向 {code}，源文件却是 8：必须重建，不能按错方向画"
+            );
+            assert_eq!(cache.plan.size, size, "重建后的方向必须回到源图的 8");
+            drop(cache);
+        }
+        // 像素日志没被这轮反复重建改写成长度不符的形状。
+        assert_eq!(std::fs::read(directory.join("pixels.bin"))?.len(), payload);
         fs::remove_dir_all(root)?;
         Ok(())
     }
@@ -1420,7 +2691,39 @@ mod tests {
             budget.disk_bytes,
             free_bytes(root.parent().context("缺少缓存父目录")?)?
         );
-        let (cache, r) = build_or_open(&image, &root, budget, || true)?;
+        // P08-C：与生产 Worker 相同的粗览发布通道，记录首帧行号、到达时刻（相对构建开始）与总次数。
+        let probe_started = Instant::now();
+        let probe_state: std::sync::Arc<std::sync::Mutex<(u32, u128, u32)>> = Default::default();
+        let sink_state = std::sync::Arc::clone(&probe_state);
+        let sink = Box::new(
+            move |frame: std::sync::Arc<super::super::overview::OverviewFrame>| {
+                let mut state = sink_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if state.0 == 0 {
+                    state.0 = frame.rows;
+                    state.1 = probe_started.elapsed().as_micros();
+                }
+                state.2 += 1;
+                true
+            },
+        );
+        let (cache, r) = build_or_open_with_overview(&image, &root, budget, || true, |_| {}, sink)?;
+        {
+            let state = probe_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            println!(
+                "REAL preview first_rows={} first_elapsed_us={} sink_publishes={} report_publishes={}",
+                state.0, state.1, state.2, r.preview_publishes
+            );
+            ensure!(
+                state.0 > 0
+                    && state.2 >= 2
+                    && usize::try_from(state.2) == Ok(r.preview_publishes as usize),
+                "真实大图粗览发布异常"
+            );
+        }
         println!(
             "REAL build hit={} elapsed_us={} scan_us={:?} row_owned_bytes={:?} builder_owned_estimate={} data_bytes={} tiles={} index_bytes={}",
             r.cache_hit,
@@ -1432,6 +2735,23 @@ mod tests {
             cache.plan.tiles.len(),
             fs::metadata(cache.directory.join("index.bin"))?.len()
         );
+        if let Some(s) = r.scan.as_ref() {
+            // 分阶段剖面只读既有计数器，不新增计时点，避免改变被测构建的时序。
+            println!(
+                "REAL stages decode_us={} convert_us={} visitor_us={} reserve_us={} strip_write_us={} strip_calls={} strip_bytes={} checksum_us={} data_sync_us={} index_sync_us={} publish_us={}",
+                s.decode_rows.as_micros(),
+                s.convert_rows.as_micros(),
+                s.visitor.as_micros(),
+                r.phases.reserve.as_micros(),
+                r.phases.writes.elapsed.as_micros(),
+                r.phases.writes.calls,
+                r.phases.writes.bytes,
+                r.phases.checksum.as_micros(),
+                r.phases.data_sync.as_micros(),
+                r.phases.index_sync.as_micros(),
+                r.phases.publish.as_micros()
+            );
+        }
         let l = &cache.plan.levels[0];
         let mut reads = Vec::new();
         for (x, y) in [
@@ -1452,6 +2772,12 @@ mod tests {
                 "预乘通道大于 Alpha"
             );
         }
+        println!(
+            "REAL write_avg_bytes={}; calls={} bytes={}",
+            r.phases.writes.bytes / r.phases.writes.calls.max(1),
+            r.phases.writes.calls,
+            r.phases.writes.bytes
+        );
         println!("REAL corner_center_tile_read_us={reads:?}");
         drop(cache);
         let mut reopen = Vec::new();
@@ -1472,6 +2798,147 @@ mod tests {
             "原图元数据变化"
         );
         println!("REAL source length and modification time unchanged; source opened read-only");
+        Ok(())
+    }
+
+    fn percentile_us(samples: &[u128], p: usize) -> u128 {
+        if samples.is_empty() {
+            return 0;
+        }
+        let mut sorted = samples.to_vec();
+        sorted.sort_unstable();
+        let rank = (sorted.len() * p).div_ceil(100).saturating_sub(1);
+        sorted[rank.min(sorted.len() - 1)]
+    }
+
+    fn emit_metric(name: &str, samples: &[u128], extra: &str) {
+        let mut sorted = samples.to_vec();
+        sorted.sort_unstable();
+        let min = sorted.first().copied().unwrap_or(0);
+        let max = sorted.last().copied().unwrap_or(0);
+        let p50 = percentile_us(&sorted, 50);
+        let p95 = percentile_us(&sorted, 95);
+        println!(
+            "PERF_METRIC name={name} n={} min_us={min} p50_us={p50} p95_us={p95} max_us={max} {extra}",
+            sorted.len()
+        );
+    }
+
+    #[test]
+    fn fast_downsample_2x2_matches_scalar_reference_bit_for_bit() {
+        for width in [1usize, 2, 3, 7, 8, 9, 15, 16, 17, 63, 64, 65, 1025] {
+            let mut top = vec![0u8; width * 4];
+            let mut bottom = vec![0u8; width * 4];
+            for i in 0..top.len() {
+                top[i] = ((i * 73 + 19) & 0xff) as u8;
+                bottom[i] = ((i * 41 + 211) & 0xff) as u8;
+            }
+            let out_width = width.div_ceil(2);
+            let mut actual = vec![0u8; out_width * 4];
+            downsample_2x2_row(&top, &bottom, &mut actual, width);
+            let mut expected = vec![0u8; out_width * 4];
+            for x in 0..out_width {
+                let left = x * 2;
+                let right = (left + 1).min(width - 1);
+                for c in 0..4 {
+                    let sum = u32::from(top[left * 4 + c])
+                        + u32::from(top[right * 4 + c])
+                        + u32::from(bottom[left * 4 + c])
+                        + u32::from(bottom[right * 4 + c]);
+                    expected[x * 4 + c] = ((sum + 2) / 4) as u8;
+                }
+            }
+            assert_eq!(actual, expected, "width={width}");
+        }
+    }
+
+    /// 合成大图多轮构建与暖重开基准，输出分阶段瓶颈与写入调用次数。
+    #[test]
+    #[ignore = "PR-02 合成大图多轮性能基线探针；使用仓库外 PIXSTRIDE_TEST_ROOT"]
+    fn release_perf_large_build_suite() -> Result<()> {
+        let root = root("perf-large-build");
+        for (width, height, rounds) in [(4097u32, 2049u32, 5usize), (8193, 4097, 3)] {
+            let source = root.join(format!("bench-{width}x{height}.png"));
+            generate(&source, width, height)?;
+            let mut total = Vec::with_capacity(rounds);
+            let mut scan_t = Vec::with_capacity(rounds);
+            let mut decode_t = Vec::with_capacity(rounds);
+            let mut convert_t = Vec::with_capacity(rounds);
+            let mut visitor_t = Vec::with_capacity(rounds);
+            let mut write_t = Vec::with_capacity(rounds);
+            let mut checksum_t = Vec::with_capacity(rounds);
+            let mut data_sync_t = Vec::with_capacity(rounds);
+            let mut index_sync_t = Vec::with_capacity(rounds);
+            let mut publish_t = Vec::with_capacity(rounds);
+            let mut write_calls = 0u64;
+            let mut write_bytes = 0u64;
+            let mut builder_owned = 0usize;
+            let mut warm_cache_dir = None;
+            for round in 0..rounds {
+                let cache_root = root.join(format!("c-{width}x{height}-{round}"));
+                let (cache, report) =
+                    build_or_open(&source, &cache_root, CacheBudget::default(), || true)?;
+                let scan = report.scan.as_ref().context("基线构建应命中冷路径")?;
+                total.push(report.elapsed.as_micros());
+                scan_t.push(scan.elapsed.as_micros());
+                decode_t.push(scan.decode_rows.as_micros());
+                convert_t.push(scan.convert_rows.as_micros());
+                visitor_t.push(scan.visitor.as_micros());
+                write_t.push(report.phases.writes.elapsed.as_micros());
+                checksum_t.push(report.phases.checksum.as_micros());
+                data_sync_t.push(report.phases.data_sync.as_micros());
+                index_sync_t.push(report.phases.index_sync.as_micros());
+                publish_t.push(report.phases.publish.as_micros());
+                write_calls = report.phases.writes.calls;
+                write_bytes = report.phases.writes.bytes;
+                builder_owned = report.builder_owned_bytes;
+                drop(cache);
+                if round + 1 == rounds {
+                    warm_cache_dir = Some(cache_root);
+                } else {
+                    let _ = fs::remove_dir_all(&cache_root);
+                }
+            }
+            let tag = format!("large_build_{width}x{height}");
+            emit_metric(
+                &format!("{tag}_total"),
+                &total,
+                &format!(
+                    "write_calls={write_calls} builder_owned_bytes={builder_owned} avg_write_bytes={}",
+                    write_bytes / write_calls.max(1)
+                ),
+            );
+            emit_metric(&format!("{tag}_scan"), &scan_t, "");
+            emit_metric(&format!("{tag}_decode"), &decode_t, "");
+            emit_metric(&format!("{tag}_convert"), &convert_t, "");
+            emit_metric(&format!("{tag}_visitor"), &visitor_t, "");
+            emit_metric(
+                &format!("{tag}_write"),
+                &write_t,
+                &format!(
+                    "write_calls={write_calls} avg_write_bytes={}",
+                    write_bytes / write_calls.max(1)
+                ),
+            );
+            emit_metric(&format!("{tag}_checksum"), &checksum_t, "");
+            emit_metric(&format!("{tag}_data_sync"), &data_sync_t, "");
+            emit_metric(&format!("{tag}_index_sync"), &index_sync_t, "");
+            emit_metric(&format!("{tag}_publish"), &publish_t, "");
+
+            if let Some(cache_root) = warm_cache_dir {
+                let mut warm = Vec::with_capacity(20);
+                for _ in 0..20 {
+                    let (cache, report) =
+                        build_or_open(&source, &cache_root, CacheBudget::default(), || true)?;
+                    ensure!(report.cache_hit, "暖重开应命中缓存");
+                    warm.push(report.elapsed.as_micros());
+                    drop(cache);
+                }
+                emit_metric(&format!("{tag}_warm_open"), &warm, "");
+                let _ = fs::remove_dir_all(&cache_root);
+            }
+        }
+        let _ = fs::remove_dir_all(root);
         Ok(())
     }
 }

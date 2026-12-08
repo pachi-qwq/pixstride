@@ -2,6 +2,10 @@
 
 pub(crate) mod animation;
 mod cache;
+#[cfg(test)]
+pub(crate) mod dib_tests;
+#[cfg(test)]
+pub(crate) mod formats_tests;
 mod gif;
 #[cfg(test)]
 pub(crate) mod gif_tests;
@@ -12,10 +16,15 @@ pub(crate) mod orientation_tests;
 pub(crate) mod worker;
 
 use std::{
+    cell::RefCell,
     ffi::OsStr,
-    fs,
+    fs::{self, OpenOptions},
     hash::Hash,
-    os::windows::{ffi::OsStrExt, fs::MetadataExt},
+    io::{Read, Seek, SeekFrom},
+    os::windows::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
     time::{Duration, Instant, UNIX_EPOCH},
 };
@@ -25,22 +34,47 @@ use windows::{
     Win32::{
         Foundation::GENERIC_READ,
         Graphics::Imaging::{
-            CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource,
+            CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapDecoder,
             IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom,
-            WICBitmapTransformFlipHorizontal, WICBitmapTransformFlipVertical,
-            WICBitmapTransformOptions, WICBitmapTransformRotate0, WICBitmapTransformRotate90,
-            WICBitmapTransformRotate180, WICBitmapTransformRotate270,
             WICDecodeMetadataCacheOnDemand,
         },
         System::Com::{
             CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
             CoUninitialize,
-            StructuredStorage::PROPVARIANT,
-            StructuredStorage::{PropVariantClear, PropVariantToUInt16},
         },
     },
-    core::{Interface, PCWSTR, w},
+    core::PCWSTR,
 };
+
+#[cfg(test)]
+use windows::Win32::Graphics::Imaging::{
+    WICBitmapTransformFlipHorizontal, WICBitmapTransformFlipVertical, WICBitmapTransformOptions,
+    WICBitmapTransformRotate0, WICBitmapTransformRotate90, WICBitmapTransformRotate180,
+    WICBitmapTransformRotate270,
+};
+
+const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+
+thread_local! {
+    // 同一 MTA 线程内复用 WIC Imaging Factory，避免每张图重复 CoCreateInstance；
+    // ComMta::drop 会在 CoUninitialize 之前释放此引用。
+    static WIC_FACTORY: RefCell<Option<IWICImagingFactory>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn wic_factory() -> Result<IWICImagingFactory> {
+    WIC_FACTORY.with(|slot| {
+        if let Some(factory) = slot.borrow().as_ref() {
+            return Ok(factory.clone());
+        }
+        // SAFETY: 当前线程已初始化 MTA；返回的进程内 COM Factory 由线程局部缓存持有，
+        // 并在 ComMta::drop 调用 CoUninitialize 之前释放。
+        let factory: IWICImagingFactory =
+            unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+                .context("创建 WIC Imaging Factory 失败")?;
+        *slot.borrow_mut() = Some(factory.clone());
+        Ok(factory)
+    })
+}
 
 /// 普通图片的资源限制。默认值是可调整的工程初值，不代表格式或 WIC 的理论上限。
 #[derive(Clone, Copy, Debug)]
@@ -69,11 +103,20 @@ pub(crate) enum PixelFormat {
 }
 
 /// 缓存内容的固定语义；GIF poster 不与原始局部帧或未来动画帧共用身份。
+///
+/// WebP 动画帧同样有独立语义：`WebPAnimationV1` 只描述动画流水线输出的整幅合成画布，
+/// 与静态单帧 WebP 的 `Static` 互不冒充——一帧 WebP 绝不能顶着 GIF 的标签进缓存或被渲染侧接受。
+///
+/// `ApngAnimationV1` 是第三条容器的标签，只在 `.apng` 入口的动画 Session 里出现（见
+/// `image/animation/apng.rs`）。带 `.png` 后缀的 APNG 文件仍然是 `Static`：按 PNG 自己的后向
+/// 兼容定义显示为静态默认图，本仓库不嗅探 `.png` 里的 `acTL`。
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum ImageContent {
     Static,
     GifPosterV1,
     GifAnimationV1,
+    WebPAnimationV1,
+    ApngAnimationV1,
 }
 
 /// 由路径、长度、修改时间和固定输出语义组成的内存缓存键。
@@ -98,9 +141,10 @@ impl SourceIdentity {
     pub(crate) fn read(path: &Path) -> Result<Self> {
         // PNG 可能被路由到大图路径；先查属性，避免 canonicalize 的句柄访问先触发云端取回。
         // 复用同一次 metadata 结果，不给有效 PNG 的 GPU 快速路径增加第二次元数据查询。
+        // `.apng` 与 `.png` 是同一个容器（APNG 只是 PNG 的动画扩展），属性检查一并覆盖。
         let png_metadata = if path
             .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+            .is_some_and(|e| e.eq_ignore_ascii_case("png") || e.eq_ignore_ascii_case("apng"))
         {
             let metadata = fs::metadata(path)
                 .with_context(|| format!("无法读取 PNG 属性：{}", path.display()))?;
@@ -134,6 +178,9 @@ impl SourceIdentity {
             {
                 ImageContent::GifPosterV1
             } else {
+                // `.apng` 与 `.webp` 一样入口是 `Static`：动画标签由各自的动画解码器
+                // 在开 Session 时翻上去（`apng::identity` / `webp::identity`），
+                // 静态单帧显示与缓存身份因此不受动画功能影响。
                 ImageContent::Static
             },
         })
@@ -152,16 +199,62 @@ pub(crate) struct DecodedImage {
     pub(crate) format: PixelFormat,
     pub(crate) stride: u32,
     pub(crate) pixels: Vec<u8>,
-    pub(crate) gif_poster: Option<GifPoster>,
+    pub(crate) animation_poster: Option<AnimationPoster>,
     // 正式解码始终持有票据；None 只供 cfg(test) 手工构造的极小像素 Fixture。
     pub(crate) _charge: Option<memory::Charge>,
 }
 
-/// 随 Poster 缓存保留固定元数据，避免单帧 GIF 启动动画线程或在 UI 重新读文件。
+/// 随 Poster 缓存保留的动画元数据，避免单帧图启动动画线程或在 UI 重新读文件。
+///
+/// 容器中立：GIF 从 `gif.rs` 的结构预检填充，动画 WebP 从
+/// `animation::webp::poster_info` 填充。渲染侧只用 `frames > 1` 决定是否起播，
+/// 不再假设这是 GIF 专属。
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct GifPoster {
+pub(crate) struct AnimationPoster {
     pub(crate) frames: u32,
     pub(crate) delay_cs: u16,
+}
+
+/// CF_DIB 负载开头 `BITMAPINFOHEADER` 的固定长度。DIB 没有 BMP 文件头，也没有文件偏移字段。
+pub(crate) const DIB_HEADER_BYTES: usize = 40;
+
+/// 把已解码画面打包成剪贴板 `CF_DIB` 负载：40 字节头 + 像素，无调色板、无 AND 掩码。
+///
+/// 三个决定都有代价，写清楚：
+///
+/// - `biHeight` 取**负值**，即"行序自上而下"。解码缓冲本来就是自上而下，所以像素逐字节
+///   原样搬运；若写成正高度就得翻行，漏翻一次贴出去的就是上下颠倒的图。
+/// - 行宽 `width * 4` 天然 4 字节对齐，因此不需要补 pad（`checked_layout` 保证 stride 就是这个值）。
+/// - alpha 保留解码端的**预乘**语义。Windows 并未规定 32bpp CF_DIB 的 alpha 该怎么解释，
+///   反预乘要引入有损除法，而且会和查看器自己合成出的画面不一致；这里选择与屏幕显示一致，
+///   代价是"期望直通 alpha"的接收端在半透明边缘会偏暗。完全透明的像素就是 `[0,0,0,0]`。
+///
+/// 缓冲长度与表头不符时（只可能来自 cfg(test) 手工构造的极小 Fixture）按表头补齐或截断，
+/// 让返回值永远自洽，而不是叫接收端读到半张图。
+pub(crate) fn build_dib(image: &DecodedImage) -> Vec<u8> {
+    let row_bytes = image.stride as usize;
+    let payload_bytes = row_bytes.saturating_mul(image.height as usize);
+    let mut out = Vec::with_capacity(DIB_HEADER_BYTES + payload_bytes);
+    out.extend_from_slice(&40u32.to_le_bytes()); // biSize
+    out.extend_from_slice(&(image.width as i32).to_le_bytes()); // biWidth
+    out.extend_from_slice(&(-(image.height as i32)).to_le_bytes()); // biHeight：负 = 自上而下
+    out.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+    out.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+    out.extend_from_slice(&windows::Win32::Graphics::Gdi::BI_RGB.0.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // biSizeImage：BI_RGB 允许为 0
+    out.extend_from_slice(&0u32.to_le_bytes()); // biXPelsPerMeter（没有物理分辨率承诺）
+    out.extend_from_slice(&0u32.to_le_bytes()); // biYPelsPerMeter
+    out.extend_from_slice(&0u32.to_le_bytes()); // biClrUsed
+    out.extend_from_slice(&0u32.to_le_bytes()); // biClrImportant
+    debug_assert_eq!(
+        row_bytes,
+        usize::try_from(image.width).unwrap_or(usize::MAX) * 4,
+        "CF_DIB 假定行宽就是 width*4；stride 变了就要逐行补 pad"
+    );
+    out.extend_from_slice(&image.pixels);
+    out.truncate(DIB_HEADER_BYTES + payload_bytes);
+    out.resize(DIB_HEADER_BYTES + payload_bytes, 0);
+    out
 }
 
 /// 离开一个阶段时立即记录耗时；`?` 提前返回也保留失败路径的样本。
@@ -270,14 +363,88 @@ pub(crate) fn checked_layout(
     Ok((stride, allocation, bytes))
 }
 
-/// 返回首批支持的普通静态图片扩展名。
+/// 把 WIC 打不开文件的 HRESULT 翻译成用户能行动的中文提示。
+///
+/// 只映射已确认含义的错误码：找不到编解码组件与文件本身损坏是两件事，前者应装系统图像扩展，
+/// 后者重存或换文件。未知码保留原始 HRESULT 交给调用方显示，不做猜测性归因。
+pub(crate) fn wic_open_hint(code: windows::core::HRESULT) -> &'static str {
+    // WINCODEC_ERR_COMPONENTNOTFOUND 0x88982F50 / REGDB_E_CLASSNOTREG 0x80040154：容器没有注册解码器。
+    // WINCODEC_ERR_WRONGHEADER 0x88982F51 / WINCODEC_ERR_BADIMAGE 0x88982F60：文件头或数据本身有问题。
+    const WINCODEC_ERR_COMPONENTNOTFOUND: i32 = 0x8898_2F50u32 as i32;
+    const WINCODEC_ERR_WRONGHEADER: i32 = 0x8898_2F51u32 as i32;
+    const WINCODEC_ERR_BADIMAGE: i32 = 0x8898_2F60u32 as i32;
+    const REGDB_E_CLASSNOTREG: i32 = 0x8004_0154u32 as i32;
+    match code.0 {
+        WINCODEC_ERR_COMPONENTNOTFOUND | REGDB_E_CLASSNOTREG => {
+            "系统缺少解码该图片格式的组件，可在「设置 > 应用 > 可选功能」或 Microsoft Store 安装对应图像扩展"
+        }
+        WINCODEC_ERR_WRONGHEADER | WINCODEC_ERR_BADIMAGE => {
+            "图片文件头或数据损坏，无法按该格式解析"
+        }
+        _ => "WIC 无法打开图片",
+    }
+}
+
+/// 在 ICO 容器的多帧里挑像素面积最大的一帧作为主图。
+///
+/// 帧数、帧尺寸读不到时退回第 0 帧；这不改变解码语义，只是主帧选择的容错方向。
+/// 帧枚举上限 64：合法 ICO 远少于此，超限说明容器异常，不再为它继续读元数据。
+fn widest_ico_frame(decoder: &IWICBitmapDecoder) -> Result<u32> {
+    // SAFETY: decoder 由当前 MTA 线程持有；返回值是 COM 输出的 u32，不借用接口内存。
+    let Ok(count) = (unsafe { decoder.GetFrameCount() }) else {
+        return Ok(0);
+    };
+    if count == 0 {
+        return Ok(0);
+    }
+    let mut best = 0u32;
+    let mut best_area = 0u64;
+    for index in 0..count.min(64) {
+        // SAFETY: index 小于上面读到的 GetFrameCount。
+        let Ok(frame) = (unsafe { decoder.GetFrame(index) }) else {
+            continue;
+        };
+        let (mut width, mut height) = (0u32, 0u32);
+        // SAFETY: frame 在本轮循环内有效，两个输出槽是 u32。
+        if unsafe { frame.GetSize(&mut width, &mut height) }.is_err() {
+            continue;
+        }
+        let area = u64::from(width) * u64::from(height);
+        if area > best_area {
+            best_area = area;
+            best = index;
+        }
+    }
+    Ok(best)
+}
+
+/// 返回可以浏览与解码的图片扩展名：普通静态格式（jpg/jpeg/png/bmp/gif/webp/apng/ico/cur/tif/tiff）
+/// 加上依赖系统扩展的 avif/heic/heif。后者在没有对应 WIC 组件的机器上会以可读中文提示失败，
+/// 但仍在目录里可见，避免"文件名看得见却整目录被过滤掉"。
 pub(crate) fn is_supported_path(path: &Path) -> bool {
     path.extension()
         .and_then(OsStr::to_str)
         .is_some_and(|extension| {
             matches!(
                 extension.to_ascii_lowercase().as_str(),
-                "jpg" | "jpeg" | "png" | "bmp" | "gif"
+                "jpg"
+                    | "jpeg"
+                    | "png"
+                    | "bmp"
+                    | "gif"
+                    | "webp"
+                    // APNG 与 PNG 同一个容器，动画身份只由这条扩展名决定：带 acTL 的 `.png`
+                    // 仍按 PNG 的后向兼容定义显示为静态默认图，本仓库不去嗅探它。
+                    | "apng"
+                    | "ico"
+                    | "cur"
+                    | "tif"
+                    | "tiff"
+                    // AVIF/HEIC 依赖系统已装的 WIC 扩展；没有扩展时走可读的失败提示而不是崩溃，
+                    // 所以仍然列入可浏览集合，否则目录里会出现"看得见文件名却完全无法打开"的黑洞。
+                    | "avif"
+                    | "heic"
+                    | "heif"
             )
         })
 }
@@ -297,6 +464,10 @@ impl ComMta {
 
 impl Drop for ComMta {
     fn drop(&mut self) {
+        // 先释放本线程缓存的 WIC Factory COM 引用，再调用 CoUninitialize。
+        WIC_FACTORY.with(|slot| {
+            let _ = slot.borrow_mut().take();
+        });
         // SAFETY: 此 guard 只在 CoInitializeEx 成功后创建，并在同一线程析构。
         unsafe { CoUninitialize() };
     }
@@ -342,6 +513,19 @@ pub(crate) fn decode_wic_reserved(
         bail!("不支持的图片扩展名：{}", path.display());
     }
     let identity = identity.clone();
+    // 24-bit 无压缩 BMP 走零 COM 快速路径；PNG 实测 WIC 更快，其余格式统一由 WIC 解码。
+    if identity.content == ImageContent::Static
+        && identity
+            .path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("bmp"))
+    {
+        if let Some(decoded) =
+            try_decode_bmp_fast(&identity, budget, &record, &is_current, allocate)?
+        {
+            return Ok(decoded);
+        }
+    }
     let gif = if identity.content == ImageContent::GifPosterV1 {
         let started = Instant::now();
         let result = gif::check_file(&identity.path, budget, &is_current);
@@ -353,23 +537,33 @@ pub(crate) fn decode_wic_reserved(
     let wide_path = wide_nul(&identity.path);
     let open_timer = timer(Metric::WicOpen);
     let factory_timer = timer(Metric::WicFactoryCreation);
-    // SAFETY: 当前线程已初始化 MTA；CoCreateInstance 返回由本地变量拥有的进程内接口，所有 WIC 对象都在同一线程释放。
-    let factory: IWICImagingFactory =
-        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
-            .context("创建 WIC Imaging Factory 失败")?;
+    let factory = wic_factory()?;
     drop(factory_timer);
     check_decode_current(&is_current)?;
     let decoder_timer = timer(Metric::WicDecoderOpen);
     // SAFETY: UTF-16 路径以 NUL 结尾且在 WIC 调用期间保持有效；只读打开文件，元数据按需读取。
-    let decoder = unsafe {
+    let opened = unsafe {
         factory.CreateDecoderFromFilename(
             PCWSTR(wide_path.as_ptr()),
             None,
             GENERIC_READ,
             WICDecodeMetadataCacheOnDemand,
         )
-    }
-    .with_context(|| format!("WIC 无法打开图片：{}", identity.path.display()))?;
+    };
+    let decoder = match opened {
+        Ok(decoder) => decoder,
+        Err(error) => {
+            // 保留原始 HRESULT：缺组件、文件损坏与权限问题对用户是三件事，只有已知码才翻译成
+            // 中文建议，未知码不猜语义。错误链同时带上路径，便于状态栏与日志复用同一句文案。
+            let code = error.code();
+            return Err(anyhow::Error::new(error).context(format!(
+                "{}：{}（HRESULT 0x{:08X}）",
+                wic_open_hint(code),
+                identity.path.display(),
+                code.0 as u32
+            )));
+        }
+    };
     drop(decoder_timer);
     check_decode_current(&is_current)?;
     // SAFETY: 当前线程拥有 decoder，返回 GUID 不借用 COM 内存。
@@ -394,10 +588,36 @@ pub(crate) fn decode_wic_reserved(
         container != windows::Win32::Graphics::Imaging::GUID_ContainerFormatGif,
         "GIF 内容需要使用 .gif 入口，已拒绝未预检的局部帧"
     );
+    // 动画 WebP 仍然走这条静态单帧路径（WIC 的第 0 帧就是合成好的首帧，与改动前显示的内容相同），
+    // 只是额外把"多少帧、首帧多久"作为 poster 元数据带下去，渲染侧才知道要不要起动画 Session。
+    // 探测只看容器头，不建帧表、不改 `SourceIdentity` 的 `Static` 标签，因此缓存身份不变。
+    //
+    // APNG 走同一形状但入口判据不同：只看 `.apng` 扩展名，不看容器 GUID（容器就是 PNG）。
+    // 于是带 `acTL` 的 `.png` 在这条路径上仍然是"一张静态默认图"，正是 PNG 规范规定的后向
+    // 兼容行为，也是本轮的范围边界（见 `image/animation/apng.rs` 模块头）。
+    let animation_poster = if identity
+        .path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("apng"))
+    {
+        animation::apng_poster(&identity.path)
+    } else if container == windows::Win32::Graphics::Imaging::GUID_ContainerFormatWebp {
+        animation::webp_poster(&identity.path)
+    } else {
+        None
+    };
     let frame_timer = timer(Metric::WicFrameMetadata);
     let get_frame_timer = timer(Metric::WicGetFrame);
-    // SAFETY: 当前支持格式按单帧静态图处理；索引 0 从 Decoder 的有效帧范围读取。
-    let frame = unsafe { decoder.GetFrame(0) }.context("读取图片首帧失败")?;
+    // ICO/ANI 一个容器里带多种尺寸，WIC 的第 0 帧不保证是最大那张，直接取会用 16px 缩略图当主图。
+    // 因此只对 ICO 容器按实际像素面积挑主帧；TIFF 的多页按文档约定取第 0 页（首页即主图），
+    // 其余单帧格式仍取索引 0。索引始终落在 GetFrameCount 报出的有效范围内。
+    let primary = if container == windows::Win32::Graphics::Imaging::GUID_ContainerFormatIco {
+        widest_ico_frame(&decoder)?
+    } else {
+        0
+    };
+    // SAFETY: primary 由上面按 GetFrameCount 收敛，索引在 Decoder 的有效帧范围内。
+    let frame = unsafe { decoder.GetFrame(primary) }.context("读取图片首帧失败")?;
     drop(get_frame_timer);
     check_decode_current(&is_current)?;
     // 先检查原始尺寸；旋转不改变总像素字节，也不会改变两个边长均须合规的结论。
@@ -406,47 +626,38 @@ pub(crate) fn decode_wic_reserved(
     // SAFETY: 两个输出槽是有效 u32，frame 始终由当前 MTA 线程持有。
     unsafe { frame.GetSize(&mut source_width, &mut source_height) }
         .context("读取图片原始尺寸失败")?;
-    checked_layout(source_width, source_height, budget)?;
+    let (source_stride, buffer_len, _) = checked_layout(source_width, source_height, budget)?;
     drop(source_budget_timer);
     let exif_timer = timer(Metric::WicExif);
-    let orientation = exif_orientation(&frame);
+    let orientation = if container == windows::Win32::Graphics::Imaging::GUID_ContainerFormatJpeg {
+        parse_jpeg_exif_orientation(&identity.path)
+    } else {
+        1
+    };
     drop(exif_timer);
-    let transform = orientation_transform(orientation);
     drop(frame_timer);
     drop(open_timer);
     check_decode_current(&is_current)?;
 
     let layout_timer = timer(Metric::ImageLayout);
-
-    let source: IWICBitmapSource = if transform == WICBitmapTransformRotate0 {
-        frame.cast().context("转换 WIC Bitmap Source 接口失败")?
+    let (width, height) = if (5..=8).contains(&orientation) {
+        (source_height, source_width)
     } else {
-        // SAFETY: WIC Factory、frame 和 rotator 均在当前 MTA 线程持有；Initialize 保留源 COM 引用。
-        let rotator = unsafe { factory.CreateBitmapFlipRotator() }
-            .context("创建 EXIF Orientation 转换器失败")?;
-        // SAFETY: 转换选项来自 EXIF Orientation 的已知映射值；源帧只在当前线程访问。
-        unsafe { rotator.Initialize(&frame, transform) }.context("应用 EXIF Orientation 失败")?;
-        rotator
-            .cast()
-            .context("转换旋转后的 WIC Bitmap Source 接口失败")?
+        (source_width, source_height)
     };
-
-    let mut width = 0;
-    let mut height = 0;
-    // SAFETY: 输出指针指向当前栈帧内两个有效 u32 槽，source 由当前线程持有。
-    unsafe { source.GetSize(&mut width, &mut height) }.context("读取图片尺寸失败")?;
-    let (stride, buffer_len, _) = checked_layout(width, height, budget)?;
+    let (stride, _, _) = checked_layout(width, height, budget)?;
     drop(layout_timer);
     check_decode_current(&is_current)?;
 
     let conversion_timer = timer(Metric::PixelFormatConversion);
-    // SAFETY: Factory 与 source 属于当前 MTA 线程；转换器输出与 GPU 目标格式约定一致的 PBGRA8。
+    // SAFETY: Factory 与 frame 属于当前 MTA 线程；始终按原始方向顺序解码，
+    // 避开 IWICBitmapFlipRotator 对流式 JPEG 90/270° 旋转触发的 O(W*H*W) 重复解码。
     let converter = unsafe { factory.CreateFormatConverter() }
         .context("创建 WIC Pixel Format Converter 失败")?;
-    // SAFETY: `source` 在转换器初始化期间有效；输出 GUID 指向静态常量，palette=None 表示真彩色转换。
+    // SAFETY: `frame` 在转换器初始化期间有效；输出 GUID 指向静态常量，palette=None 表示真彩色转换。
     unsafe {
         converter.Initialize(
-            &source,
+            &frame,
             &GUID_WICPixelFormat32bppPBGRA,
             WICBitmapDitherTypeNone,
             None,
@@ -459,13 +670,25 @@ pub(crate) fn decode_wic_reserved(
     check_decode_current(&is_current)?;
 
     let allocation_timer = timer(Metric::PixelAllocation);
-    let (mut pixels, charge) = allocate(buffer_len)?;
+    let (mut pixels, mut charge) = allocate(buffer_len)?;
     drop(allocation_timer);
     check_decode_current(&is_current)?;
     let copy_timer = timer(Metric::WicCopyPixels);
-    // SAFETY: stride 与宽度匹配 BGRA8，每行有 stride 字节，已分配长度等于 stride × height；WIC 只写入此切片。
-    unsafe { converter.CopyPixels(std::ptr::null(), stride, &mut pixels) }
+    // SAFETY: source_stride 与原始宽度匹配 BGRA8，已分配长度等于 source_stride × source_height。
+    unsafe { converter.CopyPixels(std::ptr::null(), source_stride, &mut pixels) }
         .context("WIC 解码图片像素失败")?;
+    if orientation != 1 {
+        let (rotated, new_charge) = apply_orientation_bgra(
+            pixels,
+            charge,
+            source_width as usize,
+            source_height as usize,
+            orientation,
+            allocate,
+        )?;
+        pixels = rotated;
+        charge = new_charge;
+    }
     drop(copy_timer);
     check_decode_current(&is_current)?;
 
@@ -483,38 +706,391 @@ pub(crate) fn decode_wic_reserved(
         format: PixelFormat::Bgra8Premultiplied,
         stride,
         pixels,
-        gif_poster: None,
+        animation_poster,
         _charge: Some(charge),
     })
 }
 
-fn wide_nul(path: &Path) -> Vec<u16> {
+pub(crate) fn wide_nul(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain(Some(0)).collect()
 }
 
-fn exif_orientation(frame: &windows::Win32::Graphics::Imaging::IWICBitmapFrameDecode) -> u16 {
-    // SAFETY: frame 是当前 MTA 线程持有的有效接口；Metadata Query Reader 也只在本函数和该线程使用。
-    let Ok(reader) = (unsafe { frame.GetMetadataQueryReader() }) else {
+/// 纯 Rust 有界解析 JPEG APP1 EXIF 方向（Tag 274），避免 WIC COM 元数据查询长尾。
+pub(crate) fn parse_jpeg_exif_orientation(path: &Path) -> u16 {
+    let Ok(mut file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
+        .open(path)
+    else {
         return 1;
     };
-    let mut value = PROPVARIANT::default();
-    // SAFETY: reader 是当前 MTA 线程拥有的接口，`value` 是可写的零初始化 PROPVARIANT 槽。
-    if unsafe { reader.GetMetadataByName(w!("/app1/ifd/{ushort=274}"), &mut value) }.is_err() {
-        // SAFETY: PROPVARIANT 以零值初始化，即使查询失败也必须在此线程清理可能已写入的字段。
-        let _ = unsafe { PropVariantClear(&mut value) };
+    let mut header = [0u8; 64 * 1024];
+    let mut len = 0usize;
+    while len < header.len() {
+        match file.read(&mut header[len..]) {
+            Ok(0) => break,
+            Ok(n) => len += n,
+            Err(_) => return 1,
+        }
+    }
+    parse_jpeg_exif_orientation_bytes(&header[..len])
+}
+
+fn parse_jpeg_exif_orientation_bytes(data: &[u8]) -> u16 {
+    if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 {
         return 1;
     }
-    // SAFETY: PropVariantToUInt16 只读取 GetMetadataByName 填充的 PROPVARIANT；类型转换失败时回退到无旋转。
-    let orientation = unsafe { PropVariantToUInt16(&value) }.unwrap_or(1);
-    // SAFETY: value 由 WIC 填充，并且当前函数独占其生命周期；清理其中可能分配的 COM 内存。
-    let _ = unsafe { PropVariantClear(&mut value) };
-    if (1..=8).contains(&orientation) {
-        orientation
-    } else {
-        1
+    let mut i = 2usize;
+    while i + 1 < data.len() {
+        if data[i] != 0xFF {
+            return 1;
+        }
+        while i < data.len() && data[i] == 0xFF {
+            i += 1;
+        }
+        if i >= data.len() {
+            return 1;
+        }
+        let marker = data[i];
+        i += 1;
+        // SOS (0xDA) 或 EOI (0xD9) 之后进入压缩扫描数据。
+        if marker == 0xDA || marker == 0xD9 {
+            return 1;
+        }
+        if marker == 0x00 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            continue;
+        }
+        if i + 2 > data.len() {
+            return 1;
+        }
+        let seg_len = u16::from_be_bytes([data[i], data[i + 1]]) as usize;
+        if seg_len < 2 || i + seg_len > data.len() {
+            return 1;
+        }
+        let payload = &data[i + 2..i + seg_len];
+        if marker == 0xE1 && payload.len() >= 14 && &payload[..6] == b"Exif\0\0" {
+            let tiff = &payload[6..];
+            let le = match &tiff[..2] {
+                b"II" => true,
+                b"MM" => false,
+                _ => return 1,
+            };
+            let rd16 = |off: usize| -> Option<u16> {
+                let s: [u8; 2] = tiff.get(off..off + 2)?.try_into().ok()?;
+                Some(if le {
+                    u16::from_le_bytes(s)
+                } else {
+                    u16::from_be_bytes(s)
+                })
+            };
+            let rd32 = |off: usize| -> Option<u32> {
+                let s: [u8; 4] = tiff.get(off..off + 4)?.try_into().ok()?;
+                Some(if le {
+                    u32::from_le_bytes(s)
+                } else {
+                    u32::from_be_bytes(s)
+                })
+            };
+            if rd16(2) != Some(42) {
+                return 1;
+            }
+            let Some(ifd) = rd32(4).map(|v| v as usize) else {
+                return 1;
+            };
+            let Some(entries) = rd16(ifd).map(usize::from) else {
+                return 1;
+            };
+            for idx in 0..entries.min(256) {
+                let entry = ifd + 2 + idx * 12;
+                if rd16(entry) == Some(274) {
+                    if rd16(entry + 2) == Some(3) && rd32(entry + 4) == Some(1) {
+                        if let Some(value) = rd16(entry + 8) {
+                            if (1..=8).contains(&value) {
+                                return value;
+                            }
+                        }
+                    }
+                    return 1;
+                }
+            }
+            return 1;
+        }
+        i += seg_len;
+    }
+    1
+}
+
+/// 在内存中使用 32×32 缓存分块完成 EXIF 2..=8 变换，逐像素等价于 orientation_tests oracle。
+fn apply_orientation_bgra(
+    mut pixels: Vec<u8>,
+    charge: memory::Charge,
+    w: usize,
+    h: usize,
+    orientation: u16,
+    allocate: &mut impl FnMut(usize) -> Result<(Vec<u8>, memory::Charge)>,
+) -> Result<(Vec<u8>, memory::Charge)> {
+    match orientation {
+        2 => {
+            let row_bytes = w * 4;
+            for y in 0..h {
+                let row = &mut pixels[y * row_bytes..(y + 1) * row_bytes];
+                let mut l = 0;
+                let mut r = w.saturating_sub(1);
+                while l < r {
+                    let lo = l * 4;
+                    let ro = r * 4;
+                    for c in 0..4 {
+                        row.swap(lo + c, ro + c);
+                    }
+                    l += 1;
+                    r -= 1;
+                }
+            }
+            Ok((pixels, charge))
+        }
+        3 => {
+            let count = w * h;
+            let mut l = 0;
+            let mut r = count.saturating_sub(1);
+            while l < r {
+                let lo = l * 4;
+                let ro = r * 4;
+                for c in 0..4 {
+                    pixels.swap(lo + c, ro + c);
+                }
+                l += 1;
+                r -= 1;
+            }
+            Ok((pixels, charge))
+        }
+        4 => {
+            let row_bytes = w * 4;
+            let mut top = 0;
+            let mut bottom = h.saturating_sub(1);
+            while top < bottom {
+                let (upper, lower) = pixels.split_at_mut(bottom * row_bytes);
+                let upper_row = &mut upper[top * row_bytes..(top + 1) * row_bytes];
+                let lower_row = &mut lower[..row_bytes];
+                upper_row.swap_with_slice(lower_row);
+                top += 1;
+                bottom -= 1;
+            }
+            Ok((pixels, charge))
+        }
+        5..=8 => {
+            let len = pixels.len();
+            let (mut out, out_charge) = match allocate(len) {
+                Ok(pair) => pair,
+                Err(_) => {
+                    // 共同池余量刚好容不下一份临时缓冲时，仅在函数作用域内做有界临时转置再交回原票据。
+                    let mut tmp = Vec::new();
+                    tmp.try_reserve_exact(len)
+                        .context("EXIF 旋转缓冲区分配失败")?;
+                    tmp.resize(len, 0);
+                    transpose_blocked_bgra(&pixels, &mut tmp, w, h, orientation);
+                    pixels.copy_from_slice(&tmp);
+                    return Ok((pixels, charge));
+                }
+            };
+            transpose_blocked_bgra(&pixels, &mut out, w, h, orientation);
+            drop(pixels);
+            drop(charge);
+            Ok((out, out_charge))
+        }
+        _ => Ok((pixels, charge)),
     }
 }
 
+fn transpose_blocked_bgra(src: &[u8], dst: &mut [u8], w: usize, h: usize, orientation: u16) {
+    const BLOCK: usize = 32;
+    let ow = h;
+    // 将分支外提并按 4 字节像素读写，消除内层分支和逐字节切片复制开销。
+    let src_px: &[[u8; 4]] = bytemuck_pixels(src);
+    let dst_px: &mut [[u8; 4]] = bytemuck_pixels_mut(dst);
+    match orientation {
+        5 => {
+            for by in (0..h).step_by(BLOCK) {
+                let y_end = (by + BLOCK).min(h);
+                for bx in (0..w).step_by(BLOCK) {
+                    let x_end = (bx + BLOCK).min(w);
+                    for y in by..y_end {
+                        let s_row = &src_px[y * w..y * w + w];
+                        for x in bx..x_end {
+                            dst_px[x * ow + y] = s_row[x];
+                        }
+                    }
+                }
+            }
+        }
+        6 => {
+            for by in (0..h).step_by(BLOCK) {
+                let y_end = (by + BLOCK).min(h);
+                for bx in (0..w).step_by(BLOCK) {
+                    let x_end = (bx + BLOCK).min(w);
+                    for y in by..y_end {
+                        let dx = h - 1 - y;
+                        let s_row = &src_px[y * w..y * w + w];
+                        for x in bx..x_end {
+                            dst_px[x * ow + dx] = s_row[x];
+                        }
+                    }
+                }
+            }
+        }
+        7 => {
+            for by in (0..h).step_by(BLOCK) {
+                let y_end = (by + BLOCK).min(h);
+                for bx in (0..w).step_by(BLOCK) {
+                    let x_end = (bx + BLOCK).min(w);
+                    for y in by..y_end {
+                        let dx = h - 1 - y;
+                        let s_row = &src_px[y * w..y * w + w];
+                        for x in bx..x_end {
+                            dst_px[(w - 1 - x) * ow + dx] = s_row[x];
+                        }
+                    }
+                }
+            }
+        }
+        8 => {
+            for by in (0..h).step_by(BLOCK) {
+                let y_end = (by + BLOCK).min(h);
+                for bx in (0..w).step_by(BLOCK) {
+                    let x_end = (bx + BLOCK).min(w);
+                    for y in by..y_end {
+                        let s_row = &src_px[y * w..y * w + w];
+                        for x in bx..x_end {
+                            dst_px[(w - 1 - x) * ow + y] = s_row[x];
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[inline(always)]
+fn bytemuck_pixels(bytes: &[u8]) -> &[[u8; 4]] {
+    assert_eq!(bytes.len() % 4, 0);
+    // SAFETY: [u8; 4] 对齐为 1 且无填充字节，bytes 长度已断言为 4 的倍数，借用生命周期与 bytes 一致。
+    unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<[u8; 4]>(), bytes.len() / 4) }
+}
+
+#[inline(always)]
+fn bytemuck_pixels_mut(bytes: &mut [u8]) -> &mut [[u8; 4]] {
+    assert_eq!(bytes.len() % 4, 0);
+    // SAFETY: [u8; 4] 对齐为 1 且无填充字节，bytes 独占可变且长度为 4 的倍数，生命周期与 bytes 一致。
+    unsafe { std::slice::from_raw_parts_mut(bytes.as_mut_ptr().cast::<[u8; 4]>(), bytes.len() / 4) }
+}
+
+/// 零 COM 快速解码 24-bit 无压缩 BI_RGB BMP；其余变体返回 Ok(None) 回退 WIC。
+fn try_decode_bmp_fast(
+    identity: &SourceIdentity,
+    budget: ImageBudget,
+    record: &impl Fn(crate::diagnostics::Metric, Duration),
+    is_current: &impl Fn() -> bool,
+    allocate: &mut impl FnMut(usize) -> Result<(Vec<u8>, memory::Charge)>,
+) -> Result<Option<DecodedImage>> {
+    use crate::diagnostics::Metric;
+    if identity.length < 54 || identity.length > budget.max_decoded_bytes {
+        return Ok(None);
+    }
+    let open_started = Instant::now();
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
+        .open(&identity.path)?;
+    let mut hdr = [0u8; 54];
+    if file.read_exact(&mut hdr).is_err() || &hdr[0..2] != b"BM" {
+        return Ok(None);
+    }
+    let pixel_offset = u32::from_le_bytes(hdr[10..14].try_into()?) as u64;
+    let dib_size = u32::from_le_bytes(hdr[14..18].try_into()?);
+    let raw_w = i32::from_le_bytes(hdr[18..22].try_into()?);
+    let raw_h = i32::from_le_bytes(hdr[22..26].try_into()?);
+    let planes = u16::from_le_bytes(hdr[26..28].try_into()?);
+    let bpp = u16::from_le_bytes(hdr[28..30].try_into()?);
+    let compression = u32::from_le_bytes(hdr[30..34].try_into()?);
+    if dib_size < 40 || planes != 1 || bpp != 24 || compression != 0 || raw_w <= 0 || raw_h == 0 {
+        return Ok(None);
+    }
+    let top_down = raw_h < 0;
+    let width = raw_w as u32;
+    let height = raw_h.unsigned_abs();
+    let (stride, buffer_len, _) = checked_layout(width, height, budget)?;
+    let src_row_bytes = (width as usize * 3).div_ceil(4) * 4;
+    let Some(needed_end) = (src_row_bytes as u64)
+        .checked_mul(u64::from(height))
+        .and_then(|n| n.checked_add(pixel_offset))
+    else {
+        return Ok(None);
+    };
+    if needed_end > identity.length {
+        return Ok(None);
+    }
+    record(Metric::WicOpen, open_started.elapsed());
+    check_decode_current(is_current)?;
+
+    let alloc_started = Instant::now();
+    let (mut pixels, charge) = allocate(buffer_len)?;
+    record(Metric::PixelAllocation, alloc_started.elapsed());
+    check_decode_current(is_current)?;
+
+    let copy_started = Instant::now();
+    if pixel_offset != 54 {
+        file.seek(SeekFrom::Start(pixel_offset))?;
+    }
+    // 使用固定 256 KiB 分带读取缓冲，避免为整个 BMP 额外分配并清零大块原始缓冲。
+    let chunk_rows = (256 * 1024 / src_row_bytes).clamp(1, height as usize);
+    let mut strip = vec![0u8; chunk_rows * src_row_bytes];
+    let dst_row_bytes = stride as usize;
+    let w_bytes = width as usize * 3;
+    let mut file_y = 0usize;
+    while file_y < height as usize {
+        check_decode_current(is_current)?;
+        let rows = (height as usize - file_y).min(chunk_rows);
+        let bytes = rows * src_row_bytes;
+        if file.read_exact(&mut strip[..bytes]).is_err() {
+            return Ok(None);
+        }
+        for r in 0..rows {
+            let y = file_y + r;
+            let dst_y = if top_down { y } else { height as usize - 1 - y };
+            let src = &strip[r * src_row_bytes..r * src_row_bytes + w_bytes];
+            let dst = &mut pixels[dst_y * dst_row_bytes..(dst_y + 1) * dst_row_bytes];
+            for (s, d) in src.chunks_exact(3).zip(dst.chunks_exact_mut(4)) {
+                d[0] = s[0];
+                d[1] = s[1];
+                d[2] = s[2];
+                d[3] = 255;
+            }
+        }
+        file_y += rows;
+    }
+    record(Metric::WicCopyPixels, copy_started.elapsed());
+    check_decode_current(is_current)?;
+
+    let verify_started = Instant::now();
+    let after = SourceIdentity::read(&identity.path)?;
+    record(Metric::SourceIdentityVerify, verify_started.elapsed());
+    check_decode_current(is_current)?;
+    if *identity != after {
+        bail!("图片在解码期间发生变化，已丢弃本次结果");
+    }
+    Ok(Some(DecodedImage {
+        source: identity.clone(),
+        width,
+        height,
+        format: PixelFormat::Bgra8Premultiplied,
+        stride,
+        pixels,
+        animation_poster: None,
+        _charge: Some(charge),
+    }))
+}
+
+#[cfg(test)]
 fn orientation_transform(value: u16) -> WICBitmapTransformOptions {
     match value {
         2 => WICBitmapTransformFlipHorizontal,

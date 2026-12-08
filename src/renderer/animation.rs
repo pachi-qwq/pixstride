@@ -37,13 +37,73 @@ struct Session {
     selected_at: Instant,
     first_present: bool,
     first_output_at: Option<Instant>,
+    /// 本 Session 首个发布帧的帧号。顺序播放恒为 0；单帧后退用新 Session 从目标帧起步。
+    start: u32,
+    /// 当前已经交给 GPU 的帧号（Poster 即第 0 帧）。只用于算出下一步要第几帧，
+    /// 解码/合成状态仍然只在 Worker 里，这里不是第二套帧队列。
+    presented: u32,
+    /// 是否已有一帧步进在途：置真后 `ready()` 才会在暂停态继续等 Worker 事件。
+    stepping: bool,
+    /// 本 Session 是否由"后退一帧"重启。重启后第一帧必须真上传，不能再走 Poster 复用那条捷径。
+    seeked: bool,
 }
-/// 帧顺序属于 Session；零帧元数据和序号溢出不能进入取模或普通加法。
+/// 顺序播放（Session 首帧为 0）下的帧顺序判据；绘制路径用 `valid_frame_order_from`。
+/// 保留这个入口只为既有那条"拒绝重复/跳号/轮次错乱"的测试原样可跑，判据本身没有放宽。
+#[cfg(test)]
 fn valid_frame_order(last: Option<u64>, ordinal: u64, index: u32, pass: u32, frames: u32) -> bool {
+    valid_frame_order_from(last, ordinal, index, pass, frames, 0)
+}
+
+/// 同上，但 Session 可以从第 `start` 帧起步（单帧后退）。首帧的 ordinal 必须等于 `start`，
+/// 其余判据（不得重复、不得跳号、轮次与帧号互证）与顺序播放逐字相同，`start` 为 0 时完全退化。
+fn valid_frame_order_from(
+    last: Option<u64>,
+    ordinal: u64,
+    index: u32,
+    pass: u32,
+    frames: u32,
+    start: u32,
+) -> bool {
     frames != 0
-        && last.map_or(Some(0), |n| n.checked_add(1)) == Some(ordinal)
+        && start < frames
+        && last.map_or(Some(u64::from(start)), |n| n.checked_add(1)) == Some(ordinal)
         && u64::from(index) == ordinal % u64::from(frames)
         && u64::from(pass) == ordinal / u64::from(frames)
+}
+
+/// Render Thread 愿意接受的动画内容标签。**只认容器自己的标签**：
+/// 一帧 WebP 绝不能顶着 `GifAnimationV1` 上屏（那等于让 WebP 帧冒充 GIF poster），
+/// 一帧 APNG 也不能冒充 GIF 或 WebP 帧——三条流水线的合成语义各不相同，标签错了像素就错了。
+/// 静态图标签更不行：静态 WebP 与静态 PNG 从不进入这条流水线。
+fn accepted_content(content: crate::image::ImageContent) -> bool {
+    matches!(
+        content,
+        crate::image::ImageContent::GifAnimationV1
+            | crate::image::ImageContent::WebPAnimationV1
+            | crate::image::ImageContent::ApngAnimationV1
+    )
+}
+
+/// 诊断行里的容器名。只用于打印，不参与任何判定。
+fn container_tag(content: crate::image::ImageContent) -> &'static str {
+    match content {
+        crate::image::ImageContent::GifAnimationV1 => "GIF",
+        crate::image::ImageContent::WebPAnimationV1 => "WebP",
+        crate::image::ImageContent::ApngAnimationV1 => "APNG",
+        _ => "unknown-container",
+    }
+}
+
+/// 步进目标帧号：前进一格或后退一格，越界返回 None 表示"已在端点，不动"。
+/// 这里绝不取模，因此末帧按 `.` 不会绕回首帧，首帧按 `,` 也不会跳到末帧。
+fn stepped_index(current: u32, frames: u32, step: crate::app::FrameStep) -> Option<u32> {
+    if frames < 2 {
+        return None;
+    }
+    match step {
+        crate::app::FrameStep::Forward => (current + 1 < frames).then_some(current + 1),
+        crate::app::FrameStep::Backward => current.checked_sub(1),
+    }
 }
 impl Player {
     pub(super) fn new(worker: AnimationWorker) -> Self {
@@ -62,7 +122,11 @@ impl Player {
         self.session
             .as_ref()
             .filter(|s| {
-                !s.paused && !s.clock.finished() && s.next.is_none() && s.awaiting.is_none()
+                // 暂停时唯一还值得等 Worker 事件的情形是"有一帧步进在途"，否则静态暂停仍然零轮询。
+                (!s.paused || s.stepping)
+                    && !s.clock.finished()
+                    && s.next.is_none()
+                    && s.awaiting.is_none()
             })
             .and_then(|_| self.worker.ready_handle())
     }
@@ -314,7 +378,7 @@ impl Renderer {
             && player.session.is_none()
         {
             if let Some((source, poster)) = self.current_image.as_ref().and_then(|key| {
-                self.gif_posters
+                self.animation_posters
                     .get(key)
                     .filter(|p| p.frames > 1)
                     .map(|p| (key.clone(), *p))
@@ -362,6 +426,11 @@ impl Renderer {
                                 selected_at: self.selection_started,
                                 first_present: false,
                                 first_output_at: None,
+                                start: 0,
+                                // Poster 就是第 0 帧，已经画在屏幕上。
+                                presented: 0,
+                                stepping: false,
+                                seeked: false,
                             });
                             shared.animation_available(generation, true);
                             shared.increment(crate::diagnostics::Counter::AnimationStarted);
@@ -373,26 +442,50 @@ impl Renderer {
                 }
             }
         }
+        let paused =
+            control.user_paused || control.dialog || snapshot.width == 0 || snapshot.height == 0;
+        {
+            let Some(s) = player.session.as_mut() else {
+                return Ok(false);
+            };
+            if s.paused != paused {
+                s.clock.pause(self.render_thread_started.elapsed(), paused);
+                player.worker.pause(s.key, paused);
+                s.paused = paused;
+                if paused && (s.awaiting.is_none() || snapshot.width == 0 || snapshot.height == 0) {
+                    shared.increment(crate::diagnostics::Counter::AnimationPaused);
+                }
+            }
+            if s.awaiting.is_some() {
+                return Ok(false);
+            }
+        }
+        if paused {
+            // 暂停态里，`.` / `,` 的单帧步进是唯一被允许的推进：不预取、不改计时、不加缓冲。
+            // begin_step 可能整体换掉 Session（后退是重启），所以这里只借用一次、之后再重新取。
+            if let Some(step) = shared.take_animation_step() {
+                self.begin_step(player, generation, step)?;
+            }
+            if !player
+                .session
+                .as_ref()
+                .is_some_and(|s| s.stepping || s.next.is_some())
+            {
+                return Ok(false);
+            }
+        }
         let Some(s) = &mut player.session else {
             return Ok(false);
         };
-        let paused =
-            control.user_paused || control.dialog || snapshot.width == 0 || snapshot.height == 0;
-        if s.paused != paused {
-            s.clock.pause(self.render_thread_started.elapsed(), paused);
-            player.worker.pause(s.key, paused);
-            s.paused = paused;
-            if paused && (s.awaiting.is_none() || snapshot.width == 0 || snapshot.height == 0) {
-                shared.increment(crate::diagnostics::Counter::AnimationPaused);
+        if !paused {
+            if s.clock.finished() {
+                return Ok(false);
             }
-        }
-        if paused || s.clock.finished() || s.awaiting.is_some() {
-            return Ok(false);
-        }
-        if s.clock.final_due(self.render_thread_started.elapsed()) {
-            shared.animation_available(generation, false);
-            shared.increment(crate::diagnostics::Counter::AnimationCompleted);
-            return Ok(false);
+            if s.clock.final_due(self.render_thread_started.elapsed()) {
+                shared.animation_available(generation, false);
+                shared.increment(crate::diagnostics::Counter::AnimationCompleted);
+                return Ok(false);
+            }
         }
         if s.next.is_none() {
             for _ in 0..2 {
@@ -406,17 +499,18 @@ impl Renderer {
                     break;
                 };
                 if !player.worker.is_current(&frame)
-                    || frame.metadata.source.content != crate::image::ImageContent::GifAnimationV1
+                    || !accepted_content(frame.metadata.source.content)
                     || !s.source.same_revision(&frame.metadata.source)
                     || frame.session != s.key
                     || !shared.is_image_generation_current(generation)
-                    || frame.metadata.frames != self.gif_posters[&s.source].frames
-                    || !valid_frame_order(
+                    || frame.metadata.frames != self.animation_posters[&s.source].frames
+                    || !valid_frame_order_from(
                         s.last_fetched,
                         frame.ordinal,
                         frame.frame_index,
                         frame.pass,
                         frame.metadata.frames,
+                        s.start,
                     )
                 {
                     shared.increment(crate::diagnostics::Counter::AnimationRejected);
@@ -429,14 +523,33 @@ impl Renderer {
                     return Ok(false);
                 }
                 s.last_fetched = Some(frame.ordinal);
-                if frame.ordinal == 0 {
+                // 本 Session 的第一条输出：报告容器元数据、定下轮次上限。GIF 与 WebP 都走这里，
+                // 用 `first_output_at` 而不是 `limit` 当哨兵，因为无限循环的 `limit` 恒为 None。
+                if s.first_output_at.is_none() {
                     println!(
-                        "GIF animation metadata: frames={} raw_loop={:?} worst_owned_pixels={} bytes; screen timing not measured",
-                        frame.metadata.frames, frame.metadata.raw_loop, frame.metadata.worst_pixels
+                        "{} animation metadata: frames={} raw_loop={:?} worst_owned_pixels={} bytes; screen timing not measured",
+                        container_tag(frame.metadata.source.content),
+                        frame.metadata.frames,
+                        frame.metadata.raw_loop,
+                        frame.metadata.worst_pixels
                     );
                     s.limit = passes(frame.metadata.raw_loop);
                     s.first_output_at = Some(Instant::now());
                     shared.record(Metric::AnimationFirstOutput, s.selected_at.elapsed());
+                }
+                // 顺序 Session 的 GIF 第 0 帧与 Poster 逐像素相同（两者出自 `compose.rs` 同一套
+                // 合成语义），直接复用屏幕上那一帧，不重复上传；后退重启的 Session 不能走这条捷径，
+                // 否则屏幕停在旧帧上不动。
+                //
+                // WebP 与 APNG 都不复用：屏幕上的 poster 来自 WIC 的静态解码，动画帧来自本仓库
+                // 自己的 `webp::Composer` / `apng::Composer`，两个实现之间没有"逐位相同"的契约
+                //（本机 WIC 在 dispose 时一律恢复透明、不读 ANIM 背景色，见
+                // `image::animation::webp` 模块头的实测；APNG 的默认图与第 0 帧是否同一份像素
+                // 取决于它算不算动画序列的第 0 帧）。少一次上传不值这个风险，所以两者第 0 帧照常上传。
+                if frame.ordinal == 0
+                    && !s.seeked
+                    && frame.metadata.source.content == crate::image::ImageContent::GifAnimationV1
+                {
                     shared.increment(crate::diagnostics::Counter::AnimationPosterReused);
                     continue;
                 }
@@ -444,15 +557,17 @@ impl Renderer {
                 break;
             }
         }
-        if !s.clock.due(self.render_thread_started.elapsed()) {
+        // 步进帧不受播放时钟约束（暂停中本来就没有到期时刻），但也不消费时钟的余量。
+        if !s.stepping && !s.clock.due(self.render_thread_started.elapsed()) {
             return Ok(false);
         }
         let Some(frame) = s.next.take() else {
-            if s.clock.underflow() {
+            if !s.stepping && s.clock.underflow() {
                 shared.increment(crate::diagnostics::Counter::AnimationUnderflow);
             }
             return Ok(false);
         };
+        s.stepping = false;
         if !shared.is_image_generation_current(generation) || !player.worker.is_current(&frame) {
             return Ok(false);
         }
@@ -497,8 +612,74 @@ impl Renderer {
         let final_frame = frame.frame_index + 1 == frame.metadata.frames
             && s.limit.is_some_and(|limit| frame.pass + 1 >= limit);
         s.awaiting = Some((frame.delay_cs, final_frame, frame.ordinal));
+        // 记下本帧帧号：下一步要第几帧由它推出，序号本身仍只由 Worker 生产。
+        s.presented = frame.frame_index;
         // frame 在本函数末释放；UpdateSubresource 已复制源数据，Credit 不随 GPU 排队延长。
         shared.set_gpu_cache_bytes(self.gpu_cache_bytes + self.animation_gpu.bytes());
+        Ok(true)
+    }
+
+    /// 消费一次单帧步进意图。
+    ///
+    /// 前进沿用当前 Session 的顺序输出，只向 Worker 申请"放行一帧"的额度；后退必须重启一个从目标
+    /// 帧起步的新 Session，由 Worker 把画布重新合成过去。**GIF 与 WebP 在这里同一策略**：
+    /// 两者的画布都是前向累积的（GIF 按 disposal 累积局部帧，WebP 按 blending/disposal 累积帧矩形），
+    /// 回到第 n 帧只能从第 0 帧重新合成。WebP **不缓存历史画布**：每帧画布是 `width*height*4` 字节，
+    /// 留住它们会直接顶穿"在途两份 Credit"的额度上限（`webp.rs` 的额度模型），而后退一步的频率
+    /// 不值得拿内存上限去换。两条路径都不新建线程、不新增缓冲，帧状态始终只在
+    /// `image::animation` 那条有界流水线里。
+    fn begin_step(
+        &self,
+        player: &mut Player,
+        generation: u64,
+        step: crate::app::FrameStep,
+    ) -> Result<bool> {
+        let Some(s) = player.session.as_mut() else {
+            return Ok(false);
+        };
+        let Some(frames) = self
+            .animation_posters
+            .get(&s.source)
+            .map(|poster| poster.frames)
+        else {
+            return Ok(false);
+        };
+        let Some(target) = stepped_index(s.presented, frames, step) else {
+            // 已经在首帧/末帧：什么都不做，也不越界取帧。
+            return Ok(false);
+        };
+        if s.stepping {
+            // 上一帧步进还没落地，先让这一次按键排队等 Worker 事件，不叠加额度。
+            return Ok(true);
+        }
+        if target == s.presented + 1 {
+            if !player.worker.allow_step(s.key) {
+                return Ok(false);
+            }
+            s.stepping = true;
+            return Ok(true);
+        }
+        let request = Request {
+            path: s.source.path.clone(),
+            selection_generation: generation,
+            passes: None,
+            background: RestoreBackground::Transparent,
+        };
+        // 旧 Session 先作废，避免它的在途帧与新 Session 的序号混在一条队列里。
+        player.worker.cancel();
+        let key = player.worker.seek(request, target)?;
+        player.attempted = Some((generation, s.source.clone()));
+        s.key = key;
+        s.start = target;
+        s.seeked = true;
+        s.paused = true;
+        s.stepping = true;
+        s.next = None;
+        s.awaiting = None;
+        s.last_fetched = None;
+        // 时序基准与轮次上限保留：步进不改播放节奏，恢复后从目标帧继续往下走。
+        s.clock.pause(self.render_thread_started.elapsed(), true);
+        s.first_present = true;
         Ok(true)
     }
     fn animation_error(
