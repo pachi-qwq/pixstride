@@ -1,7 +1,7 @@
 //! WebP 动画的确定性回归与显式测量。
 //!
-//! 夹具是仓库内提交的合成文件（`tests/fixtures/webp-anim-*.webp`），由同目录的
-//! `make_webp_anim.py` 用 Pillow 12.3.0 生成，内容为本项目原创。测试不读取任何用户图片，
+//! 夹具是仓库内提交的合成文件（`tests/fixtures/` 下八份动图加两份静态 WebP），由同目录的
+//! `make_webp.py` 用 Pillow 12.3.0 生成，内容为本项目原创。测试不读取任何用户图片，
 //! 也不打印绝对路径。期望像素表**全部按夹具的构造过程手写**（见 `oracle`），不从被测合成器
 //! 反推；WIC 自己的合成结果只在 `webp_compositor_matches_wic_canvas` 里当第二实现交叉核对。
 
@@ -17,7 +17,7 @@ pub(crate) fn fixture(name: &str) -> PathBuf {
     PathBuf::from("tests/fixtures").join(name)
 }
 
-/// PBGRA 常量，与 `make_webp_anim.py` 里的色块一一对应。
+/// PBGRA 常量，与 `make_webp.py` 里的色块一一对应。
 const R: [u8; 4] = [0, 0, 255, 255];
 const G: [u8; 4] = [0, 255, 0, 255];
 const B: [u8; 4] = [255, 0, 0, 255];
@@ -137,8 +137,20 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// 夹具名 → (字节数, sha256)。与 `python -B tests/fixtures/make_webp_anim.py --check` 同步。
-const COMMITTED: [(&str, u64, &str); 8] = [
+/// 夹具名 → (字节数, sha256)。与 `python -B tests/fixtures/make_webp.py --check` 同步；
+/// 十份一份不少，静态那两份也曾被漏掉过（decision.tsv 的 P4-REVIEW-FIXTURE-DEBT），
+/// 所以这里连同 `webp_fixture_table_covers_every_committed_webp` 一起钉住覆盖面。
+const COMMITTED: [(&str, u64, &str); 10] = [
+    (
+        "formats-webp-lossy-32.webp",
+        144,
+        "6125e8a906355972e997946050e8fb4cb9ab73b01ff1977b46666992da86e992",
+    ),
+    (
+        "formats-webp-lossless-alpha-16.webp",
+        288,
+        "3dd4672bd4c378cdf4207cda4c67f67e34f4272ff90166bc0f1228cc2751abe4",
+    ),
     (
         "webp-anim-basic.webp",
         188,
@@ -208,9 +220,49 @@ fn webp_fixtures_are_committed_and_byte_stable() {
         assert_eq!(
             hex(&sha256(&bytes)),
             digest,
-            "{name} 内容已漂移，请用 python -B tests/fixtures/make_webp_anim.py 重新生成并同步期望表"
+            "{name} 内容已漂移，请用 python -B tests/fixtures/make_webp.py 重新生成并同步期望表"
         );
     }
+}
+
+#[test]
+fn webp_fixture_table_covers_every_committed_webp() {
+    // 上一轮的债就是"有字节没方法，也没有人发现漏了"：这里让漏钉变成红，
+    // 而不是靠后来的人恰好去比目录和表。目录里的 .webp 与 COMMITTED 必须互为全集。
+    let pinned: std::collections::BTreeSet<&str> =
+        COMMITTED.iter().map(|(name, _, _)| *name).collect();
+    assert_eq!(pinned.len(), COMMITTED.len(), "COMMITTED 里有重名夹具");
+    let mut on_disk: Vec<String> = std::fs::read_dir("tests/fixtures")
+        .expect("tests/fixtures 必须存在")
+        .map(|entry| {
+            entry
+                .expect("目录项可读")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|name| name.ends_with(".webp"))
+        .collect();
+    on_disk.sort();
+    let missing: Vec<&str> = on_disk
+        .iter()
+        .filter(|name| !pinned.contains(name.as_str()))
+        .map(String::as_str)
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "tests/fixtures 里有未钉摘要的 WebP 夹具 {missing:?}：请补进 COMMITTED，\
+         并确认 make_webp.py 能重新生成它（python -B tests/fixtures/make_webp.py --check）"
+    );
+    let stale: Vec<&str> = pinned
+        .iter()
+        .filter(|name| !on_disk.iter().any(|disk| disk == *name))
+        .copied()
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "COMMITTED 钉了磁盘上不存在的夹具 {stale:?}"
+    );
 }
 
 /// 把夹具拷进临时目录后改字节，用于损坏与越界样本。

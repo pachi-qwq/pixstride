@@ -1,6 +1,6 @@
 [English](../en/development.md) | [简体中文](development.md)
 
-<!-- doc-id: development; revision: 36; status: fullscreen-review -->
+<!-- doc-id: development; revision: 37; status: fullscreen-review -->
 
 # 开发状态与检查
 
@@ -25,12 +25,21 @@ build 10.0.26300，已安装 WebpImageExtension 1.2.47.0、HEIFImageExtension 1.
 自己的整幅画布合成器，不借用 GIF 的局部 Patch 语义。静态 WebP 仍然只走普通单帧解码路径，绝不进动画管线，
 见[动图 WebP 播放](#动图-webp-播放)。
 
-`tests/fixtures` 下提交的 WebP 夹具全部是本仓库自行构造的合成图，声明原创并随仓库许可证覆盖：两份静态图
-（144 B 有损 32×32、288 B 无损 16×16 且含透明条）加八份动图，92 B 到 6,124 B。每份动图都由
-`tests/fixtures/make_webp_anim.py` 生成（帧位流交给 Pillow 12.3.0 的 libwebp 编码，`RIFF`/`VP8X`/`ANIM`/`ANMF`
-容器由脚本自己逐字节拼装），因此 `python -B tests/fixtures/make_webp_anim.py --check` 能重新生成并报告漂移，
-`image::animation::webp_tests` 也钉住了每个文件的字节数与 SHA-256。ICO 与 TIFF 夹具在测试内逐字节生成，
-因此其余格式不需要提交任何二进制。真实照片与用户文件一律不入库。
+`tests/fixtures` 下提交的十份 WebP 夹具全部是本仓库自行构造的合成图，声明原创并随仓库许可证覆盖：
+两份静态图（144 B 有损 32×32、288 B 无损 16×16 且含透明条）加八份动图，92 B 到 6,124 B。十份都由
+`tests/fixtures/make_webp.py` 生成：位流交给脚本钉住的 Pillow 12.3.0 里的 libwebp 编码，动图的
+`RIFF`/`VP8X`/`ANIM`/`ANMF` 外层容器由脚本自己逐字节拼装。
+`python -B tests/fixtures/make_webp.py --check` 在内存里重算十份再比字节；不一致时用**结构指纹**
+（块序列、画布、`ANIM` 背景与 Loop、逐帧偏移/时长/两个 flags 位，无损位流还比解码像素）把
+「缺失」「损坏」「编码器漂移」分开，于是换一版 libwebp 不再被当成文件坏了。退出码是
+0 一致、1 缺失或损坏（含脚本不认识的 `.webp`）、2 环境不满足（没装 Pillow，或该构建没有 WebP）、
+3 编码器漂移、4 脚本自身的检查不成立。`python -B tests/fixtures/make_webp.py --selftest` 用来证明
+这几类标签不是摆设：它拿真实输入喂判定器——换 `method` 重编、同尺寸换内容、改 `VP8X` 画布、截断位流——
+任何一条被贴错标签就红。判定的上限也一并被测：有损位流没有可比对的像素参照，位翻转若既不改尺寸也不
+打断解码，就只能报成漂移。`image::animation::webp_tests` 钉住每份文件的字节数与 SHA-256，
+`webp_fixture_table_covers_every_committed_webp` 让目录里出现未登记的 `.webp` 直接变红，而不是等后来的人
+手工比对。ICO 与 TIFF 夹具在测试内逐字节生成，因此其余格式不需要提交任何二进制。
+真实照片与用户文件一律不入库。
 
 ## 动图 WebP 播放
 

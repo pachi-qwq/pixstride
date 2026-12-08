@@ -29,7 +29,7 @@
 //! ## 容器字段的依据
 //!
 //! 《WebP Container Specification》的 VP8X / ANIM / ANMF 三张表，并与 libwebp 亲笔写出的文件
-//! 逐字节对照过（见 `tests/fixtures/make_webp_anim.py` 顶部）。两个容易踩的点：
+//! 逐字节对照过（见 `tests/fixtures/make_webp.py` 顶部）。两个容易踩的点：
 //!
 //! 1. **ANMF 的 Frame X / Frame Y 以 2 像素为单位**（规范原文 "the X coordinate ... is
 //!    Frame X * 2"）。实测依据：手工把 field 写成 1，libwebp 的动画解码器把该帧落在像素 2 上；

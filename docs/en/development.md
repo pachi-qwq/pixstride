@@ -1,6 +1,6 @@
 [English](development.md) | [简体中文](../zh-CN/development.md)
 
-<!-- doc-id: development; revision: 36; status: fullscreen-review -->
+<!-- doc-id: development; revision: 37; status: fullscreen-review -->
 
 # Development status and checks
 
@@ -34,14 +34,26 @@ its own whole-canvas compositor, and it does not reuse GIF's local-patch semanti
 through the ordinary single-frame path and never enters the animation pipeline. See
 [Animated WebP playback](#animated-webp-playback).
 
-WebP fixtures are committed under `tests/fixtures` and are all synthetic and original to this repository,
-covered by its license: two static ones (144 B lossy 32×32 and 288 B lossless 16×16 with a transparent band)
-and eight animated ones from 92 B to 6,124 B. Every animated fixture is produced by
-`tests/fixtures/make_webp_anim.py` (Pillow 12.3.0 encodes the frame bit streams; the script writes the
-`RIFF`/`VP8X`/`ANIM`/`ANMF` container itself), so `python -B tests/fixtures/make_webp_anim.py --check`
-regenerates them and reports any drift, and `image::animation::webp_tests` pins each file's byte size and
-SHA-256. ICO and TIFF fixtures are written byte-wise inside the tests, so no other image format needs a
-committed binary. Real photographs and user files stay out of the repository.
+All ten WebP fixtures are committed under `tests/fixtures`, are synthetic and original to this repository,
+and are covered by its license: two static ones (144 B lossy 32×32 and 288 B lossless 16×16 with a
+transparent band) and eight animated ones from 92 B to 6,124 B. Every one of them is produced by
+`tests/fixtures/make_webp.py`: Pillow 12.3.0, pinned in the script, encodes the bit streams, and for the
+animated files the script writes the `RIFF`/`VP8X`/`ANIM`/`ANMF` container itself.
+`python -B tests/fixtures/make_webp.py --check` regenerates all ten in memory and compares bytes; on a
+mismatch it separates *missing* from *corrupt* from *encoder drift* using a structural fingerprint (chunk
+sequence, canvas, `ANIM` background and loop count, per-frame offset/duration/flags, plus decoded pixels
+whenever the bit stream is lossless), so a different libwebp version no longer looks like a broken file.
+Exit codes are 0 identical, 1 missing or corrupt (including a `.webp` the script does not know),
+2 environment (no Pillow, or a Pillow built without WebP), 3 encoder drift, 4 the script's own check failed.
+`python -B tests/fixtures/make_webp.py --selftest` shows those labels are not decoration: it feeds the
+classifier real inputs — a re-encode at another `method`, a same-size image with different pixels, a
+tampered `VP8X` canvas, a truncated bit stream — and fails if any one of them is mislabelled. Its stated
+limit is tested too: lossy bit streams have no pixel reference, so bit rot that leaves the header and
+decoding intact can only be reported as drift. `image::animation::webp_tests` pins every file's byte size
+and SHA-256, and `webp_fixture_table_covers_every_committed_webp` turns an unpinned `.webp` in that
+directory red instead of leaving it to be noticed by hand. ICO and TIFF fixtures are written byte-wise
+inside the tests, so no other image format needs a committed binary. Real photographs and user files stay
+out of the repository.
 
 ## Animated WebP playback
 
