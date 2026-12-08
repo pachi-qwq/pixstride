@@ -773,6 +773,90 @@ fn corrupted_webp_animations_fail_in_plain_chinese_without_panicking() -> Result
     Ok(())
 }
 
+/// 十份夹具全部走内置纯 Rust 解码，且**静态路径一次 WIC 对象都不创建**——这条判据不依赖本机
+/// 是否装了 WebP 扩展，所以在 CI（无扩展）与本机（有扩展）上都给出同样的结论，是"脱离系统扩展"
+/// 这件事的可证明形式，而不是靠开关模拟。
+///
+/// 观测点是阶段计时：真 WIC 路径必然记 `WicFactoryCreation`、`WicDecoderOpen`、`WicGetFrame`
+/// （`decode_wic_reserved` 里无条件 record），内置路径一个都不记。
+#[test]
+fn all_ten_webp_fixtures_decode_without_touching_wic() -> Result<()> {
+    let _com = crate::image::ComMta::initialize()?;
+    let statics = [
+        ("formats-webp-lossy-32.webp", 32u32, 32u32),
+        ("formats-webp-lossless-alpha-16.webp", 16, 16),
+    ];
+    for (name, width, height) in statics {
+        let path = fixture(name);
+        let stages = std::cell::RefCell::new(Vec::new());
+        let identity = crate::image::SourceIdentity::read(&path)?;
+        let decoded = crate::image::decode_wic(
+            &path,
+            &identity,
+            ImageBudget::default(),
+            |metric, _| stages.borrow_mut().push(metric),
+            || true,
+        )
+        .unwrap_or_else(|error| panic!("{name} 内置静态解码失败：{error:#}"));
+        assert_eq!(
+            (decoded.width, decoded.height),
+            (width, height),
+            "{name} 尺寸"
+        );
+        assert_eq!(
+            decoded.format,
+            crate::image::PixelFormat::Bgra8Premultiplied
+        );
+        assert_eq!(decoded.pixels.len(), (width * height * 4) as usize);
+        let stages = stages.into_inner();
+        assert!(
+            !stages.iter().any(|stage| matches!(
+                stage,
+                crate::diagnostics::Metric::WicFactoryCreation
+                    | crate::diagnostics::Metric::WicDecoderOpen
+                    | crate::diagnostics::Metric::WicGetFrame
+            )),
+            "{name} 静态解码创建了 WIC 对象（记到 {stages:?}），说明没走内置路径"
+        );
+    }
+
+    // 八份动图：容器探测 + Session 打开 + 逐帧位流解码，全部纯 Rust。
+    let animated = [
+        "webp-anim-basic.webp",
+        "webp-anim-alpha.webp",
+        "webp-anim-overwrite.webp",
+        "webp-anim-dispose.webp",
+        "webp-anim-single.webp",
+        "webp-anim-slow.webp",
+        "webp-anim-medium.webp",
+        "webp-anim-large.webp",
+    ];
+    let pool = CpuMemory::new(ImageBudget::default().cpu_cache_bytes);
+    for name in animated {
+        let info =
+            webp::poster_info(&fixture(name)).unwrap_or_else(|| panic!("{name} 未被识别为动画"));
+        assert!(info.frames > 0, "{name} 帧数为零");
+        let mut decoder = webp::Decoder::open(&fixture(name), &pool, &|| true)?;
+        assert_eq!(
+            decoder.metadata.frames, info.frames,
+            "{name} 帧数与探测不符"
+        );
+        for index in 0..decoder.metadata.frames {
+            let layer = decoder.frame(index, &pool, &|| true)?;
+            assert_eq!(
+                layer.pixels.data.len(),
+                usize::try_from(layer.rect[2] * layer.rect[3] * 4)?,
+                "{name} 帧 {index} 必须是帧矩形自己的像素"
+            );
+        }
+        // WIC 交叉核对只在装了扩展的机器上给出 Some；这里只要求"没有扩展也能解出全部帧"，
+        // 上面逐帧成功就是那条证据。
+        drop(decoder);
+        assert_eq!(pool.usage().total, 0, "{name} 退出后不留像素");
+    }
+    Ok(())
+}
+
 /// 把 `webp.rs` 模块头那四条实测重新跑一遍并打印出来：WIC 的动画解码器给的是**已合成的整幅
 /// 画布**，而本模块要的输入是**帧自己的矩形**。这条探针是那段注释的证据来源，改 WIC 或换机器时
 /// 先跑它，别动合成器。
