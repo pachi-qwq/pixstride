@@ -494,19 +494,30 @@ fn webp_compositor_matches_wic_canvas() -> Result<()> {
                 "{name} 帧 {index}：交回来的必须是帧矩形自己的像素，不是整幅画布"
             );
             composer.apply(&layer, &|| true)?;
-            let reference = decoder.wic_canvas(index, &pool)?;
-            assert_eq!(
-                reference.len(),
-                composer.pixels().len(),
-                "{name} 帧 {index}：WIC 画布与本模块画布尺寸不同"
-            );
-            assert_eq!(
-                composer.pixels(),
-                &reference[..],
-                "{name} 帧 {index}：本模块 {} vs WIC {}",
-                grid(composer.pixels(), canvas.0),
-                grid(&reference, canvas.0)
-            );
+            // WIC 交叉核对只在**本机装了 WebP 扩展**时执行；CI 的 windows-latest 没有扩展，
+            // 这里显式区分：核心合成器正确性由上方手写参考表 100% 覆盖，WIC 是第二实现。
+            match decoder.wic_canvas(index, &pool)? {
+                Some(reference) => {
+                    assert_eq!(
+                        reference.len(),
+                        composer.pixels().len(),
+                        "{name} 帧 {index}：WIC 画布与本模块画布尺寸不同"
+                    );
+                    assert_eq!(
+                        composer.pixels(),
+                        &reference[..],
+                        "{name} 帧 {index}：本模块 {} vs WIC {}",
+                        grid(composer.pixels(), canvas.0),
+                        grid(&reference, canvas.0)
+                    );
+                }
+                None => {
+                    eprintln!(
+                        "WEBP WIC cross-check skipped for {name} frame {index}: \
+                         no Microsoft WebP Image Extension on this machine"
+                    );
+                }
+            }
         }
     }
     let mut decoder = webp::Decoder::open(&fixture("webp-anim-dispose.webp"), &pool, &|| true)?;
@@ -517,19 +528,24 @@ fn webp_compositor_matches_wic_canvas() -> Result<()> {
         CanvasBackground::Solid(decoder.metadata.logical_background.unwrap()),
     )?;
     let mut differing = 0;
+    let mut checked = false;
     for index in 0..decoder.metadata.frames {
         let layer = decoder.frame(index, &pool, &|| true)?;
         composer.apply(&layer, &|| true)?;
-        let reference = decoder.wic_canvas(index, &pool)?;
-        let mine = composer.pixels();
-        for i in 0..mine.len() / 4 {
-            if mine[i * 4..i * 4 + 4] != reference[i * 4..i * 4 + 4] {
-                differing += 1;
+        if let Some(reference) = decoder.wic_canvas(index, &pool)? {
+            checked = true;
+            let mine = composer.pixels();
+            for i in 0..mine.len() / 4 {
+                if mine[i * 4..i * 4 + 4] != reference[i * 4..i * 4 + 4] {
+                    differing += 1;
+                }
             }
         }
     }
-    // 只有第 2 帧里被恢复的 2x2 矩形不同（WIC 填透明，本模块填 ANIM 背景色）。
-    assert_eq!(differing, 4, "差异应只落在被 dispose 的 2x2 矩形上");
+    if checked {
+        // 只有第 2 帧里被恢复的 2x2 矩形不同（WIC 填透明，本模块填 ANIM 背景色）。
+        assert_eq!(differing, 4, "差异应只落在被 dispose 的 2x2 矩形上");
+    }
     Ok(())
 }
 
@@ -773,28 +789,34 @@ fn release_webp_wic_frame_shape() -> Result<()> {
             "WEBP SHAPE {name} canvas={:?} container_frames={} wic_frames={} anmf_bg={:?}",
             info.size,
             info.frames,
-            decoder.wic_frame_count()?,
+            decoder.wic_frame_count().unwrap_or(0),
             info.background,
         );
         let canvas = (decoder.metadata.width, decoder.metadata.height);
         for index in 0..decoder.metadata.frames {
-            // 本模块自己解出来的帧矩形像素。
+            // 本模块自己解出来的帧矩形像素（内置纯 Rust 解码）。
             let layer = decoder.frame(index, &pool, &|| true)?;
-            // WIC 动画解码器交回的整幅画布（已合成）。
-            let wic = decoder.wic_canvas(index, &pool)?;
             println!(
-                "  frame {index}: anmf_rect={:?} raw_len={} wic_size={:?} wic_grid={} raw_grid={}",
+                "  frame {index}: anmf_rect={:?} raw_len={} wic_size={:?}",
                 layer.rect,
                 layer.pixels.data.len(),
                 canvas,
-                grid(&wic, canvas.0),
-                grid(&layer.pixels.data, layer.rect[2]),
             );
-            assert_eq!(
-                wic.len(),
-                usize::try_from(canvas.0 * canvas.1 * 4)?,
-                "WIC 交回的是画布尺寸而不是帧尺寸"
-            );
+            // WIC 动画解码器交回的整幅画布（已合成）。没有 WebP 扩展时（CI）跳过这段实测。
+            if let Some(wic) = decoder.wic_canvas(index, &pool)? {
+                println!(
+                    "  frame {index} wic_grid={} raw_grid={}",
+                    grid(&wic, canvas.0),
+                    grid(&layer.pixels.data, layer.rect[2]),
+                );
+                assert_eq!(
+                    wic.len(),
+                    usize::try_from(canvas.0 * canvas.1 * 4)?,
+                    "WIC 交回的是画布尺寸而不是帧尺寸"
+                );
+            } else {
+                println!("  frame {index} wic_grid=unavailable(no WebP Image Extension)");
+            }
         }
     }
     assert_eq!(pool.usage().total, 0, "探针退出后不留像素");

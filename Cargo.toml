@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 anyhow = "1.0"
 crc32fast = "1.5.0"
+image-webp = "0.2.5"
 png = "0.18.1"
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",

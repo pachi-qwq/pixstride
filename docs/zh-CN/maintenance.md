@@ -127,12 +127,16 @@ Apache [官方完整文本](https://www.apache.org/licenses/LICENSE-2.0)保持�
 潜在 codec 的影响需按精确版本和构建选项审核：
 
 - WIC 使用已安装的 Windows codec，核实扩展可用性和再分发条款，不直接打包系统 DLL。
+- WebP 的静态与动图解码已改用纯 Rust 的 `image-webp` 0.2.5（MIT OR Apache-2.0，无 unsafe，
+  传递依赖 byteorder-lite 0.1.0 与 quick-error 2.0.1 同为 MIT/Apache），不再依赖微软商店
+  WebP Image Extension。AVIF/HEIC/HEIF 仍依赖系统安装的 WIC 扩展，缺失时按可读中文提示失败。
 - libjpeg-turbo 涉及 IJG/BSD 和组件声明；libpng/zlib、libwebp 各有告知要求。
   libavif/libjxl 和所选后端也需核对许可及 IP 声明。
 - libheif 采用 LGPL，应明确静态/动态分发和各后端的处理方案。
   LibRaw 提供 LGPL-2.1/CDDL-1.0 选择，附加包或依赖可能改变义务。
 - 构建工具、打包样本、字体和复制的文档也要保留来源，生成 SBOM 和完整声明。
   不能只看 Rust crate 的顶层许可。
+  `image-webp` 及其传递依赖的许可证原样收录在 [第三方声明](../../THIRD-PARTY-NOTICES.txt)。
 
 依据：[libjpeg-turbo 许可](https://github.com/libjpeg-turbo/libjpeg-turbo/blob/main/LICENSE.md)、
 [libheif COPYING](https://github.com/strukturag/libheif/blob/master/COPYING)、

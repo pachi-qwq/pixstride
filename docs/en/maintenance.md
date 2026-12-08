@@ -136,6 +136,11 @@ Potential codec impact must be reviewed against exact versions and build options
 
 - WIC uses installed Windows codecs; confirm extension availability and redistribution terms rather
   than shipping system DLLs.
+- WebP still-image and animation decoding now uses the pure-Rust `image-webp` 0.2.5 (MIT OR
+  Apache-2.0, no unsafe; transitive byteorder-lite 0.1.0 and quick-error 2.0.1 are also MIT/Apache),
+  so it no longer needs the Microsoft Store WebP Image Extension. AVIF/HEIC/HEIF still rely on the
+  installed WIC extension and fail with a readable Chinese message when absent.
+  Licenses for `image-webp` and its transitive deps are in [third-party notices](../../THIRD-PARTY-NOTICES.txt).
 - libjpeg-turbo has IJG/BSD and component notices; libpng/zlib and libwebp have their own notice terms.
   libavif/libjxl and selected backends also require license/IP-notice review.
 - libheif is LGPL; static versus dynamic distribution and each codec backend need an explicit plan.

@@ -22,19 +22,23 @@ Format coverage on this branch goes past the Stage B list. `is_supported_path` a
 bmp, gif, webp, apng, ico, cur, tif, tiff, avif, heic and heif; that list controls what the directory shows and
 what the ordinary decoder may open. It is not the large-image gate: `large::stream` routes png, jpg, jpeg,
 tif and tiff by extension, then decides the actual container from magic bytes, so a file whose extension
-disagrees with its content is streamed as its content and not as its name. WebP, ICO and TIFF decode through the existing
-WIC path and budgets: ICO takes the largest frame in the container because frame 0 is not reliably the
-biggest, and a multi-page TIFF uses page 0. AVIF, HEIC and HEIF depend on the system's optional image
-extensions; when no decoder is registered the viewer returns a Chinese hint naming the missing component
-or the corrupt header and keeps the original HRESULT, and it never panics or records a failure as a
-result. Measured on Windows 11 build 10.0.26300 with WebpImageExtension 1.2.47.0, HEIFImageExtension
-1.2.70.0 and AV1VideoExtension 2.0.35.0 installed, so this host is not evidence for machines without
-those packages. Animated WebP now plays: it goes through the same bounded animation pipeline as GIF but with
-its own whole-canvas compositor, and it does not reuse GIF's local-patch semantics. A static WebP still decodes
-through the ordinary single-frame path and never enters the animation pipeline. See
-[Animated WebP playback](#animated-webp-playback). Animated APNG plays the same way through a third compositor:
-the `.apng` extension selects it, and — deliberately, this round — an APNG saved with a `.png` suffix is not
-sniffed and stays a static default image. See [Animated APNG playback](#animated-apng-playback).
+disagrees with its content is streamed as its content and not as its name. WebP still-image and animation
+decoding no longer goes through WIC: the `.webp` entry uses the pure-Rust `image-webp` 0.2.5 (see
+[Animated WebP playback](#animated-webp-playback)), so a machine without the Microsoft Store WebP Image
+Extension — such as windows-latest CI — works out of the box. ICO and TIFF decode through the existing WIC
+path and budgets: ICO takes the largest frame in the container because frame 0 is not reliably the biggest,
+and a multi-page TIFF uses page 0. AVIF, HEIC and HEIF depend on the system's optional image extensions;
+when no decoder is registered the viewer returns a Chinese hint naming the missing component or the corrupt
+header and keeps the original HRESULT, and it never panics or records a failure as a result. Measured on
+Windows 11 build 10.0.26300 with WebpImageExtension 1.2.47.0, HEIFImageExtension 1.2.70.0 and
+AV1VideoExtension 2.0.35.0 installed; WebP no longer needs that extension, so this host is not evidence
+for the remaining formats on machines without those packages. Animated WebP now plays: it goes through
+the same bounded animation pipeline as GIF but with its own whole-canvas compositor, and it does not reuse
+GIF's local-patch semantics. A static WebP still decodes through the ordinary single-frame path and never
+enters the animation pipeline. See [Animated WebP playback](#animated-webp-playback). Animated APNG plays
+the same way through a third compositor: the `.apng` extension selects it, and — deliberately, this round —
+an APNG saved with a `.png` suffix is not sniffed and stays a static default image. See
+[Animated APNG playback](#animated-apng-playback).
 
 All ten WebP fixtures are committed under `tests/fixtures`, are synthetic and original to this repository,
 and are covered by its license: two static ones (144 B lossy 32×32 and 288 B lossless 16×16 with a
@@ -63,10 +67,10 @@ out of the repository.
 `Snapshot` and `Phase` carry no container-specific field; `Producer` picks the implementation from the entry
 extension, and the Worker keeps owning Credits, queueing, pause and publication for both. GIF keeps
 `decoder.rs` plus `compose.rs` with unchanged behaviour. WebP has `webp.rs`: it parses the container itself,
-decodes each `ANMF` frame's own bit stream as a standalone still image, and composites whole-canvas rectangles
-using source-over alpha, plain overwrite, or restore-to-background disposal, with the per-frame duration and
-loop count read from `ANMF`/`ANIM`. `ImageContent::WebPAnimationV1` is a distinct content tag, so a WebP frame
-can never be admitted in GIF's place.
+wraps each `ANMF` frame's own bit stream into a standalone still WebP decoded by the pure-Rust `image-webp`,
+and composites whole-canvas rectangles using source-over alpha, plain overwrite, or restore-to-background
+disposal, with the per-frame duration and loop count read from `ANMF`/`ANIM`. `ImageContent::WebPAnimationV1`
+is a distinct content tag, so a WebP frame can never be admitted in GIF's place.
 
 Two measured facts set that shape. On Windows 11 build 10.0.26300 WIC's WebP decoder does report one frame per
 `ANMF`, but each frame it hands back is an already-composited bitmap of the whole canvas rather than the
@@ -74,6 +78,13 @@ frame's own rectangle, and a frame marked restore-to-background is cleared to tr
 chunk carries an opaque background colour. `image::animation::webp_tests::release_webp_wic_frame_shape` prints
 all of this. Reading the raw frame bit stream keeps composition, background policy and memory ownership inside
 this repository instead of inside the codec.
+
+Frame decoding is now decoupled from WIC: `webp::Decoder::decoded_frame` wraps the bare image chunk from each
+`ANMF` back into a complete RIFF container and hands it to `image-webp`, so frame pixels decode on any machine
+without the WebP Image Extension. WIC is used only as a cross-check of the container GUID and frame count when
+the extension is installed locally (`webp_compositor_matches_wic_canvas`); when it is absent that check is
+skipped and correctness rests entirely on the hand-written reference table. `PIXSTRIDE_WEBP_NO_WIC` reproduces
+the no-extension path on a host that has it.
 
 Named bounds live in `webp.rs`: `MAX_FILE_BYTES` (64 MiB of container scan), `MAX_FRAMES` (10000, rejected
 outright rather than truncated), `MAX_FRAME_BYTES` (64 MiB of decoded pixels for one frame) and

@@ -17,14 +17,18 @@ CPU/GPU 缓存。负责人已确认真实图片显示、缩放、键盘导航、
 本分支的格式覆盖已超出阶段 B 的清单。`is_supported_path` 接受 jpg、jpeg、png、bmp、gif、webp、apng、ico、cur、
 tif、tiff、avif、heic、heif；这份清单决定目录里能看到什么、普通解码器可以打开什么，但它不是大图门槛：
 `large::stream` 按扩展名把 png、jpg、jpeg、tif、tiff 路由过来，再按魔术字节判定真正的容器，
-所以扩展名与内容不符的文件会按内容被流式处理，而不是按名字。WebP、ICO、TIFF 走既有 WIC 解码路径与预算：ICO 取容器内面积最大的帧，因为第 0 帧
-不保证是最大那张；多页 TIFF 取第 0 页。AVIF、HEIC、HEIF 依赖系统可选的图像扩展，没有注册解码器时返回中文提示，
-指明是缺组件还是文件头损坏并保留原始 HRESULT，不 panic，也不会把失败记成结果。实测环境为 Windows 11
-build 10.0.26300，已安装 WebpImageExtension 1.2.47.0、HEIFImageExtension 1.2.70.0 与 AV1VideoExtension 2.0.35.0，
-因此这台机器不能作为缺少这些组件的机器的证据。动图 WebP 已经能播：它走 GIF 同一条有界动画管线，但用
-自己的整幅画布合成器，不借用 GIF 的局部 Patch 语义。静态 WebP 仍然只走普通单帧解码路径，绝不进动画管线，
-见[动图 WebP 播放](#动图-webp-播放)。动图 APNG 现在也能播，走的是第三条合成器，由 `.apng` 扩展名选中；
-本轮刻意不嗅探后缀是 `.png` 的 APNG，它仍显示为静态默认图，见[动图 APNG 播放](#动图-apng-播放)。
+所以扩展名与内容不符的文件会按内容被流式处理，而不是按名字。WebP 的静态与动图解码**不再依赖 WIC**：
+`.webp` 入口走纯 Rust 的 `image-webp` 0.2.5（见[动图 WebP 播放](#动图-webp-播放)），
+所以 windows-latest 这类没有微软商店 WebP Image Extension 的机器也能开箱即用；ICO、TIFF 走既有 WIC 解码路径与预算：
+ICO 取容器内面积最大的帧，因为第 0 帧不保证是最大那张；多页 TIFF 取第 0 页。AVIF、HEIC、HEIF 依赖系统可选的
+图像扩展，没有注册解码器时返回中文提示，指明是缺组件还是文件头损坏并保留原始 HRESULT，不 panic，
+也不会把失败记成结果。实测环境为 Windows 11 build 10.0.26300，已安装 WebpImageExtension 1.2.47.0、
+HEIFImageExtension 1.2.70.0 与 AV1VideoExtension 2.0.35.0；WebP 已脱离该扩展，因此这台机器对 WebP 不再
+是"装了扩展"的证据来源，其余格式仍不能作为缺少这些组件的机器的证据。动图 WebP 已经能播：它走 GIF 同一条
+有界动画管线，但用自己的整幅画布合成器，不借用 GIF 的局部 Patch 语义。静态 WebP 仍然只走普通单帧解码路径，
+绝不进动画管线，见[动图 WebP 播放](#动图-webp-播放)。动图 APNG 现在也能播，走的是第三条合成器，
+由 `.apng` 扩展名选中；本轮刻意不嗅探后缀是 `.png` 的 APNG，它仍显示为静态默认图，
+见[动图 APNG 播放](#动图-apng-播放)。
 
 `tests/fixtures` 下提交的十份 WebP 夹具全部是本仓库自行构造的合成图，声明原创并随仓库许可证覆盖：
 两份静态图（144 B 有损 32×32、288 B 无损 16×16 且含透明条）加八份动图，92 B 到 6,124 B。十份都由
@@ -47,14 +51,19 @@ build 10.0.26300，已安装 WebpImageExtension 1.2.47.0、HEIFImageExtension 1.
 `src/image/animation/` 对每个动画容器只有一个有界生产者。`Metadata`、`FrameOutput`、`Request`、`Snapshot`、
 `Phase` 都不带容器专属字段；`Producer` 按入口扩展名选定实现，额度、队列、暂停与发布仍由 Worker 独占，
 两种容器一视同仁。GIF 继续用 `decoder.rs` 与 `compose.rs`，行为不变。WebP 用 `webp.rs`：容器由本模块自己解析，
-每个 `ANMF` 的帧位流被单独包成一个 still-WebP 解出帧自己的矩形，再按整幅画布合成——source-over 混合、
-不混合直接覆盖、恢复背景三种处置都按容器位走，逐帧时长与 Loop 分别取自 `ANMF` 与 `ANIM`。
-`ImageContent::WebPAnimationV1` 是独立的内容标签，WebP 帧不可能冒充 GIF 动画帧被接受。
+每个 `ANMF` 的帧位流被单独包成一个 still-WebP，交给纯 Rust 的 `image-webp` 解出帧自己的矩形，再按整幅画布
+合成——source-over 混合、不混合直接覆盖、恢复背景三种处置都按容器位走，逐帧时长与 Loop 分别取自 `ANMF`
+与 `ANIM`。`ImageContent::WebPAnimationV1` 是独立的内容标签，WebP 帧不可能冒充 GIF 动画帧被接受。
 
 这个形状由两条实测决定。在 Windows 11 build 10.0.26300 上，WIC 的 WebP 解码器确实按 `ANMF` 个数报帧，
 但它交回的每一帧都是**已经合成好的整幅画布**，而不是帧自己的矩形；而且标了"恢复背景"的帧一律被填成透明，
 即使 `ANIM` 块带着不透明的背景色。`image::animation::webp_tests::release_webp_wic_frame_shape` 把这几点
 逐条打印出来。改读原始帧位流之后，合成、背景策略与内存归属都留在本仓库里，而不是藏在编解码器里。
+
+帧位流的解码现在与 WIC 解耦：`webp::Decoder::decoded_frame` 把 `ANMF` 里的裸图像块包回完整 RIFF 容器后
+交给 `image-webp`，所以帧像素在**任何没有 WebP Image Extension 的机器**上都能解出来。WIC 仅在本机装了该
+扩展时用来交叉核对容器 GUID 与帧数（`webp_compositor_matches_wic_canvas`），扩展缺失时核对自动跳过、
+核心正确性由手写参考表 100% 覆盖；`PIXSTRIDE_WEBP_NO_WIC` 开关可在本机复现这条"无扩展"路径。
 
 额度上界写在 `webp.rs`：`MAX_FILE_BYTES`（结构扫描最多 64 MiB）、`MAX_FRAMES`（10000 帧，超出直接报错，
 绝不静默截断）、`MAX_FRAME_BYTES`（单帧解码像素最多 64 MiB）、`MAX_FRAME_DATA_BYTES`（单帧压缩位流最多

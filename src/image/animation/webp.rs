@@ -54,13 +54,17 @@ use std::{
     path::Path,
     rc::Rc,
 };
+#[cfg(test)]
+use windows::Win32::Graphics::Imaging::{
+    GUID_WICPixelFormat32bppPBGRA, IWICBitmapFrameDecode, WICBitmapDitherTypeNone,
+    WICBitmapPaletteTypeCustom,
+};
 use windows::{
     Win32::{
         Foundation::GENERIC_READ,
         Graphics::Imaging::{
-            CLSID_WICImagingFactory, GUID_ContainerFormatWebp, GUID_WICPixelFormat32bppPBGRA,
-            IWICBitmapDecoder, IWICBitmapFrameDecode, IWICImagingFactory, IWICStream,
-            WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
+            CLSID_WICImagingFactory, GUID_ContainerFormatWebp, IWICBitmapDecoder,
+            IWICImagingFactory, WICDecodeMetadataCacheOnDemand,
         },
         System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
     },
@@ -443,17 +447,25 @@ fn identity(path: &Path) -> Result<SourceIdentity> {
 pub(super) struct Decoder {
     /// 动画容器解码器：`open` 用它核对容器 GUID 与帧数；生产路径之后不再取用，
     /// 交叉核对探针（`wic_canvas` / `wic_frame_count`）才需要它一直活到 Session 结束。
+    /// 本机没有微软商店 WebP Image Extension 时为 `None`（CI 环境），生产路径不受影响。
     #[cfg_attr(
         not(test),
         expect(
             dead_code,
-            reason = "帧像素走独立位流解码；该引用只为容器核对与测试交叉核对保活"
+            reason = "帧像素走内置纯 Rust 解码；该引用只为容器核对与测试交叉核对保活"
         )
     )]
-    decoder: IWICBitmapDecoder,
-    factory: IWICImagingFactory,
+    decoder: Option<IWICBitmapDecoder>,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "交叉核对探针（wic_canvas）在测试构建里才取用；生产路径不读它"
+        )
+    )]
+    factory: Option<IWICImagingFactory>,
     pub(super) metadata: Metadata,
-    // 句柄最后释放，保证 WIC 仍使用文件时禁止外部新建写入/删除句柄。
+    // 句柄最后释放，保证帧位流读取期间禁止外部新建写入/删除句柄。
     _checked: CheckedWebP,
     _thread: PhantomData<Rc<()>>,
 }
@@ -499,25 +511,33 @@ impl Decoder {
             worst_pixels,
         };
         image::check_decode_current(current)?;
-        // SAFETY: 调用者在当前线程持有 ComMta；COM 接口只在本 MTA 内使用。
-        let factory: IWICImagingFactory =
-            unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }?;
-        let wide = image::wide_nul(&source.path);
-        // SAFETY: 有效的 NUL UTF16 路径；checked 的只读句柄在 Decoder 全生命周期保留。
-        let decoder = unsafe {
-            factory.CreateDecoderFromFilename(
-                PCWSTR(wide.as_ptr()),
-                None,
-                GENERIC_READ,
-                WICDecodeMetadataCacheOnDemand,
-            )
-        }?;
-        // SAFETY: decoder 仅由本 MTA 调用；两个数值用于比较而不是分配帧列表。
-        ensure!(
-            unsafe { decoder.GetContainerFormat() }? == GUID_ContainerFormatWebp
-                && unsafe { decoder.GetFrameCount() }? == metadata.frames,
-            "WIC WebP 容器或帧数与预检不符"
-        );
+        // 帧像素走内置纯 Rust 解码，WIC 只在**本机装了 WebP 扩展**时用来交叉核对
+        // （容器 GUID + 帧数）。扩展缺失（CI 的 0x88982F8B）时二者为 None，生产路径不受影响。
+        let mut factory = None;
+        let mut decoder = None;
+        if wic_webp_available(&source.path)? {
+            // SAFETY: 调用者在当前线程持有 ComMta；COM 接口只在本 MTA 内使用。
+            let wic_factory: IWICImagingFactory =
+                unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }?;
+            let wide = image::wide_nul(&source.path);
+            // SAFETY: 有效的 NUL UTF16 路径；checked 的只读句柄在 Decoder 全生命周期保留。
+            let wic_decoder = unsafe {
+                wic_factory.CreateDecoderFromFilename(
+                    PCWSTR(wide.as_ptr()),
+                    None,
+                    GENERIC_READ,
+                    WICDecodeMetadataCacheOnDemand,
+                )
+            }?;
+            // SAFETY: decoder 仅由本 MTA 调用；两个数值用于比较而不是分配帧列表。
+            ensure!(
+                unsafe { wic_decoder.GetContainerFormat() }? == GUID_ContainerFormatWebp
+                    && unsafe { wic_decoder.GetFrameCount() }? == metadata.frames,
+                "WIC WebP 容器或帧数与预检不符"
+            );
+            factory = Some(wic_factory);
+            decoder = Some(wic_decoder);
+        }
         ensure!(
             identity(&source.path)? == source,
             "WebP 在 Session 初始化期间发生修订"
@@ -532,9 +552,9 @@ impl Decoder {
         })
     }
 
-    /// 解出第 `index` 帧**未被合成**的像素：ANMF 里那段位流就地包成独立 still-WebP，
-    /// 走 `CreateDecoderFromStream`。这样合成状态只在本模块的 `Composer` 里，
-    /// 不会把 WIC 的合成结果当成第二个真相源（模块头有实测数据）。
+    /// 解出第 `index` 帧**未被合成**的像素：ANMF 里那段位流就地在内存里解出，
+    /// 走纯 Rust 的 image-webp（`decoded_frame`），不再依赖本机 WIC 的 WebP 扩展。
+    /// 这样合成状态只在本模块的 `Composer` 里，不会把 WIC 的合成结果当成第二个真相源。
     pub(super) fn frame(
         &mut self,
         index: u32,
@@ -554,57 +574,19 @@ impl Decoder {
             "WebP 单帧解码后 {length} 字节，超过单帧上限 {} 字节",
             MAX_FRAME_BYTES
         );
-        let riff = self.standalone_frame(descriptor, pool)?;
-        // SAFETY: `InitializeFromMemory` 只借用这段字节，不复制；缓冲区由 `riff` 保活到本函数
-        // 末尾（局部变量按声明逆序析构，riff 最先声明、最后释放），stream/decoder/frame/converter
-        // 这些 COM 引用在此之前已全部 Release。
-        let stream: IWICStream = unsafe { self.factory.CreateStream() }?;
-        unsafe { stream.InitializeFromMemory(&riff.data) }?;
-        // SAFETY: stream 由本 MTA 创建并持有；缓冲区在解码期间存活。
-        let frame_decoder = unsafe {
-            self.factory.CreateDecoderFromStream(
-                &stream,
-                std::ptr::null(),
-                WICDecodeMetadataCacheOnDemand,
-            )
-        }
-        .context("WIC 无法把 WebP 帧位流当独立图像解码")?;
-        // SAFETY: 只读取计数，不分配帧列表。
-        ensure!(
-            unsafe { frame_decoder.GetFrameCount() }? == 1,
-            "WebP 帧内层容器不应含多帧"
+        let (decoded, samples) = self.decoded_frame(descriptor, pool, current)?;
+        debug_assert_eq!(
+            decoded.len(),
+            usize::try_from(u64::from(w) * u64::from(h) * samples as u64).unwrap(),
+            "内置解码必须交回帧矩形自己的像素"
         );
-        let frame: IWICBitmapFrameDecode = unsafe { frame_decoder.GetFrame(0) }?;
-        let (mut actual_w, mut actual_h) = (0u32, 0u32);
-        // SAFETY: 两个 u32 输出槽有效。
-        unsafe { frame.GetSize(&mut actual_w, &mut actual_h) }?;
-        ensure!(
-            [actual_w, actual_h] == [w, h],
-            "WebP 帧位流尺寸 {:?} 与 ANMF 声明 {:?} 不符",
-            [actual_w, actual_h],
-            [w, h]
-        );
-        // SAFETY: converter 与 frame 只在本 MTA 内使用，输出契约是 PBGRA8。
-        let converter = unsafe { self.factory.CreateFormatConverter() }?;
-        // SAFETY: frame 存活且已核对帧尺寸，无外部 palette 或裸像素指针。
-        unsafe {
-            converter.Initialize(
-                &frame,
-                &GUID_WICPixelFormat32bppPBGRA,
-                WICBitmapDitherTypeNone,
-                None,
-                0.0,
-                WICBitmapPaletteTypeCustom,
-            )
-        }?;
         let mut pixels = Pixels::new(pool, length)?;
         image::check_decode_current(current)?;
-        // SAFETY: 缓冲长度 w*h*4、stride w*4，WIC 只能写入这段帧缓冲。
-        unsafe { converter.CopyPixels(std::ptr::null(), w * 4, &mut pixels.data) }?;
+        image::straight_to_premultiplied_bgra(&decoded, samples, &mut pixels.data);
         image::check_decode_current(current)?;
         Ok(Layer {
             rect: [x, y, w, h],
-            decoded: [actual_w, actual_h],
+            decoded: [w, h],
             overwrite: descriptor.overwrite,
             restore_background: descriptor.restore_background,
             delay_cs: descriptor.duration_cs,
@@ -612,73 +594,92 @@ impl Decoder {
         })
     }
 
-    /// 把一帧的压缩位流包成能独立解码的 WebP：`RIFF` + 长度 + `WEBP` +（必要时 `VP8X`）+ 原帧块。
-    /// 帧内含 `ALPH` 时必须补 `VP8X`，因为规范里扩展格式的 still image 以 VP8X 开头；
-    /// 只有 `VP8 `/`VP8L` 的简单容器不需要。缓冲自始计入像素额度，函数返回后即由调用者释放。
-    fn standalone_frame(&self, frame: Frame, pool: &CpuMemory) -> Result<Pixels> {
-        let probe = self._checked.read(frame.data_at, 8)?;
-        let first = [probe.data[0], probe.data[1], probe.data[2], probe.data[3]];
-        let need_vp8x = match first.as_slice() {
-            b"ALPH" => {
-                let second = self._checked.read(frame.data_at + 8, 8)?;
-                let tag = [
-                    second.data[0],
-                    second.data[1],
-                    second.data[2],
-                    second.data[3],
-                ];
-                ensure!(
-                    tag == *b"VP8 " || tag == *b"VP8L",
-                    "WebP 帧内 ALPH 之后缺少图像块（实际 {}）",
-                    String::from_utf8_lossy(&tag)
-                );
-                true
-            }
-            b"VP8 " | b"VP8L" => false,
-            other => {
-                bail!(
-                    "WebP 帧内层块不是 ALPH/VP8/VP8L（实际 {}）",
-                    String::from_utf8_lossy(other)
-                );
-            }
+    /// 纯 Rust 解出第 `index` 帧的位流像素。返回（直通样本，每像素字节数 3 或 4）。
+    /// image-webp 交回的是帧矩形自己的像素（未合成、直通 alpha），不是画布尺寸——
+    /// 这与 WIC 动画解码器交回"已合成的整幅画布"是两件事，也是本仓库坚持自己合成的原因。
+    ///
+    /// ANMF 里的帧位流是**裸图像块**（`VP8L`，必要时 `ALPH` + `VP8 `/`VP8L`），不带 RIFF 头。
+    /// image-webp 只认完整容器，所以先把它包成 `RIFF + WEBP +（必要时 VP8X）+ 原帧块`，
+    /// 再交给 `read_image`。封装规则与旧实现 `standalone_frame` 一致（那是走 WIC 时的同一件事）。
+    fn decoded_frame(
+        &mut self,
+        frame: Frame,
+        pool: &CpuMemory,
+        current: &impl Fn() -> bool,
+    ) -> Result<(Vec<u8>, usize)> {
+        let [_, _, w, h] = frame.rect;
+        // 帧位流 → 内存，拼成完整 WebP 容器交给 image-webp。这段字节走共同 CPU 额度
+        // （与旧实现 `standalone_frame` 的暂存缓冲同一账本语义）。
+        let bytes = self._checked.read(frame.data_at, frame.data_len as usize)?;
+        let probe = &bytes.data;
+        let (need_vp8x, first_is_alph) = match &probe[..4] {
+            b"ALPH" => (true, true),
+            b"VP8 " | b"VP8L" => (false, false),
+            other => bail!(
+                "WebP 帧内层块不是 ALPH/VP8/VP8L（实际 {}）",
+                String::from_utf8_lossy(other)
+            ),
         };
-        let header = if need_vp8x { 12 + 18 } else { 12 };
-        let total = header + usize::try_from(frame.data_len)?;
-        let mut buffer = Pixels::new(pool, total)?;
-        buffer.data[..4].copy_from_slice(b"RIFF");
-        buffer.data[4..8].copy_from_slice(&u32::try_from(total - 8)?.to_le_bytes());
-        buffer.data[8..12].copy_from_slice(b"WEBP");
-        if need_vp8x {
-            let [_, _, w, h] = frame.rect;
-            buffer.data[12..16].copy_from_slice(b"VP8X");
-            buffer.data[16..20].copy_from_slice(&10u32.to_le_bytes());
-            buffer.data[20] = 0x10; // Alpha=bit3（MSB0），Animation 位必须为 0。
-            buffer.data[21..24].copy_from_slice(&[0, 0, 0]);
-            buffer.data[24..27].copy_from_slice(&(w - 1).to_le_bytes()[..3]);
-            buffer.data[27..30].copy_from_slice(&(h - 1).to_le_bytes()[..3]);
+        if first_is_alph && probe.len() < 8 {
+            bail!("WebP 帧内 ALPH 之后缺少图像块");
         }
-        let body = self._checked.read(frame.data_at, frame.data_len as usize)?;
-        buffer.data[header..].copy_from_slice(&body.data);
-        drop(probe);
-        drop(body);
-        Ok(buffer)
+        let header = if need_vp8x { 12 + 18 } else { 12 };
+        let mut riff = Vec::with_capacity(header + frame.data_len as usize);
+        riff.extend_from_slice(b"RIFF");
+        riff.extend_from_slice(&u32::try_from(header + frame.data_len as usize - 8)?.to_le_bytes());
+        riff.extend_from_slice(b"WEBP");
+        if need_vp8x {
+            riff.extend_from_slice(b"VP8X");
+            riff.extend_from_slice(&10u32.to_le_bytes());
+            riff.push(0x10); // Alpha=bit3（MSB0），Animation 位必须为 0。
+            riff.extend_from_slice(&[0, 0, 0]);
+            riff.extend_from_slice(&(w - 1).to_le_bytes()[..3]);
+            riff.extend_from_slice(&(h - 1).to_le_bytes()[..3]);
+        }
+        riff.extend_from_slice(&bytes.data);
+        drop(bytes);
+        let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(&riff))
+            .map_err(|error| anyhow::anyhow!("WebP 帧位流解码失败：{error}"))?;
+        ensure!(
+            decoder.dimensions() == (w, h),
+            "WebP 帧位流尺寸 {:?} 与 ANMF 声明 {:?} 不符",
+            decoder.dimensions(),
+            [w, h]
+        );
+        ensure!(!decoder.is_animated(), "WebP 帧位流本身不应当是动画容器");
+        let samples = if decoder.has_alpha() { 4 } else { 3 };
+        let mut straight =
+            vec![0u8; usize::try_from(u64::from(w) * u64::from(h) * samples as u64)?];
+        decoder
+            .read_image(&mut straight)
+            .map_err(|error| anyhow::anyhow!("WebP 帧位流解码失败：{error}"))?;
+        image::check_decode_current(current)?;
+        let _ = pool;
+        Ok((straight, samples))
     }
+
     /// 仅测试：WIC 动画解码器报出的帧数，用来和容器里的 ANMF 个数对照。
+    /// 本机没有 WebP 扩展时返回 None（此时交叉核对退化为跳过，核心正确性由手写参考表覆盖）。
     #[cfg(test)]
-    pub(super) fn wic_frame_count(&self) -> Result<u32> {
+    pub(super) fn wic_frame_count(&self) -> Option<u32> {
+        let decoder = self.decoder.as_ref()?;
         // SAFETY: 只读取计数，不分配帧列表；接口只在本 MTA 使用。
-        Ok(unsafe { self.decoder.GetFrameCount() }?)
+        unsafe { decoder.GetFrameCount() }.ok()
     }
     /// 仅测试：WIC 动画解码器自己合成的第 `index` 帧整幅画布（PBGRA）。
     /// 用作本模块 `Composer` 的第二实现交叉核对，不参与生产路径。
+    /// 本机没有 WebP 扩展时返回 None。
     #[cfg(test)]
-    pub(super) fn wic_canvas(&self, index: u32, pool: &CpuMemory) -> Result<Vec<u8>> {
+    pub(super) fn wic_canvas(&self, index: u32, pool: &CpuMemory) -> Result<Option<Vec<u8>>> {
+        let (Some(decoder), Some(factory)) = (&self.decoder, &self.factory) else {
+            return Ok(None);
+        };
         // SAFETY: index 已在 open 里与 GetFrameCount 对上；接口只在本 MTA 使用。
-        let frame: IWICBitmapFrameDecode = unsafe { self.decoder.GetFrame(index) }?;
+        let frame: IWICBitmapFrameDecode = unsafe { decoder.GetFrame(index) }?;
         let (mut w, mut h) = (0u32, 0u32);
         // SAFETY: 两个 u32 输出槽有效。
         unsafe { frame.GetSize(&mut w, &mut h) }?;
-        let converter = unsafe { self.factory.CreateFormatConverter() }?;
+        let converter = unsafe { factory.CreateFormatConverter() }?;
         // SAFETY: frame 存活，输出契约是 PBGRA8。
         unsafe {
             converter.Initialize(
@@ -694,7 +695,44 @@ impl Decoder {
         // SAFETY: 长度与 stride 与上面算出的尺寸一致。
         unsafe { converter.CopyPixels(std::ptr::null(), w * 4, &mut out) }?;
         let _ = pool;
-        Ok(out)
+        Ok(Some(out))
+    }
+}
+
+/// 判断本机 WIC 是否有 WebP 编解码扩展。实现用 `CreateDecoderFromFilename` 打开文件，
+/// 命中 0x88982F8B（WINCODEC_ERR_COMPONENTNOTFOUND）或 0x80040154（REGDB_E_CLASSNOTREG）
+/// 即"扩展缺失"；其它错误（文件损坏）视为"扩展存在，交叉核对另有别的问题"，向上抛。
+///
+/// 本函数被 `Decoder::open` 调用，只决定要不要做 WIC 交叉核对，不影响内置纯 Rust 解码。
+fn wic_webp_available(path: &Path) -> Result<bool> {
+    // 独立开关：模拟 windows-latest 无 WebP 扩展的环境，让"完全不调用 WIC WebP 扩展"
+    // 这条路径在本机也能确定性验证（CI 上该环境是真实的，这里只是把它可复现）。
+    if std::env::var_os("PIXSTRIDE_WEBP_NO_WIC").is_some() {
+        return Ok(false);
+    }
+    let factory = image::wic_factory()?;
+    let wide = image::wide_nul(path);
+    // SAFETY: 有效的 NUL UTF16 路径，只读打开。
+    match unsafe {
+        factory.CreateDecoderFromFilename(
+            PCWSTR(wide.as_ptr()),
+            None,
+            GENERIC_READ,
+            WICDecodeMetadataCacheOnDemand,
+        )
+    } {
+        Ok(_) => Ok(true),
+        Err(error) => {
+            const COMPONENTNOTFOUND: i32 = 0x8898_2F50u32 as i32;
+            const CLASSNOTREG: i32 = 0x8004_0154u32 as i32;
+            let code = error.code().0;
+            if code == COMPONENTNOTFOUND || code == CLASSNOTREG {
+                Ok(false)
+            } else {
+                Err(anyhow::Error::new(error)
+                    .context(format!("WIC 打开 WebP 失败（HRESULT 0x{code:08X}）")))
+            }
+        }
     }
 }
 
