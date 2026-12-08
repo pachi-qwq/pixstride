@@ -80,7 +80,7 @@ fn grid(pixels: &[u8], width: u32) -> String {
 
 /// 夹具名 → (字节数, SHA-256)。对象是**测试内生成**的字节，不是磁盘上的提交文件；
 /// 与 `apng_fixture::NAMES` 互为全集由覆盖用例钉住，`png` crate 换了压缩实现会让这里变红。
-const GENERATED: [(&str, u64, &str); 26] = [
+const GENERATED: [(&str, u64, &str); 30] = [
     (
         "idat-frame0",
         294,
@@ -141,6 +141,26 @@ const GENERATED: [(&str, u64, &str); 26] = [
         "opaque-background",
         292,
         "7bcb7ab1f034f9cac92c9ad15af2d3bdbffcc8968960012e880717631832a04d",
+    ),
+    (
+        "grayscale-frames",
+        279,
+        "b95cc54519bd27e11e9d2ea5a4ad8abc121eeb053cb441b6c665ac058602b2b4",
+    ),
+    (
+        "indexed-frames",
+        326,
+        "a784f19a922b5a173276a3d491286e0ed661b794e325d7448968f51b0de8e4ed",
+    ),
+    (
+        "depth16-frames",
+        288,
+        "6fdcca16d5a2a5f348feea7be6cda44b76de7f111188f379f2de19da2e79dbf0",
+    ),
+    (
+        "large-rectangles",
+        975,
+        "4db2569da0570135d34a681398204915113106ad35894e8ff9b7e9f17f01fcff",
     ),
     (
         "medium",
@@ -603,6 +623,125 @@ fn apng_blend_op_source_is_the_default_and_over_blends() -> Result<()> {
         vec![(false, 0), (true, 0), (false, 0)],
         "blend/dispose 必须逐帧按 fcTL 取值"
     );
+    stop(&mut worker)?;
+    assert_eq!(pool.usage().total, 0);
+    Ok(())
+}
+
+/// 颜色类型 0（灰度）源：EXPAND+ALPHA 后是灰度+alpha（samples==2），`convert_into` 把灰度值
+/// 复制到 RGB 三通道、alpha 取第二通道。bKGD 走 `logical_background` 的 gray 分支。
+#[test]
+fn apng_grayscale_source_expands_to_rgb_and_logical_background() -> Result<()> {
+    let dir = Directory::new()?;
+    let path = fixture(&dir, "grayscale-frames")?;
+    let pool = CpuMemory::new(ImageBudget::default().cpu_cache_bytes);
+    // 手算期望（PBGRA 预乘后）：灰度 R=255→[255,255,255,255]、G=100→[100,100,100,255]、
+    // B=50→[50,50,50,255]、Y=200→[200,200,200,255]。
+    let gray = |v: u8| [v, v, v, 255];
+    let reference = [
+        [gray(255), gray(255), gray(100), gray(100)].concat(),
+        [gray(50), gray(50), gray(50), gray(50)].concat(),
+        [gray(200), gray(200), gray(200), gray(200)].concat(),
+    ];
+    let mut worker = AnimationWorker::new(pool.clone());
+    play(
+        &mut worker,
+        path.clone(),
+        1,
+        RestoreBackground::Transparent,
+        3,
+        |ordinal, frame| {
+            assert_eq!(
+                frame.pixels(),
+                &reference[ordinal as usize][..],
+                "灰度帧 ordinal={ordinal} 画布={}",
+                grid(frame.pixels(), 2)
+            );
+        },
+    )?;
+    let metadata = worker.snapshot().metadata.context("缺少元数据")?;
+    // bKGD 灰度 128 → PBGRA [128,128,128,255]。
+    assert_eq!(metadata.logical_background, Some([128, 128, 128, 255]));
+    stop(&mut worker)?;
+    assert_eq!(pool.usage().total, 0);
+    Ok(())
+}
+
+/// 颜色类型 3（索引色 + PLTE/tRNS）源：EXPAND 后是 RGBA（samples==4），tRNS 给透明索引 alpha。
+/// bKGD 走 `logical_background` 的 indexed 分支（1 字节调色板索引）。
+#[test]
+fn apng_indexed_source_expands_through_plte_and_trns() -> Result<()> {
+    let dir = Directory::new()?;
+    let path = fixture(&dir, "indexed-frames")?;
+    let pool = CpuMemory::new(ImageBudget::default().cpu_cache_bytes);
+    // 调色板 [R, G, B, Y, 不透明绿, 透明黑]，tRNS 只给索引 5 一个 0。
+    // 手算期望：R=[0,0,255,255] G=[0,255,0,255] B=[255,0,0,255] Y=[0,255,255,255] k=[0,0,0,0]。
+    let reference = [
+        oracle(&["RR", "GG"]),
+        oracle(&["BB", "YY"]),
+        oracle(&["kk", "kk"]),
+    ];
+    let mut worker = AnimationWorker::new(pool.clone());
+    play(
+        &mut worker,
+        path.clone(),
+        1,
+        RestoreBackground::Transparent,
+        3,
+        |ordinal, frame| {
+            assert_eq!(
+                frame.pixels(),
+                &reference[ordinal as usize][..],
+                "索引帧 ordinal={ordinal} 画布={}",
+                grid(frame.pixels(), 2)
+            );
+        },
+    )?;
+    let metadata = worker.snapshot().metadata.context("缺少元数据")?;
+    // bKGD 索引 0（红色）→ PBGRA [0,0,255,255]。
+    assert_eq!(metadata.logical_background, Some([0, 0, 255, 255]));
+    stop(&mut worker)?;
+    assert_eq!(pool.usage().total, 0);
+    Ok(())
+}
+
+/// 16-bit 源（颜色类型 6，位深 16）：STRIP_16 降到 8-bit 后再 EXPAND 成 RGBA。
+/// 半透明绿 h（alpha 128）必须走预乘，全透明 k 走全零。
+#[test]
+fn apng_16bit_source_strips_to_eight_and_premultiplies() -> Result<()> {
+    let dir = Directory::new()?;
+    let path = fixture(&dir, "depth16-frames")?;
+    let pool = CpuMemory::new(ImageBudget::default().cpu_cache_bytes);
+    // 手算期望（预乘 PBGRA）：三帧都是 SOURCE 覆盖，期望直接是直通像素的预乘。
+    // h 是 alpha 128 的半透明绿 → 预乘 [0,128,0,128]。
+    let reference = [
+        oracle(&["RR", "GG"]),
+        // h 直通 (0,255,0,128) 预乘 → [0,128,0,128]。
+        [
+            [0, 128, 0, 128],
+            [0, 128, 0, 128],
+            [255, 0, 0, 255],
+            [255, 0, 0, 255],
+        ]
+        .concat(),
+        oracle(&["kk", "kk"]),
+    ];
+    let mut worker = AnimationWorker::new(pool.clone());
+    play(
+        &mut worker,
+        path.clone(),
+        1,
+        RestoreBackground::Transparent,
+        3,
+        |ordinal, frame| {
+            assert_eq!(
+                frame.pixels(),
+                &reference[ordinal as usize][..],
+                "16-bit 帧 ordinal={ordinal} 画布={}",
+                grid(frame.pixels(), 2)
+            );
+        },
+    )?;
     stop(&mut worker)?;
     assert_eq!(pool.usage().total, 0);
     Ok(())

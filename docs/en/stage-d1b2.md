@@ -1,6 +1,6 @@
 [English](stage-d1b2.md) | [简体中文](../zh-CN/stage-d1b2.md)
 
-<!-- doc-id: animation-playback; revision: 6; status: implemented -->
+<!-- doc-id: animation-playback; revision: 7; status: implemented -->
 
 # D1-b2: GIF playback on the D3D11 render thread
 
@@ -162,6 +162,17 @@ Out of scope this round, on purpose: a `.png`-suffixed APNG is **not** sniffed. 
 compatibility rule it displays as its static default image through the ordinary single-frame path with
 the `Static` tag. The large-image path still refuses `acTL` (`large::stream`), so a very large animated
 PNG reports that it is not supported there rather than falling into this pipeline.
+
+P6 closed three colour branches that were written but never executed by a test, each with a deterministic
+in-test fixture: grayscale (colour type 0, expanded to samples==2 via EXPAND+ALPHA, also checking the gray
+`bKGD` branch), indexed (colour type 3, PLTE/tRNS expanded to samples==4, also checking the indexed
+`bKGD` branch) and 16-bit sources (reduced to 8-bit via STRIP_16). All three check the full RGBA four
+channels against a hand-computed pixel table, and the new fixtures are registered in the NAMES/GENERATED
+mutual full-set check. Four mutations (break the grayscale branch, break the indexed bKGD, treat PREVIOUS as
+BACKGROUND, remove STRIP_16) were each caught; receipts in `receipt-p6-apng-mutations.txt`. A 256×128
+large-canvas GPU readback probe (local rectangle refresh + translucent OVER blend + PREVIOUS disposal) was
+added the same round, its expected buffer generated programmatically by coordinate and compared channel by
+channel against the frame buffer, reporting `exact_pixels=98304`, `credit_peak=2`, `final_credits=0`.
 
 ## Automated evidence and measurements
 

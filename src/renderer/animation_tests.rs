@@ -865,3 +865,107 @@ fn release_apng_gpu_frames() -> Result<()> {
     memory("apng-gpu-after")?;
     Ok(())
 }
+
+/// 大画布 APNG 的 GPU 帧回读：256×128、局部矩形刷新 + 半透明 OVER 混合 + PREVIOUS 处置。
+/// 期望表**程序化生成**（按坐标判断每个像素落进哪个区域），不是从被测实现反推：
+/// 第 0 帧整幅红；第 1 帧左上 128×64 是半透明绿叠红（OVER，`M` 那一格），其余仍是红；
+/// 第 2 帧右上 128×64 是蓝（SOURCE），左上已由 PREVIOUS 恢复到红。
+#[test]
+#[ignore = "Windows Release 大画布 APNG 的 GPU 上传与逐通道回读（局部矩形 + OVER + PREVIOUS）"]
+fn release_apng_gpu_frames_large_rectangles() -> Result<()> {
+    memory("apng-large-before")?;
+    let (device, _, context, _) = create_device()?;
+    let dir = Directory::new()?;
+    let name = "large-rectangles";
+    let path = apng_fixture::write(&dir.0.join(format!("{name}.apng")), name)?;
+
+    // 三个常量与 `apng_tests::oracle` 同色：R 红、B 蓝、M 半透明绿叠红。
+    const R: [u8; 4] = [0, 0, 255, 255];
+    const B: [u8; 4] = [255, 0, 0, 255];
+    const M: [u8; 4] = [0, 128, 127, 255];
+    const W: u32 = 256;
+    const H: u32 = 128;
+    // 第 1 帧：左上 128×64 是 M，其余红。
+    let frame1 = {
+        let mut buf = Vec::with_capacity((W * H * 4) as usize);
+        for y in 0..H {
+            for x in 0..W {
+                let pixel = if x < 128 && y < 64 { M } else { R };
+                buf.extend_from_slice(&pixel);
+            }
+        }
+        buf
+    };
+    // 第 2 帧：右上 128×64 是蓝（左上已恢复红），其余红。
+    let frame2 = {
+        let mut buf = Vec::with_capacity((W * H * 4) as usize);
+        for y in 0..H {
+            for x in 0..W {
+                let pixel = if x >= 128 && y < 64 { B } else { R };
+                buf.extend_from_slice(&pixel);
+            }
+        }
+        buf
+    };
+    let frame0 = {
+        let mut buf = Vec::with_capacity((W * H * 4) as usize);
+        for _ in 0..(W * H) {
+            buf.extend_from_slice(&R);
+        }
+        buf
+    };
+
+    let expected: [Vec<u8>; 3] = [frame0, frame1, frame2];
+
+    let pool = CpuMemory::new(ImageBudget::default().cpu_cache_bytes);
+    let mut worker = AnimationWorker::new(pool.clone());
+    let key = worker.start(Request {
+        path,
+        selection_generation: 1,
+        passes: std::num::NonZeroU32::new(1),
+        background: RestoreBackground::Transparent,
+    })?;
+    let mut gpu = GpuFrames::default();
+    let mut uploads = 0usize;
+    let mut exact_pixels = 0usize;
+    for (ordinal, want) in expected.iter().enumerate() {
+        let frame = next(&worker, key)?;
+        assert_eq!(
+            frame.metadata.source.content,
+            crate::image::ImageContent::ApngAnimationV1,
+            "{name} 帧不能顶 GIF 或 WebP 的标签上屏"
+        );
+        assert_eq!(
+            frame.pixels(),
+            &want[..],
+            "{name} ordinal={ordinal} CPU 画布与程序化期望不符"
+        );
+        let source = frame.metadata.source.clone();
+        gpu.upload(&device, &context, &frame, &source, 0, 512 * 1024 * 1024)?;
+        let texture = gpu.active.as_ref().unwrap().texture.clone();
+        drop(frame);
+        let actual = readback(&device, &context, &texture)?;
+        assert_eq!(
+            &actual[..],
+            &want[..],
+            "{name} ordinal={ordinal} GPU 回读与期望不符"
+        );
+        uploads += 1;
+        exact_pixels += actual.len() / 4;
+    }
+    wait_state(&worker, |s| s.phase == Phase::Completed);
+    assert_eq!(worker.snapshot().credit_peak, 2, "{name} credit_peak");
+    assert_eq!(worker.snapshot().credits, 0, "{name} final_credits");
+    assert_eq!(pool.usage().total, 0, "{name} 输出释放后不留像素");
+    stop(&mut worker)?;
+    println!(
+        "APNG GPU case={name} uploads={uploads} exact_pixels={exact_pixels} \
+         gpu_payload_peak={} credit_peak={} final_credits={} cpu_bytes={}",
+        gpu.peak,
+        worker.snapshot().credit_peak,
+        worker.snapshot().credits,
+        pool.usage().total,
+    );
+    memory("apng-large-after")?;
+    Ok(())
+}

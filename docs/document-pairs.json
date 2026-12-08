@@ -391,7 +391,7 @@
       "id": "animation-playback",
       "en": "docs/en/stage-d1b2.md",
       "zh-CN": "docs/zh-CN/stage-d1b2.md",
-      "revision": 6,
+      "revision": 7,
       "shared_literals": [
         "512 MiB",
         "256 MiB",
@@ -411,6 +411,8 @@
         "DISPOSE_OP_PREVIOUS",
         "3 × canvas + max_patch + max_restore",
         "70000",
+        "STRIP_16",
+        "exact_pixels=98304",
         "f7ad89465c4e3245bf70faa5a841b71c18c327a0"
       ]
     },

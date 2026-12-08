@@ -1,6 +1,6 @@
 [English](../en/stage-d1b2.md) | [简体中文](stage-d1b2.md)
 
-<!-- doc-id: animation-playback; revision: 6; status: implemented -->
+<!-- doc-id: animation-playback; revision: 7; status: implemented -->
 
 # D1-b2：在 D3D11 渲染线程播放 GIF
 
@@ -137,6 +137,14 @@ APNG 是语义三角形里的第三格，不是前两格的复制：
 本轮刻意不做的部分：带 `.png` 后缀的 APNG **不嗅探**。按 PNG 自己的后向兼容定义，它走普通单帧路径、
 标签是 `Static`、显示为静态默认图。大图路径仍然拒绝 acTL（`large::stream`），所以超大的动画 PNG 在那里
 得到"暂不支持"的提示，而不是落进这条动画流水线。
+
+P6 补齐了三条此前写了却从未被测试执行的颜色分支，各有确定性测试内夹具：灰度（颜色类型 0，经
+EXPAND+ALPHA 展开为 samples==2，另验 bKGD 的 gray 分支）、索引色（颜色类型 3，含 PLTE/tRNS 展开为
+samples==4，另验 bKGD 的 indexed 分支）、16-bit 源（经 STRIP_16 降到 8-bit）。三条都用独立手算像素表核对
+完整 RGBA 四通道，且新夹具登记进 NAMES 与 GENERATED 的全集互检。四个变异（坏灰度分支、坏索引 bKGD、
+把 PREVIOUS 当 BACKGROUND、移除 STRIP_16）各自被抓，落盘 `receipt-p6-apng-mutations.txt`。同轮补了一条
+256×128 大画布 GPU 回读探针（局部矩形刷新 + 半透明 OVER 混合 + PREVIOUS 处置），期望表程序化按坐标生成，
+逐通道比对帧缓冲像素，`exact_pixels=98304`、`credit_peak=2`、`final_credits=0`。
 
 ## 自动化证据与测量
 
