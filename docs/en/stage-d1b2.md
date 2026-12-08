@@ -1,6 +1,6 @@
 [English](stage-d1b2.md) | [简体中文](../zh-CN/stage-d1b2.md)
 
-<!-- doc-id: animation-playback; revision: 5; status: implemented -->
+<!-- doc-id: animation-playback; revision: 6; status: implemented -->
 
 # D1-b2: GIF playback on the D3D11 render thread
 
@@ -120,6 +120,48 @@ while continuing its message loop, then joins after COM/canvas/queue cleanup. A 
 test proves Render can exit while the Worker remains held. Credit/pause waits are cancellable.
 WIC synchronous calls cannot be forced to return. The existing 2-second shutdown grace may detach
 the single still-owned Worker for process exit; this is not a fixed WIC cancellation guarantee.
+
+## Third container: animated APNG
+
+The same container-neutral seam now serves a third producer. The `.apng` extension selects
+`src/image/animation/apng.rs`, which keeps its own compositor instead of borrowing a GIF or WebP
+branch. `ImageContent::ApngAnimationV1` is a distinct content tag, so an APNG frame can never be
+admitted in GIF's or WebP's place, and `Metadata`, `FrameOutput`, `Request`, `Snapshot` and `Phase`
+still carry no container-specific field.
+
+APNG is a third point in the semantic triangle, not a copy of either neighbour:
+
+| Axis | GIF | WebP | APNG |
+|---|---|---|---|
+| Blend default | binary alpha, selective overwrite | overwrite off, source-over on | `BLEND_OP` 0 = SOURCE overwrite, 1 = source-over. **Default 0, the opposite direction to WebP** |
+| Restore reference | disposal 2 → file background, 3 → region snapshot | restore to `ANIM` background only | `DISPOSE_OP_NONE` / `DISPOSE_OP_BACKGROUND` = clear the frame rectangle to fully transparent black `[0,0,0,0]` / `DISPOSE_OP_PREVIOUS` = revert a snapshot of that region. BACKGROUND is neither `CanvasBackground::pixel()` nor `bKGD` |
+| Frame rectangle | local patch, whole frame in 2-pixel units for WebP ANMF | 2-pixel units | plain pixels from `fcTL` |
+| Entry pixels | premultiplied PBGRA from WIC | premultiplied PBGRA from WIC | straight alpha from `png`, premultiplied and channel-swapped here |
+| Duration | hundredths of a second | milliseconds, rounded up | a fraction `delay_num/delay_den` of a second: `den == 0` reads as 100, `num == 0` records 0 and the existing clock applies its floor, otherwise round-half-up, clamped to `u16::MAX` |
+| Loop count | NETSCAPE `u16` | ANIM `u16` | acTL `num_plays`, `u32` |
+
+Three consequences are worth stating plainly. `Metadata.raw_loop` widened from `Option<u16>` to
+`Option<u32>` because acTL's `num_plays` is 4 bytes; GIF and WebP keep producing `u16` values and the
+playback policy (`None` → one pass, `Some(0)` → forever, `Some(n)` → n + 1) is unchanged, and a fixture
+with `num_plays = 70000` proves the value is not clamped. A `DISPOSE_OP_PREVIOUS` frame puts a whole
+canvas into the admitted worst case (`3 × canvas + max_patch + max_restore`, restore = one canvas when
+any frame asks for it, zero otherwise), and the snapshot is allocated only after the previous one is
+released, so two restore buffers never coexist. The restore snapshot does not reuse a queue slot: queue
+entries are `Arc<FrameOutput>` of the whole canvas, their pixels are immutable inside the Arc, their
+charge and Drop contract differs, and the pre-roll phase produces no Credit while the restore chain must
+already be advancing.
+
+Decoding uses the already-pinned `png` dependency rather than WIC: this repository has never measured
+what WIC's PNG decoder reports for a real APNG, while the crate's APNG chunk model is public and
+bidirectional, which is also why every fixture is generated inside the tests. Two places where the
+dependency is looser than the specification are tightened here: an `acTL` with `num_frames == 0`,
+`num_frames > 0x7FFFFFFF` or `num_plays > 0x7FFFFFFF` is rejected with a Chinese error instead of being
+silently dropped and shown as a static PNG.
+
+Out of scope this round, on purpose: a `.png`-suffixed APNG is **not** sniffed. Per PNG's own backward
+compatibility rule it displays as its static default image through the ordinary single-frame path with
+the `Static` tag. The large-image path still refuses `acTL` (`large::stream`), so a very large animated
+PNG reports that it is not supported there rather than falling into this pipeline.
 
 ## Automated evidence and measurements
 

@@ -106,12 +106,17 @@ pub(crate) enum PixelFormat {
 ///
 /// WebP 动画帧同样有独立语义：`WebPAnimationV1` 只描述动画流水线输出的整幅合成画布，
 /// 与静态单帧 WebP 的 `Static` 互不冒充——一帧 WebP 绝不能顶着 GIF 的标签进缓存或被渲染侧接受。
+///
+/// `ApngAnimationV1` 是第三条容器的标签，只在 `.apng` 入口的动画 Session 里出现（见
+/// `image/animation/apng.rs`）。带 `.png` 后缀的 APNG 文件仍然是 `Static`：按 PNG 自己的后向
+/// 兼容定义显示为静态默认图，本仓库不嗅探 `.png` 里的 `acTL`。
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum ImageContent {
     Static,
     GifPosterV1,
     GifAnimationV1,
     WebPAnimationV1,
+    ApngAnimationV1,
 }
 
 /// 由路径、长度、修改时间和固定输出语义组成的内存缓存键。
@@ -136,9 +141,10 @@ impl SourceIdentity {
     pub(crate) fn read(path: &Path) -> Result<Self> {
         // PNG 可能被路由到大图路径；先查属性，避免 canonicalize 的句柄访问先触发云端取回。
         // 复用同一次 metadata 结果，不给有效 PNG 的 GPU 快速路径增加第二次元数据查询。
+        // `.apng` 与 `.png` 是同一个容器（APNG 只是 PNG 的动画扩展），属性检查一并覆盖。
         let png_metadata = if path
             .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+            .is_some_and(|e| e.eq_ignore_ascii_case("png") || e.eq_ignore_ascii_case("apng"))
         {
             let metadata = fs::metadata(path)
                 .with_context(|| format!("无法读取 PNG 属性：{}", path.display()))?;
@@ -172,6 +178,9 @@ impl SourceIdentity {
             {
                 ImageContent::GifPosterV1
             } else {
+                // `.apng` 与 `.webp` 一样入口是 `Static`：动画标签由各自的动画解码器
+                // 在开 Session 时翻上去（`apng::identity` / `webp::identity`），
+                // 静态单帧显示与缓存身份因此不受动画功能影响。
                 ImageContent::Static
             },
         })
@@ -409,7 +418,7 @@ fn widest_ico_frame(decoder: &IWICBitmapDecoder) -> Result<u32> {
     Ok(best)
 }
 
-/// 返回可以浏览与解码的图片扩展名：普通静态格式（jpg/jpeg/png/bmp/gif/webp/ico/cur/tif/tiff）
+/// 返回可以浏览与解码的图片扩展名：普通静态格式（jpg/jpeg/png/bmp/gif/webp/apng/ico/cur/tif/tiff）
 /// 加上依赖系统扩展的 avif/heic/heif。后者在没有对应 WIC 组件的机器上会以可读中文提示失败，
 /// 但仍在目录里可见，避免"文件名看得见却整目录被过滤掉"。
 pub(crate) fn is_supported_path(path: &Path) -> bool {
@@ -424,6 +433,9 @@ pub(crate) fn is_supported_path(path: &Path) -> bool {
                     | "bmp"
                     | "gif"
                     | "webp"
+                    // APNG 与 PNG 同一个容器，动画身份只由这条扩展名决定：带 acTL 的 `.png`
+                    // 仍按 PNG 的后向兼容定义显示为静态默认图，本仓库不去嗅探它。
+                    | "apng"
                     | "ico"
                     | "cur"
                     | "tif"
@@ -579,12 +591,21 @@ pub(crate) fn decode_wic_reserved(
     // 动画 WebP 仍然走这条静态单帧路径（WIC 的第 0 帧就是合成好的首帧，与改动前显示的内容相同），
     // 只是额外把"多少帧、首帧多久"作为 poster 元数据带下去，渲染侧才知道要不要起动画 Session。
     // 探测只看容器头，不建帧表、不改 `SourceIdentity` 的 `Static` 标签，因此缓存身份不变。
-    let animation_poster =
-        if container == windows::Win32::Graphics::Imaging::GUID_ContainerFormatWebp {
-            animation::webp_poster(&identity.path)
-        } else {
-            None
-        };
+    //
+    // APNG 走同一形状但入口判据不同：只看 `.apng` 扩展名，不看容器 GUID（容器就是 PNG）。
+    // 于是带 `acTL` 的 `.png` 在这条路径上仍然是"一张静态默认图"，正是 PNG 规范规定的后向
+    // 兼容行为，也是本轮的范围边界（见 `image/animation/apng.rs` 模块头）。
+    let animation_poster = if identity
+        .path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("apng"))
+    {
+        animation::apng_poster(&identity.path)
+    } else if container == windows::Win32::Graphics::Imaging::GUID_ContainerFormatWebp {
+        animation::webp_poster(&identity.path)
+    } else {
+        None
+    };
     let frame_timer = timer(Metric::WicFrameMetadata);
     let get_frame_timer = timer(Metric::WicGetFrame);
     // ICO/ANI 一个容器里带多种尺寸，WIC 的第 0 帧不保证是最大那张，直接取会用 16px 缩略图当主图。

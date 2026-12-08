@@ -63,7 +63,9 @@ fn grid(pixels: &[u8], width: u32) -> String {
 
 /// 最小自实现的 SHA-256：本仓库不许加依赖，`crc32fast` 又太弱，不足以钉住夹具字节。
 /// 正确性由 `sha256_matches_known_vectors` 用公开测试向量钉住。
-fn sha256(bytes: &[u8]) -> [u8; 32] {
+/// `pub(super)` 是给 APNG 那套"测试内生成的夹具"复用的——同一条不许加依赖的理由，
+/// 而不是再造第二份实现。
+pub(super) fn sha256(bytes: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -133,7 +135,7 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
     out
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(super) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 

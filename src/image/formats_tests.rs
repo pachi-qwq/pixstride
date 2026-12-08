@@ -172,7 +172,8 @@ fn write_tiff(path: &Path, sizes: &[(u32, u32)], write_pixels: bool) -> Result<(
 #[test]
 fn new_format_extensions_are_browsable() {
     for extension in [
-        "webp", "WEBP", "ico", "ICO", "cur", "tif", "TIFF", "tiff", "avif", "heic", "heif",
+        "webp", "WEBP", "apng", "APNG", "ico", "ICO", "cur", "tif", "TIFF", "tiff", "avif", "heic",
+        "heif",
     ] {
         let path = PathBuf::from(format!("image.{extension}"));
         assert!(is_supported_path(&path), "{extension} 应可浏览");

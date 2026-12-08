@@ -492,7 +492,9 @@ impl Decoder {
             width,
             height,
             frames: info.frames,
-            raw_loop: info.loops,
+            // ANIM 的循环计数是 u16，`Metadata::raw_loop` 为 APNG 的 4 字节 num_plays 拓宽成
+            // u32 之后，这里只做一次无损转换，WebP 的值域与播放政策不变。
+            raw_loop: info.loops.map(u32::from),
             logical_background: info.background,
             worst_pixels,
         };

@@ -76,7 +76,9 @@ fn animation_pixels_raw_metadata_and_two_passes() -> Result<()> {
     let mut worker = AnimationWorker::new(pool.clone());
     assert!(!worker.snapshot().worker_started);
     assert!(worker.ready_handle().is_none());
-    for loops in [None, Some(0), Some(1), Some(2)] {
+    // `Metadata::raw_loop` 因 APNG 的 4 字节 num_plays 拓宽成 u32；GIF 这侧仍是 u16 值域，
+    // 断言只做一次无损转换，四个取值与判定本身一字未改。
+    for loops in [None, Some(0u16), Some(1), Some(2)] {
         let path = dir.0.join("pixels.gif");
         write(&path, [4, 3], &sample(), loops)?;
         for background in [
@@ -105,7 +107,7 @@ fn animation_pixels_raw_metadata_and_two_passes() -> Result<()> {
                 assert_eq!(frame.frame_index, ordinal as u32 % 5);
                 assert_eq!(frame.pass, ordinal as u32 / 5);
                 assert_eq!(frame.delay_cs, [0, 1, 2, 10, 3][ordinal % 5]);
-                assert_eq!(frame.metadata.raw_loop, loops);
+                assert_eq!(frame.metadata.raw_loop, loops.map(u32::from));
                 assert_eq!(
                     frame.metadata.source.content,
                     crate::image::ImageContent::GifAnimationV1

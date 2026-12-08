@@ -1,6 +1,11 @@
 //! 单个惰性 MTA 动画生产者。UI 只发布意图；WIC、画布与合成状态归 Worker 独占。
 //! 输出最多两个 Credit，包含队列、消费者和所有 Arc 克隆；本模块不安排播放或 Present。
 
+mod apng;
+#[cfg(test)]
+pub(crate) mod apng_fixture;
+#[cfg(test)]
+pub(crate) mod apng_tests;
 mod compose;
 mod decoder;
 #[cfg(test)]
@@ -74,7 +79,11 @@ pub(crate) struct Metadata {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) frames: u32,
-    pub(crate) raw_loop: Option<u16>,
+    /// 容器原写的循环次数，不做任何播放解释（播放政策只在 `renderer::playback_clock::passes`）。
+    /// u32 而不是 u16 是 APNG 逼出来的：acTL 的 `num_plays` 字段本身就是 4 字节
+    /// （<https://www.w3.org/TR/png-3/#acTL-structure>），70000 这种值不能被夹到 65535。
+    /// GIF 的 NETSCAPE 与 WebP 的 ANIM 仍然只产出 u16 值域，拓宽不改变它们的行为。
+    pub(crate) raw_loop: Option<u32>,
     pub(crate) logical_background: Option<[u8; 4]>,
     pub(crate) worst_pixels: u64,
 }
@@ -722,9 +731,9 @@ fn thread_main(core: Arc<Core>) {
     core.done.set();
 }
 /// 一条 Session 的生产后端。**容器决定"怎么读帧、怎么合成画布"**，Worker 只负责额度、
-/// 队列、暂停与发布这两件事，两者在这些环节上对 GIF 和 WebP 完全一致。
+/// 队列、暂停与发布这两件事，三者在这些环节上对 GIF、WebP 和 APNG 完全一致。
 ///
-/// 之所以是枚举而不是 trait 对象：分支只有两个、都不需要跨线程传递（整条流水线独占一个
+/// 之所以是枚举而不是 trait 对象：分支少、都不需要跨线程传递（整条流水线独占一个
 /// MTA 线程），静态分发省掉一次装箱，也让"新容器必须同时给出 decode/apply/canvas"
 /// 在编译期就摊开。
 enum Producer {
@@ -739,20 +748,33 @@ enum Producer {
         decoder: webp::Decoder,
         composer: webp::Composer,
     },
+    /// APNG：整幅画布 + fcTL 的 blend_op/dispose_op，见 `apng.rs`。三种语义各自独立实现，
+    /// 既不走 GIF 的 disposal 分支也不走 WebP 的 blending 分支——APNG 的 BACKGROUND 是
+    /// "清成全透明黑"而不是恢复文件背景色，方向也与 WebP 的默认相反。
+    ///
+    /// `decoder` 装在堆上：`png` 的 Reader 自带 inflate 状态与行缓冲，直接放进枚举会让
+    /// 这个变体比另外两个大近 1 KB，而 `Producer` 是会被整体移动的类型。
+    Apng {
+        decoder: Box<apng::Decoder>,
+        composer: apng::Composer,
+    },
 }
 
-/// 一次"尚未合成"的帧输出。两种容器的帧描述形状不同，这里只做包装，不强行统一字段。
+/// 一次"尚未合成"的帧输出。三种容器的帧描述形状不同，这里只做包装，不强行统一字段。
 enum Edit {
     Patch(decoder::Patch),
     Layer(webp::Layer),
+    Subframe(apng::Layer),
 }
 
 impl Edit {
-    /// 该帧的显示时长，单位百分之一秒。GIF 直接来自 GCE，WebP 由 ANMF 毫秒向上取整换算。
+    /// 该帧的显示时长，单位百分之一秒。GIF 直接来自 GCE，WebP 由 ANMF 毫秒向上取整换算，
+    /// APNG 由 fcTL 的分数（秒）按 `apng::centiseconds` 的规则四舍五入。
     fn delay(&self) -> u16 {
         match self {
             Self::Patch(patch) => patch.delay,
             Self::Layer(layer) => layer.delay_cs,
+            Self::Subframe(layer) => layer.delay_cs,
         }
     }
 }
@@ -768,6 +790,20 @@ pub(crate) fn webp_poster(path: &Path) -> Option<super::AnimationPoster> {
     })
 }
 
+/// 静态解码路径唯一需要知道的 APNG 事实：`.apng` 入口、结构读得通、确实带 acTL 时，
+/// 给出一帧数与首帧时长。与 `webp_poster` 同一契约：只看块头，不建帧表，不改内容标签，
+/// 结构读不通返回 None（静态路径的既有行为不变，坏字节仍由 WIC 自己报）。
+///
+/// 这条探测**只在扩展名是 `.apng` 时被调用**（见 `image::decode_wic_reserved`）：
+/// 带 `.png` 后缀的 APNG 不在本轮范围，按 PNG 的后向兼容定义就是静态默认图。
+pub(crate) fn apng_poster(path: &Path) -> Option<super::AnimationPoster> {
+    let info = apng::poster_info(path)?;
+    Some(super::AnimationPoster {
+        frames: info.frames,
+        delay_cs: info.poster_delay_cs.unwrap_or(0),
+    })
+}
+
 fn path_has_extension(path: &Path, name: &str) -> bool {
     path.extension()
         .is_some_and(|e| e.eq_ignore_ascii_case(name))
@@ -776,7 +812,11 @@ fn path_has_extension(path: &Path, name: &str) -> bool {
 impl Producer {
     /// 按入口扩展名选择容器后端，返回该 Session 的元数据与已分配好画布的生产者。
     /// 扩展名与 `SourceIdentity::read` 的内容标签在这里合流：`.gif` 必须是 GifPosterV1 入口，
-    /// `.webp` 必须是 Static 入口且容器带 Animation 标记，两边都在各自的 `identity()` 里核对。
+    /// `.webp` 必须是 Static 入口且容器带 Animation 标记，`.apng` 必须是 Static 入口且容器带
+    /// acTL/fcTL，三边都在各自的 `identity()` 里核对。
+    ///
+    /// 只有 `.png` 后缀的 APNG 到不了这里——它不在入口集合里，`is_supported_path` 认它、
+    /// 静态路径按默认图显示它，但绝不起动画 Session。
     fn open(
         request: &Request,
         pool: &CpuMemory,
@@ -799,9 +839,17 @@ impl Producer {
             )?;
             return Ok((metadata, Self::Gif { decoder, composer }));
         }
+        if path_has_extension(&request.path, "apng") {
+            // APNG 的合成器不吃 `background`：它唯一的恢复动作是"清成全透明黑"或"回退快照"，
+            // 与文件背景色无关。bKGD 仍然进 `Metadata::logical_background`，供需要底色的一方取用。
+            let decoder = Box::new(apng::Decoder::open(&request.path, pool, current)?);
+            let metadata = decoder.metadata.clone();
+            let composer = apng::Composer::new(pool, metadata.width, metadata.height)?;
+            return Ok((metadata, Self::Apng { decoder, composer }));
+        }
         ensure!(
             path_has_extension(&request.path, "webp"),
-            "动画 Session 只接受 .gif 或 .webp 入口，当前是 {}",
+            "动画 Session 只接受 .gif、.webp 或 .apng 入口，当前是 {}",
             request.path.display()
         );
         let decoder = webp::Decoder::open(&request.path, pool, current)?;
@@ -820,6 +868,7 @@ impl Producer {
         match self {
             Self::Gif { decoder, .. } => decoder.frame(index, pool, current).map(Edit::Patch),
             Self::WebP { decoder, .. } => decoder.frame(index, pool, current).map(Edit::Layer),
+            Self::Apng { decoder, .. } => decoder.frame(index, pool, current).map(Edit::Subframe),
         }
     }
     fn apply(&mut self, edit: &Edit, pool: &CpuMemory, current: &impl Fn() -> bool) -> Result<()> {
@@ -828,9 +877,17 @@ impl Producer {
                 composer.apply(patch, pool, current)
             }
             (Self::WebP { composer, .. }, Edit::Layer(layer)) => composer.apply(layer, current),
-            // 上面对已经由 `open` 绑定好容器，正常流程走不到这两条；真到了就是流水线内部错配。
+            (Self::Apng { composer, .. }, Edit::Subframe(layer)) => {
+                composer.apply(layer, pool, current)
+            }
+            // 上面三臂已经由 `open` 绑定好容器，正常流程走不到下面六条；真到了就是流水线内部错配。
+            // 三容器两两组合都要有名字，否则错配会伪装成"某个后端解不出帧"。
             (Self::Gif { .. }, Edit::Layer(_)) => Err(anyhow::anyhow!("GIF 后端收到 WebP 帧")),
+            (Self::Gif { .. }, Edit::Subframe(_)) => Err(anyhow::anyhow!("GIF 后端收到 APNG 帧")),
             (Self::WebP { .. }, Edit::Patch(_)) => Err(anyhow::anyhow!("WebP 后端收到 GIF 帧")),
+            (Self::WebP { .. }, Edit::Subframe(_)) => Err(anyhow::anyhow!("WebP 后端收到 APNG 帧")),
+            (Self::Apng { .. }, Edit::Patch(_)) => Err(anyhow::anyhow!("APNG 后端收到 GIF 帧")),
+            (Self::Apng { .. }, Edit::Layer(_)) => Err(anyhow::anyhow!("APNG 后端收到 WebP 帧")),
         }
     }
     /// 当前整幅画布的只读借用，长度恒为 `width * height * 4`。
@@ -838,17 +895,21 @@ impl Producer {
         match self {
             Self::Gif { composer, .. } => &composer.pixels.data,
             Self::WebP { composer, .. } => composer.pixels(),
+            Self::Apng { composer, .. } => composer.pixels(),
         }
     }
-    /// 新一轮扫描开始：画布回到初始状态。两种容器都必须重置累积状态，
+    /// 新一轮扫描开始：画布回到初始状态。三种容器都必须重置累积状态，
     /// 否则第二遍的像素会把第一遍的残留算进来。
     fn reset(&mut self) {
         match self {
             Self::Gif { composer, .. } => composer.reset(),
             Self::WebP { composer, .. } => composer.reset(),
+            // APNG 只需要重置画布：帧游标由 `apng::Decoder::frame` 自己在索引回退时归零，
+            // 于是"跳轮"和"后退到第 0 帧"共用同一条复位路径。
+            Self::Apng { composer, .. } => composer.reset(),
         }
     }
-    /// 仅诊断：GIF 后端在 WIC 局部帧调用返回后门控发布。WebP 没有对应的钩子，
+    /// 仅诊断：GIF 后端在 WIC 局部帧调用返回后门控发布。WebP 与 APNG 没有对应的钩子，
     /// 现有那条探针（`release_animation_cancel_copy_probe`）跑的是 GIF 夹具，行为不变。
     #[cfg(test)]
     fn set_copy_probe(
@@ -860,9 +921,9 @@ impl Producer {
     ) {
         match self {
             Self::Gif { decoder, .. } => decoder.copy_probe = probe,
-            Self::WebP { .. } => {
+            Self::WebP { .. } | Self::Apng { .. } => {
                 if probe.is_some() {
-                    println!("WebP 后端没有 CopyPixels 门控；该探针只覆盖 GIF");
+                    println!("该后端没有 CopyPixels 门控；这条探针只覆盖 GIF");
                 }
             }
         }

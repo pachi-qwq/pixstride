@@ -1,6 +1,6 @@
 [English](development.md) | [简体中文](../zh-CN/development.md)
 
-<!-- doc-id: development; revision: 39; status: fullscreen-review -->
+<!-- doc-id: development; revision: 40; status: fullscreen-review -->
 
 # Development status and checks
 
@@ -19,7 +19,7 @@ Its automated verification passes; owner Windows desktop acceptance and PR revie
 Further Stage D scope remains subject to approval.
 
 Format coverage on this branch goes past the Stage B list. `is_supported_path` accepts jpg, jpeg, png,
-bmp, gif, webp, ico, cur, tif, tiff, avif, heic and heif; that list controls what the directory shows and
+bmp, gif, webp, apng, ico, cur, tif, tiff, avif, heic and heif; that list controls what the directory shows and
 what the ordinary decoder may open. It is not the large-image gate: `large::stream` routes png, jpg, jpeg,
 tif and tiff by extension, then decides the actual container from magic bytes, so a file whose extension
 disagrees with its content is streamed as its content and not as its name. WebP, ICO and TIFF decode through the existing
@@ -32,7 +32,9 @@ result. Measured on Windows 11 build 10.0.26300 with WebpImageExtension 1.2.47.0
 those packages. Animated WebP now plays: it goes through the same bounded animation pipeline as GIF but with
 its own whole-canvas compositor, and it does not reuse GIF's local-patch semantics. A static WebP still decodes
 through the ordinary single-frame path and never enters the animation pipeline. See
-[Animated WebP playback](#animated-webp-playback).
+[Animated WebP playback](#animated-webp-playback). Animated APNG plays the same way through a third compositor:
+the `.apng` extension selects it, and — deliberately, this round — an APNG saved with a `.png` suffix is not
+sniffed and stays a static default image. See [Animated APNG playback](#animated-apng-playback).
 
 All ten WebP fixtures are committed under `tests/fixtures`, are synthetic and original to this repository,
 and are covered by its license: two static ones (144 B lossy 32×32 and 288 B lossless 16×16 with a
@@ -90,6 +92,51 @@ bytes, and holding them would break the two-Credit bound the memory contract res
 `app::webp_tests::release_webp_playback_viewer` drives the real window with `webp-anim-slow.webp` (at least one
 second per frame, infinite loop), and `renderer::d3d11::animation::tests::release_webp_gpu_frames` uploads a
 WebP frame through the production uploader and reads the texture back against the hand-written pixel table.
+
+## Animated APNG playback
+
+APNG is the third container on the same seam: `src/image/animation/apng.rs` parses the chunk stream itself
+for the preflight and hands the bit stream to the already-pinned `png` dependency for decoding. It owns a
+third compositor rather than reusing `compose.rs` (GIF) or `webp.rs` (WebP), because all three differ on the
+same questions: `fcTL` offsets are plain pixels, `BLEND_OP` defaults to 0 = SOURCE overwrite (the opposite
+direction to WebP's default), `DISPOSE_OP_BACKGROUND` clears the frame rectangle to fully transparent black
+`[0,0,0,0]` — not the file's `bKGD`, not the viewer background — and `DISPOSE_OP_PREVIOUS` reverts a snapshot
+of that region. Frames arrive as straight-alpha samples and are premultiplied into the repository-wide PBGRA
+contract at the decode boundary.
+
+Both frame-data layouts are supported, each with its own fixture: with an `fcTL` before `IDAT` the `IDAT`
+data *is* frame 0 and the frame count equals `acTL.num_frames`; without one, `IDAT` is only the fallback
+image for non-animated viewers and the session yields `num_frames + 1` frames. `fcTL` and `fdAT` share one
+sequence counter starting at 0, so a gap is an error. Delay conversion is this module's own rule, recorded in
+`apng::centiseconds`: `den == 0` reads as 100, `num == 0` records 0 and the existing playback clock supplies
+its floor, otherwise round-half-up with a clamp at `u16::MAX`; WebP's round-up is a different semantic and is
+not reused. `Metadata.raw_loop` became `Option<u32>` because acTL's `num_plays` is 4 bytes, and the
+`num_plays = 70000` fixture shows the value reaching the clock unclamped.
+
+`ImageContent::ApngAnimationV1` is a distinct content tag; `is_supported_path` and the file-dialog filter both
+list `.apng`, and the render gate accepts only the three animation tags. The large-image path still rejects
+`acTL` (`large::stream`), and an APNG renamed to `.png` is not sniffed: it shows its static default image and
+never starts a session, which `apng_tests::apng_png_suffix_container_is_not_sniffed` pins.
+
+Named bounds live in `apng.rs`: `MAX_FILE_BYTES` (64 MiB of container scan), `MAX_FRAMES` (10000, rejected
+rather than truncated), `MAX_FRAME_BYTES` (64 MiB of decoded pixels for one frame) and
+`MAX_FRAME_DATA_BYTES` (16 MiB of compressed payload for one frame). The in-flight limit is the shared
+two-Credit rule the GIF and WebP pipelines already measured, not a third allowance, and the admitted worst
+case is `3 × canvas + max_patch + max_restore`. `release_apng_animation_memory` measures the same 512×256
+× 64-frame sample twice, with and without a `DISPOSE_OP_PREVIOUS` frame: `animation_peak=2097152` without
+and `animation_peak=2621440` with, i.e. exactly one extra canvas, which is the evidence that the restore
+snapshot is charged rather than free; `large` (2048×1024, 4 frames) reaches `animation_peak=33554432`. Both
+report `credit_peak=2` and `final_credits=0`.
+
+Fixtures are generated inside the tests with the `png` crate's own APNG writing API — unlike
+`tests/fixtures/make_webp.py`, which exists because real libwebp bit streams cannot be reproduced here.
+APNG bit streams are zlib plus chunk structure, so a second generator would only add a second source of
+truth. Determinism is pinned twice over: generating every fixture twice yields identical bytes, and
+`apng_tests::GENERATED` records each fixture's byte size and SHA-256 (reusing the SHA-256 already implemented
+in `webp_tests.rs` rather than adding a dependency), with
+`apng_generated_table_covers_every_fixture` failing if the manifest and the generator's name set stop being
+mutual supersets. Probe fixtures embed their content digest in the file name, so stale bytes cannot be read
+by a later run.
 
 ## Build and run
 

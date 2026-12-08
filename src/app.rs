@@ -1,6 +1,10 @@
 //! 创建应用状态、启动渲染线程并运行 Win32 消息循环。
 
 #[cfg(test)]
+#[path = "app/apng_tests.rs"]
+mod apng_tests;
+
+#[cfg(test)]
 #[path = "app/cache_progress_tests.rs"]
 mod cache_progress_tests;
 
@@ -1543,7 +1547,7 @@ fn request_open(
 ) -> Result<()> {
     if !crate::image::is_supported_path(&path) {
         bail!(
-            "不支持该文件格式：{}（支持 JPEG、PNG、BMP、GIF、WebP、ICO、TIFF，以及依赖系统组件的 AVIF/HEIC）",
+            "不支持该文件格式：{}（支持 JPEG、PNG、BMP、GIF、WebP、APNG、ICO、TIFF，以及依赖系统组件的 AVIF/HEIC）",
             path.display()
         );
     }
@@ -2236,7 +2240,7 @@ fn restore_navigation(context: &mut WindowContext, hwnd: windows::Win32::Foundat
 fn choose_image(hwnd: windows::Win32::Foundation::HWND) -> Result<Option<PathBuf>> {
     // 过滤器与 is_supported_path 保持一致；漏掉扩展名会让人以为功能没实现，而实际只是对话框没显示。
     let filter: Vec<u16> =
-        "图片文件\0*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.webp;*.ico;*.cur;*.tif;*.tiff;*.avif;*.heic;*.heif\0所有文件\0*.*\0\0"
+        "图片文件\0*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.webp;*.apng;*.ico;*.cur;*.tif;*.tiff;*.avif;*.heic;*.heif\0所有文件\0*.*\0\0"
             .encode_utf16()
             .collect();
     let mut file = vec![0u16; 32_768];

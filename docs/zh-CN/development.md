@@ -1,6 +1,6 @@
 [English](../en/development.md) | [简体中文](development.md)
 
-<!-- doc-id: development; revision: 39; status: fullscreen-review -->
+<!-- doc-id: development; revision: 40; status: fullscreen-review -->
 
 # 开发状态与检查
 
@@ -14,7 +14,7 @@ CPU/GPU 缓存。负责人已确认真实图片显示、缩放、键盘导航、
 本地分支增加 [D3-a2 无边框全屏](stage-d3a2.md)，自动化验证通过，负责人 Windows 桌面验收及 PR 审核待完成。
 后续阶段 D 范围仍需批准。
 
-本分支的格式覆盖已超出阶段 B 的清单。`is_supported_path` 接受 jpg、jpeg、png、bmp、gif、webp、ico、cur、
+本分支的格式覆盖已超出阶段 B 的清单。`is_supported_path` 接受 jpg、jpeg、png、bmp、gif、webp、apng、ico、cur、
 tif、tiff、avif、heic、heif；这份清单决定目录里能看到什么、普通解码器可以打开什么，但它不是大图门槛：
 `large::stream` 按扩展名把 png、jpg、jpeg、tif、tiff 路由过来，再按魔术字节判定真正的容器，
 所以扩展名与内容不符的文件会按内容被流式处理，而不是按名字。WebP、ICO、TIFF 走既有 WIC 解码路径与预算：ICO 取容器内面积最大的帧，因为第 0 帧
@@ -23,7 +23,8 @@ tif、tiff、avif、heic、heif；这份清单决定目录里能看到什么、�
 build 10.0.26300，已安装 WebpImageExtension 1.2.47.0、HEIFImageExtension 1.2.70.0 与 AV1VideoExtension 2.0.35.0，
 因此这台机器不能作为缺少这些组件的机器的证据。动图 WebP 已经能播：它走 GIF 同一条有界动画管线，但用
 自己的整幅画布合成器，不借用 GIF 的局部 Patch 语义。静态 WebP 仍然只走普通单帧解码路径，绝不进动画管线，
-见[动图 WebP 播放](#动图-webp-播放)。
+见[动图 WebP 播放](#动图-webp-播放)。动图 APNG 现在也能播，走的是第三条合成器，由 `.apng` 扩展名选中；
+本轮刻意不嗅探后缀是 `.png` 的 APNG，它仍显示为静态默认图，见[动图 APNG 播放](#动图-apng-播放)。
 
 `tests/fixtures` 下提交的十份 WebP 夹具全部是本仓库自行构造的合成图，声明原创并随仓库许可证覆盖：
 两份静态图（144 B 有损 32×32、288 B 无损 16×16 且含透明条）加八份动图，92 B 到 6,124 B。十份都由
@@ -69,6 +70,40 @@ build 10.0.26300，已安装 WebpImageExtension 1.2.47.0、HEIFImageExtension 1.
 `app::webp_tests::release_webp_playback_viewer` 用 `webp-anim-slow.webp`（每帧至少一秒、无限循环）驱动真实
 窗口；`renderer::d3d11::animation::tests::release_webp_gpu_frames` 让 WebP 帧走生产上传函数进 D3D11，
 再回读纹理与手写像素表逐字节比对。
+
+## 动图 APNG 播放
+
+APNG 是同一套接缝上的第三个容器：`src/image/animation/apng.rs` 自己扫块做预检，位流交给仓库里已经钉住
+的 `png` 依赖解码。它自带第三种合成器，不复用 `compose.rs`（GIF）或 `webp.rs`（WebP），因为三格在同样几个
+问题上的答案都不一样：`fcTL` 的偏移是纯像素；`BLEND_OP` 默认 0 = SOURCE 覆盖（方向与 WebP 的默认相反）；
+`DISPOSE_OP_BACKGROUND` 把该帧矩形清成全透明黑 `[0,0,0,0]`，既不是文件的 `bKGD` 也不是观看器底色；
+`DISPOSE_OP_PREVIOUS` 回退到那块区域的快照。帧样本是直通 alpha，在解码当口就预乘并进全站 PBGRA 契约。
+
+两种帧数据排布都支持，各有一条夹具：`IDAT` 之前有 `fcTL` 时，`IDAT` 就是第 0 帧，帧数等于
+`acTL.num_frames`；没有时 `IDAT` 只是给非动画查看器的回退图，Session 会交回 `num_frames + 1` 帧。
+`fcTL` 与 `fdAT` 共用一个从 0 起的序号计数器，跳号即错误。延迟换算规则由本模块定死并写在
+`apng::centiseconds`：`den == 0` 按 100 处理，`num == 0` 记 0 并交给既有播放时钟给下限，其余四舍五入后
+夹到 `u16::MAX`；WebP 的向上取整是另一格语义，这里不借用。`Metadata.raw_loop` 因为 acTL 的 `num_plays`
+是 4 字节而拓宽成 `Option<u32>`，`num_plays = 70000` 的夹具证明它原样到了时钟。
+
+`ImageContent::ApngAnimationV1` 是独立的内容标签；`is_supported_path` 与文件对话框过滤器都列了 `.apng`，
+渲染闸门只认三个动画标签。大图路径仍然拒绝 acTL（`large::stream`），改名叫 `.png` 的 APNG 不被嗅探：
+它显示静态默认图、不起播，由 `apng_tests::apng_png_suffix_container_is_not_sniffed` 钉住。
+
+`apng.rs` 里的具名上界：`MAX_FILE_BYTES`（64 MiB 容器扫描）、`MAX_FRAMES`（10000，拒绝而不是截断）、
+`MAX_FRAME_BYTES`（单帧解码后 64 MiB）、`MAX_FRAME_DATA_BYTES`（单帧压缩位流 16 MiB）。在途上限仍是
+GIF 与 WebP 已实测的那条共享的两 Credit，不开第三条额度；最坏工作集是 `3 × canvas + max_patch + max_restore`。
+`release_apng_animation_memory` 把同一份 512×256×64 帧的样本量两遍，一遍有 `DISPOSE_OP_PREVIOUS`、一遍没有：
+`animation_peak=2097152` 与 `animation_peak=2621440`，差额正好是一整幅画布，这就是"恢复快照进了预算而不是
+白拿"的证据；`large`（2048×1024，4 帧）到 `animation_peak=33554432`。两条都报 `credit_peak=2`、
+`final_credits=0`。
+
+夹具全部在测试内用 `png` crate 自己的 APNG 写入 API 生成——这与 `tests/fixtures/make_webp.py` 的存在理由
+不同：WebP 要有真实 libwebp 位流才谈得上复现，APNG 的位流本来就是 zlib 加块结构，再引一条外部生成路径
+只会造出第二个真相源。确定性钉两层：同一段生成代码跑两次逐字节相同，且 `apng_tests::GENERATED` 记录每条
+夹具的字节数与 SHA-256（复用 `webp_tests.rs` 里那个最小自实现，不加依赖），
+`apng_generated_table_covers_every_fixture` 在清单与生成器的名字集合不再互为全集时报红。探针落盘的文件名
+带内容摘要，旧字节不可能被下一轮读到。
 
 ## 构建和运行
 

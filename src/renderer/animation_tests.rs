@@ -3,7 +3,7 @@ use super::*;
 use crate::image::{
     ImageBudget,
     animation::{
-        fixture,
+        apng_fixture, fixture,
         tests::{next, stop, wait_state},
     },
     gif_tests::{Directory, memory},
@@ -576,16 +576,21 @@ fn release_stale_progress_keeps_latest_gpu_probe() -> Result<()> {
     Ok(())
 }
 
-/// 渲染线程的内容闸门：只接受容器自己的动画标签。静态 WebP 的 `Static`、
-/// GIF poster 的 `GifPosterV1` 都不允许当成动画帧上屏——WebP 帧绝不能冒充 GIF poster。
+/// 渲染线程的内容闸门：只接受**容器自己的**动画标签。三容器各自一条断言，两类不该上屏的
+/// 标签（静态图、GIF poster）各一条反例——WebP 帧不能冒充 GIF poster，APNG 帧既不能冒充
+/// GIF 帧也不能冒充 WebP 帧：三条流水线的合成语义互不相同，标签错了像素就是错的。
 #[test]
 fn webp_render_gate_accepts_only_animation_tags() {
     use crate::image::ImageContent;
     assert!(accepted_content(ImageContent::WebPAnimationV1));
     assert!(accepted_content(ImageContent::GifAnimationV1));
     assert!(
+        accepted_content(ImageContent::ApngAnimationV1),
+        "APNG 帧是第三条容器的合法输出"
+    );
+    assert!(
         !accepted_content(ImageContent::Static),
-        "静态 WebP 的内容标签不能过动画闸门"
+        "静态 WebP / 静态 PNG 的内容标签不能过动画闸门"
     );
     assert!(
         !accepted_content(ImageContent::GifPosterV1),
@@ -593,7 +598,13 @@ fn webp_render_gate_accepts_only_animation_tags() {
     );
     assert_eq!(container_tag(ImageContent::WebPAnimationV1), "WebP");
     assert_eq!(container_tag(ImageContent::GifAnimationV1), "GIF");
+    assert_eq!(container_tag(ImageContent::ApngAnimationV1), "APNG");
     assert_eq!(container_tag(ImageContent::Static), "unknown-container");
+    assert_eq!(
+        container_tag(ImageContent::GifPosterV1),
+        "unknown-container",
+        "poster 不是任何一条动画流水线的容器名"
+    );
 }
 
 /// 动画 WebP 帧走生产上传函数进 D3D11，回读像素必须与手工期望表逐字节相同。
@@ -722,5 +733,135 @@ fn release_webp_gpu_frames() -> Result<()> {
         );
     }
     memory("webp-gpu-after")?;
+    Ok(())
+}
+
+/// APNG 帧走同一条生产上传函数进 D3D11，回读像素必须与手写期望表逐字节相同。
+/// 两条夹具各自盯一件事：`blend-alpha` 是 blend_op=OVER 的半透明叠合（`M` 那一格），
+/// `opaque-background` 是不透明底上的 SOURCE 覆盖 + dispose=BACKGROUND 的恢复区。
+/// 期望表来自 `apng_tests::oracle`，与 `image::animation::apng` 的合成器无关，
+/// 不从被测实现反推。
+#[test]
+#[ignore = "Windows Release APNG 动画的 GPU 上传、RGBA 回读与 Credit 诊断"]
+fn release_apng_gpu_frames() -> Result<()> {
+    memory("apng-gpu-before")?;
+    let (device, _, context, _) = create_device()?;
+    let dir = Directory::new()?;
+    // (夹具, 扫描轮数, 每帧手写期望表, 单帧纹理字节 = 画布宽×高×4)。
+    let cases: Vec<(&str, u32, Vec<Vec<&str>>, u64)> = vec![
+        (
+            "blend-alpha",
+            1,
+            vec![
+                vec!["RRRR", "RRRR"],
+                vec!["MMRR", "MMRR"],
+                vec!["kRRR", "kRRR"],
+            ],
+            32,
+        ),
+        (
+            "opaque-background",
+            2,
+            vec![
+                vec!["RRRR", "RRRR"],
+                vec!["GGRR", "GGRR"],
+                vec!["kkBB", "kkBB"],
+            ],
+            32,
+        ),
+    ];
+    for (name, passes, rows, frame_bytes) in cases {
+        let mut uploads = 0usize;
+        let mut exact_pixels = 0usize;
+        let mut transparent_pixels = 0usize;
+        let oracle: Vec<Vec<u8>> = rows
+            .iter()
+            .map(|r| crate::image::animation::apng_tests::oracle(r))
+            .collect();
+        let pool = CpuMemory::new(ImageBudget::default().cpu_cache_bytes);
+        let mut worker = AnimationWorker::new(pool.clone());
+        let key = worker.start(Request {
+            path: apng_fixture::write(&dir.0.join(format!("{name}.apng")), name)?,
+            selection_generation: 1,
+            passes: std::num::NonZeroU32::new(passes),
+            background: RestoreBackground::Transparent,
+        })?;
+        let mut gpu = GpuFrames::default();
+        let mut texture_id = None;
+        let total = oracle.len() * passes as usize;
+        for ordinal in 0..total {
+            let frame = next(&worker, key)?;
+            assert_eq!(
+                frame.metadata.source.content,
+                crate::image::ImageContent::ApngAnimationV1,
+                "{name} 帧不能顶 GIF 或 WebP 的标签上屏"
+            );
+            let expected = &oracle[ordinal % oracle.len()];
+            assert_eq!(
+                frame.pixels(),
+                &expected[..],
+                "{name} ordinal={ordinal} CPU 画布"
+            );
+            let source = frame.metadata.source.clone();
+            gpu.upload(&device, &context, &frame, &source, 0, 512 * 1024 * 1024)?;
+            assert!(gpu.view(&source, Some(1)).is_some());
+            assert!(
+                gpu.view(&source, Some(2)).is_none(),
+                "同一源的新 Generation 不能复用旧 Session 画面"
+            );
+            let texture = gpu.active.as_ref().unwrap().texture.clone();
+            let id = texture.as_raw();
+            if let Some(old) = texture_id {
+                assert_eq!(id, old, "{name} 同尺寸所有帧应复用同一纹理");
+            } else {
+                texture_id = Some(id);
+            }
+            drop(frame);
+            let actual = readback(&device, &context, &texture)?;
+            assert_eq!(
+                &actual[..],
+                &expected[..],
+                "{name} ordinal={ordinal} GPU 回读与本模块画布不符"
+            );
+            uploads += 1;
+            exact_pixels += actual.len() / 4;
+            for pixel in actual.chunks_exact(4) {
+                if pixel[3] == 0 {
+                    assert_eq!(
+                        pixel,
+                        &[0, 0, 0, 0][..],
+                        "{name} ordinal={ordinal} 残留了 CPU 底色"
+                    );
+                    transparent_pixels += 1;
+                }
+            }
+        }
+        wait_state(&worker, |s| s.phase == Phase::Completed);
+        assert_eq!(worker.snapshot().credit_peak, 2, "{name} credit_peak");
+        assert_eq!(worker.snapshot().credits, 0, "{name} final_credits");
+        assert_eq!(pool.usage().total, 0, "{name} 输出释放后不留像素");
+        gpu.retire(&device, &context)?;
+        assert_eq!(gpu.bytes(), frame_bytes, "{name} 退役 Query 完成前仍须计费");
+        let texture = gpu.retired[0].slot.texture.clone();
+        readback(&device, &context, &texture)?;
+        gpu.collect(&context)?;
+        assert_eq!(gpu.bytes(), 0, "{name} 退役完成后 GPU 计费归零");
+        stop(&mut worker)?;
+        // 两条夹具都该出现 alpha 0 的画布像素：一条来自 SOURCE 的擦除，一条来自 BACKGROUND 的恢复。
+        assert!(
+            transparent_pixels > 0,
+            "{name} 没有出现 alpha 0 像素，透明语义走偏"
+        );
+        println!(
+            "APNG GPU case={name} uploads={uploads} exact_pixels={exact_pixels} \
+             transparent_pixels={transparent_pixels} gpu_payload_peak={} credit_peak={} \
+             final_credits={} cpu_bytes={}",
+            gpu.peak,
+            worker.snapshot().credit_peak,
+            worker.snapshot().credits,
+            pool.usage().total,
+        );
+    }
+    memory("apng-gpu-after")?;
     Ok(())
 }

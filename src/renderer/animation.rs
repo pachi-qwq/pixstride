@@ -73,11 +73,14 @@ fn valid_frame_order_from(
 
 /// Render Thread 愿意接受的动画内容标签。**只认容器自己的标签**：
 /// 一帧 WebP 绝不能顶着 `GifAnimationV1` 上屏（那等于让 WebP 帧冒充 GIF poster），
-/// 静态图标签更不行——静态 WebP 从不进入这条流水线。
+/// 一帧 APNG 也不能冒充 GIF 或 WebP 帧——三条流水线的合成语义各不相同，标签错了像素就错了。
+/// 静态图标签更不行：静态 WebP 与静态 PNG 从不进入这条流水线。
 fn accepted_content(content: crate::image::ImageContent) -> bool {
     matches!(
         content,
-        crate::image::ImageContent::GifAnimationV1 | crate::image::ImageContent::WebPAnimationV1
+        crate::image::ImageContent::GifAnimationV1
+            | crate::image::ImageContent::WebPAnimationV1
+            | crate::image::ImageContent::ApngAnimationV1
     )
 }
 
@@ -86,6 +89,7 @@ fn container_tag(content: crate::image::ImageContent) -> &'static str {
     match content {
         crate::image::ImageContent::GifAnimationV1 => "GIF",
         crate::image::ImageContent::WebPAnimationV1 => "WebP",
+        crate::image::ImageContent::ApngAnimationV1 => "APNG",
         _ => "unknown-container",
     }
 }
@@ -537,10 +541,11 @@ impl Renderer {
                 // 合成语义），直接复用屏幕上那一帧，不重复上传；后退重启的 Session 不能走这条捷径，
                 // 否则屏幕停在旧帧上不动。
                 //
-                // WebP 不复用：屏幕上的 poster 来自 WIC 的静态解码，动画帧来自本仓库自己的
-                // `webp::Composer`，两个实现之间没有"逐位相同"的契约（本机 WIC 在 dispose 时
-                // 一律恢复透明、不读 ANIM 背景色，见 `image::animation::webp` 模块头的实测）。
-                // 少一次上传不值这个风险，所以 WebP 的第 0 帧照常上传。
+                // WebP 与 APNG 都不复用：屏幕上的 poster 来自 WIC 的静态解码，动画帧来自本仓库
+                // 自己的 `webp::Composer` / `apng::Composer`，两个实现之间没有"逐位相同"的契约
+                //（本机 WIC 在 dispose 时一律恢复透明、不读 ANIM 背景色，见
+                // `image::animation::webp` 模块头的实测；APNG 的默认图与第 0 帧是否同一份像素
+                // 取决于它算不算动画序列的第 0 帧）。少一次上传不值这个风险，所以两者第 0 帧照常上传。
                 if frame.ordinal == 0
                     && !s.seeked
                     && frame.metadata.source.content == crate::image::ImageContent::GifAnimationV1
