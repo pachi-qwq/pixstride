@@ -38,6 +38,17 @@ pub(crate) struct Animation {
     pub separate_default: bool,
     /// true = 颜色类型 2（RGB，无 alpha 通道），用来验 bKGD 与"无 alpha 的帧"。
     pub rgb: bool,
+    /// 颜色类型 0（灰度，无 alpha），用来验 `convert_into` 的 samples==2 分支（经 EXPAND+ALPHA）。
+    pub grayscale: bool,
+    /// 颜色类型 3（索引色 + PLTE/tRNS），用来验 `convert_into` 的 samples==4 分支与
+    /// `logical_background` 的 indexed 分支。
+    pub indexed: bool,
+    /// 位深 16 源（STRIP_16 降到 8-bit），用来验 16-bit → 8-bit 的降位路径。
+    pub depth16: bool,
+    /// 索引色夹具的调色板（RGB 三元组平铺，长度 3 的倍数）。
+    pub palette: Option<Vec<u8>>,
+    /// 索引色夹具的 tRNS 透明表（每个索引一个字节）。
+    pub trns: Option<Vec<u8>>,
     pub bkgd: Option<[u8; 3]>,
     pub frames: Vec<Frame>,
 }
@@ -59,15 +70,64 @@ impl Frame {
     /// 子帧像素：网格按行列**平铺**到子帧尺寸。于是 `&["R"]` 就是一块纯色子帧（内存探针要的就是
     /// 这个），`&["RG","GB"]` 在更大的子帧上重复同一个 2×2 花纹，语义夹具则恰好一格一像素。
     /// `rgb` 为 true 时按颜色类型 2 只写 R/G/B 三个通道。
-    fn bytes(&self, size: [u32; 2], rgb: bool) -> Vec<u8> {
-        let stride = if rgb { 3 } else { 4 };
+    fn bytes(&self, size: [u32; 2], anim: &Animation) -> Vec<u8> {
+        // 灰度：每个像素 1 字节灰度值（R/G/B/Y 取其红分量，h→128 的灰，k→0）。
+        if anim.grayscale {
+            let mut out = Vec::with_capacity((size[0] * size[1]) as usize);
+            for row in 0..size[1] {
+                let line = self.grid[(row as usize) % self.grid.len()];
+                for column in 0..size[0] {
+                    let letter = line.chars().nth((column as usize) % line.len()).unwrap();
+                    let gray = match letter {
+                        'R' => 255,
+                        'G' => 100,
+                        'B' => 50,
+                        'Y' => 200,
+                        'h' => 100,
+                        'k' => 0,
+                        other => panic!("夹具网格里出现未知字符 {other}"),
+                    };
+                    out.push(gray);
+                }
+            }
+            return out;
+        }
+        // 索引色：每个像素 1 字节调色板索引。R=0、G=1、B=2、Y=3、h=4、k=5（k 指向 tRNS 透明索引）。
+        if anim.indexed {
+            let mut out = Vec::with_capacity((size[0] * size[1]) as usize);
+            for row in 0..size[1] {
+                let line = self.grid[(row as usize) % self.grid.len()];
+                for column in 0..size[0] {
+                    let letter = line.chars().nth((column as usize) % line.len()).unwrap();
+                    let index = match letter {
+                        'R' => 0,
+                        'G' => 1,
+                        'B' => 2,
+                        'Y' => 3,
+                        'h' => 4,
+                        'k' => 5,
+                        other => panic!("夹具网格里出现未知字符 {other}"),
+                    };
+                    out.push(index);
+                }
+            }
+            return out;
+        }
+        let stride = if anim.rgb { 3 } else { 4 };
         let mut out = Vec::with_capacity((size[0] * size[1]) as usize * stride);
         for row in 0..size[1] {
             let line = self.grid[(row as usize) % self.grid.len()];
             for column in 0..size[0] {
                 let letter = line.chars().nth((column as usize) % line.len()).unwrap();
                 let pixel = raw(letter);
-                out.extend_from_slice(if rgb { &pixel[..3] } else { &pixel });
+                for channel in &pixel[..stride] {
+                    // 16-bit 源：每个通道写 hi/lo 两份相同值（8-bit 值 → 16-bit 恒等映射），
+                    // 于是 STRIP_16 降位后仍是原值，断言可精确写出。
+                    if anim.depth16 {
+                        out.push(*channel);
+                    }
+                    out.push(*channel);
+                }
             }
         }
         out
@@ -79,12 +139,27 @@ fn encode(anim: &Animation) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     {
         let mut encoder = png::Encoder::new(&mut out, anim.size[0], anim.size[1]);
-        encoder.set_color(if anim.rgb {
+        let color = if anim.grayscale {
+            png::ColorType::Grayscale
+        } else if anim.indexed {
+            png::ColorType::Indexed
+        } else if anim.rgb {
             png::ColorType::Rgb
         } else {
             png::ColorType::Rgba
+        };
+        encoder.set_color(color);
+        encoder.set_depth(if anim.depth16 {
+            png::BitDepth::Sixteen
+        } else {
+            png::BitDepth::Eight
         });
-        encoder.set_depth(png::BitDepth::Eight);
+        if let Some(palette) = &anim.palette {
+            encoder.set_palette(palette.clone());
+        }
+        if let Some(trns) = &anim.trns {
+            encoder.set_trns(trns.clone());
+        }
         ensure!(!anim.frames.is_empty(), "APNG 夹具至少要有默认图");
         ensure!(
             anim.frames[0].rect == [0, 0, anim.size[0], anim.size[1]],
@@ -102,10 +177,18 @@ fn encode(anim: &Animation) -> Result<Vec<u8>> {
         encoder.validate_sequence(true);
         let mut writer = encoder.write_header()?;
         if let Some([red, green, blue]) = anim.bkgd {
-            // 真彩的 bKGD 是 6 字节 16-bit 样本，所以每个通道写 hi/lo 两份相同值：
-            // 换算成 8-bit 就是 (red, green, blue) 本身。
+            // bKGD 的载荷随颜色类型变：灰度是 2 字节 16-bit 样本，索引是 1 字节调色板索引，
+            // 真彩是 6 字节 16-bit RGB。夹具只给 8-bit 值，换算成对应宽度的恒等样本。
+            let payload: Vec<u8> = if anim.grayscale {
+                vec![red, red]
+            } else if anim.indexed {
+                // 索引 bKGD 指向调色板里的第 red 项（夹具约定 red 同时当索引用）。
+                vec![red.min(5)]
+            } else {
+                vec![red, red, green, green, blue, blue]
+            };
             writer
-                .write_chunk(png::chunk::bKGD, &[red, red, green, green, blue, blue])
+                .write_chunk(png::chunk::bKGD, &payload)
                 .context("APNG 夹具：写 bKGD 失败")?;
         }
         for (index, frame) in anim.frames.iter().enumerate() {
@@ -142,7 +225,7 @@ fn encode(anim: &Animation) -> Result<Vec<u8>> {
                     .context("APNG 夹具：设置 dispose_op 失败")?;
             }
             writer
-                .write_image_data(&frame.bytes([frame.rect[2], frame.rect[3]], anim.rgb))
+                .write_image_data(&frame.bytes([frame.rect[2], frame.rect[3]], anim))
                 .with_context(|| format!("APNG 夹具：写第 {index} 帧失败"))?;
         }
         writer.finish()?;
@@ -312,11 +395,11 @@ fn frames(list: &'static [Frame]) -> Vec<Frame> {
     list.to_vec()
 }
 
-/// 全部夹具名：12 条语义样本 + 3 条内存探针样本 + 9 条畸形样本 + 2 条 tEXt 排布样本。
+/// 全部夹具名：15 条语义样本 + 3 条内存探针样本 + 9 条畸形样本 + 2 条 tEXt 排布样本。
 /// `apng_tests::GENERATED` 必须与这个名字集合互为全集，由
 /// `apng_tests::apng_generated_table_covers_every_fixture` 钉住——漏钉一条就是红灯，
 /// 不等后来的人恰好去比清单和生成器。
-pub(crate) const NAMES: [&str; 26] = [
+pub(crate) const NAMES: [&str; 30] = [
     "idat-frame0",
     "separate-default",
     "dispose-previous",
@@ -329,6 +412,10 @@ pub(crate) const NAMES: [&str; 26] = [
     "delays",
     "blend-alpha",
     "opaque-background",
+    "grayscale-frames",
+    "indexed-frames",
+    "depth16-frames",
+    "large-rectangles",
     "medium",
     "medium-previous",
     "large",
@@ -398,6 +485,11 @@ pub(crate) fn bytes(name: &str) -> Result<Vec<u8>> {
             plays: 0,
             separate_default: false,
             rgb: false,
+            grayscale: false,
+            indexed: false,
+            depth16: false,
+            palette: None,
+            trns: None,
             bkgd: None,
             frames: frames(&IDAT_FRAME0),
         },
@@ -406,6 +498,11 @@ pub(crate) fn bytes(name: &str) -> Result<Vec<u8>> {
             plays: 2,
             separate_default: true,
             rgb: false,
+            grayscale: false,
+            indexed: false,
+            depth16: false,
+            palette: None,
+            trns: None,
             bkgd: None,
             frames: frames(&SEPARATE_DEFAULT),
         },
@@ -414,6 +511,11 @@ pub(crate) fn bytes(name: &str) -> Result<Vec<u8>> {
             plays: 0,
             separate_default: false,
             rgb: false,
+            grayscale: false,
+            indexed: false,
+            depth16: false,
+            palette: None,
+            trns: None,
             bkgd: None,
             frames: frames(&DISPOSE_PREVIOUS),
         },
@@ -423,6 +525,11 @@ pub(crate) fn bytes(name: &str) -> Result<Vec<u8>> {
             plays: 1,
             separate_default: true,
             rgb: false,
+            grayscale: false,
+            indexed: false,
+            depth16: false,
+            palette: None,
+            trns: None,
             bkgd: None,
             frames: frames(&FIRST_PREVIOUS),
         },
@@ -431,6 +538,11 @@ pub(crate) fn bytes(name: &str) -> Result<Vec<u8>> {
             plays: 1,
             separate_default: false,
             rgb: false,
+            grayscale: false,
+            indexed: false,
+            depth16: false,
+            palette: None,
+            trns: None,
             bkgd: None,
             frames: frames(&SINGLE_FRAME),
         },
@@ -444,6 +556,11 @@ pub(crate) fn bytes(name: &str) -> Result<Vec<u8>> {
             },
             separate_default: false,
             rgb: false,
+            grayscale: false,
+            indexed: false,
+            depth16: false,
+            palette: None,
+            trns: None,
             bkgd: None,
             frames: frames(&IDAT_FRAME0),
         },
@@ -452,6 +569,11 @@ pub(crate) fn bytes(name: &str) -> Result<Vec<u8>> {
             plays: 1,
             separate_default: false,
             rgb: false,
+            grayscale: false,
+            indexed: false,
+            depth16: false,
+            palette: None,
+            trns: None,
             bkgd: None,
             frames: frames(&DELAYS),
         },
@@ -460,6 +582,11 @@ pub(crate) fn bytes(name: &str) -> Result<Vec<u8>> {
             plays: 0,
             separate_default: false,
             rgb: false,
+            grayscale: false,
+            indexed: false,
+            depth16: false,
+            palette: None,
+            trns: None,
             bkgd: None,
             frames: frames(&BLEND_ALPHA),
         },
@@ -468,14 +595,91 @@ pub(crate) fn bytes(name: &str) -> Result<Vec<u8>> {
             plays: 0,
             separate_default: false,
             rgb: true,
+            grayscale: false,
+            indexed: false,
+            depth16: false,
+            palette: None,
+            trns: None,
             bkgd: Some([10, 20, 30]),
             frames: frames(&OPAQUE_BACKGROUND),
+        },
+        "grayscale-frames" => Animation {
+            size: [2, 2],
+            plays: 1,
+            separate_default: false,
+            rgb: false,
+            grayscale: true,
+            indexed: false,
+            depth16: false,
+            palette: None,
+            trns: None,
+            bkgd: Some([128, 128, 128]),
+            frames: frames(&GRAYSCALE_FRAMES),
+        },
+        "indexed-frames" => Animation {
+            size: [2, 2],
+            plays: 1,
+            separate_default: false,
+            rgb: false,
+            grayscale: false,
+            indexed: true,
+            depth16: false,
+            // 索引色调色板（P6 审阅 F8 把口径写死）：6 项 RGB 三元组
+            // [0]=R [1]=G [2]=B [3]=Y [4]=G [5]=黑。注意索引域的透明度**只来自 tRNS**，
+            // 调色板条目本身没有 alpha 通道——第 4 项在这里就是不透明绿（RGB 夹具里
+            // 那个 `h` 的"半透明绿"语义到索引夹具改成了"绿 + 第 5 项才是透明"）；
+            // tRNS 给 [255,255,255,255,255,0]，只有索引 5（黑）透明。
+            palette: Some(vec![
+                255, 0, 0, // 0: R
+                0, 255, 0, // 1: G
+                0, 0, 255, // 2: B
+                255, 255, 0, // 3: Y
+                0, 255, 0, // 4: G（索引域无 alpha；半透明只由 tRNS 表达）
+                0, 0, 0, // 5: 黑（tRNS=0 → 全透明，logical_background 走这条）
+            ]),
+            trns: Some(vec![255, 255, 255, 255, 255, 0]),
+            // bKGD 在颜色类型 3 下的载荷是**调色板索引**（1 字节），不是 RGB：这里给
+            // [0,0,0] 表示索引 0（R）。写出侧把 `red` 分量当索引用（见 bKGD 载荷分支的
+            // `red.min(5)`），断言侧 logical_background 期望 [255,0,0,255] 即索引 0 的颜色。
+            bkgd: Some([0, 0, 0]),
+            frames: frames(&INDEXED_FRAMES),
+        },
+        "depth16-frames" => Animation {
+            size: [2, 2],
+            plays: 1,
+            separate_default: false,
+            rgb: false,
+            grayscale: false,
+            indexed: false,
+            depth16: true,
+            palette: None,
+            trns: None,
+            bkgd: None,
+            frames: frames(&DEPTH16_FRAMES),
+        },
+        "large-rectangles" => Animation {
+            size: [256, 128],
+            plays: 1,
+            separate_default: false,
+            rgb: false,
+            grayscale: false,
+            indexed: false,
+            depth16: false,
+            palette: None,
+            trns: None,
+            bkgd: None,
+            frames: frames(&LARGE_RECTANGLES),
         },
         "medium" | "medium-previous" => Animation {
             size: [512, 256],
             plays: 0,
             separate_default: false,
             rgb: false,
+            grayscale: false,
+            indexed: false,
+            depth16: false,
+            palette: None,
+            trns: None,
             bkgd: None,
             frames: repeated([512, 256], 64, name == "medium-previous"),
         },
@@ -484,6 +688,11 @@ pub(crate) fn bytes(name: &str) -> Result<Vec<u8>> {
             plays: 1,
             separate_default: false,
             rgb: false,
+            grayscale: false,
+            indexed: false,
+            depth16: false,
+            palette: None,
+            trns: None,
             bkgd: None,
             frames: repeated([2048, 1024], 4, false),
         },
@@ -694,6 +903,128 @@ const OPAQUE_BACKGROUND: [Frame; 3] = [
     Frame {
         rect: [2, 0, 2, 2],
         grid: &["BB", "BB"],
+        num: 10,
+        den: 0,
+        blend: 0,
+        dispose: 0,
+    },
+];
+
+/// 颜色类型 0（灰度）+ bKGD：验 `convert_into` 的 samples==2 分支（EXPAND 后灰度+alpha，alpha 恒 255）
+/// 与 `logical_background` 的 gray 分支。每个字符映射到固定灰度值（R=255、G=100、B=50、Y=200），
+/// bKGD 给灰度 128，所以 `logical_background` 应得 [128,128,128,255]。
+/// 注意灰度源没有 alpha 通道，也没有透明概念：这里刻意不用 `k`，因为"灰度 0"解码出来是
+/// 不透明黑 [0,0,0,255] 而不是透明黑——透明语义由索引色的 tRNS 夹具覆盖。
+const GRAYSCALE_FRAMES: [Frame; 3] = [
+    Frame {
+        rect: [0, 0, 2, 2],
+        grid: &["RR", "GG"],
+        num: 10,
+        den: 0,
+        blend: 0,
+        dispose: 0,
+    },
+    Frame {
+        rect: [0, 0, 2, 2],
+        grid: &["BB", "BB"],
+        num: 10,
+        den: 0,
+        blend: 1,
+        dispose: 0,
+    },
+    Frame {
+        rect: [0, 0, 2, 2],
+        grid: &["YY", "YY"],
+        num: 10,
+        den: 0,
+        blend: 0,
+        dispose: 0,
+    },
+];
+
+/// 颜色类型 3（索引色 + PLTE/tRNS）：验 `convert_into` 的 samples==4 分支（EXPAND 后 RGBA）
+/// 与 `logical_background` 的 indexed 分支（bKGD 是 1 字节调色板索引）。
+/// 调色板 [R, G, B, Y, 半透明绿, 透明黑]；tRNS 只给索引 5 一个 0（其余默认不透明）。
+const INDEXED_FRAMES: [Frame; 3] = [
+    Frame {
+        rect: [0, 0, 2, 2],
+        grid: &["RR", "GG"],
+        num: 10,
+        den: 0,
+        blend: 0,
+        dispose: 0,
+    },
+    Frame {
+        rect: [0, 0, 2, 2],
+        grid: &["BB", "YY"],
+        num: 10,
+        den: 0,
+        blend: 1,
+        dispose: 0,
+    },
+    Frame {
+        rect: [0, 0, 2, 2],
+        grid: &["kk", "kk"],
+        num: 10,
+        den: 0,
+        blend: 0,
+        dispose: 0,
+    },
+];
+
+/// 16-bit 源（颜色类型 6，位深 16）：验 STRIP_16 降 8-bit 路径。每个通道写 hi/lo 两份相同值，
+/// 降位后仍是原值，断言可精确写出（含半透明绿 h=alpha 128）。
+/// 三帧都用 SOURCE（blend=0）覆盖，避免 OVER 混合的手算：期望值直接是直通像素的预乘。
+const DEPTH16_FRAMES: [Frame; 3] = [
+    Frame {
+        rect: [0, 0, 2, 2],
+        grid: &["RR", "GG"],
+        num: 10,
+        den: 0,
+        blend: 0,
+        dispose: 0,
+    },
+    Frame {
+        rect: [0, 0, 2, 2],
+        grid: &["hh", "BB"],
+        num: 10,
+        den: 0,
+        blend: 0,
+        dispose: 0,
+    },
+    Frame {
+        rect: [0, 0, 2, 2],
+        grid: &["kk", "kk"],
+        num: 10,
+        den: 0,
+        blend: 0,
+        dispose: 0,
+    },
+];
+
+/// 大画布 GPU 回读样本（256×128）：局部矩形刷新 + 半透明 OVER 混合 + PREVIOUS 处置。
+/// 第 0 帧整幅红；第 1 帧左上 128×64 叠半透明绿（OVER，dispose=PREVIOUS）；
+/// 第 2 帧右上 128×64 放蓝（SOURCE），此时左上已由 PREVIOUS 恢复到红。
+const LARGE_RECTANGLES: [Frame; 3] = [
+    Frame {
+        rect: [0, 0, 256, 128],
+        grid: &["R"],
+        num: 10,
+        den: 0,
+        blend: 0,
+        dispose: 0,
+    },
+    Frame {
+        rect: [0, 0, 128, 64],
+        grid: &["h"],
+        num: 10,
+        den: 0,
+        blend: 1,
+        dispose: 2,
+    },
+    Frame {
+        rect: [128, 0, 128, 64],
+        grid: &["B"],
         num: 10,
         den: 0,
         blend: 0,

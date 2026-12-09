@@ -367,20 +367,23 @@ pub(crate) fn checked_layout(
 ///
 /// 只映射已确认含义的错误码：找不到编解码组件与文件本身损坏是两件事，前者应装系统图像扩展，
 /// 后者重存或换文件。未知码保留原始 HRESULT 交给调用方显示，不做猜测性归因。
+///
+/// 码值逐个对过 Windows SDK 10.0.26100.0 的 `winerror.h` 原文（不是照抄名字）：
+/// `WINCODEC_ERR_COMPONENTNOTFOUND 0x88982F50`、`WINCODEC_ERR_BADIMAGE 0x88982F60`
+/// （"the image is unrecognized"）、`WINCODEC_ERR_BADHEADER 0x88982F61`。
+/// 早期版本这里把 `0x88982F51` 写成 `WINCODEC_ERR_WRONGHEADER`——那个符号在 SDK 里**不存在**，
+/// `0x88982F51` 实为 `WINCODEC_ERR_IMAGESIZEOUTOFRANGE`（尺寸越界），归到"文件损坏"会把
+/// "图太大 WIC 不支持"误报成"文件坏了"；头损坏该认的是 `0x88982F61 BADHEADER`，现已改用。
 pub(crate) fn wic_open_hint(code: windows::core::HRESULT) -> &'static str {
-    // WINCODEC_ERR_COMPONENTNOTFOUND 0x88982F50 / REGDB_E_CLASSNOTREG 0x80040154：容器没有注册解码器。
-    // WINCODEC_ERR_WRONGHEADER 0x88982F51 / WINCODEC_ERR_BADIMAGE 0x88982F60：文件头或数据本身有问题。
     const WINCODEC_ERR_COMPONENTNOTFOUND: i32 = 0x8898_2F50u32 as i32;
-    const WINCODEC_ERR_WRONGHEADER: i32 = 0x8898_2F51u32 as i32;
     const WINCODEC_ERR_BADIMAGE: i32 = 0x8898_2F60u32 as i32;
+    const WINCODEC_ERR_BADHEADER: i32 = 0x8898_2F61u32 as i32;
     const REGDB_E_CLASSNOTREG: i32 = 0x8004_0154u32 as i32;
     match code.0 {
         WINCODEC_ERR_COMPONENTNOTFOUND | REGDB_E_CLASSNOTREG => {
             "系统缺少解码该图片格式的组件，可在「设置 > 应用 > 可选功能」或 Microsoft Store 安装对应图像扩展"
         }
-        WINCODEC_ERR_WRONGHEADER | WINCODEC_ERR_BADIMAGE => {
-            "图片文件头或数据损坏，无法按该格式解析"
-        }
+        WINCODEC_ERR_BADIMAGE | WINCODEC_ERR_BADHEADER => "图片文件头或数据损坏，无法按该格式解析",
         _ => "WIC 无法打开图片",
     }
 }
@@ -525,6 +528,21 @@ pub(crate) fn decode_wic_reserved(
         {
             return Ok(decoded);
         }
+    }
+    // WebP 走纯 Rust 内置解码，不经过 WIC：windows-latest 没有微软商店 WebP Image Extension，
+    // WIC 对 WebP 报 HRESULT 0x88982F8B，会让静态与动图 WebP 在 CI 上红掉。这里把**真** WebP
+    // 完全从 WIC 路径上摘下来，poster 元数据也在内置解码内部用纯 Rust 结构探测补齐。
+    // 判据是容器 magic 而不是只看扩展名（P6 收尾审阅 F1）：顶着 `.webp` 名字实为
+    // PNG/JPEG/GIF 的字节流仍然走下面的内容嗅探路径，守住 development.md「按内容而不是
+    // 按名字解码」的政策——只按扩展名拦截会让这类文件从"能看"退化成"报错"。
+    if identity.content == ImageContent::Static
+        && identity
+            .path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("webp"))
+        && webp_container_magic(&identity)?
+    {
+        return decode_webp_builtin_reserved(&identity, budget, &record, &is_current, allocate);
     }
     let gif = if identity.content == ImageContent::GifPosterV1 {
         let started = Instant::now();
@@ -984,6 +1002,140 @@ fn bytemuck_pixels_mut(bytes: &mut [u8]) -> &mut [[u8; 4]] {
     unsafe { std::slice::from_raw_parts_mut(bytes.as_mut_ptr().cast::<[u8; 4]>(), bytes.len() / 4) }
 }
 
+/// 直通样本 → 预乘 PBGRA（全站像素契约）。image-webp 交回的是直通 Rgba8/Rgb8，
+/// 通道顺序是 RGBA，alpha 未预乘；这里换成 PBGRA 并做 `(c * a + 127) / 255` 的预乘，
+/// 公式与 `large::stream::premultiply_channel`、`apng::convert_into` 逐位一致。
+pub(crate) fn straight_to_premultiplied_bgra(straight: &[u8], samples: usize, out: &mut [u8]) {
+    debug_assert_eq!(out.len() % 4, 0);
+    debug_assert_eq!(straight.len() % samples, 0);
+    debug_assert_eq!(straight.len() / samples * 4, out.len());
+    for (from, to) in straight.chunks_exact(samples).zip(out.chunks_exact_mut(4)) {
+        let (red, green, blue, alpha) = match samples {
+            4 => (from[0], from[1], from[2], from[3]),
+            3 => (from[0], from[1], from[2], 255),
+            _ => unreachable!("WebP 直通样本只可能是 3 或 4 通道"),
+        };
+        to[0] = premultiply_channel_pixels(blue, alpha);
+        to[1] = premultiply_channel_pixels(green, alpha);
+        to[2] = premultiply_channel_pixels(red, alpha);
+        to[3] = alpha;
+    }
+}
+
+#[inline(always)]
+fn premultiply_channel_pixels(value: u8, alpha: u8) -> u8 {
+    // 与 `(value * alpha + 127) / 255` 对所有 0..=255 组合逐位一致，避免每像素整数除法。
+    let scaled = u32::from(value) * u32::from(alpha) + 127;
+    ((scaled + 1 + (scaled >> 8)) >> 8) as u8
+}
+
+/// 文件头 12 字节是否为 `RIFF????WEBP`。用于 `.webp` 拦截点的容器确认（P6 审阅 F1）：
+/// 真 WebP 走内置解码，错名文件（PNG/JPEG/GIF 顶着 .webp）回落到内容嗅探路径。
+/// 只读 12 字节，不整读；长度已知的文件先按 `identity.length` 短路。
+fn webp_container_magic(identity: &SourceIdentity) -> Result<bool> {
+    if identity.length < 12 {
+        return Ok(false);
+    }
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
+        .open(&identity.path)?;
+    let mut head = [0u8; 12];
+    if file.read_exact(&mut head).is_err() {
+        return Ok(false);
+    }
+    Ok(&head[0..4] == b"RIFF" && &head[8..12] == b"WEBP")
+}
+
+/// 纯 Rust 解码静态 WebP 与动画 WebP 的 poster 首帧，不经过 WIC 的 WebP 扩展。
+///
+/// 存在理由是 CI：windows-latest 没有微软商店 WebP Image Extension，WIC 对 WebP 报
+/// HRESULT 0x88982F8B。本函数让静态与动图 WebP 的开箱即用不再依赖系统扩展。
+/// 输出仍是全站契约的 Bgra8Premultiplied；poster 元数据仍由 `animation::webp_poster`
+/// 的纯 Rust 结构探测给出（那条路径本来就不碰 WIC）。
+///
+/// 只在 `.webp` 扩展名 + **WebP 容器 magic** + `Static` 标签上被调用（见
+/// `decode_wic_reserved` 的拦截点），真 WebP 失败直接报中文错误、不回退 WIC——
+/// 回退只会把 CI 上同一个 0x88982F8B 再报一遍；错名文件则在拦截点前就被放走。
+///
+/// 阶段计时的口径与既有的零 COM BMP 快速路径一致（那里同样借用 `WicOpen`/`WicCopyPixels`
+/// 这两个时段名，见 `try_decode_bmp_fast`）：描述的是"打开/取像素"这一阶段，而不是断言
+/// 调用过 COM。真正表示"没创建 WIC 对象"的判据是这里**不记** `WicFactoryCreation`、
+/// `WicDecoderOpen`、`WicGetFrame` 三项，`all_ten_webp_fixtures_decode_without_touching_wic`
+/// 钉的正是这三项。总耗时由调用方 `decode_wic_reserved` 的 `ImageDecodeTotal` 计一次，
+/// 本函数不再重复记录（重复会让同一次解码出现两个总耗时样本）。
+fn decode_webp_builtin_reserved(
+    identity: &SourceIdentity,
+    budget: ImageBudget,
+    record: &impl Fn(crate::diagnostics::Metric, Duration),
+    is_current: &impl Fn() -> bool,
+    allocate: &mut impl FnMut(usize) -> Result<(Vec<u8>, memory::Charge)>,
+) -> Result<DecodedImage> {
+    use crate::diagnostics::Metric;
+    check_decode_current(is_current)?;
+    let open_started = Instant::now();
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
+        .open(&identity.path)
+        .with_context(|| format!("无法读取 WebP 文件：{}", identity.path.display()))?;
+    // image-webp 需要 BufRead + Seek，且做大量小读；BufReader 正好满足，不整读进内存。
+    let reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    let mut decoder = image_webp::WebPDecoder::new(reader)
+        .map_err(|error| anyhow::anyhow!("WebP 内置解码失败：{error}"))?;
+    record(Metric::WicOpen, open_started.elapsed());
+    check_decode_current(is_current)?;
+    let (width, height) = decoder.dimensions();
+    let (stride, allocation, _) = checked_layout(width, height, budget)?;
+    check_decode_current(is_current)?;
+
+    // poster 探测（纯 Rust，不碰 WIC）：动画 WebP 的首帧显示仍带"多少帧、首帧多久"。
+    let poster_started = Instant::now();
+    let animation_poster = animation::webp_poster(&identity.path);
+    record(Metric::WicFrameMetadata, poster_started.elapsed());
+    check_decode_current(is_current)?;
+
+    let samples = if decoder.has_alpha() { 4 } else { 3 };
+    let straight_len = usize::try_from(u64::from(width) * u64::from(height))
+        .ok()
+        .and_then(|pixels| pixels.checked_mul(samples))
+        .context("WebP 直通缓冲大小溢出")?;
+    let alloc_started = Instant::now();
+    // 直通缓冲是解码器的内部临时缓冲，与 WIC CopyPixels 的内部缓冲同性质：大小 ≤ 4 通道的
+    // 最终缓冲，已由 `checked_layout` 预算约束，因此不额外计入产品像素账本。
+    let mut straight = vec![0u8; straight_len];
+    let (mut pixels, charge) = allocate(allocation)?;
+    record(Metric::PixelAllocation, alloc_started.elapsed());
+    check_decode_current(is_current)?;
+
+    let copy_started = Instant::now();
+    decoder
+        .read_image(&mut straight)
+        .map_err(|error| anyhow::anyhow!("WebP 内置解码失败：{error}"))?;
+    straight_to_premultiplied_bgra(&straight, samples, &mut pixels);
+    drop(straight);
+    record(Metric::WicCopyPixels, copy_started.elapsed());
+    check_decode_current(is_current)?;
+
+    let verify_started = Instant::now();
+    let after = SourceIdentity::read(&identity.path)?;
+    record(Metric::SourceIdentityVerify, verify_started.elapsed());
+    check_decode_current(is_current)?;
+    if *identity != after {
+        bail!("图片在解码期间发生变化，已丢弃本次结果");
+    }
+    Ok(DecodedImage {
+        source: identity.clone(),
+        width,
+        height,
+        format: PixelFormat::Bgra8Premultiplied,
+        stride,
+        pixels,
+        animation_poster,
+        _charge: Some(charge),
+    })
+}
+
 /// 零 COM 快速解码 24-bit 无压缩 BI_RGB BMP；其余变体返回 Ok(None) 回退 WIC。
 fn try_decode_bmp_fast(
     identity: &SourceIdentity,
@@ -1114,13 +1266,39 @@ mod tests {
     use super::{
         CLSID_WICImagingFactory, ComMta, IWICImagingFactory, ImageBudget, PixelFormat,
         SourceIdentity, checked_layout, decode_wic, is_supported_path, orientation_transform,
-        wide_nul,
+        straight_to_premultiplied_bgra, wic_open_hint, wide_nul,
     };
     use anyhow::{Context, Result};
     use std::path::{Path, PathBuf};
     use windows::Win32::Graphics::Imaging::{
         WICBitmapTransformFlipHorizontal, WICBitmapTransformRotate0, WICBitmapTransformRotate90,
     };
+
+    #[test]
+    fn straight_to_premultiplied_bgra_applies_premultiplication() {
+        // WebP 夹具全是二进制 alpha（0/255），预乘恒等，变异检验里"不预乘"会等价存活；
+        // 这里用半透明像素钉住直通→预乘的换算本身，让那条路径有独立的牙。
+        // 直通 RGBA (red=200, green=100, blue=50, alpha=128) → PBGRA 预乘。
+        let straight = [200, 100, 50, 128, 255, 255, 255, 255];
+        let mut out = [0u8; 8];
+        straight_to_premultiplied_bgra(&straight, 4, &mut out);
+        // 预乘公式 (c * a + 127) / 255：
+        // blue=50 → (50*128+127)/255 = (6400+127)/255 = 25（6527/255 = 25.6 → 25）
+        // green=100 → (100*128+127)/255 = (12800+127)/255 = 50（12927/255 = 50.69 → 50）
+        // red=200 → (200*128+127)/255 = (25600+127)/255 = 100（25727/255 = 100.89 → 100）
+        assert_eq!(&out[..4], &[25, 50, 100, 128], "预乘 PBGRA 通道序不对");
+        assert_eq!(&out[4..], &[255, 255, 255, 255], "不透明像素必须原样");
+    }
+
+    #[test]
+    fn straight_to_premultiplied_bgra_handles_rgb_without_alpha() {
+        // 无 alpha 的 RGB（samples=3）按不透明处理，三通道原样进 BGRA。
+        let straight = [200, 100, 50, 10, 20, 30];
+        let mut out = [0u8; 8];
+        straight_to_premultiplied_bgra(&straight, 3, &mut out);
+        assert_eq!(&out[..4], &[50, 100, 200, 255], "RGB → BGRA 通道序与 alpha");
+        assert_eq!(&out[4..], &[30, 20, 10, 255]);
+    }
 
     fn unique_test_dir(prefix: &str) -> PathBuf {
         let root = std::env::var_os("PIXSTRIDE_TEST_ROOT")
@@ -1284,6 +1462,37 @@ mod tests {
         bmp[34..38].copy_from_slice(&8u32.to_le_bytes());
         bmp[54..62].copy_from_slice(&[0, 0, 255, 0, 255, 0, 0, 0]);
         std::fs::write(path, bmp).unwrap();
+    }
+
+    #[test]
+    fn wic_open_hint_maps_each_verified_hresult_to_its_own_action() {
+        // 三个分组必须有各自的文案，否则"缺组件"与"文件损坏"在用户那里长成同一句话。
+        let missing = wic_open_hint(windows::core::HRESULT(0x8898_2F50u32 as i32)); // COMPONENTNOTFOUND
+        assert!(
+            missing.contains("缺少解码"),
+            "缺组件应指向装扩展：{missing}"
+        );
+        assert!(missing.contains("Microsoft Store"));
+        // REGDB_E_CLASSNOTREG 与 COMPONENTNOTFOUND 同一处置。
+        assert_eq!(
+            wic_open_hint(windows::core::HRESULT(0x8004_0154u32 as i32)),
+            missing
+        );
+        let corrupt = wic_open_hint(windows::core::HRESULT(0x8898_2F60u32 as i32)); // BADIMAGE
+        assert!(corrupt.contains("损坏"), "坏图像应指向重存：{corrupt}");
+        assert_ne!(corrupt, missing, "缺组件与文件损坏是两件事，不能共用一句话");
+        // 头损坏用的是 BADHEADER 0x88982F61（SDK 里没有 WRONGHEADER 这个符号）。
+        assert_eq!(
+            wic_open_hint(windows::core::HRESULT(0x8898_2F61u32 as i32)),
+            corrupt
+        );
+        // 0x88982F51 是 IMAGESIZEOUTOFRANGE，不是"头损坏"：它落进未知码，交给调用方显示原值，
+        // 而不是被误报成"文件坏了"。
+        assert_eq!(
+            wic_open_hint(windows::core::HRESULT(0x8898_2F51u32 as i32)),
+            "WIC 无法打开图片",
+            "尺寸越界不该被归因成文件损坏"
+        );
     }
 
     #[test]

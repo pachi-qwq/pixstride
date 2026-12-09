@@ -1,6 +1,6 @@
 [English](maintenance.md) | [简体中文](../zh-CN/maintenance.md)
 
-<!-- doc-id: maintenance; revision: 11; status: fullscreen-review -->
+<!-- doc-id: maintenance; revision: 12; status: fullscreen-review -->
 
 # Repository maintenance and publication
 
@@ -136,6 +136,11 @@ Potential codec impact must be reviewed against exact versions and build options
 
 - WIC uses installed Windows codecs; confirm extension availability and redistribution terms rather
   than shipping system DLLs.
+- WebP still-image and animation decoding now uses the pure-Rust `image-webp` 0.2.5 (MIT OR
+  Apache-2.0, no unsafe; transitive byteorder-lite 0.1.0 and quick-error 2.0.1 are also MIT/Apache),
+  so it no longer needs the Microsoft Store WebP Image Extension. AVIF/HEIC/HEIF still rely on the
+  installed WIC extension and fail with a readable Chinese message when absent.
+  Licenses for `image-webp` and its transitive deps are in [third-party notices](../../THIRD-PARTY-NOTICES.txt).
 - libjpeg-turbo has IJG/BSD and component notices; libpng/zlib and libwebp have their own notice terms.
   libavif/libjxl and selected backends also require license/IP-notice review.
 - libheif is LGPL; static versus dynamic distribution and each codec backend need an explicit plan.
@@ -167,7 +172,11 @@ correction, GIF posters, the background Worker and D1-b2 playback; all eight own
 Windows manual scenarios passed. D3-a1 is merged through PR #10 with all ten owner-reported Windows
 manual checks passed. The D3-a2 feature branch has automated evidence for fullscreen and build progress;
 the owner reports normal exercised fullscreen cases and all five progress checks passed. Uncovered
-monitor/DPI scenarios remain unverified; PR review/merge are pending. See [D3-a2](stage-d3a2.md) for
+monitor/DPI scenarios remain unverified. D3-a2 merged through
+[PR #12](https://github.com/pachi-qwq/pixstride/pull/12), with A1 cache recovery and the large-image
+performance close-out landing via [PR #13](https://github.com/pachi-qwq/pixstride/pull/13) and
+[PR #14](https://github.com/pachi-qwq/pixstride/pull/14) (2026-12-08); the earlier "PR review/merge are
+pending" wording has been corrected against the remote. See [D3-a2](stage-d3a2.md) for
 that record and [D3-a1](stage-d3a1.md) for its earlier acceptance, including
 unrecorded monitor/DPI combinations and the distinction between GPU readback and desktop observations. Release and signing require separate approval.
 No public Release has been published.

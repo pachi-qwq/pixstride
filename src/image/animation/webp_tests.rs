@@ -322,6 +322,39 @@ fn play(
     Ok(produced)
 }
 
+/// 缺组件的判定必须是**确定性**的，不能只在真的没装扩展的机器上才成立——那正好是 CI，
+/// 而 CI 上没人能解释"为什么这条没跑"。windows-latest 报的原始码是 0x88982F8B，
+/// 所以这条用例直接就是"内置解码能不能在 CI 上救活那 7 条"的判据。
+#[test]
+fn webp_wic_absence_recognizes_the_ci_hresult_and_not_a_corrupt_file() {
+    // 0x88982F8B = WINCODEC_ERR_COMPONENTINITIALIZEFAILURE（PR #14 的 rust 回执原文）。
+    assert_eq!(
+        webp::webp_wic_from_hresult(0x8898_2F8Bu32 as i32),
+        webp::WebpWic::MissingCodec { code: 0x8898_2F8B },
+        "windows-latest 实际返回的码必须被判成缺组件，否则真 CI 上仍然抛错而不是降级"
+    );
+    // 0x88982F50 = WINCODEC_ERR_COMPONENTNOTFOUND，0x80040154 = REGDB_E_CLASSNOTREG。
+    assert!(matches!(
+        webp::webp_wic_from_hresult(0x8898_2F50u32 as i32),
+        webp::WebpWic::MissingCodec { .. }
+    ));
+    assert!(matches!(
+        webp::webp_wic_from_hresult(0x8004_0154u32 as i32),
+        webp::WebpWic::MissingCodec { .. }
+    ));
+    // 0x88982F60 = WINCODEC_ERR_BADIMAGE：文件本身坏了，不能算成"环境没扩展"，
+    // 否则交叉核对会因为一个坏文件而静默消失。
+    assert_eq!(
+        webp::webp_wic_from_hresult(0x8898_2F60u32 as i32),
+        webp::WebpWic::Other { code: 0x8898_2F60 },
+        "损坏文件必须落在 Other，不能被读成缺组件"
+    );
+    // 只钉这张**码→结论**的映射表：它环境无关，所以同一条判据在 CI（缺组件）与本机（有扩展）
+    // 上给出同样的结论。"本机探测到什么"不在这里断言——那会把环境当契约（P4-BASELINE-RED 记过
+    // 这个形状）；探测结果由 `webp_compositor_matches_wic_canvas` 与
+    // `all_ten_webp_fixtures_decode_without_touching_wic` 各自消费，两条都能在没有扩展时通过。
+}
+
 #[test]
 fn webp_animation_pixels_metadata_and_loop_boundary() -> Result<()> {
     let pool = CpuMemory::new(ImageBudget::default().cpu_cache_bytes);
@@ -494,19 +527,30 @@ fn webp_compositor_matches_wic_canvas() -> Result<()> {
                 "{name} 帧 {index}：交回来的必须是帧矩形自己的像素，不是整幅画布"
             );
             composer.apply(&layer, &|| true)?;
-            let reference = decoder.wic_canvas(index, &pool)?;
-            assert_eq!(
-                reference.len(),
-                composer.pixels().len(),
-                "{name} 帧 {index}：WIC 画布与本模块画布尺寸不同"
-            );
-            assert_eq!(
-                composer.pixels(),
-                &reference[..],
-                "{name} 帧 {index}：本模块 {} vs WIC {}",
-                grid(composer.pixels(), canvas.0),
-                grid(&reference, canvas.0)
-            );
+            // WIC 交叉核对只在**本机装了 WebP 扩展**时执行；CI 的 windows-latest 没有扩展，
+            // 这里显式区分：核心合成器正确性由上方手写参考表 100% 覆盖，WIC 是第二实现。
+            match decoder.wic_canvas(index, &pool)? {
+                Some(reference) => {
+                    assert_eq!(
+                        reference.len(),
+                        composer.pixels().len(),
+                        "{name} 帧 {index}：WIC 画布与本模块画布尺寸不同"
+                    );
+                    assert_eq!(
+                        composer.pixels(),
+                        &reference[..],
+                        "{name} 帧 {index}：本模块 {} vs WIC {}",
+                        grid(composer.pixels(), canvas.0),
+                        grid(&reference, canvas.0)
+                    );
+                }
+                None => {
+                    eprintln!(
+                        "WEBP WIC cross-check skipped for {name} frame {index}: {:?}",
+                        decoder.wic_availability()
+                    );
+                }
+            }
         }
     }
     let mut decoder = webp::Decoder::open(&fixture("webp-anim-dispose.webp"), &pool, &|| true)?;
@@ -517,19 +561,24 @@ fn webp_compositor_matches_wic_canvas() -> Result<()> {
         CanvasBackground::Solid(decoder.metadata.logical_background.unwrap()),
     )?;
     let mut differing = 0;
+    let mut checked = false;
     for index in 0..decoder.metadata.frames {
         let layer = decoder.frame(index, &pool, &|| true)?;
         composer.apply(&layer, &|| true)?;
-        let reference = decoder.wic_canvas(index, &pool)?;
-        let mine = composer.pixels();
-        for i in 0..mine.len() / 4 {
-            if mine[i * 4..i * 4 + 4] != reference[i * 4..i * 4 + 4] {
-                differing += 1;
+        if let Some(reference) = decoder.wic_canvas(index, &pool)? {
+            checked = true;
+            let mine = composer.pixels();
+            for i in 0..mine.len() / 4 {
+                if mine[i * 4..i * 4 + 4] != reference[i * 4..i * 4 + 4] {
+                    differing += 1;
+                }
             }
         }
     }
-    // 只有第 2 帧里被恢复的 2x2 矩形不同（WIC 填透明，本模块填 ANIM 背景色）。
-    assert_eq!(differing, 4, "差异应只落在被 dispose 的 2x2 矩形上");
+    if checked {
+        // 只有第 2 帧里被恢复的 2x2 矩形不同（WIC 填透明，本模块填 ANIM 背景色）。
+        assert_eq!(differing, 4, "差异应只落在被 dispose 的 2x2 矩形上");
+    }
     Ok(())
 }
 
@@ -660,6 +709,20 @@ fn corrupted_webp_animations_fail_in_plain_chinese_without_panicking() -> Result
             "截断",
         ),
         (
+            // 只裁**最后一个** ANMF（at 140，payload 148 起：16 字节帧头 + 24 字节 VP8L body）：
+            // length 40→16、文件截到 164、RIFF 尺寸改 156，容器 framing 才能保持成立
+            // （裁中间帧会让扫描器把下一帧 body 当块标签，报的是顺序错而不是短位流）。
+            // inspect 的 length>=16 放行后 body 为 0 字节，修复前 `decoded_frame` 对空 probe
+            // 做 `&probe[..4]` 直接 panic（P6 收尾审阅 F3）；现在必须先过长度判据、出中文错误。
+            "空帧位流",
+            mutated("webp-anim-basic.webp", &dir, "emptybody.webp", |bytes| {
+                bytes[144..148].copy_from_slice(&16u32.to_le_bytes());
+                bytes.truncate(164);
+                bytes[4..8].copy_from_slice(&156u32.to_le_bytes());
+            })?,
+            "过短",
+        ),
+        (
             "帧越出画布",
             mutated("webp-anim-basic.webp", &dir, "oob.webp", |bytes| {
                 // 第 0 帧的 Frame Width Minus One（帧头 +6..+9）改成 0xFFFFFE → 帧宽远超画布 4。
@@ -757,6 +820,166 @@ fn corrupted_webp_animations_fail_in_plain_chinese_without_panicking() -> Result
     Ok(())
 }
 
+/// P6 收尾审阅 F2：帧位流的暂存窗口（源缓冲 bytes 与拼装 riff 同时在世）必须进记账与准入模型。
+/// 两半判据缺一不可：
+/// (a) basic 夹具（4×4 画布）旧模型 worst 仅 3×64+64=256 字节，新模型再加暂存窗口
+///     2×(16 MiB+30)=33,554,492，总计 33,554,748。**恰好 32 MiB 的子额度必须拒绝**——
+///     这证明暂存进了准入，不是只写在注释里；把 `staging_window` 从 `worst_pixels` 里删掉，本半红。
+/// (b) 默认额度下三帧完整播放、结束归零——证明新模型没有把正常文件误杀。
+#[test]
+fn staging_window_participates_in_admission_and_normal_pool_still_plays() -> Result<()> {
+    let _com = crate::image::ComMta::initialize()?;
+    let path = fixture("webp-anim-basic.webp");
+    // (a) 32 MiB：够旧模型一万倍，不够新模型 332 字节。
+    let tight = CpuMemory::new(32 * 1024 * 1024);
+    assert!(
+        tight.animation_limit() < 33_554_748,
+        "夹具尺寸变了：暂存窗口判据需要重算"
+    );
+    let mut worker = AnimationWorker::new(tight.clone());
+    let started = worker.start(Request {
+        path: path.clone(),
+        selection_generation: 1,
+        passes: Some(std::num::NonZeroU32::new(1).unwrap()),
+        background: RestoreBackground::Transparent,
+    });
+    match started {
+        Ok(_) => {
+            let snap = wait_state(&worker, |s| {
+                matches!(s.phase, Phase::Failed | Phase::Completed)
+            });
+            assert_eq!(
+                snap.phase,
+                Phase::Failed,
+                "32 MiB 子额度不该放进带暂存窗口的动画"
+            );
+            assert!(
+                snap.error.clone().unwrap_or_default().contains("子额度"),
+                "错误必须点名预算子额度，实际：{:?}",
+                snap.error
+            );
+            stop(&mut worker)?;
+        }
+        Err(error) => assert!(
+            format!("{error:#}").contains("子额度"),
+            "同步拒绝的错误也应点名子额度，实际：{error:#}"
+        ),
+    }
+    assert_eq!(tight.usage().total, 0, "拒绝后不留像素");
+    // (b) 默认额度：三帧全播，动画账结束归零。
+    let pool = CpuMemory::new(ImageBudget::default().cpu_cache_bytes);
+    let mut worker = AnimationWorker::new(pool.clone());
+    let key = worker.start(Request {
+        path,
+        selection_generation: 1,
+        passes: Some(std::num::NonZeroU32::new(1).unwrap()),
+        background: RestoreBackground::Transparent,
+    })?;
+    let mut worst = 0u64;
+    for ordinal in 0..3u64 {
+        let frame = next(&worker, key)?;
+        assert_eq!(frame.ordinal, ordinal);
+        worst = frame.metadata.worst_pixels;
+        drop(frame);
+    }
+    wait_state(&worker, |s| s.phase == Phase::Completed);
+    // 最坏值本身也要钉死：4×4 画布=64 字节、max_patch=64，暂存窗口 2×(16 MiB+30)。
+    // 删掉 `+ staging_window` 这一项，本断言红——(a) 的拒绝判据同样红，两处互不冗余。
+    assert_eq!(
+        worst,
+        64 * 3 + 64 + (16 * 1024 * 1024 + 12 + 18) * 2,
+        "准入模型必须把暂存窗口计进最坏工作集"
+    );
+    stop(&mut worker)?;
+    assert_eq!(pool.usage().animation, 0, "帧释放后暂存与像素都须归账");
+    assert_eq!(pool.usage().total, 0);
+    Ok(())
+}
+
+/// 十份夹具全部走内置纯 Rust 解码，且**静态路径一次 WIC 对象都不创建**——这条判据不依赖本机
+/// 是否装了 WebP 扩展，所以在 CI（无扩展）与本机（有扩展）上都给出同样的结论，是"脱离系统扩展"
+/// 这件事的可证明形式，而不是靠开关模拟。
+///
+/// 观测点是阶段计时：真 WIC 路径必然记 `WicFactoryCreation`、`WicDecoderOpen`、`WicGetFrame`
+/// （`decode_wic_reserved` 里无条件 record），内置路径一个都不记。
+#[test]
+fn all_ten_webp_fixtures_decode_without_touching_wic() -> Result<()> {
+    let _com = crate::image::ComMta::initialize()?;
+    let statics = [
+        ("formats-webp-lossy-32.webp", 32u32, 32u32),
+        ("formats-webp-lossless-alpha-16.webp", 16, 16),
+    ];
+    for (name, width, height) in statics {
+        let path = fixture(name);
+        let stages = std::cell::RefCell::new(Vec::new());
+        let identity = crate::image::SourceIdentity::read(&path)?;
+        let decoded = crate::image::decode_wic(
+            &path,
+            &identity,
+            ImageBudget::default(),
+            |metric, _| stages.borrow_mut().push(metric),
+            || true,
+        )
+        .unwrap_or_else(|error| panic!("{name} 内置静态解码失败：{error:#}"));
+        assert_eq!(
+            (decoded.width, decoded.height),
+            (width, height),
+            "{name} 尺寸"
+        );
+        assert_eq!(
+            decoded.format,
+            crate::image::PixelFormat::Bgra8Premultiplied
+        );
+        assert_eq!(decoded.pixels.len(), (width * height * 4) as usize);
+        let stages = stages.into_inner();
+        assert!(
+            !stages.iter().any(|stage| matches!(
+                stage,
+                crate::diagnostics::Metric::WicFactoryCreation
+                    | crate::diagnostics::Metric::WicDecoderOpen
+                    | crate::diagnostics::Metric::WicGetFrame
+            )),
+            "{name} 静态解码创建了 WIC 对象（记到 {stages:?}），说明没走内置路径"
+        );
+    }
+
+    // 八份动图：容器探测 + Session 打开 + 逐帧位流解码，全部纯 Rust。
+    let animated = [
+        "webp-anim-basic.webp",
+        "webp-anim-alpha.webp",
+        "webp-anim-overwrite.webp",
+        "webp-anim-dispose.webp",
+        "webp-anim-single.webp",
+        "webp-anim-slow.webp",
+        "webp-anim-medium.webp",
+        "webp-anim-large.webp",
+    ];
+    let pool = CpuMemory::new(ImageBudget::default().cpu_cache_bytes);
+    for name in animated {
+        let info =
+            webp::poster_info(&fixture(name)).unwrap_or_else(|| panic!("{name} 未被识别为动画"));
+        assert!(info.frames > 0, "{name} 帧数为零");
+        let mut decoder = webp::Decoder::open(&fixture(name), &pool, &|| true)?;
+        assert_eq!(
+            decoder.metadata.frames, info.frames,
+            "{name} 帧数与探测不符"
+        );
+        for index in 0..decoder.metadata.frames {
+            let layer = decoder.frame(index, &pool, &|| true)?;
+            assert_eq!(
+                layer.pixels.data.len(),
+                usize::try_from(layer.rect[2] * layer.rect[3] * 4)?,
+                "{name} 帧 {index} 必须是帧矩形自己的像素"
+            );
+        }
+        // WIC 交叉核对只在装了扩展的机器上给出 Some；这里只要求"没有扩展也能解出全部帧"，
+        // 上面逐帧成功就是那条证据。
+        drop(decoder);
+        assert_eq!(pool.usage().total, 0, "{name} 退出后不留像素");
+    }
+    Ok(())
+}
+
 /// 把 `webp.rs` 模块头那四条实测重新跑一遍并打印出来：WIC 的动画解码器给的是**已合成的整幅
 /// 画布**，而本模块要的输入是**帧自己的矩形**。这条探针是那段注释的证据来源，改 WIC 或换机器时
 /// 先跑它，别动合成器。
@@ -773,28 +996,34 @@ fn release_webp_wic_frame_shape() -> Result<()> {
             "WEBP SHAPE {name} canvas={:?} container_frames={} wic_frames={} anmf_bg={:?}",
             info.size,
             info.frames,
-            decoder.wic_frame_count()?,
+            decoder.wic_frame_count().unwrap_or(0),
             info.background,
         );
         let canvas = (decoder.metadata.width, decoder.metadata.height);
         for index in 0..decoder.metadata.frames {
-            // 本模块自己解出来的帧矩形像素。
+            // 本模块自己解出来的帧矩形像素（内置纯 Rust 解码）。
             let layer = decoder.frame(index, &pool, &|| true)?;
-            // WIC 动画解码器交回的整幅画布（已合成）。
-            let wic = decoder.wic_canvas(index, &pool)?;
             println!(
-                "  frame {index}: anmf_rect={:?} raw_len={} wic_size={:?} wic_grid={} raw_grid={}",
+                "  frame {index}: anmf_rect={:?} raw_len={} wic_size={:?}",
                 layer.rect,
                 layer.pixels.data.len(),
                 canvas,
-                grid(&wic, canvas.0),
-                grid(&layer.pixels.data, layer.rect[2]),
             );
-            assert_eq!(
-                wic.len(),
-                usize::try_from(canvas.0 * canvas.1 * 4)?,
-                "WIC 交回的是画布尺寸而不是帧尺寸"
-            );
+            // WIC 动画解码器交回的整幅画布（已合成）。没有 WebP 扩展时（CI）跳过这段实测。
+            if let Some(wic) = decoder.wic_canvas(index, &pool)? {
+                println!(
+                    "  frame {index} wic_grid={} raw_grid={}",
+                    grid(&wic, canvas.0),
+                    grid(&layer.pixels.data, layer.rect[2]),
+                );
+                assert_eq!(
+                    wic.len(),
+                    usize::try_from(canvas.0 * canvas.1 * 4)?,
+                    "WIC 交回的是画布尺寸而不是帧尺寸"
+                );
+            } else {
+                println!("  frame {index} wic_grid=unavailable(no WebP Image Extension)");
+            }
         }
     }
     assert_eq!(pool.usage().total, 0, "探针退出后不留像素");

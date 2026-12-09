@@ -43,6 +43,9 @@ STEPS = [
     "probe-tile-exif-gpu-readback",
     "probe-webp-gpu-frames",
     "probe-webp-animation-memory",
+    "probe-apng-animation-memory",
+    "probe-apng-gpu-frames",
+    "probe-streaming-memory",
     "probe-wic-band-memory",
 ]
 
@@ -58,6 +61,19 @@ EVIDENCE = {
     "probe-tile-exif-gpu-readback": ["worst_delta=0", "swap=true", "swap=false"],
     "probe-webp-gpu-frames": ["exact_pixels=96", "exact_pixels=24", "credit_peak=2 final_credits=0"],
     "probe-webp-animation-memory": ["credit_peak=2", "queued_peak=2", "final_credits=0"],
+    "probe-apng-animation-memory": [
+        "animation_peak=2097152",
+        "animation_peak=2621440",
+        "animation_peak=33554432",
+    ],
+    # 98304 = 256×128 × 3 帧（large-rectangles，P6 审阅 F5 并入本步：局部矩形 + OVER + PREVIOUS）。
+    "probe-apng-gpu-frames": [
+        "exact_pixels=24",
+        "exact_pixels=48",
+        "exact_pixels=98304",
+        "transparent_pixels=",
+    ],
+    "probe-streaming-memory": ["owned_row_bytes=4161536", "owned_row_bytes=12615680"],
     "probe-wic-band-memory": ["full_frame_bytes=37748736", "peak_working_set="],
 }
 

@@ -196,6 +196,41 @@ try {
         $null = Require-Pattern $webpMemory 'queued_peak=2' 1 'probe-webp-animation-memory'
         $null = Require-Pattern $webpMemory 'final_credits=0' 1 'probe-webp-animation-memory'
 
+        # 动图 APNG 的内存上界：约 2,100 行 APNG 代码此前在门禁里零守卫（P5-REVIEW-C1）。
+        # medium 与 medium-previous 是同一画布/帧数的两份字节，差别只在有没有 DISPOSE_OP_PREVIOUS，
+        # 于是 animation_peak 的差额 524288 正好一整幅画布，证明"恢复快照进了预算而不是白拿"。
+        $apngMemory = Invoke-GateStep 'probe-apng-animation-memory' 'cargo' @('test', '--release', '--locked', 'image::animation::apng_tests::release_apng_animation_memory', '--', '--exact', '--ignored', '--nocapture') -RequireTested
+        $null = Require-Pattern $apngMemory 'credit_peak=2' 3 'probe-apng-animation-memory'
+        $null = Require-Pattern $apngMemory 'final_credits=0' 3 'probe-apng-animation-memory'
+        # 三个 case 各报一次 animation_peak；medium-previous 比 medium 多整整一幅画布（524288），
+        # 这就是"DISPOSE_OP_PREVIOUS 的恢复快照进了预算而不是白拿"的证据。
+        $null = Require-Pattern $apngMemory 'case=medium ' 1 'probe-apng-animation-memory'
+        $null = Require-Pattern $apngMemory 'case=medium-previous ' 1 'probe-apng-animation-memory'
+        $null = Require-Pattern $apngMemory 'animation_peak=2097152' 1 'probe-apng-animation-memory'
+        $null = Require-Pattern $apngMemory 'animation_peak=2621440' 1 'probe-apng-animation-memory'
+        $null = Require-Pattern $apngMemory 'animation_peak=33554432' 1 'probe-apng-animation-memory'
+
+        # 动图 APNG 的 GPU 帧回读：帧走生产上传函数进 D3D11，回读纹理与手写像素表逐字节比对，
+        # 两条夹具都必须出现 alpha 0 像素（一条来自 SOURCE 擦除、一条来自 BACKGROUND 恢复）。
+        $apngGpu = Invoke-GateStep 'probe-apng-gpu-frames' 'cargo' @('test', '--release', '--locked', 'renderer::d3d11::animation::tests::release_apng_gpu_frames', '--', '--exact', '--ignored', '--nocapture') -RequireTested
+        # blend-alpha 3 帧 × 8 像素 = 24；opaque-background 2 轮 × 3 帧 × 8 像素 = 48；
+        # large-rectangles 256×128 × 3 帧 = 98304（P6 审阅 F5 并入本步，此前无人钉住）。
+        $null = Require-Pattern $apngGpu 'case=blend-alpha ' 1 'probe-apng-gpu-frames'
+        $null = Require-Pattern $apngGpu 'case=opaque-background ' 1 'probe-apng-gpu-frames'
+        $null = Require-Pattern $apngGpu 'case=large-rectangles ' 1 'probe-apng-gpu-frames'
+        $null = Require-Pattern $apngGpu 'exact_pixels=24' 1 'probe-apng-gpu-frames'
+        $null = Require-Pattern $apngGpu 'exact_pixels=48' 1 'probe-apng-gpu-frames'
+        $null = Require-Pattern $apngGpu 'exact_pixels=98304' 1 'probe-apng-gpu-frames'
+        $null = Require-Pattern $apngGpu 'credit_peak=2 final_credits=0' 3 'probe-apng-gpu-frames'
+        $null = Require-Pattern $apngGpu 'transparent_pixels=' 2 'probe-apng-gpu-frames'
+
+        # 行批流式内存（P6 重写后纳入）：改用产品自报的 owned_row_bytes（路径级、确定量），不再用
+        # 子进程 PeakWorkingSet64 差值（全进程指标，P4 审阅记过它方差近 90%）。三轮实测逐字节一致
+        # （4161536→12615680，见 receipt-p6-streaming-memory.txt），无窗口、无宿主副作用。
+        $streamMemory = Invoke-GateStep 'probe-streaming-memory' 'cargo' @('test', '--release', '--locked', 'large::stream::tests::release_streaming_memory_probe', '--', '--exact', '--ignored', '--nocapture') -RequireTested
+        $null = Require-Pattern $streamMemory 'owned_row_bytes=4161536' 1 'probe-streaming-memory'
+        $null = Require-Pattern $streamMemory 'owned_row_bytes=12615680' 1 'probe-streaming-memory'
+
         # 条带内存契约：3072 边长整幅 37,748,736 字节，进程峰值必须停在条带量级而不是整幅量级。
         # 口径写清：peak_working_set 是**全进程**指标（含测试二进制底噪），所以这里只要求它
         # 远低于整幅，不把它当"这条路径只占这么多"的证据（P4 审阅抓过这个口径错）。

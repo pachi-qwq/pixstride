@@ -1,6 +1,6 @@
 [English](../en/maintenance.md) | [简体中文](maintenance.md)
 
-<!-- doc-id: maintenance; revision: 11; status: fullscreen-review -->
+<!-- doc-id: maintenance; revision: 12; status: fullscreen-review -->
 
 # 仓库维护与发布
 
@@ -127,12 +127,16 @@ Apache [官方完整文本](https://www.apache.org/licenses/LICENSE-2.0)保持�
 潜在 codec 的影响需按精确版本和构建选项审核：
 
 - WIC 使用已安装的 Windows codec，核实扩展可用性和再分发条款，不直接打包系统 DLL。
+- WebP 的静态与动图解码已改用纯 Rust 的 `image-webp` 0.2.5（MIT OR Apache-2.0，无 unsafe，
+  传递依赖 byteorder-lite 0.1.0 与 quick-error 2.0.1 同为 MIT/Apache），不再依赖微软商店
+  WebP Image Extension。AVIF/HEIC/HEIF 仍依赖系统安装的 WIC 扩展，缺失时按可读中文提示失败。
 - libjpeg-turbo 涉及 IJG/BSD 和组件声明；libpng/zlib、libwebp 各有告知要求。
   libavif/libjxl 和所选后端也需核对许可及 IP 声明。
 - libheif 采用 LGPL，应明确静态/动态分发和各后端的处理方案。
   LibRaw 提供 LGPL-2.1/CDDL-1.0 选择，附加包或依赖可能改变义务。
 - 构建工具、打包样本、字体和复制的文档也要保留来源，生成 SBOM 和完整声明。
   不能只看 Rust crate 的顶层许可。
+  `image-webp` 及其传递依赖的许可证原样收录在 [第三方声明](../../THIRD-PARTY-NOTICES.txt)。
 
 依据：[libjpeg-turbo 许可](https://github.com/libjpeg-turbo/libjpeg-turbo/blob/main/LICENSE.md)、
 [libheif COPYING](https://github.com/strukturag/libheif/blob/master/COPYING)、
@@ -154,6 +158,9 @@ Apache [官方完整文本](https://www.apache.org/licenses/LICENSE-2.0)保持�
 仓库初始化、保护配置及阶段 A–C 合并均已完成。阶段 D 已合并 EXIF 修正、GIF 首帧、后台 Worker 及 D1-b2 播放，
 负责人报告 D1-b2 八项 Windows 人工验收全部通过；D3-a1 已通过 PR #10 合并，负责人报告十项人工验收全部通过。
 D3-a2 功能分支的全屏和构建进度已通过自动化验证；负责人反馈已执行全屏场景正常，五项进度检查通过。
-未覆盖的显示器/DPI 场景仍未验证，PR 审核/合并待完成。详见 [D3-a2](stage-d3a2.md) 及此前的 [D3-a1](stage-d3a1.md) 验收记录，
+未覆盖的显示器/DPI 场景仍未验证；D3-a2 已经 [PR #12](https://github.com/pachi-qwq/pixstride/pull/12) 合并，
+A1 缓存恢复与大图性能收口分别经 [PR #13](https://github.com/pachi-qwq/pixstride/pull/13)、
+[PR #14](https://github.com/pachi-qwq/pixstride/pull/14) 合并（2026-12-08），此前记的「PR 审核/合并待完成」
+已按远端核实更正。详见 [D3-a2](stage-d3a2.md) 及此前的 [D3-a1](stage-d3a1.md) 验收记录，
 保留未单独记录的显示器/DPI 组合限制，并区分 GPU 回读与桌面操作结果。Release 和签名策略需要另行批准。
 项目尚未发布公开 Release。

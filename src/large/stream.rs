@@ -2550,52 +2550,61 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// 行批路径「不攒整帧」的**路径级**证据。旧版本量的是子进程 `PeakWorkingSet64` 的两档差值，
+    /// 那个数是全进程指标（含测试二进制自身底噪，P4 审阅记过它的方差近 90%），不能当这条路径的证据。
+    /// 这里改用 `scan` 自报的 `owned_row_bytes`：它由代码自己算出（行批池 `batch_bytes ×
+    /// DECODE_BATCH_POOL` + 一份单行预乘缓冲），是同进程、确定、可复算的字节数，与 OS 采样无关。
+    ///
+    /// 三条判据都从"正确读法得数恰为真"推出，不是凭感觉设阈值：
+    /// 1. 结构硬上界：`owned_row_bytes ≤ 3 × DECODE_BATCH_BYTES + row_bytes`（≤ 52 MiB），这是
+    ///    `scan_png` 注释里写死的池总量；任何合法高度都不该越过它，越过了就是池算错或没夹 batch_rows。
+    /// 2. 条带比整幅小：`owned_row_bytes < width × height × 4`。普适成立——batch_rows 被
+    ///    `height/6` 与 128 双重夹住，所以池总量恒 < 整幅的一半加一行。
+    /// 3. 亚线性：高度从 256 涨到 4096（16 倍），`owned_row_bytes` 只从约 4 MiB 涨到约 12 MiB
+    ///    （3 倍），因为撞上 `DECODE_BATCH_MAX_ROWS = 128` 后就不再随高度增长。整幅线性涨 16 倍而
+    ///    owned 涨幅被压在个位数倍——这正是"流式不随高度攒整帧"的算术证明。
     #[test]
     #[ignore = "Release C1 内存诊断，生成自己的小型压缩 PNG，不读取私人图片"]
     fn release_streaming_memory_probe() -> Result<()> {
         let root = root("memory");
-        let mut peaks = Vec::new();
-        for height in [256, 8192] {
+        let budget = StreamBudget::default();
+        let structural_cap = DECODE_BATCH_BYTES * DECODE_BATCH_POOL + budget.row_bytes;
+        let width = 8192u32;
+        let mut owned = Vec::new();
+        let mut fulls = Vec::new();
+        for height in [256u32, 4096] {
             let path = root.join(format!("own-{height}.png"));
-            generate(&path, 8192, height)?;
-            let script = format!(
-                "$p = Start-Process -FilePath '{}' -ArgumentList 'stream_memory_child --ignored --nocapture' -PassThru -WindowStyle Hidden -RedirectStandardOutput '{}' -RedirectStandardError '{}'; $peak=0L; while (!$p.HasExited) {{ $p.Refresh(); $peak=[Math]::Max($peak,$p.PeakWorkingSet64); Start-Sleep -Milliseconds 5 }}; Write-Output ('PEAK_WORKING_SET_BYTES='+$peak); exit $p.ExitCode",
-                std::env::current_exe()?
-                    .to_string_lossy()
-                    .replace('\'', "''"),
-                root.join("child.txt").to_string_lossy().replace('\'', "''"),
-                root.join("error.txt").to_string_lossy().replace('\'', "''")
-            );
-            let output = std::process::Command::new("powershell")
-                .args(["-NoProfile", "-Command", &script])
-                .env("PIXSTRIDE_STREAM_PROBE", &path)
-                .output()?;
+            generate(&path, width, height)?;
+            let report = scan(&path, budget, || true, |_, _, _| Ok(()))?;
+            let full = width as usize * height as usize * 4;
             ensure!(
-                output.status.success(),
-                "内存子进程失败：{}",
-                String::from_utf8_lossy(&output.stderr)
+                report.owned_row_bytes <= structural_cap,
+                "height={height} 行批自有内存 {} 超过结构硬上界 {structural_cap}",
+                report.owned_row_bytes
             );
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let peak: u64 = stdout
-                .lines()
-                .find_map(|line| line.trim().strip_prefix("PEAK_WORKING_SET_BYTES="))
-                .context("缺少进程内存数据")?
-                .parse()?;
             ensure!(
-                peak > 0 && peak < 64 * 1024 * 1024,
-                "行解码进程工作集超过诊断上限"
+                report.owned_row_bytes < full,
+                "height={height} 行批自有内存 {} 不小于整幅位图 {full}，说明这条路径攒了整帧",
+                report.owned_row_bytes
             );
-            peaks.push(peak);
+            owned.push(report.owned_row_bytes);
+            fulls.push(full);
             println!(
-                "height={height} compressed_bytes={} {} {}",
-                std::fs::metadata(path)?.len(),
-                String::from_utf8_lossy(&output.stdout),
-                std::fs::read_to_string(root.join("child.txt"))?
+                "STREAM height={height} owned_row_bytes={} full_frame_bytes={full} \
+                 rows={} compressed_bytes={}",
+                report.owned_row_bytes,
+                report.rows,
+                std::fs::metadata(&path)?.len(),
             );
         }
+        // 高度 16 倍（256→4096），owned_row_bytes 撞上限后只涨到约 3 倍；用 8 倍做宽裕判据，
+        // 它挡的是"改成按高度攒整帧"那种回退（那样会线性涨到 16 倍并越过整幅一半）。
         ensure!(
-            peaks[0].abs_diff(peaks[1]) < 8 * 1024 * 1024,
-            "增加高度导致进程工作集过度增长"
+            owned[1] <= owned[0] * 8 && owned[1] < fulls[1] / 2,
+            "高度 16 倍让行批自有内存从 {} 涨到 {}（整幅 {}），不像流式",
+            owned[0],
+            owned[1],
+            fulls[1]
         );
         std::fs::remove_dir_all(root)?;
         Ok(())

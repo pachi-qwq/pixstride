@@ -1,6 +1,6 @@
 [English](development.md) | [简体中文](../zh-CN/development.md)
 
-<!-- doc-id: development; revision: 41; status: fullscreen-review -->
+<!-- doc-id: development; revision: 46; status: fullscreen-review -->
 
 # Development status and checks
 
@@ -14,27 +14,37 @@ See [Stage C](stage-c.md) for cache variables, build measurements, supported enc
 There is no public release. Stage D has merged EXIF 1–8 correction, static GIF posters and
 [D1-b2 GIF playback](stage-d1b2.md), including all eight owner-reported Windows manual scenarios.
 [D3-a1 shared view geometry](stage-d3a1.md) is merged through PR #10; the owner reports all ten
-Windows manual checks passed. This local branch adds [D3-a2 borderless fullscreen](stage-d3a2.md).
-Its automated verification passes; owner Windows desktop acceptance and PR review remain pending.
-Further Stage D scope remains subject to approval.
+Windows manual checks passed. [D3-a2 borderless fullscreen](stage-d3a2.md) merged through
+[PR #12](https://github.com/pachi-qwq/pixstride/pull/12) (2026-10-27): its automated verification
+passes, and the owner reported normal behaviour in the exercised fullscreen cases with all five
+build-progress checks passed. Uncovered monitor/DPI combinations remain unverified.
+[PR #13](https://github.com/pachi-qwq/pixstride/pull/13) then brought in A1 cache recovery and
+[PR #14](https://github.com/pachi-qwq/pixstride/pull/14) the large-image performance and format
+close-out (2026-12-08). Further Stage D scope remains subject to approval.
 
 Format coverage on this branch goes past the Stage B list. `is_supported_path` accepts jpg, jpeg, png,
 bmp, gif, webp, apng, ico, cur, tif, tiff, avif, heic and heif; that list controls what the directory shows and
 what the ordinary decoder may open. It is not the large-image gate: `large::stream` routes png, jpg, jpeg,
 tif and tiff by extension, then decides the actual container from magic bytes, so a file whose extension
-disagrees with its content is streamed as its content and not as its name. WebP, ICO and TIFF decode through the existing
-WIC path and budgets: ICO takes the largest frame in the container because frame 0 is not reliably the
-biggest, and a multi-page TIFF uses page 0. AVIF, HEIC and HEIF depend on the system's optional image
-extensions; when no decoder is registered the viewer returns a Chinese hint naming the missing component
-or the corrupt header and keeps the original HRESULT, and it never panics or records a failure as a
-result. Measured on Windows 11 build 10.0.26300 with WebpImageExtension 1.2.47.0, HEIFImageExtension
-1.2.70.0 and AV1VideoExtension 2.0.35.0 installed, so this host is not evidence for machines without
-those packages. Animated WebP now plays: it goes through the same bounded animation pipeline as GIF but with
-its own whole-canvas compositor, and it does not reuse GIF's local-patch semantics. A static WebP still decodes
-through the ordinary single-frame path and never enters the animation pipeline. See
-[Animated WebP playback](#animated-webp-playback). Animated APNG plays the same way through a third compositor:
-the `.apng` extension selects it, and — deliberately, this round — an APNG saved with a `.png` suffix is not
-sniffed and stays a static default image. See [Animated APNG playback](#animated-apng-playback).
+disagrees with its content is streamed as its content and not as its name. WebP still-image and animation
+decoding no longer goes through WIC: the `.webp` entry uses the pure-Rust `image-webp` 0.2.5 (see
+[Animated WebP playback](#animated-webp-playback)), and the intercept keys on the `RIFF….WEBP` magic
+bytes — a byte stream that is really PNG/JPEG under a `.webp` name still falls back to the content-sniffing
+WIC path instead of regressing from "viewable" to "error". So a machine without the Microsoft Store WebP Image
+Extension — such as windows-latest CI — works out of the box. ICO and TIFF decode through the existing WIC
+path and budgets: ICO takes the largest frame in the container because frame 0 is not reliably the biggest,
+and a multi-page TIFF uses page 0. AVIF, HEIC and HEIF depend on the system's optional image extensions;
+when no decoder is registered the viewer returns a Chinese hint naming the missing component or the corrupt
+header and keeps the original HRESULT, and it never panics or records a failure as a result. Measured on
+Windows 11 build 10.0.26300 with WebpImageExtension 1.2.47.0, HEIFImageExtension 1.2.70.0 and
+AV1VideoExtension 2.0.35.0 installed; WebP no longer needs that extension, so this host is not evidence
+for the remaining formats on machines without those packages. Animated WebP now plays: it goes through
+the same bounded animation pipeline as GIF but with its own whole-canvas compositor, and it does not reuse
+GIF's local-patch semantics. A static WebP still decodes through the ordinary single-frame path and never
+enters the animation pipeline. See [Animated WebP playback](#animated-webp-playback). Animated APNG plays
+the same way through a third compositor: the `.apng` extension selects it, and — deliberately, this round —
+an APNG saved with a `.png` suffix is not sniffed and stays a static default image. See
+[Animated APNG playback](#animated-apng-playback).
 
 All ten WebP fixtures are committed under `tests/fixtures`, are synthetic and original to this repository,
 and are covered by its license: two static ones (144 B lossy 32×32 and 288 B lossless 16×16 with a
@@ -63,10 +73,10 @@ out of the repository.
 `Snapshot` and `Phase` carry no container-specific field; `Producer` picks the implementation from the entry
 extension, and the Worker keeps owning Credits, queueing, pause and publication for both. GIF keeps
 `decoder.rs` plus `compose.rs` with unchanged behaviour. WebP has `webp.rs`: it parses the container itself,
-decodes each `ANMF` frame's own bit stream as a standalone still image, and composites whole-canvas rectangles
-using source-over alpha, plain overwrite, or restore-to-background disposal, with the per-frame duration and
-loop count read from `ANMF`/`ANIM`. `ImageContent::WebPAnimationV1` is a distinct content tag, so a WebP frame
-can never be admitted in GIF's place.
+wraps each `ANMF` frame's own bit stream into a standalone still WebP decoded by the pure-Rust `image-webp`,
+and composites whole-canvas rectangles using source-over alpha, plain overwrite, or restore-to-background
+disposal, with the per-frame duration and loop count read from `ANMF`/`ANIM`. `ImageContent::WebPAnimationV1`
+is a distinct content tag, so a WebP frame can never be admitted in GIF's place.
 
 Two measured facts set that shape. On Windows 11 build 10.0.26300 WIC's WebP decoder does report one frame per
 `ANMF`, but each frame it hands back is an already-composited bitmap of the whole canvas rather than the
@@ -74,6 +84,30 @@ frame's own rectangle, and a frame marked restore-to-background is cleared to tr
 chunk carries an opaque background colour. `image::animation::webp_tests::release_webp_wic_frame_shape` prints
 all of this. Reading the raw frame bit stream keeps composition, background policy and memory ownership inside
 this repository instead of inside the codec.
+
+Frame decoding is now decoupled from WIC: `webp::Decoder::decoded_frame` wraps the bare image chunk from each
+`ANMF` back into a complete RIFF container and hands it to `image-webp`, so frame pixels decode on any machine
+without the WebP Image Extension. WIC is used only as a cross-check of the container GUID and frame count when
+the extension is installed locally (`webp_compositor_matches_wic_canvas`); when it is absent that check is
+skipped and correctness rests entirely on the hand-written reference table. `PIXSTRIDE_WEBP_NO_WIC` reproduces
+the no-extension path on a host that has it.
+
+The degradation rule is an **environment-independent** code table (`webp::webp_wic_from_hresult`), because CI
+reports `0x88982F8B` (`WINCODEC_ERR_COMPONENTINITIALIZEFAILURE`), not `0x88982F50`
+(`WINCODEC_ERR_COMPONENTNOTFOUND`) — matching only the latter would raise an error on real CI instead of
+degrading, and the seven WebP cases would stay red even with the built-in decoder in place. Each of the three
+codes (`0x88982F50` / `0x80040154` / `0x88982F8B`) was checked against the SDK `winerror.h` text rather than by
+name, and `0x88982F60` (`BADIMAGE`, a genuinely corrupt file) is deliberately *not* treated as "no extension",
+which would let the cross-check disappear silently because of one bad file. The verdict is stored on
+`Decoder::wic` and printed whenever the cross-check is skipped, so the degradation is visible rather than
+silent. The same verification corrected a pre-existing mislabel in `wic_open_hint`: it treated `0x88982F51` as
+`WINCODEC_ERR_WRONGHEADER`, a symbol that does not exist in the SDK — `0x88982F51` is
+`WINCODEC_ERR_IMAGESIZEOUTOFRANGE`, and header damage is really `0x88982F61` (`BADHEADER`); the old mapping
+reported "image too large for WIC" as "your file is corrupt".
+`all_ten_webp_fixtures_decode_without_touching_wic` additionally pins "did not go through WIC" structurally:
+the still-image decode must not record `WicFactoryCreation` / `WicDecoderOpen` / `WicGetFrame` (the real WIC
+path records those unconditionally), so it yields the same verdict on this host, which has the extension, and
+on CI, which does not — instead of relying on the switch to simulate it.
 
 Named bounds live in `webp.rs`: `MAX_FILE_BYTES` (64 MiB of container scan), `MAX_FRAMES` (10000, rejected
 outright rather than truncated), `MAX_FRAME_BYTES` (64 MiB of decoded pixels for one frame) and
@@ -362,18 +396,26 @@ user put it; the lock is released when the process exits. Pass `-SkipReleaseProb
 test steps only. `scripts/verify_pr.ps1` remains usable on its own when no foreground protection is
 needed.
 
-The gate has 19 steps: `cargo-fmt`, `cargo-clippy`, `cargo-test`, `docs-check`, `docs-tests`,
-`cargo-build-release`, and thirteen Release probes (`probe-a1-recovery`, `probe-a1-unattended-viewer`,
+The gate has 22 steps: `cargo-fmt`, `cargo-clippy`, `cargo-test`, `docs-check`, `docs-tests`,
+`cargo-build-release`, and sixteen Release probes (`probe-a1-recovery`, `probe-a1-unattended-viewer`,
 `probe-tile-gpu-readback`, `probe-checker-background-gpu-pixels`, `probe-view-transform-gpu-pixels`,
 `probe-fullscreen-gpu-pixels`, `probe-fullscreen-viewer`, `probe-tile-rotation-gpu-readback`,
 `probe-tile-jpeg-gpu-readback`, `probe-tile-exif-gpu-readback`, `probe-webp-gpu-frames`,
-`probe-webp-animation-memory`, `probe-wic-band-memory`). Six of them joined this round, so the tile
+`probe-webp-animation-memory`, `probe-apng-animation-memory`, `probe-apng-gpu-frames`,
+`probe-streaming-memory`, `probe-wic-band-memory`). Six of them joined the previous round, so the tile
 rotation, large-JPEG and animated-WebP readbacks that used to be manual-only now fail the gate on their
-own. Before being admitted, each candidate ran three rounds with identical readings (18/18 green);
-they write only into the run directory and none of them touches the host clipboard or recycle bin,
-which stay `#[ignore]` and outside the gate by the owner's standing rule.
+own; this round adds the two APNG probes, closing the "about 2,100 lines of APNG code have zero gate
+coverage" gap recorded as P5-REVIEW-C1, plus `probe-streaming-memory` — admitted only after it was
+rewritten. The old version measured the difference of a child process's `PeakWorkingSet64` across two
+heights, a **whole-process** metric whose run-to-run variance was near 90% (recorded by the P4 review),
+so putting it in the unattended gate would be installing a machine that turns red at random. The rewrite
+reads the product's own `owned_row_bytes` (the row-batch pool plus one premultiplied row buffer; same
+process, deterministic, recomputable), stable byte-for-byte across three rounds (`4161536 → 12615680`).
+Before being admitted, each candidate ran three rounds with identical readings; they write only into the
+run directory and none of them touches the host clipboard or recycle bin, which stay `#[ignore]` and
+outside the gate by the owner's standing rule.
 
-A probe step is not accepted on `test result: ok` alone. Every one of the six also has to print the
+A probe step is not accepted on `test result: ok` alone. Every one of the probes also has to print the
 fields that carry the claim, checked by name: the rotation probe must show `orientation=90CW`,
 `uv_axis_swap=shader` and a `blended=… passed` line; the JPEG tile probe needs four tiers each with
 `worst_delta=0 bad_channels=0` (all four channels compared, not one byte); the EXIF tile probe needs
@@ -381,13 +423,21 @@ thirty-two `worst_delta=0` tiers (all eight EXIF codes, because 5 and 7 are the 
 and mirroring are set at the same time) **and** at least one native tier where `swap=true` comes from the source
 orientation rather than a key press; the WebP GPU probe needs `exact_pixels=96`, `exact_pixels=24` and
 two `credit_peak=2 final_credits=0` lines; the WebP memory probe needs `credit_peak=2`, `queued_peak=2`
-and `final_credits=0`; and the band-memory probe needs `full_frame_bytes=37748736` plus three
-`peak_working_set` readings whose maximum stays below half of that frame. That last bound is stated as
-a ceiling on a **whole-process** metric on purpose: peak working set includes the test binary's own
-footprint, so the gate reads it as "no full frame is materialised", never as "this path costs exactly
-this much". `scripts/tests/test_gate_contract.py` pins the step list, the `-RequireTested` guard on
-every probe step, and these printed patterns, so renaming a step or dropping an evidence check goes red
-even when the gate itself still prints 19/19.
+and `final_credits=0`; the APNG memory probe needs three `credit_peak=2` and three `final_credits=0`,
+plus one `animation_peak` per case (medium `2097152`, medium-previous `2621440`, large `33554432`) —
+medium and medium-previous are the same canvas and frame count, differing only in `DISPOSE_OP_PREVIOUS`,
+so the `524288` gap in `animation_peak` is exactly one whole canvas and proves the restore snapshot is
+charged, not free; the APNG GPU probe needs `exact_pixels=24`, `exact_pixels=48`, two
+`credit_peak=2 final_credits=0` and two `transparent_pixels` readings (both fixtures must show an alpha-0
+pixel, one from a SOURCE wipe and one from a BACKGROUND restore); the row-batch memory probe needs two
+deterministic readings `owned_row_bytes=4161536` and `owned_row_bytes=12615680` (the latter, once the
+batch-row ceiling binds, is still under a tenth of that 134,217,728-byte full frame); and the band-memory
+probe needs `full_frame_bytes=37748736` plus three `peak_working_set` readings whose maximum stays below
+half of that frame. That last bound is stated as a ceiling on a **whole-process** metric on purpose: peak
+working set includes the test binary's own footprint, so the gate reads it as "no full frame is
+materialised", never as "this path costs exactly this much". `scripts/tests/test_gate_contract.py`
+pins the step list, the `-RequireTested` guard on every probe step, and these printed patterns, so
+renaming a step or dropping an evidence check goes red even when the gate itself still prints 22/22.
 
 The checkerboard probe is not just run and
 trusted: the step also requires its printed evidence (`exact_pixels` at least 20000, a non-empty

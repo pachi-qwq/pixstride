@@ -1,6 +1,6 @@
 [English](../en/stage-d1b2.md) | [简体中文](stage-d1b2.md)
 
-<!-- doc-id: animation-playback; revision: 6; status: implemented -->
+<!-- doc-id: animation-playback; revision: 9; status: implemented -->
 
 # D1-b2：在 D3D11 渲染线程播放 GIF
 
@@ -74,8 +74,9 @@ GIF89a 将非零 Delay 定义为百分之一秒，但这本身并未规定零延
 此策略依据独立检查的 [Chromium Delay 处理](https://raw.githubusercontent.com/chromium/chromium/main/third_party/blink/renderer/platform/graphics/deferred_image_decoder.cc)
 和 [Firefox FrameTimeout](https://raw.githubusercontent.com/mozilla-firefox/firefox/main/image/FrameTimeout.h)。
 Loop 依据 Firefox 的 [NETSCAPE 解析](https://raw.githubusercontent.com/mozilla-firefox/firefox/main/image/decoders/nsGIFDecoder2.cpp)
-及确定性浏览器样本核对。Worker 原始元数据不变。负责人已在人工测试中验收当前短 Delay 节奏和 Loop 行为，
-代码评审仍待完成；没有采用此前 Prototype 建议的 20 ms 下限。这些检查不代表兼容所有编码器。
+及确定性浏览器样本核对。Worker 原始元数据不变。负责人已在人工测试中验收当前短 Delay 节奏和 Loop 行为，代码评审已完成并通过
+[PR #9](https://github.com/pachi-qwq/pixstride/pull/9) 合并（2026-10-23）；没有采用此前 Prototype 建议的
+20 ms 下限。这些检查不代表兼容所有编码器。
 
 2026-10-22，隔离的 Headless Edge 155.0.4283.62 和 Firefox 153.5.0 分别播放自制三色 GIF 4.5 秒。
 宿主时间戳截图读取合成器像素，不测量光子。Firefox 取得 755 个样本，截图调用 P50 为 1.502 ms；
@@ -138,9 +139,17 @@ APNG 是语义三角形里的第三格，不是前两格的复制：
 标签是 `Static`、显示为静态默认图。大图路径仍然拒绝 acTL（`large::stream`），所以超大的动画 PNG 在那里
 得到"暂不支持"的提示，而不是落进这条动画流水线。
 
+P6 补齐了三条此前写了却从未被测试执行的颜色分支，各有确定性测试内夹具：灰度（颜色类型 0，经
+EXPAND+ALPHA 展开为 samples==2，另验 bKGD 的 gray 分支）、索引色（颜色类型 3，含 PLTE/tRNS 展开为
+samples==4，另验 bKGD 的 indexed 分支）、16-bit 源（经 STRIP_16 降到 8-bit）。三条都用独立手算像素表核对
+完整 RGBA 四通道，且新夹具登记进 NAMES 与 GENERATED 的全集互检。四个变异（坏灰度分支、坏索引 bKGD、
+把 PREVIOUS 当 BACKGROUND、移除 STRIP_16）各自被抓，落盘 `receipt-p6-apng-mutations.txt`。同轮补了一条
+256×128 大画布 GPU 回读探针（局部矩形刷新 + 半透明 OVER 混合 + PREVIOUS 处置），期望表程序化按坐标生成，
+逐通道比对帧缓冲像素，`exact_pixels=98304`、`credit_peak=2`、`final_credits=0`。
+
 ## 自动化证据与测量
 
-默认测试通过 95 项，另有 31 项显式诊断不在默认运行中。播放新增虚拟时钟、Session/顺序、暂停意图和非法状态测试。
+默认测试通过 95 项，另有 31 项显式诊断不在默认运行中；该计数是本检查点的记录，分支全量口径见 development.md。播放新增虚拟时钟、Session/顺序、暂停意图和非法状态测试。
 Release 测试使用真实 WIC 和硬件 D3D11。十次 GPU 上传复用一个 Texture，跨两轮的 120 个像素位置
 与独立坐标参考完全一致，含透明和 Disposal 0–3。测试覆盖 Credit/字节回收、共同额度拒绝、Query 退役、
 有限循环、暂停/对话框/最小化、旧结果处理、慢 Worker Underflow、静态导航及关闭。
@@ -256,7 +265,10 @@ $medium = Get-ChildItem (Join-Path $env:PIXSTRIDE_TEST_ROOT 'animation-fixtures'
 | 长按、反向、Resize、Fit/100%、播放中关闭。 | 通过。 |
 | 暂停、播放结束、静态空闲时未观察到持续异常占用。 | 通过。 |
 
-上述自动化证据和性能测量边界与人工验收记录分别保留。代码评审和 PR 合并仍待完成。
+上述自动化证据和性能测量边界与人工验收记录分别保留。本页描述的动图 WebP 播放与动图 APNG 已随大图性能收口通过
+[PR #14](https://github.com/pachi-qwq/pixstride/pull/14) 合并（2026-12-08）；此前写的「代码评审和 PR
+合并仍待完成」是合并前的状态。WebP 改用内置纯 Rust 解码、APNG 两条探针纳入门禁与三条颜色分支补齐，
+都属于合并之后的后续加固。
 
 广泛编码器兼容性、User Input Flag 语义、阻塞存储/codec、Device Lost、真实分配失败、长期稳定性及 Input-to-Photon
 仍未全面验证。不支持 Seek、调速、倒放、APNG/WebP 动画，本轮没有 HDR/ICC 或 Stage C 缓存改动。

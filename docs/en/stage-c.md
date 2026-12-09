@@ -1,6 +1,6 @@
 [English](stage-c.md) | [简体中文](../zh-CN/stage-c.md)
 
-<!-- doc-id: stage-c; revision: 19; status: merged -->
+<!-- doc-id: stage-c; revision: 20; status: merged -->
 
 # Stage C: large image streaming path
 
@@ -53,8 +53,11 @@ This acceptance does not establish coverage of multiple monitors, mixed DPI, neg
 monitors, or hot-plug changes; those physical scenarios remain unverified. First-build cost, lack of
 progressive preview, blocking system I/O, historical viewport tails, [Issue #11](https://github.com/pachi-qwq/pixstride/issues/11),
 Device Lost recovery, exhaustion/stability gaps, and the existing display-timing limits remain open.
-Present return is not actual displayed-frame completion. The feature branch still awaits PR review
-and merge; this acceptance does not change the original Stage C performance evidence.
+Present return is not actual displayed-frame completion. That D3-a2 feature branch merged through
+[PR #12](https://github.com/pachi-qwq/pixstride/pull/12) (2026-10-27), and the later large-image
+performance and format coverage merged through
+[PR #14](https://github.com/pachi-qwq/pixstride/pull/14) (2026-12-08); this acceptance does not change
+the original Stage C performance evidence.
 
 ## C1 row prototype
 

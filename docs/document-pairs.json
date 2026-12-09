@@ -82,7 +82,7 @@
       "id": "architecture",
       "en": "docs/en/architecture.md",
       "zh-CN": "docs/zh-CN/architecture.md",
-      "revision": 21,
+      "revision": 22,
       "shared_literals": [
         "CopyPixels",
         "16384",
@@ -103,7 +103,7 @@
       "id": "development",
       "en": "docs/en/development.md",
       "zh-CN": "docs/zh-CN/development.md",
-      "revision": 41,
+      "revision": 46,
       "shared_literals": [
         "3.11",
         "1.96.0",
@@ -178,6 +178,13 @@
         "test_gate_contract.py",
         "probe-tile-exif-gpu-readback",
         "probe-webp-animation-memory",
+        "probe-apng-animation-memory",
+        "probe-apng-gpu-frames",
+        "probe-streaming-memory",
+        "owned_row_bytes=4161536",
+        "PIXSTRIDE_WEBP_NO_WIC",
+        "0x88982F8B",
+        "all_ten_webp_fixtures_decode_without_touching_wic",
         "probe-wic-band-memory",
         "worst_delta=0"
       ]
@@ -212,7 +219,7 @@
       "id": "maintenance",
       "en": "docs/en/maintenance.md",
       "zh-CN": "docs/zh-CN/maintenance.md",
-      "revision": 11,
+      "revision": 12,
       "shared_literals": [
         "2026-10-18",
         "master",
@@ -295,7 +302,7 @@
       "id": "stage-c",
       "en": "docs/en/stage-c.md",
       "zh-CN": "docs/zh-CN/stage-c.md",
-      "revision": 19,
+      "revision": 20,
       "shared_literals": [
         "png 0.18.1",
         "StreamSize",
@@ -389,7 +396,7 @@
       "id": "animation-playback",
       "en": "docs/en/stage-d1b2.md",
       "zh-CN": "docs/zh-CN/stage-d1b2.md",
-      "revision": 6,
+      "revision": 9,
       "shared_literals": [
         "512 MiB",
         "256 MiB",
@@ -409,6 +416,8 @@
         "DISPOSE_OP_PREVIOUS",
         "3 × canvas + max_patch + max_restore",
         "70000",
+        "STRIP_16",
+        "exact_pixels=98304",
         "f7ad89465c4e3245bf70faa5a841b71c18c327a0"
       ]
     },
@@ -445,7 +454,7 @@
       "id": "borderless-fullscreen",
       "en": "docs/en/stage-d3a2.md",
       "zh-CN": "docs/zh-CN/stage-d3a2.md",
-      "revision": 6,
+      "revision": 7,
       "shared_literals": [
         "F11",
         "Esc",
