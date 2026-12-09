@@ -412,10 +412,11 @@ fn check_animation_file(
     current: &impl Fn() -> bool,
 ) -> Result<CheckedWebP> {
     check_decode_current(current)?;
-    // FILE_SHARE_READ=1：预检和 WIC 都可读，但不允许别人在我们的句柄存活期间改文件。
+    // FILE_SHARE_READ|FILE_SHARE_DELETE=5：预检和 WIC 都可读，句柄存活期间不许改内容；
+    // 允许 DELETE 是为了播放中按 Delete 能真的进回收站（同卷改名不再被本句柄卡住）。
     let file = OpenOptions::new()
         .read(true)
-        .share_mode(1)
+        .share_mode(crate::image::SOURCE_SHARE_MODE)
         .open(path)
         .context("无法只读锁定 WebP")?;
     let length = file.metadata()?.len();

@@ -1096,7 +1096,8 @@ pub(crate) enum WindowAction {
     ZoomIn,
     ZoomOut,
     ResetView,
-    /// Ctrl+C：把当前显示的画面作为 32bpp CF_DIB 放进剪贴板。不写文件、不动缓存内容。
+    /// Ctrl+C：把当前显示的画面以 CF_BITMAP + CF_DIB + "PNG" 三格式放进剪贴板。
+    /// 不写文件、不动缓存内容。
     CopyImage,
     /// N：切换放大取样模式（双线性 ↔ 最近邻）。
     ToggleSampling,
@@ -1678,7 +1679,10 @@ fn process_window_action(
                 ),
                 Some(image) => {
                     let dib = crate::image::build_dib(&image);
-                    if let Err(error) = window::copy_dib_to_clipboard(hwnd, &dib) {
+                    // PNG 编码失败不拖累整体：降级为 CF_BITMAP + CF_DIB 两格式继续复制。
+                    let png = crate::image::build_png(&image).ok();
+                    if let Err(error) = window::copy_image_to_clipboard(hwnd, &dib, png.as_deref())
+                    {
                         show_error(hwnd, &format!("复制失败：{error:#}"));
                     }
                 }
@@ -1824,78 +1828,68 @@ fn refresh_image_title(
 
 /// Delete：把当前图片**移入回收站**，然后把浏览位置交给下一张（删的是最后一张就交给上一张）。
 ///
-/// 顺序很关键，写死在这里：**先摘列表 → 再删文件 → 最后调度新目标**。
-/// 反过来做（先删文件）的话，中途任何一次目录重扫都会因为"当前图片不见了"而报成
-/// "图片已被删除、改名" —— 那是用户自己按下的 Delete，报成外部删除是误导。
+/// 顺序很关键，写死在这里：**先摘列表 → 静默旧源的活句柄 → 再删文件 → 最后调度新目标**。
+/// 摘列表先行的原因同旧版：中途目录重扫不得把用户自己的 Delete 报成"图片已被删除、改名"。
 ///
-/// 删除失败时把条目**放回原位**：内存里的列表不能凭空少一张，否则用户会看到一张
-/// 既不在磁盘上也不在目录里的图。回收站语义由 `window::recycle_file` 里的
-/// `FOF_ALLOWUNDO` 保证，这里不追求"撤销"由本程序实现。
+/// "静默先行"是 P7 人工验收换来的硬要求：正在播放的动画会话（GIF/WebP/APNG 的 File
+/// 句柄与 WIC 解码器）和大图构建都持有源文件，WIC 内部句柄甚至没有 DELETE 共享位
+/// （`wic_probe_tests` 实测同卷 rename 报 ERROR_SHARING_VIOLATION）。不先让会话作废，
+/// shell 当场失败。执行序由 `window::recycle_with_quiesce` 固定，调用点写不出漏掉静默
+/// 的顺序；失败时按有限次重试（会话释放只需毫秒级），错误文案带上尝试次数。
+///
+/// 删除失败时把条目**放回原位并重新调度该图**：会话刚被静默，不重排的话画面会永远
+/// 停在旧帧上。回收站语义由 `window::recycle_file` 里的 `FOF_ALLOWUNDO` 保证。
 fn delete_current_image(
     context: &mut WindowContext,
     loader: &ImageLoader,
     hwnd: windows::Win32::Foundation::HWND,
 ) {
+    // 重试预算：20 次 × 25ms，最坏 ~0.5 秒。Delete 是破坏性按键、罕见路径，
+    // 短暂无响应换"真的能进回收站"是合算的；超时则报错，文件保证还在原处。
+    const RECYCLE_ATTEMPTS: u32 = 20;
+    const RECYCLE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(25);
     // 先只在目录上做决定，避免后续对 context 的可变借用与目录借用打架。
-    enum Outcome {
-        NothingToDelete,
-        Failed {
-            path: std::path::PathBuf,
-            message: String,
-        },
-        Deleted {
-            next: Option<std::path::PathBuf>,
-        },
-    }
-    let outcome = match context.navigation.directory.as_mut() {
-        None => Outcome::NothingToDelete,
+    let planned = match context.navigation.directory.as_mut() {
+        None => None,
         Some(directory) => {
             let index = directory.selected;
-            let Some(removed) = directory.remove_selected() else {
-                return show_error(
-                    hwnd,
-                    "没有正在浏览的目录项：先打开一张图片或一个文件夹，再按 Delete",
-                );
-            };
-            match window::recycle_file(&removed.path) {
-                Ok(()) => Outcome::Deleted {
-                    next: (!removed.became_empty).then(|| directory.current().to_owned()),
-                },
-                Err(error) => {
-                    // 放回原位并恢复选中，列表与磁盘保持一致。
-                    directory.files.insert(index, removed.path.clone());
-                    directory.selected = index;
-                    Outcome::Failed {
-                        path: removed.path,
-                        message: format!("{error:#}"),
-                    }
-                }
-            }
+            directory.remove_selected().map(|removed| {
+                let next = (!removed.became_empty).then(|| directory.current().to_owned());
+                (index, removed, next)
+            })
         }
     };
+    let Some((index, removed, next)) = planned else {
+        return show_error(
+            hwnd,
+            "没有正在浏览的目录：先打开一张图片或一个文件夹，再按 Delete",
+        );
+    };
+    // 静默旧源：代际失效（解码 Worker、预载、大图扫描/构建）+ 动画会话取消。
+    // 代际先赋回再进闭包：闭包只负责"通知"，顺序仍由执行器保证在首次尝试之前。
+    let generation = context.navigation.generation.wrapping_add(1).max(1);
+    let progress_floor = context.navigation.progress_floor;
+    context.navigation.generation = generation;
+    let path = removed.path;
+    let outcome = window::recycle_with_quiesce(
+        &|| {
+            context
+                .shared
+                .set_navigation_generation(generation, progress_floor);
+            context.shared.cancel_pending_preloads();
+            loader.cancel_animation();
+        },
+        &|| window::recycle_file(&path),
+        &|| std::thread::sleep(RECYCLE_RETRY_DELAY),
+        RECYCLE_ATTEMPTS,
+    );
     match outcome {
-        Outcome::NothingToDelete => {
-            show_error(
-                hwnd,
-                "没有正在浏览的目录：先打开一张图片或一个文件夹，再按 Delete",
-            );
-        }
-        Outcome::Failed { path, message } => {
-            // 带上 shell 的真实错误码：只说"失败"用户没法行动（文件在不在？是不是被占用？）。
-            show_error(
-                hwnd,
-                &format!(
-                    "移入回收站失败，文件仍在原处：{}（{message}）",
-                    path.display()
-                ),
-            );
-        }
-        Outcome::Deleted { next } => {
+        Ok(_attempts) => {
             // 目标已经换了，长按进度与旧目标的待办必须一并作废。
             stop_navigation(context, loader);
             context.navigation.pending_steps = 0;
             match next {
-                Some(path) => schedule_selection(context, loader, path),
+                Some(next) => schedule_selection(context, loader, next),
                 None => {
                     // 目录被删空：明确停在"没有图片"的状态，而不是留着旧目标继续调度。
                     context.navigation.directory = None;
@@ -1904,6 +1898,23 @@ fn delete_current_image(
                     set_window_title(hwnd, "目录已空：最后一张图片已移入回收站");
                 }
             }
+        }
+        Err((attempts, error)) => {
+            // 放回原位并恢复选中，列表与磁盘保持一致。
+            if let Some(directory) = context.navigation.directory.as_mut() {
+                directory.files.insert(index, path.clone());
+                directory.selected = index;
+            }
+            // 带上 shell 的真实错误码与尝试次数：只说"失败"用户没法行动。
+            show_error(
+                hwnd,
+                &format!(
+                    "移入回收站失败（静默会话后已尝试 {attempts} 次，文件可能被其它程序占用），文件仍在原处：{}（{error:#}）",
+                    path.display()
+                ),
+            );
+            // 会话已被静默；重新调度这张图，否则动画永远停在旧帧。
+            schedule_selection(context, loader, path);
         }
     }
 }
@@ -2273,6 +2284,9 @@ fn choose_image(hwnd: windows::Win32::Foundation::HWND) -> Result<Option<PathBuf
 }
 
 fn show_error(hwnd: windows::Win32::Foundation::HWND, message: &str) {
+    // 同步在 stderr 也写一行：人工验收时控制台日志能留下错误原文与 shell 错误码，
+    // 不再像 P7 这轮一样只能靠用户回忆弹窗内容来定位问题。
+    eprintln!("Pixstride 错误：{message}");
     let text: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
     // SAFETY: 两个 UTF-16 字符串在同步 MessageBoxW 调用期间保持有效，owner HWND 仍由 UI 线程拥有。
     unsafe {

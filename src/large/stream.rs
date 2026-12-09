@@ -176,9 +176,13 @@ pub(crate) fn layout_any(size: StreamSize, budget: StreamBudget) -> Result<usize
 }
 
 /// 以顺序读取提示打开文件；大图路径只读，不改写源文件。
+/// 显式 `FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE=7`：std 默认共享位**不含
+/// DELETE**（P7 实测），大图扫描/构建期间的存活句柄会让用户按 Delete 直接吃
+/// ERROR_SHARING_VIOLATION；这里在默认位之上补 DELETE。
 fn open_source(path: &Path) -> Result<File> {
     OpenOptions::new()
         .read(true)
+        .share_mode(crate::image::SOURCE_SHARE_MODE_RW)
         .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
         .open(path)
         .with_context(|| format!("打开图片头失败：{}", path.display()))
@@ -782,8 +786,10 @@ fn scan_png(
     ensure!(valid(), "PNG 扫描已取消");
     let size = inspect(path)?;
     let rgba_len = row_layout(size, budget)?;
+    // 与 open_source 同一共享位（含 DELETE）：这个句柄会随 BufReader 活到整场扫描结束。
     let mut file = OpenOptions::new()
         .read(true)
+        .share_mode(crate::image::SOURCE_SHARE_MODE_RW)
         .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
         .open(path)?;
     check_chunks(&mut file, &valid)?;

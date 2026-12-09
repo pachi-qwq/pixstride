@@ -567,72 +567,204 @@ fn mouse_position(value: LPARAM) -> (i32, i32) {
     )
 }
 
-/// 把 `build_dib` 造好的 CF_DIB 负载放进剪贴板。Win32 边界只做搬运与所有权交接，
-/// 字节怎么排由 `image::build_dib` 负责并已有纯函数单测。
-///
 /// CF_DIB 的注册格式编号。写常量而不是引 `Win32_System_Ole::CF_DIB`：那个常量住在 OLE 模块里，
 /// 为一个文档固定的编号开整个特性面不划算。编号 8 由 Win32 剪贴板格式表定义。
 const CLIPBOARD_FORMAT_DIB: u32 = 8;
+/// CF_BITMAP 的标准格式编号，同上按文档常量写死。
+const CLIPBOARD_FORMAT_BITMAP: u32 = 2;
 
-/// 三处容易踩的地方写在代码里：
-/// - `SetClipboardData` **成功之后那块内存的所有权归系统**，再 `GlobalFree` 就是双重释放；
-///   所以只有两条失败路径（锁定失败、移交失败）才由本函数回收。
+/// 把画面按**主流查看器交付的格式组合**放进剪贴板：
+/// - `CF_BITMAP`（HBITMAP）：老派 GDI 程序唯一认识的图像格式——只交 CF_DIB 时它们在
+///   "有没有位图"这一步就判无；
+/// - `CF_DIB`：bottom-up 32bpp，`image::build_dib` 负责字节布局并有纯函数单测；
+/// - 注册格式 `"PNG"`：Chromium 系应用（新版 QQ / 微信 / Discord）粘贴图像时优先读它。
+///
+/// P6 只交 top-down CF_DIB 一份，人工验收实测"画图能贴、QQ 拒收"；一次复制交齐三种，
+/// 任何一个接收端在其它软件那里能用，在这里就能用。PNG 注册失败（返回 0）只降级为
+/// 两格式，不影响 DIB/BITMAP 的交付。
+///
+/// 四处容易踩的地方写在代码里：
+/// - `SetClipboardData` **成功之后负载的所有权归系统**（HGLOBAL 与 HBITMAP 都是），再
+///   `GlobalFree`/`DeleteObject` 就是双重释放；所以每条路径只有移交失败才由本函数回收。
 /// - `GlobalUnlock` 返回 FALSE 在 windows-rs 里统一映射成 `Err`，含义包括"块还有其他锁"，
 ///   不能当失败判据；这里是单次锁-拷-解，不因为它报错。
 /// - 剪贴板是整机单锁资源，别的程序占着就打不开。这属于正常竞争，文案要能行动。
 /// - `CloseClipboard` 必须无条件执行，否则失败路径会把整机的剪贴板锁死。
-pub(crate) fn copy_dib_to_clipboard(hwnd: HWND, dib: &[u8]) -> Result<()> {
+pub(crate) fn copy_image_to_clipboard(hwnd: HWND, dib: &[u8], png: Option<&[u8]>) -> Result<()> {
     use windows::Win32::Foundation::GlobalFree;
+    use windows::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS, DeleteObject,
+        HGDIOBJ,
+    };
     use windows::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+        CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
     };
     use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 
-    // SAFETY: hwnd 属于当前 UI 线程且仍在消息处理栈内；剪贴板所有权在本次调用结束前释放。
+    // 表头就是 build_dib 刚写的那 40 字节，从这里取宽高而不是加参数：格式自洽由它独家保证。
+    if dib.len() < crate::image::DIB_HEADER_BYTES {
+        bail!("CF_DIB 负载不足 40 字节表头");
+    }
+    let width = i32::from_le_bytes(dib[4..8].try_into().expect("4 字节切片"));
+    let height = i32::from_le_bytes(dib[8..12].try_into().expect("4 字节切片"));
+    if width <= 0 || height <= 0 {
+        bail!("CF_DIB 表头方向或尺寸非法：{width}x{height}");
+    }
+    let payload = &dib[crate::image::DIB_HEADER_BYTES..];
+
+    // DIB 节区即 HBITMAP：用与 CF_DIB 相同的 bottom-up 32bpp 几何建位图，再把同一份
+    // 像素逐字节搬进去——两个格式的像素必然一致，不存在"位图和 DIB 各画一份"的漂移面。
+    let bitmap_info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: bmi 在调用期间存活；bits 由系统在本进程地址空间内分配并回传，长度由
+    // 表头几何（width*4*height）决定，与下面拷贝的 payload 一致。
+    let hbitmap = unsafe {
+        CreateDIBSection(
+            None,
+            &bitmap_info,
+            DIB_RGB_COLORS,
+            &mut bits,
+            Default::default(),
+            0,
+        )
+    }
+    .map_err(|error| anyhow::anyhow!("创建剪贴板位图失败：{error}"))?;
+    if bits.is_null() {
+        // SAFETY: 空指针意味着没有可写的像素区，句柄本身也归零；只需释放半成句柄。
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(hbitmap.0));
+        }
+        bail!("CreateDIBSection 返回空像素指针");
+    }
+    if (width as u64) * 4 * (height as u64) != payload.len() as u64 {
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(hbitmap.0));
+        }
+        bail!("CF_DIB 负载长度与表头几何不符");
+    }
+    // SAFETY: bits 指向刚由本函数请求分配的 width*4*height 字节区；payload 与其等长且不重叠。
+    unsafe {
+        std::ptr::copy_nonoverlapping(payload.as_ptr(), bits as *mut u8, payload.len());
+    }
+    let png_format: u32 = match png {
+        // SAFETY: 宽字符串由 w! 生成，静态生命周期；注册失败（0）按缺格式降级。
+        Some(_) => unsafe { RegisterClipboardFormatW(w!("PNG")) },
+        None => 0,
+    };
+
+    // 在打开剪贴板**之前**准备失败，就不会留下"开而未关"的整机锁。以下全部失败路径都在闭包里。
     if unsafe { OpenClipboard(Some(hwnd)) }.is_err() {
+        // SAFETY: 移交还没开始，位图句柄仍归本函数。
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(hbitmap.0));
+        }
         return Err(anyhow::anyhow!("剪贴板正被其他程序占用，请稍后再试"));
     }
+    // 移交前失败时负责回收 HBITMAP；移交成功后所有权已归系统，绝不能再 DeleteObject。
+    let mut bitmap_owned = true;
     let result = (|| -> Result<()> {
         // SAFETY: 已持有剪贴板所有权。
         unsafe { EmptyClipboard() }.context("清空剪贴板失败")?;
-        // SAFETY: GMEM_MOVEABLE 是交给 SetClipboardData 的唯一合法形态；长度就是本次负载长度。
-        let handle =
-            unsafe { GlobalAlloc(GMEM_MOVEABLE, dib.len()) }.context("分配剪贴板内存失败")?;
-        if handle.is_invalid() {
-            return Err(anyhow::anyhow!(
-                "分配剪贴板内存失败：GlobalAlloc 返回空句柄"
-            ));
+        let put_global = |format: u32, bytes: &[u8]| -> Result<()> {
+            // SAFETY: GMEM_MOVEABLE 是交给 SetClipboardData 的唯一合法形态；长度就是本次负载长度。
+            let handle =
+                unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) }.context("分配剪贴板内存失败")?;
+            if handle.is_invalid() {
+                return Err(anyhow::anyhow!(
+                    "分配剪贴板内存失败：GlobalAlloc 返回空句柄"
+                ));
+            }
+            // SAFETY: 句柄有效；返回指针的可用容量就是上面分配的字节数。
+            let pointer = unsafe { GlobalLock(handle) } as *mut u8;
+            if pointer.is_null() {
+                // SAFETY: 尚未交给任何人，所有权仍在本闭包。
+                let _ = unsafe { GlobalFree(Some(handle)) };
+                return Err(anyhow::anyhow!("锁定剪贴板内存失败"));
+            }
+            // SAFETY: 源与目标都是本次调用内有效的字节缓冲，长度一致且区域不重叠。
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer, bytes.len());
+                let _ = GlobalUnlock(handle);
+            }
+            // SAFETY: 格式编号是标准或已注册格式；句柄由本线程分配且尚未移交。
+            // HGLOBAL 在 windows-rs 里是独立包装类型，而 SetClipboardData 收的是 HANDLE；
+            // 两者都是同一个指针宽度的不透明句柄，这里只做类型转写，不复制所有权。
+            if let Err(error) = unsafe { SetClipboardData(format, Some(HANDLE(handle.0))) } {
+                // SAFETY: 移交失败，所有权还在本闭包手上，必须由这里回收。
+                let _ = unsafe { GlobalFree(Some(handle)) };
+                return Err(error).context("写入剪贴板失败");
+            }
+            Ok(())
+        };
+        // 老 GDI 程序先找 CF_BITMAP：它排最前，也是三条里唯一交 HBITMAP 的。
+        // SAFETY: 句柄由本函数 CreateDIBSection 分配且尚未移交。
+        match unsafe { SetClipboardData(CLIPBOARD_FORMAT_BITMAP, Some(HANDLE(hbitmap.0))) } {
+            Ok(_) => bitmap_owned = false,
+            Err(error) => {
+                // SAFETY: 移交失败，所有权仍在，必须回收，否则每次失败泄漏一个 GDI 对象。
+                unsafe {
+                    let _ = DeleteObject(HGDIOBJ(hbitmap.0));
+                }
+                bitmap_owned = false;
+                return Err(error).context("写入 CF_BITMAP 失败");
+            }
         }
-        // SAFETY: 句柄有效；返回指针的可用容量就是上面分配的字节数。
-        let pointer = unsafe { GlobalLock(handle) } as *mut u8;
-        if pointer.is_null() {
-            // SAFETY: 尚未交给任何人，所有权仍在本函数。
-            let _ = unsafe { GlobalFree(Some(handle)) };
-            return Err(anyhow::anyhow!("锁定剪贴板内存失败"));
-        }
-        // SAFETY: 源与目标都是本次调用内有效的字节缓冲，长度一致且区域不重叠。
-        // GlobalUnlock 的 Err 含"块仍被锁定"这一正常语义，因此不作为失败判据。
-        unsafe {
-            std::ptr::copy_nonoverlapping(dib.as_ptr(), pointer, dib.len());
-            let _ = GlobalUnlock(handle);
-        }
-        // SAFETY: 格式编号是系统定义的标准注册格式；句柄由本线程分配且尚未移交。
-        // HGLOBAL 在 windows-rs 里是独立包装类型，而 SetClipboardData 收的是 HANDLE；
-        // 两者都是同一个指针宽度的不透明句柄，这里只做类型转写，不复制所有权。
-        if let Err(error) =
-            unsafe { SetClipboardData(CLIPBOARD_FORMAT_DIB, Some(HANDLE(handle.0))) }
-        {
-            // SAFETY: 移交失败，所有权还在本函数手上，必须由这里回收。
-            let _ = unsafe { GlobalFree(Some(handle)) };
-            return Err(error).context("写入剪贴板失败");
+        put_global(CLIPBOARD_FORMAT_DIB, dib)?;
+        if let Some(png_bytes) = png {
+            if png_format != 0 {
+                put_global(png_format, png_bytes)?;
+            }
         }
         Ok(())
     })();
+    if result.is_err() && bitmap_owned {
+        // SAFETY: 上面已 DeleteObject 的路径都把 bitmap_owned 置了 false，这里只兜残路径。
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(hbitmap.0));
+        }
+    }
     // SAFETY: 与 OpenClipboard 配对；无论上面成败都必须释放整机剪贴板锁。
     unsafe {
         let _ = CloseClipboard();
     }
     result
+}
+
+/// P7 删除流的执行序：**先静默、后尝试、失败间隔重试**。顺序由本函数固定——调用点写不出
+/// "忘了先静默"的删除（静默不是可选步骤，而是执行器的第一个参数）。
+/// 三个闭包都可注入，单元测试不碰真 shell、更不碰宿主回收站。
+pub(crate) fn recycle_with_quiesce<T>(
+    quiesce: &dyn Fn(),
+    attempt: &dyn Fn() -> std::result::Result<(), T>,
+    wait: &dyn Fn(),
+    attempts: u32,
+) -> std::result::Result<u32, (u32, T)> {
+    assert!(attempts >= 1, "至少尝试一次");
+    quiesce();
+    let mut used = 1u32;
+    loop {
+        match attempt() {
+            Ok(()) => return Ok(used),
+            Err(error) => {
+                if used >= attempts {
+                    return Err((used, error));
+                }
+                wait();
+                used += 1;
+            }
+        }
+    }
 }
 
 /// 把一个文件送进回收站。`FOF_ALLOWUNDO` 是这条路径存在的**前提**：
@@ -1136,17 +1268,19 @@ mod tests {
         result
     }
 
-    /// Ctrl+C 的真实通路：把 `build_dib` 的负载交给剪贴板，再从剪贴板读回来逐字节比较。
+    /// Ctrl+C 的真实通路：把 `build_dib` 与 `build_png` 的负载交给剪贴板，再逐字节读回。
     ///
     /// 标 `#[ignore]` 是硬要求：这个用例**真的会覆盖宿主机的剪贴板**，默认 `cargo test`
     /// 不该动用户正在粘贴的东西。字节怎么排已由 `src/image/dib_tests.rs` 的纯函数用例钉住，
-    /// 这里只验 Win32 边界：格式编号、所有权移交、以及系统没有替我们改写负载。
+    /// 这里只验 Win32 边界：**三种格式**（CF_BITMAP / CF_DIB / "PNG"）的编号、所有权移交，
+    /// 以及系统没有替我们改写负载。函数名前缀是门禁契约的黑名单锚点，不许去掉。
     #[test]
     #[ignore = "会覆盖宿主剪贴板；只在显式要求时运行"]
-    fn release_clipboard_carries_the_dib_we_handed_it() -> Result<()> {
+    fn release_clipboard_carries_the_three_formats_we_handed_it() -> Result<()> {
         use windows::Win32::Foundation::HGLOBAL;
         use windows::Win32::System::DataExchange::{
             CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+            RegisterClipboardFormatW,
         };
         use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
         use windows::Win32::UI::WindowsAndMessaging::{
@@ -1172,6 +1306,9 @@ mod tests {
         };
         let expected = crate::image::build_dib(&image);
         assert_eq!(expected.len(), crate::image::DIB_HEADER_BYTES + 24);
+        let expected_png = crate::image::build_png(&image)?;
+        // PNG 负载必须有 PNG 签名，否则说明编码通路整个没跑起来。
+        assert_eq!(&expected_png[..8], b"\x89PNG\r\n\x1a\n");
 
         // SAFETY: STATIC 是系统类，字符串是静态字面量；窗口隐藏，只由本线程拥有。
         let hwnd = unsafe {
@@ -1192,7 +1329,7 @@ mod tests {
         }?;
 
         let result = (|| -> Result<()> {
-            copy_dib_to_clipboard(hwnd, &expected)?;
+            copy_image_to_clipboard(hwnd, &expected, Some(&expected_png))?;
             // SAFETY: 只读取本次刚写入的格式；剪贴板在本次调用结束前关闭。
             if unsafe { OpenClipboard(None) }.is_err() {
                 return Err(anyhow::anyhow!("读回时打不开剪贴板"));
@@ -1218,8 +1355,34 @@ mod tests {
                 let _ = unsafe { GlobalUnlock(block) };
                 assert_eq!(got.len(), expected.len(), "剪贴板里的负载长度被改过");
                 assert_eq!(got, expected, "剪贴板里的字节与我们交出去的不自洽");
-                // 单独再钉一次方向：biHeight 必须是负的 2。
-                assert_eq!(i32::from_le_bytes(got[8..12].try_into().unwrap()), -2);
+                // 单独再钉一次方向：biHeight 必须是正的 2（bottom-up 正统方向，P7 换向的落点）。
+                assert_eq!(i32::from_le_bytes(got[8..12].try_into().unwrap()), 2);
+
+                // CF_BITMAP：必须存在且句柄非空。内容与 DIB 的同构由 CreateDIBSection
+                // 的构造保证（同一份像素逐字节搬入），这里只验移交成功。
+                unsafe { IsClipboardFormatAvailable(CLIPBOARD_FORMAT_BITMAP) }
+                    .context("剪贴板里没有 CF_BITMAP，老派 GDI 程序会看空")?;
+                let bitmap_handle = unsafe { GetClipboardData(CLIPBOARD_FORMAT_BITMAP) }
+                    .context("读取 CF_BITMAP 句柄失败")?;
+                assert!(!bitmap_handle.0.is_null(), "CF_BITMAP 句柄为空");
+
+                // 注册格式 "PNG"：编号由系统当场分配，不写死。
+                let png_format = unsafe { RegisterClipboardFormatW(w!("PNG")) };
+                assert_ne!(png_format, 0, "注册 PNG 剪贴板格式失败");
+                unsafe { IsClipboardFormatAvailable(png_format) }
+                    .context("剪贴板里没有 PNG 格式")?;
+                let png_handle =
+                    unsafe { GetClipboardData(png_format) }.context("读取 PNG 负载失败")?;
+                let png_block = HGLOBAL(png_handle.0);
+                // SAFETY: 句柄来自系统且刚确认存在。
+                let png_pointer = unsafe { GlobalLock(png_block) } as *const u8;
+                assert!(!png_pointer.is_null(), "PNG 负载锁不住内存");
+                // SAFETY: 长度同样向系统要。
+                let png_size = unsafe { GlobalSize(png_block) };
+                let got_png = unsafe { std::slice::from_raw_parts(png_pointer, png_size) }.to_vec();
+                // SAFETY: 与上面的 GlobalLock 配对。
+                let _ = unsafe { GlobalUnlock(png_block) };
+                assert_eq!(got_png, expected_png, "剪贴板里的 PNG 与我们交出去的不自洽");
                 Ok(())
             })();
             // SAFETY: 与 OpenClipboard 配对。
@@ -1234,5 +1397,64 @@ mod tests {
             let _ = DestroyWindow(hwnd);
         }
         result
+    }
+
+    /// 执行序契约：`recycle_with_quiesce` 必须先调用一次 quiesce，然后才开始 shell 尝试。
+    /// 变异检验：把 quiesce() 挪到循环后或删掉，本用例立即红——这正是 P7 用户踩到的
+    /// "会话没静默直接删" 的产品形状。
+    #[test]
+    fn recycle_quiesces_before_first_attempt() {
+        let log: std::cell::RefCell<Vec<&'static str>> = std::cell::RefCell::new(Vec::new());
+        let outcome: std::result::Result<u32, (u32, &str)> = recycle_with_quiesce(
+            &|| log.borrow_mut().push("quiesce"),
+            &|| {
+                log.borrow_mut().push("attempt");
+                Ok(())
+            },
+            &|| log.borrow_mut().push("wait"),
+            4,
+        );
+        assert_eq!(outcome, Ok(1), "首次尝试就该成功并返回尝试次数");
+        assert_eq!(
+            log.borrow().as_slice(),
+            &["quiesce", "attempt"][..],
+            "静默必须严格发生在第一次尝试之前，且只静默一次"
+        );
+    }
+
+    /// 重试语义：第 3 次成功 ⇒ 恰好等 2 次、总尝试 3 次；全失败 ⇒ 返回耗尽次数与末次错误。
+    #[test]
+    fn recycle_retries_until_settled_then_gives_up_with_count() {
+        let waits = std::cell::Cell::new(0u32);
+        let ok = recycle_with_quiesce(
+            &|| {},
+            &|| {
+                if waits.get() < 2 {
+                    Err(waits.get())
+                } else {
+                    Ok(())
+                }
+            },
+            &|| {
+                waits.set(waits.get() + 1);
+            },
+            5,
+        );
+        assert_eq!(ok, Ok(3), "第 3 次成功应上抛总尝试数");
+        assert_eq!(waits.get(), 2, "失败两次之间等待两次，成功之后不再等待");
+
+        let exhausted = recycle_with_quiesce(&|| {}, &|| Err::<(), &str>("locked"), &|| {}, 4);
+        assert_eq!(
+            exhausted,
+            Err((4, "locked")),
+            "耗尽时必须带回末次错误与总次数"
+        );
+    }
+
+    /// 至少一次：预算写 0 属于调用方 bug，宁可当场 panic 也不许静默零尝试报错。
+    #[test]
+    #[should_panic(expected = "至少尝试一次")]
+    fn recycle_requires_at_least_one_attempt() {
+        let _ = recycle_with_quiesce(&|| {}, &|| Ok::<(), ()>(()), &|| {}, 0);
     }
 }

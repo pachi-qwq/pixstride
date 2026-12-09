@@ -525,12 +525,12 @@ fn logical_background(
     }
 }
 
-/// 只读 + `FILE_SHARE_READ=1` 的锁定打开：预检和后续解码共用，别人不能在我们的句柄存活
-/// 期间改这个文件。
+/// 只读 + `FILE_SHARE_READ|FILE_SHARE_DELETE=5` 的锁定打开：预检和后续解码共用，别人不能
+/// 在我们的句柄存活期间改这个文件的内容；但允许删除共享，播放中按 Delete 才能进回收站。
 fn open_file(path: &Path) -> Result<File> {
     OpenOptions::new()
         .read(true)
-        .share_mode(1)
+        .share_mode(crate::image::SOURCE_SHARE_MODE)
         .open(path)
         .context("无法只读锁定 APNG")
 }

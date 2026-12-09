@@ -572,6 +572,15 @@ impl ImageLoader {
         self.control.changed.notify_one();
     }
 
+    /// P7 删除流专用：取消当前动画 Session（Worker 线程保留，可再启动新会话）。
+    /// 会话持有的源文件句柄与 WIC 解码器由 Worker 在唤醒后的第一步锁外释放；
+    /// 不能用 `shutdown`——那是进程级终态，删除失败后这张图还得能续播。
+    pub(crate) fn cancel_animation(&self) {
+        if let Some(animation) = &self.animation {
+            animation.cancel();
+        }
+    }
+
     pub(crate) fn request_stop(&self) {
         if let Some(animation) = &self.animation {
             animation.shutdown();
