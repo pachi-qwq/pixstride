@@ -86,11 +86,15 @@ fn embed_application_manifest() {
     {
         return;
     }
-    let source = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("Cargo 未提供 CARGO_MANIFEST_DIR"))
-        .join("app.manifest");
-    let text =
-        fs::read_to_string(&source).unwrap_or_else(|error| panic!("读取应用清单 {source:?} 失败：{error}"));
-    let arch = match env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default().as_str() {
+    let source =
+        PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("Cargo 未提供 CARGO_MANIFEST_DIR"))
+            .join("app.manifest");
+    let text = fs::read_to_string(&source)
+        .unwrap_or_else(|error| panic!("读取应用清单 {source:?} 失败：{error}"));
+    let arch = match env::var("CARGO_CFG_TARGET_ARCH")
+        .unwrap_or_default()
+        .as_str()
+    {
         "x86" => "x86",
         "x86_64" => "amd64",
         "aarch64" => "arm64",

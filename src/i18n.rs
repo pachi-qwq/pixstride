@@ -43,8 +43,31 @@ pub(crate) fn set_locale(locale: Locale) {
     CURRENT_LOCALE.store(locale as u8, Ordering::Relaxed);
 }
 
+/// 测试专用：临时切换语言，作用域结束恢复原值，并用一把锁串行化所有会读语言断言的用例。
+/// 没有这把锁，`cargo test` 的并发线程会互相把对方的语言改掉——本项目今天刚被同类偶发红教育过，
+/// 断「当前语言」的用例必须走这里，不要直接调 `set_locale`。
+#[cfg(test)]
+pub(crate) fn with_locale<R>(locale: Locale, body: impl FnOnce() -> R) -> R {
+    use std::sync::{Mutex, MutexGuard};
+    static GUARD: Mutex<()> = Mutex::new(());
+    // 锁中毒只说明有用例在断言里 panic 过，语言值本身总会恢复，不必让整个测试套挂掉。
+    let _serial: MutexGuard<'_, ()> = GUARD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let previous = current_locale();
+    set_locale(locale);
+    let result = body();
+    set_locale(previous);
+    result
+}
+
 /// 所有面向用户的文案键。命名规则：`<界面>.<元素>`，同一动作在不同入口共用一个键，
 /// 这样「右键菜单和主菜单叫法不一致」在结构上就写不出来。
+// 这张表是**完整清单**，不是「当前用得到的键」：`t()` 只按传进来的键查文案，所以还没接进
+// 界面的键在正式构建里没有构造点。删掉它们等于把已定稿的词条丢掉，接界面时又要重写，
+// 因此这里放过 dead_code 判定；键的覆盖由 `ALL_KEYS` 与 `every_variant_is_registered_in_all_keys`
+// 在测试构建里钉住，未接线的键清单已随本轮回执交出。
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TextKey {
     // 通用
@@ -73,6 +96,9 @@ pub(crate) enum TextKey {
     MenuSortByExtension,
     MenuReverseSort,
     MenuFitWindow,
+    MenuFitLargeOnly,
+    MenuFitWidth,
+    MenuFitHeight,
     MenuNativePixels,
     MenuZoomIn,
     MenuZoomOut,
@@ -85,8 +111,18 @@ pub(crate) enum TextKey {
     MenuCopyImage,
     MenuRecycle,
     MenuSlideshow,
+    MenuSlideshowSeconds,
+    MenuSlideshowStop,
     MenuReadingMode,
+    MenuReadingOff,
+    MenuReadingLtr,
+    MenuReadingRtl,
     MenuZoomLock,
+    // 设置分区在菜单条上的标签。资源管理器入口那两项与设置页里的「添加入口 / 移除入口」
+    // 分开：设置页有分组标题兜着，菜单条上必须自己说清是什么入口。
+    MenuDefaultApps,
+    MenuExplorerAdd,
+    MenuExplorerRemove,
     // 设置窗口
     SettingsTitle,
     SettingsPageAppearance,
@@ -199,7 +235,29 @@ pub(crate) enum TextKey {
     // 回收站确认
     RecycleTitle,
     RecycleBody,
-    // 键鼠设置
+    // 键鼠设置：动作名。与右键菜单/主菜单里的同一命令必须同字，否则用户按菜单里的名字
+    // 去设置页找不到那一项（有单测交叉比对）。
+    ActionOpen,
+    ActionPrevious,
+    ActionNext,
+    ActionFirst,
+    ActionLast,
+    ActionPagePrevious,
+    ActionPageNext,
+    ActionFit,
+    ActionNative,
+    ActionZoomIn,
+    ActionZoomOut,
+    ActionResetView,
+    ActionMirror,
+    ActionRotateCw,
+    ActionRotateCcw,
+    ActionCopy,
+    ActionAnimation,
+    ActionFramePrevious,
+    ActionFrameNext,
+    ActionSample,
+    BindingsFixedKey,
     BindingsTitle,
     BindingsActionColumn,
     BindingsKeyColumn,
@@ -209,10 +267,24 @@ pub(crate) enum TextKey {
     BindingsReset,
     BindingsConflict,
     BindingsDefaultHint,
+    /// 动作下拉里的「{动作}（默认 {键}）」模板。
+    BindingsActionDefault,
+    BindingsUnassign,
+    BindingsWheelZoom,
+    BindingsWheelScroll,
+    BindingsOff,
+    BindingsDoubleClickFit,
+    BindingsDoubleClickMaximize,
+    BindingsPanLeft,
+    BindingsPanMiddle,
 }
 
 /// 全部键。用于文案自检与审计脚本遍历；是否漏登记由单测
 /// `every_variant_is_registered_in_all_keys` 直接比对源码里的枚举定义。
+///
+/// 只在测试构建里存在：它是「表是否覆盖全」这条交叉用例的守卫（逐键查中英、查重复、查占位数），
+/// 运行时取值一律走 `t()` 的 match，不需要遍历这份清单。
+#[cfg(test)]
 pub(crate) const ALL_KEYS: &[TextKey] = &[
     TextKey::AppName,
     TextKey::DialogOpen,
@@ -238,6 +310,9 @@ pub(crate) const ALL_KEYS: &[TextKey] = &[
     TextKey::MenuSortByExtension,
     TextKey::MenuReverseSort,
     TextKey::MenuFitWindow,
+    TextKey::MenuFitLargeOnly,
+    TextKey::MenuFitWidth,
+    TextKey::MenuFitHeight,
     TextKey::MenuNativePixels,
     TextKey::MenuZoomIn,
     TextKey::MenuZoomOut,
@@ -250,8 +325,16 @@ pub(crate) const ALL_KEYS: &[TextKey] = &[
     TextKey::MenuCopyImage,
     TextKey::MenuRecycle,
     TextKey::MenuSlideshow,
+    TextKey::MenuSlideshowSeconds,
+    TextKey::MenuSlideshowStop,
     TextKey::MenuReadingMode,
+    TextKey::MenuReadingOff,
+    TextKey::MenuReadingLtr,
+    TextKey::MenuReadingRtl,
     TextKey::MenuZoomLock,
+    TextKey::MenuDefaultApps,
+    TextKey::MenuExplorerAdd,
+    TextKey::MenuExplorerRemove,
     TextKey::SettingsTitle,
     TextKey::SettingsPageAppearance,
     TextKey::SettingsPageBrowsing,
@@ -356,6 +439,27 @@ pub(crate) const ALL_KEYS: &[TextKey] = &[
     TextKey::ErrorNoFolder,
     TextKey::RecycleTitle,
     TextKey::RecycleBody,
+    TextKey::ActionOpen,
+    TextKey::ActionPrevious,
+    TextKey::ActionNext,
+    TextKey::ActionFirst,
+    TextKey::ActionLast,
+    TextKey::ActionPagePrevious,
+    TextKey::ActionPageNext,
+    TextKey::ActionFit,
+    TextKey::ActionNative,
+    TextKey::ActionZoomIn,
+    TextKey::ActionZoomOut,
+    TextKey::ActionResetView,
+    TextKey::ActionMirror,
+    TextKey::ActionRotateCw,
+    TextKey::ActionRotateCcw,
+    TextKey::ActionCopy,
+    TextKey::ActionAnimation,
+    TextKey::ActionFramePrevious,
+    TextKey::ActionFrameNext,
+    TextKey::ActionSample,
+    TextKey::BindingsFixedKey,
     TextKey::BindingsTitle,
     TextKey::BindingsActionColumn,
     TextKey::BindingsKeyColumn,
@@ -365,6 +469,15 @@ pub(crate) const ALL_KEYS: &[TextKey] = &[
     TextKey::BindingsReset,
     TextKey::BindingsConflict,
     TextKey::BindingsDefaultHint,
+    TextKey::BindingsActionDefault,
+    TextKey::BindingsUnassign,
+    TextKey::BindingsWheelZoom,
+    TextKey::BindingsWheelScroll,
+    TextKey::BindingsOff,
+    TextKey::BindingsDoubleClickFit,
+    TextKey::BindingsDoubleClickMaximize,
+    TextKey::BindingsPanLeft,
+    TextKey::BindingsPanMiddle,
 ];
 
 /// 逐键返回中英两份文案。缺任何一支都是编译错误，这是「切换语言不会漏界面」的结构保证。
@@ -386,31 +499,45 @@ fn text(key: TextKey) -> (&'static str, &'static str) {
         K::MenuView => ("查看(&V)", "View(&V)"),
         K::MenuReading => ("阅读(&R)", "Reading(&R)"),
         K::MenuOpenImage => ("打开图片或压缩包…", "Open image or archive…"),
-        K::MenuJumpToImage => ("跳转到图片…", "Jump to image…"),
+        K::MenuJumpToImage => ("跳转到图片…", "Jump to Image…"),
         K::MenuRecentFolders => ("最近文件夹…", "Recent folders…"),
         K::MenuPreviousFolder => ("上一个文件夹", "Previous folder"),
         K::MenuNextFolder => ("下一个文件夹", "Next folder"),
         K::MenuParentFolder => ("上级文件夹", "Parent folder"),
-        K::MenuSortByName => ("按名称", "Sort by name"),
-        K::MenuSortByModified => ("按修改时间", "Sort by modified"),
-        K::MenuSortBySize => ("按大小", "Sort by size"),
-        K::MenuSortByExtension => ("按扩展名", "Sort by extension"),
+        K::MenuSortByName => ("按文件名排序", "Sort by name"),
+        K::MenuSortByModified => ("按修改日期排序", "Sort by date modified"),
+        K::MenuSortBySize => ("按文件大小排序", "Sort by size"),
+        K::MenuSortByExtension => ("按扩展名排序", "Sort by extension"),
         K::MenuReverseSort => ("倒序", "Reverse order"),
-        K::MenuFitWindow => ("适应窗口", "Fit to window"),
-        K::MenuNativePixels => ("原始像素 1:1", "Actual pixels 1:1"),
-        K::MenuZoomIn => ("放大", "Zoom in"),
-        K::MenuZoomOut => ("缩小", "Zoom out"),
-        K::MenuResetView => ("重置视图", "Reset view"),
-        K::MenuSampleNearest => ("切换取样：最近邻", "Toggle sampling: nearest"),
-        K::MenuMirror => ("水平镜像", "Mirror horizontally"),
-        K::MenuRotateCw => ("顺时针旋转 90°", "Rotate 90° clockwise"),
-        K::MenuRotateCcw => ("逆时针旋转 90°", "Rotate 90° counterclockwise"),
-        K::MenuImageInfo => ("图片信息…", "Image info…"),
-        K::MenuCopyImage => ("复制图片", "Copy image"),
+        // 与画布右键同项的英文必须一字不差（设计稿 §6.5「右键菜单和主菜单中的同一项使用一致的名称」）。
+        K::MenuFitWindow => ("适应窗口", "Fit to Window"),
+        K::MenuFitLargeOnly => ("只缩小大图", "Fit large images only"),
+        K::MenuFitWidth => ("适应宽度", "Fit to width"),
+        K::MenuFitHeight => ("适应高度", "Fit to height"),
+        K::MenuNativePixels => ("原始像素 1:1", "Actual Pixels 1:1"),
+        K::MenuZoomIn => ("放大", "Zoom In"),
+        K::MenuZoomOut => ("缩小", "Zoom Out"),
+        K::MenuResetView => ("重置视图", "Reset View"),
+        // 与「键盘和鼠标」设置页里的动作名同字，否则用户按菜单名去设置里找不到那一项。
+        K::MenuSampleNearest => ("切换取样", "Toggle sampling"),
+        K::MenuMirror => ("水平镜像", "Flip Horizontal"),
+        K::MenuRotateCw => ("顺时针旋转 90°", "Rotate right 90°"),
+        K::MenuRotateCcw => ("逆时针旋转 90°", "Rotate left 90°"),
+        // 菜单项带省略号表示"后面还有窗口"，与画布右键那一项同字（见交叉用例）。
+        K::MenuImageInfo => ("图片信息…", "Image information…"),
+        K::MenuCopyImage => ("复制图片", "Copy Image"),
         K::MenuRecycle => ("移入回收站", "Move to Recycle Bin"),
         K::MenuSlideshow => ("幻灯片", "Slideshow"),
+        K::MenuSlideshowSeconds => ("幻灯片 · {0} 秒", "Slideshow: {0} seconds"),
+        K::MenuSlideshowStop => ("停止幻灯片", "Stop slideshow"),
         K::MenuReadingMode => ("阅读模式", "Reading mode"),
-        K::MenuZoomLock => ("锁定缩放", "Lock zoom"),
+        K::MenuReadingOff => ("普通浏览", "Normal browsing"),
+        K::MenuReadingLtr => ("漫画阅读 · 从左向右", "Comic reading (left to right)"),
+        K::MenuReadingRtl => ("漫画阅读 · 从右向左", "Comic reading (right to left)"),
+        K::MenuZoomLock => ("锁定缩放比例", "Lock zoom"),
+        K::MenuDefaultApps => ("Windows 默认应用…", "Windows default apps…"),
+        K::MenuExplorerAdd => ("添加右键打开入口", "Add Explorer “Open” entry"),
+        K::MenuExplorerRemove => ("移除右键打开入口", "Remove Explorer “Open” entry"),
         K::SettingsTitle => ("设置", "Settings"),
         K::SettingsPageAppearance => ("外观和语言", "Appearance and language"),
         K::SettingsPageBrowsing => ("浏览习惯", "Browsing"),
@@ -421,8 +548,10 @@ fn text(key: TextKey) -> (&'static str, &'static str) {
         K::SettingsThemeDark => ("深色", "Dark"),
         K::SettingsThemeContrast => ("高对比度", "High contrast"),
         K::SettingsAccent => ("强调色", "Accent color"),
-        K::SettingsAccentHint => ("使用 Windows 的强调色，改后立即生效。棋盘和照片不受影响。",
-            "Uses the Windows accent color and applies immediately. The checkerboard and photos stay untouched."),
+        K::SettingsAccentHint => (
+            "使用 Windows 的强调色，改后立即生效。棋盘和照片不受影响。",
+            "Uses the Windows accent color and applies immediately. The checkerboard and photos stay untouched.",
+        ),
         K::SettingsLanguage => ("语言", "Language"),
         K::SettingsLanguageSystem => ("跟随系统", "Use system language"),
         K::SettingsLanguageZh => ("简体中文", "简体中文"),
@@ -434,8 +563,11 @@ fn text(key: TextKey) -> (&'static str, &'static str) {
         K::SettingsInputButton => ("键盘和鼠标…", "Keyboard and mouse…"),
         K::SettingsAssociationsIntro => (
             "下面是这些格式当前由哪个应用打开。想换就用下面的按钮，由 Windows 确认。",
-            "These are the apps that currently open each format. To change one, use the button below and confirm in Windows."),
-        K::SettingsAssociationFilter => ("只看由其他应用打开或查不到的", "Show only other or unknown"),
+            "These are the apps that currently open each format. To change one, use the button below and confirm in Windows.",
+        ),
+        K::SettingsAssociationFilter => {
+            ("只看由其他应用打开或查不到的", "Show only other or unknown")
+        }
         K::SettingsAssociationUnknown => ("未知", "Unknown"),
         K::SettingsAssociationOther => ("其他应用", "Another app"),
         K::SettingsAssociationUs => ("Pixstride", "Pixstride"),
@@ -444,18 +576,22 @@ fn text(key: TextKey) -> (&'static str, &'static str) {
         K::SettingsExplorerEntry => ("资源管理器右键「打开」", "Explorer right-click Open entry"),
         K::SettingsExplorerAdd => ("添加入口", "Add entry"),
         K::SettingsExplorerRemove => ("移除入口", "Remove entry"),
-        K::ContextPrevious => ("上一张", "Previous image"),
-        K::ContextNext => ("下一张", "Next image"),
-        K::ContextJump => ("跳转到图片", "Jump to image"),
-        K::ContextFit => ("适应窗口", "Fit to window"),
-        K::ContextNative => ("原始像素 1:1", "Actual pixels 1:1"),
-        K::ContextRotate => ("顺时针旋转 90°", "Rotate 90° clockwise"),
-        K::ContextCopy => ("复制图片", "Copy image"),
-        K::ContextInfo => ("图片信息", "Image info"),
+        // 英文一律取设计稿 §3.1 与 §6 的原文（Title Case、"Rotate right 90°" 这种 Windows 惯用写法），
+        // 不做逐字直译。省略号统一用 "…"，与同表其余条目一致。
+        K::ContextPrevious => ("上一张", "Previous"),
+        K::ContextNext => ("下一张", "Next"),
+        K::ContextJump => ("跳转到图片…", "Jump to Image…"),
+        K::ContextFit => ("适应窗口", "Fit to Window"),
+        K::ContextNative => ("原始像素 1:1", "Actual Pixels 1:1"),
+        K::ContextRotate => ("顺时针旋转 90°", "Rotate right 90°"),
+        K::ContextCopy => ("复制图片", "Copy Image"),
+        K::ContextInfo => ("图片信息…", "Image information…"),
         K::ContextRecycle => ("移入回收站", "Move to Recycle Bin"),
         K::EmptyTitle => ("还没有打开图片", "No image open yet"),
-        K::EmptyHint => ("从文件、拖放或下面的按钮开始。",
-            "Start from the File menu, by dropping a folder, or with the button below."),
+        K::EmptyHint => (
+            "从文件、拖放或下面的按钮开始。",
+            "Start from the File menu, by dropping a folder, or with the button below.",
+        ),
         K::EmptyOpenAction => ("打开图片或压缩包", "Open image or archive"),
         K::StatusLoading => ("正在加载：{0} | {1}", "Loading: {0} | {1}"),
         K::StatusOpeningArchive => ("正在读取压缩包", "Reading archive"),
@@ -463,8 +599,10 @@ fn text(key: TextKey) -> (&'static str, &'static str) {
         K::StatusPaused => ("已暂停", "Paused"),
         K::StatusNearest => ("最近邻", "Nearest"),
         K::StatusBilinear => ("双线性", "Bilinear"),
-        K::StatusLargeCache => ("大图缓存：{0}；已用 {1}s；可切换图片或关闭窗口",
-            "Large-image cache: {0}; {1}s elapsed; you can still switch images or close the window"),
+        K::StatusLargeCache => (
+            "大图缓存：{0}；已用 {1}s；可切换图片或关闭窗口",
+            "Large-image cache: {0}; {1}s elapsed; you can still switch images or close the window",
+        ),
         K::BoundaryLastTitle => ("已到最后一张", "This is the last image"),
         K::BoundaryFirstTitle => ("已到第一张", "This is the first image"),
         K::BoundaryWrapForward => ("回到第一张（{0}）", "Back to the first image ({0})"),
@@ -472,14 +610,14 @@ fn text(key: TextKey) -> (&'static str, &'static str) {
         K::BoundaryNextFolder => ("下一个文件夹（{0}）", "Next folder ({0})"),
         K::BoundaryPreviousFolder => ("上一个文件夹（{0}）", "Previous folder ({0})"),
         K::BoundaryStay => ("停在这张（{0}）", "Stay on this image ({0})"),
-        K::JumpTitle => ("跳转到图片", "Jump to image"),
+        K::JumpTitle => ("跳转到图片", "Jump to Image"),
         K::JumpArchiveTitle => ("跳转到包内图片", "Jump to image in archive"),
         K::JumpSearchHint => ("输入名称筛选", "Type a name to filter"),
         K::JumpNoMatch => ("没有匹配的图片", "No matching images"),
         K::JumpCount => ("{0} / {1} 张", "{0} of {1} images"),
         K::RecentTitle => ("最近文件夹", "Recent folders"),
         K::RecentEmpty => ("还没有打开过文件夹", "No folders opened yet"),
-        K::InfoTitle => ("图片信息", "Image info"),
+        K::InfoTitle => ("图片信息", "Image information"),
         K::InfoFileSection => ("文件", "File"),
         K::InfoCaptureSection => ("拍摄信息", "Camera"),
         K::InfoName => ("名称", "Name"),
@@ -502,27 +640,81 @@ fn text(key: TextKey) -> (&'static str, &'static str) {
         K::InfoGpsCollapse => ("收起位置信息", "Hide location"),
         K::InfoReading => ("正在读取拍摄信息…", "Reading camera info…"),
         K::InfoNoCapture => ("这个文件没有记录拍摄信息", "This file has no camera info"),
-        K::InfoBrokenCapture => ("拍摄信息读不出来，文件信息仍然可用",
-            "Camera info could not be read; file info is still available"),
-        K::InfoPartialCapture => ("只记录到部分拍摄信息", "Only part of the camera info was recorded"),
+        K::InfoBrokenCapture => (
+            "拍摄信息读不出来，文件信息仍然可用",
+            "Camera info could not be read; file info is still available",
+        ),
+        K::InfoPartialCapture => (
+            "只记录到部分拍摄信息",
+            "Only part of the camera info was recorded",
+        ),
         K::ErrorTitle => ("Pixstride", "Pixstride"),
-        K::ErrorOpenSettings => ("无法打开文件关联设置：{0}", "Could not open the file association settings: {0}"),
-        K::ErrorOpenPicker => ("无法打开文件选择对话框（{0}）", "Could not open the file picker ({0})"),
+        K::ErrorOpenSettings => (
+            "无法打开文件关联设置：{0}",
+            "Could not open the file association settings: {0}",
+        ),
+        K::ErrorOpenPicker => (
+            "无法打开文件选择对话框（{0}）",
+            "Could not open the file picker ({0})",
+        ),
         K::ErrorDecode => ("这张图片读不出来：{0}", "This image could not be read: {0}"),
-        K::ErrorFolderScan => ("这个文件夹读不出来：{0}", "This folder could not be read: {0}"),
+        K::ErrorFolderScan => (
+            "这个文件夹读不出来：{0}",
+            "This folder could not be read: {0}",
+        ),
         K::ErrorNoImage => ("请先打开图片或文件夹", "Open an image or folder first"),
         K::ErrorNothingToCopy => ("现在没有可复制的画面", "There is nothing on screen to copy"),
-        K::ErrorClipboard => ("写入剪贴板失败：{0}", "Could not write to the clipboard: {0}"),
-        K::ErrorRecycleFailed => ("无法移入回收站：{0}", "Could not move it to the Recycle Bin: {0}"),
-        K::ErrorArchiveReadOnly => ("压缩包内的图片可查看和复制，不能移入回收站",
-            "Images inside an archive can be viewed and copied, not moved to the Recycle Bin"),
+        K::ErrorClipboard => (
+            "写入剪贴板失败：{0}",
+            "Could not write to the clipboard: {0}",
+        ),
+        K::ErrorRecycleFailed => (
+            "无法移入回收站：{0}",
+            "Could not move it to the Recycle Bin: {0}",
+        ),
+        K::ErrorArchiveReadOnly => (
+            "压缩包内的图片可查看和复制，不能移入回收站",
+            "Images inside an archive can be viewed and copied, not moved to the Recycle Bin",
+        ),
         K::ErrorEmptyChoice => ("当前没有可选的项目", "Nothing to choose from right now"),
-        K::ErrorChoiceOverflow => ("选择列表无法容纳全部项目", "The list could not hold every item"),
-        K::ErrorBoundaryDialog => ("无法打开翻图选项：{0}", "Could not open the navigation options ({0})"),
-        K::ErrorNoFolder => ("没有正在浏览的目录：先打开一张图片或一个文件夹，再按 Delete",
-            "No folder is being browsed: open an image or a folder first, then press Delete"),
+        K::ErrorChoiceOverflow => (
+            "选择列表无法容纳全部项目",
+            "The list could not hold every item",
+        ),
+        K::ErrorBoundaryDialog => (
+            "无法打开翻图选项：{0}",
+            "Could not open the navigation options ({0})",
+        ),
+        K::ErrorNoFolder => (
+            "没有正在浏览的目录：先打开一张图片或一个文件夹，再按 Delete",
+            "No folder is being browsed: open an image or a folder first, then press Delete",
+        ),
         K::RecycleTitle => ("移入回收站", "Move to Recycle Bin"),
-        K::RecycleBody => ("将这张图片移入回收站？\n\n{0}", "Move this image to the Recycle Bin?\n\n{0}"),
+        K::RecycleBody => (
+            "将这张图片移入回收站？\n\n{0}",
+            "Move this image to the Recycle Bin?\n\n{0}",
+        ),
+        K::ActionOpen => ("打开图片", "Open image"),
+        K::ActionPrevious => ("上一张", "Previous"),
+        K::ActionNext => ("下一张", "Next"),
+        K::ActionFirst => ("第一张", "First image"),
+        K::ActionLast => ("最后一张", "Last image"),
+        K::ActionPagePrevious => ("向前跳十张", "Back 10 images"),
+        K::ActionPageNext => ("向后跳十张", "Forward 10 images"),
+        K::ActionFit => ("适应窗口", "Fit to Window"),
+        K::ActionNative => ("原始像素 1:1", "Actual Pixels 1:1"),
+        K::ActionZoomIn => ("放大", "Zoom in"),
+        K::ActionZoomOut => ("缩小", "Zoom out"),
+        K::ActionResetView => ("重置视图", "Reset view"),
+        K::ActionMirror => ("水平镜像", "Flip Horizontal"),
+        K::ActionRotateCw => ("顺时针旋转 90°", "Rotate right 90°"),
+        K::ActionRotateCcw => ("逆时针旋转 90°", "Rotate left 90°"),
+        K::ActionCopy => ("复制图片", "Copy Image"),
+        K::ActionAnimation => ("暂停 / 继续播放", "Pause / resume playback"),
+        K::ActionFramePrevious => ("上一帧", "Previous frame"),
+        K::ActionFrameNext => ("下一帧", "Next frame"),
+        K::ActionSample => ("切换取样", "Toggle sampling"),
+        K::BindingsFixedKey => ("固定快捷键", "a fixed shortcut"),
         K::BindingsTitle => ("快捷键与鼠标", "Keyboard shortcuts and mouse"),
         K::BindingsActionColumn => ("快捷键命令", "Action"),
         K::BindingsKeyColumn => ("按键", "Key"),
@@ -530,16 +722,32 @@ fn text(key: TextKey) -> (&'static str, &'static str) {
         K::BindingsDoubleClick => ("双击左键", "Double-click"),
         K::BindingsPan => ("拖动画面", "Drag to pan"),
         K::BindingsReset => ("恢复默认", "Restore defaults"),
-        K::BindingsConflict => ("「{0}」与「{1}」使用了同一组合键。",
-            "\u{201c}{0}\u{201d} and \u{201c}{1}\u{201d} use the same key combination."),
+        K::BindingsConflict => (
+            "「{0}」与「{1}」使用了同一组合键。",
+            "\u{201c}{0}\u{201d} and \u{201c}{1}\u{201d} use the same key combination.",
+        ),
         K::BindingsDefaultHint => ("使用默认快捷键", "Use the default key"),
+        K::BindingsActionDefault => ("{0}（默认 {1}）", "{0} (default: {1})"),
+        K::BindingsUnassign => ("取消绑定", "Unassign"),
+        K::BindingsWheelZoom => ("以鼠标为中心缩放", "Zoom around the pointer"),
+        K::BindingsWheelScroll => ("垂直滚动", "Scroll vertically"),
+        // 「关闭」在这里是"关掉这项鼠标行为"，不是关闭窗口，所以英文用 Off。
+        K::BindingsOff => ("关闭", "Off"),
+        K::BindingsDoubleClickFit => ("切换适应窗口 / 原始像素", "Toggle fit / actual pixels"),
+        K::BindingsDoubleClickMaximize => ("最大化 / 还原窗口", "Maximize or restore"),
+        K::BindingsPanLeft => ("按住左键", "Hold left button"),
+        K::BindingsPanMiddle => ("按住中键", "Hold middle button"),
     }
 }
 
 /// 当前语言下的文案。
 pub(crate) fn t(key: TextKey) -> &'static str {
     let (zh, en) = text(key);
-    if current_locale() == Locale::En { en } else { zh }
+    if current_locale() == Locale::En {
+        en
+    } else {
+        zh
+    }
 }
 
 /// 带参数的文案。占位符只有 `{0}` 和 `{1}`，够用且不需要格式化 crate。
@@ -607,8 +815,11 @@ mod tests {
             false,
         );
         let registered = parse_names(
-            source_section(source, concat!("pub(crate) const ALL_", "KEYS: &[TextKey] = &["))
-                .expect("找不到 ALL_KEYS 的定义，改动声明写法后请同步这里"),
+            source_section(
+                source,
+                concat!("pub(crate) const ALL_", "KEYS: &[TextKey] = &["),
+            )
+            .expect("找不到 ALL_KEYS 的定义，改动声明写法后请同步这里"),
             true,
         );
         let registered: std::collections::BTreeSet<String> = registered
@@ -666,7 +877,10 @@ mod tests {
                     | TextKey::SettingsAssociationUs
                     | TextKey::ErrorTitle
             );
-            assert!(!same || allowed_same, "{key:?} 两份文案完全一样，八成是没翻");
+            assert!(
+                !same || allowed_same,
+                "{key:?} 两份文案完全一样，八成是没翻"
+            );
         }
     }
 
@@ -687,40 +901,99 @@ mod tests {
 
     #[test]
     fn formatting_replaces_every_placeholder() {
-        set_locale(Locale::ZhCn);
-        let loading = formatted(TextKey::StatusLoading, &["a.png", "3 / 42"]);
+        let loading = with_locale(Locale::ZhCn, || {
+            formatted(TextKey::StatusLoading, &["a.png", "3 / 42"])
+        });
         assert_eq!(loading, "正在加载：a.png | 3 / 42");
-        set_locale(Locale::En);
-        assert_eq!(
-            formatted(TextKey::StatusLoading, &["a.png", "3 / 42"]),
-            "Loading: a.png | 3 / 42"
-        );
+        let english = with_locale(Locale::En, || {
+            formatted(TextKey::StatusLoading, &["a.png", "3 / 42"])
+        });
+        assert_eq!(english, "Loading: a.png | 3 / 42");
         // 少传参数时占位符必须原样留在界面上，而不是被静默吃掉：漏参是调用点的 bug，
         // 让它显眼比让它隐身好查。
-        assert_eq!(formatted(TextKey::StatusLoading, &[]), "Loading: {0} | {1}");
-        let conflict = formatted(TextKey::BindingsConflict, &["Previous image", "Next image"]);
+        let no_argument = with_locale(Locale::En, || formatted(TextKey::StatusLoading, &[]));
+        // 少传参数时占位符必须原样留在界面上，而不是被静默吃掉：漏参是调用点的 bug，
+        // 让它显眼比让它隐身好查。
+        assert_eq!(no_argument, "Loading: {0} | {1}");
+        let conflict = with_locale(Locale::En, || {
+            formatted(TextKey::BindingsConflict, &["Previous image", "Next image"])
+        });
         assert_eq!(
             conflict,
             "\u{201c}Previous image\u{201d} and \u{201c}Next image\u{201d} use the same key combination."
         );
         assert!(!conflict.contains('{'));
-        set_locale(Locale::ZhCn);
     }
 
+    /// 设计稿硬要求：右键菜单与主菜单里的同一项用一致的名称。两个语言各查一遍，
+    /// 因为两套表是分开的，只在中文下一致等于没查。
     #[test]
     fn menu_labels_match_between_entries() {
-        // 设计稿硬要求：右键菜单与主菜单里的同一项用一致的名称。
-        assert_eq!(t(TextKey::ContextFit), t(TextKey::MenuFitWindow));
-        assert_eq!(t(TextKey::ContextNative), t(TextKey::MenuNativePixels));
-        assert_eq!(t(TextKey::ContextRotate), t(TextKey::MenuRotateCw));
-        assert_eq!(t(TextKey::ContextCopy), t(TextKey::MenuCopyImage));
-        assert_eq!(t(TextKey::ContextRecycle), t(TextKey::MenuRecycle));
-        assert_eq!(t(TextKey::ContextJump), t(TextKey::JumpTitle));
-        assert_eq!(t(TextKey::ContextInfo), t(TextKey::InfoTitle));
-        set_locale(Locale::En);
-        assert_eq!(t(TextKey::ContextFit), t(TextKey::MenuFitWindow));
-        assert_eq!(t(TextKey::ContextRotate), t(TextKey::MenuRotateCw));
-        set_locale(Locale::ZhCn);
+        for locale in [Locale::ZhCn, Locale::En] {
+            with_locale(locale, || {
+                assert_eq!(t(TextKey::ContextFit), t(TextKey::MenuFitWindow));
+                assert_eq!(t(TextKey::ContextNative), t(TextKey::MenuNativePixels));
+                assert_eq!(t(TextKey::ContextRotate), t(TextKey::MenuRotateCw));
+                assert_eq!(t(TextKey::ContextCopy), t(TextKey::MenuCopyImage));
+                assert_eq!(t(TextKey::ContextRecycle), t(TextKey::MenuRecycle));
+                assert_eq!(t(TextKey::ContextPrevious), t(TextKey::ActionPrevious));
+                assert_eq!(t(TextKey::ContextNext), t(TextKey::ActionNext));
+                assert_eq!(t(TextKey::ContextFit), t(TextKey::ActionFit));
+                assert_eq!(t(TextKey::ContextNative), t(TextKey::ActionNative));
+                assert_eq!(t(TextKey::ContextRotate), t(TextKey::ActionRotateCw));
+                assert_eq!(t(TextKey::ContextCopy), t(TextKey::ActionCopy));
+                // 菜单项带省略号（"点下去还有窗口"），窗口标题不带。设计稿 §3.1 与 §10/§12
+                // 就是这个差别，所以这里断言的是"去掉省略号后同源"，不是字面相等。
+                assert_eq!(
+                    t(TextKey::ContextJump).trim_end_matches('…'),
+                    t(TextKey::JumpTitle)
+                );
+                assert_eq!(
+                    t(TextKey::ContextInfo).trim_end_matches('…'),
+                    t(TextKey::InfoTitle)
+                );
+                assert_eq!(t(TextKey::ContextJump), t(TextKey::MenuJumpToImage));
+                assert_eq!(t(TextKey::ContextInfo), t(TextKey::MenuImageInfo));
+            });
+        }
+    }
+
+    /// 设计稿硬要求：同一项命令在画布右键与主菜单里必须一字不差。这里比对的是**主菜单表实际
+    /// 取用的键**（`src/window/menu_bar.rs` 的行）与右键九项的键，两种语言各查一遍——两套表
+    /// 分开存放，只在中文下一致等于没查。键名不同但文案同源是允许的（主菜单用自己的 `Menu*` /
+    /// `Action*` 键），前提是这里钉住；漏一项就会漂移。
+    #[test]
+    fn menu_bar_labels_reuse_the_context_menu_wording() {
+        // (给用户看的名字, 主菜单用的键, 右键用的键)
+        let shared = [
+            ("适应窗口", TextKey::MenuFitWindow, TextKey::ContextFit),
+            (
+                "原始像素 1:1",
+                TextKey::MenuNativePixels,
+                TextKey::ContextNative,
+            ),
+            (
+                "顺时针旋转 90°",
+                TextKey::MenuRotateCw,
+                TextKey::ContextRotate,
+            ),
+            ("复制图片", TextKey::MenuCopyImage, TextKey::ContextCopy),
+            ("图片信息", TextKey::MenuImageInfo, TextKey::ContextInfo),
+            ("移入回收站", TextKey::MenuRecycle, TextKey::ContextRecycle),
+            ("上一张", TextKey::ActionPrevious, TextKey::ContextPrevious),
+            ("下一张", TextKey::ActionNext, TextKey::ContextNext),
+        ];
+        for (what, menu_key, context_key) in shared {
+            for locale in [Locale::ZhCn, Locale::En] {
+                with_locale(locale, || {
+                    assert_eq!(
+                        t(menu_key),
+                        t(context_key),
+                        "「{what}」在 {locale:?} 下主菜单与右键叫法不一致"
+                    );
+                });
+            }
+        }
     }
 
     #[test]
@@ -734,8 +1007,16 @@ mod tests {
             (TextKey::MenuReading, "R"),
         ] {
             let (zh, en) = text(key.0);
-            assert!(zh.contains(&format!("(&{})", key.1)), "{:?} 中文缺助记符", key.0);
-            assert!(en.contains(&format!("(&{})", key.1)), "{:?} 英文缺助记符", key.0);
+            assert!(
+                zh.contains(&format!("(&{})", key.1)),
+                "{:?} 中文缺助记符",
+                key.0
+            );
+            assert!(
+                en.contains(&format!("(&{})", key.1)),
+                "{:?} 英文缺助记符",
+                key.0
+            );
         }
     }
 
@@ -754,7 +1035,10 @@ mod tests {
     fn locale_round_trips_through_atomic_state() {
         set_locale(Locale::En);
         assert_eq!(current_locale(), Locale::En);
-        assert_eq!(t(TextKey::SettingsPageAppearance), "Appearance and language");
+        assert_eq!(
+            t(TextKey::SettingsPageAppearance),
+            "Appearance and language"
+        );
         set_locale(Locale::ZhCn);
         assert_eq!(t(TextKey::SettingsPageAppearance), "外观和语言");
     }

@@ -5,6 +5,7 @@ pub(crate) mod archive;
 mod cache;
 #[cfg(test)]
 pub(crate) mod dib_tests;
+pub(crate) mod exif;
 #[cfg(test)]
 pub(crate) mod formats_tests;
 mod gif;

@@ -3,7 +3,7 @@
 use super::*;
 use windows::Win32::{
     Foundation::HWND,
-    UI::WindowsAndMessaging::{KillTimer, MB_ICONINFORMATION, SetTimer},
+    UI::WindowsAndMessaging::{KillTimer, SetTimer},
 };
 
 pub(crate) const SLIDESHOW_TIMER: usize = 1;
@@ -120,50 +120,78 @@ fn slide_due(
     }
 }
 
-pub(super) fn show_info(context: &WindowContext, hwnd: HWND) {
-    let Some(path) = context.navigation.current_path.as_ref() else {
-        show_non_modal_error(hwnd, "请先打开图片");
-        return;
-    };
+/// 从当前导航与渲染状态拼出「图片信息」的目标快照。
+///
+/// 没有正在显示的图片时返回 `None`（调用方给标题栏提示，不弹空窗口）。压缩包成员用的是
+/// **解盘后的临时文件路径**：`src/image/archive.rs` 会把选中成员完整解到临时目录，
+/// 所以 EXIF 读取与普通文件走同一条路，不需要新的读成员通路。
+pub(super) fn info_target(context: &WindowContext) -> Option<crate::window::info::InfoTarget> {
+    let path = context.navigation.current_path.as_ref()?;
     let (size, scale) = context.shared.image_geometry(context.navigation.generation);
-    let format = path
+    let format_label = path
         .extension()
         .unwrap_or_default()
         .to_string_lossy()
         .to_ascii_uppercase();
-    let (name, bytes) = if let Some(archive) = &context.navigation.archive {
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    if let Some(archive) = &context.navigation.archive {
         let entry = &archive.reader.entries()[archive.index];
-        (
-            format!("{} · {}", archive.reader.source().display(), entry.name),
-            Some(entry.size),
-        )
-    } else {
-        (
-            path.display().to_string(),
-            std::fs::metadata(path).ok().map(|metadata| metadata.len()),
-        )
+        return Some(crate::window::info::InfoTarget {
+            generation: context.navigation.generation,
+            file_name,
+            location: archive.reader.source().display().to_string(),
+            archive_member: Some(entry.name.clone()),
+            source_path: path.clone(),
+            width: size.map_or(0, |(width, _)| width),
+            height: size.map_or(0, |(_, height)| height),
+            zoom_percent: scale.map_or(0, |scale| (scale * 100.0).round() as u32),
+            // 成员大小取中央目录的解压后长度，不是临时文件大小（两者对 Deflate 必然不同）。
+            file_size: Some(entry.size),
+            format_label,
+        });
+    }
+    Some(crate::window::info::InfoTarget {
+        generation: context.navigation.generation,
+        location: path
+            .parent()
+            .map(|parent| parent.display().to_string())
+            .unwrap_or_default(),
+        archive_member: None,
+        source_path: path.clone(),
+        width: size.map_or(0, |(width, _)| width),
+        height: size.map_or(0, |(_, height)| height),
+        zoom_percent: scale.map_or(0, |scale| (scale * 100.0).round() as u32),
+        file_size: std::fs::metadata(path).ok().map(|metadata| metadata.len()),
+        format_label,
+        file_name,
+    })
+}
+
+pub(super) fn show_info(context: &mut WindowContext, hwnd: HWND) {
+    let Some(target) = info_target(context) else {
+        show_non_modal_error(hwnd, crate::i18n::t(crate::i18n::TextKey::ErrorNoImage));
+        return;
     };
-    let mut text = format!("{name}\n格式：{format}");
-    use std::fmt::Write;
-    if let Some(bytes) = bytes {
-        let _ = write!(text, "\n文件大小：{bytes} 字节");
+    context.shared.animation_dialog(true);
+    let opened = crate::window::info::show(hwnd, context.info_window, &target);
+    super::end_dialog(context, hwnd);
+    match opened {
+        Ok(handle) => context.info_window = handle,
+        Err(error) => show_error(hwnd, &format!("无法打开图片信息：{error:#}")),
     }
-    if let (Some((width, height)), Some(scale)) = (size, scale) {
-        let _ = write!(
-            text,
-            "\n像素尺寸：{width} × {height}\n显示比例：{:.1}%",
-            scale * 100.0
-        );
+}
+
+/// 图片换了（或标题刷新了）之后，把新的代际与数据交给已打开的信息窗口。
+/// 没打开时是空操作，因此调用点可以无条件挂在"图片已呈现"这条路径上。
+pub(super) fn sync_info(context: &WindowContext) {
+    if context.info_window.is_none() {
+        return;
     }
-    let text: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
-    // SAFETY: owner 有效；文本缓冲在模态调用期间保持有效。
-    unsafe {
-        MessageBoxW(
-            Some(hwnd),
-            windows::core::PCWSTR(text.as_ptr()),
-            w!("图片信息"),
-            MB_OK | MB_ICONINFORMATION,
-        );
+    if let Some(target) = info_target(context) {
+        crate::window::info::update(context.info_window, &target);
     }
 }
 

@@ -1,0 +1,618 @@
+//! 各页面专属文案（设置、图片信息、跳转列表、空窗口、进度、错误、回收站确认）。
+//!
+//! 与 `src/i18n.rs` 的分工：那边放**跨入口共享**的词——菜单项、动作名、标题栏状态段，
+//! 因为它们要在右键、菜单条、按键设置三处保持一字不差，集中在同一张表才查得住；
+//! 这里放只在某一个页面出现的句子。两边走同一套 `Locale`、同一条 `t()` 取值路径。
+//!
+//! 键名按 `<页面>.<元素>` 命名。`{0}`/`{1}` 是占位符，中英两侧的占位数由单测比对。
+
+use crate::i18n::Locale;
+
+/// 页面文案键。变体顺序与 `pair()` 一致即可，不要求与页面顺序相同。
+// 与 `i18n::TextKey` 同理：这是完整清单，`p()` 只按传入的键取值，还没接进页面的键在正式构建里
+// 没有构造点。删掉即丢已定稿的句子，所以放过 dead_code 判定；覆盖关系由 `ALL` 与
+// `every_page_key_is_listed_once` / `both_languages_are_filled_for_pages` 在测试构建里钉住。
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PageKey {
+    // 设置 · 外观和语言
+    SettingsAppTheme,
+    SettingsDisplayLanguage,
+    SettingsAccentNote,
+    SettingsApplyNote,
+    // 设置 · 默认应用
+    SettingsDefaultsHeading,
+    SettingsDefaultsNote,
+    SettingsConfirmInWindows,
+    SettingsFilterOther,
+    SettingsAssociationLoading,
+    SettingsAssociationFailed,
+    SettingsExplorerNote,
+    SettingsExplorerAdded,
+    SettingsExplorerRemoved,
+    SettingsExplorerBlocked,
+    // 图片信息
+    InfoBasicDetails,
+    InfoSummary,
+    InfoExifHeading,
+    InfoSampleBadge,
+    InfoGroupCamera,
+    InfoGroupCapture,
+    InfoGroupImage,
+    InfoManufacturer,
+    InfoCameraModel,
+    InfoFlash,
+    InfoWhiteBalance,
+    InfoColorSpace,
+    InfoOrientation,
+    InfoSoftware,
+    InfoCopyright,
+    InfoArchive,
+    InfoFileLocation,
+    InfoOther,
+    InfoLocation,
+    InfoNoFields,
+    InfoPrivacyNote,
+    InfoCoordValue,
+    // 跳转与最近
+    JumpFilter,
+    JumpListLabel,
+    JumpTryShorter,
+    JumpFolderEmpty,
+    JumpOpenOtherFolder,
+    JumpClearFilter,
+    JumpTotal,
+    JumpShown,
+    JumpFound,
+    JumpTotalImages,
+    JumpCurrent,
+    JumpFullName,
+    JumpFullPath,
+    RecentListLabel,
+    RecentTotal,
+    RecentNone,
+    RecentNoneHint,
+    RecentOpened,
+    RecentNoOther,
+    RecentNoParent,
+    // 空窗口与标题栏
+    EmptyHeading,
+    EmptyFolderHeading,
+    EmptyArchiveHint,
+    EmptySelectFile,
+    EmptyOpenAnother,
+    TitleNoImages,
+    // 加载与播放
+    StatusOpening,
+    StatusReadingData,
+    StatusFirstPage,
+    StatusScanning,
+    StatusVerifying,
+    StatusSyncing,
+    StatusWaitingDisk,
+    StatusProgressValue,
+    UnitRows,
+    UnitTiles,
+    UnitImages,
+    UnitFrames,
+    StatusDismiss,
+    StatusPlaying,
+    PlaybackGroup,
+    PlaybackPause,
+    PlaybackResume,
+    // 失败反馈
+    ErrorImageHeading,
+    ErrorImageSummary,
+    ErrorFolderHeading,
+    ErrorCopyHeading,
+    ErrorCopyHint,
+    ErrorDetails,
+    ErrorCause,
+    ErrorDismiss,
+    ErrorNextImage,
+    ErrorPreviousImage,
+    ErrorBackToViewer,
+    ErrorDecodeDetail,
+    ErrorFolderDetail,
+    ErrorCopyDetail,
+    // 标题栏与错误提示（app 层）
+    TitleOpening,
+    TitleFolderEmptied,
+    ErrorStartupArgument,
+    ErrorCommandLineOpen,
+    ErrorUnsupportedFormat,
+    ErrorSettingsOpen,
+    ErrorInputSettings,
+    ErrorExplorerUpdate,
+    ErrorOpenFile,
+    ErrorNothingToCopyLong,
+    ErrorSortSave,
+    ErrorFolderOpen,
+    ErrorChoiceOpen,
+    ErrorInfoOpen,
+    ErrorBoundaryOpen,
+    ErrorMenuRebuild,
+    // 回收站确认
+    RecycleLocation,
+    RecycleConsequence,
+    RecycleArchiveTitle,
+    RecycleArchiveBody,
+    // 图片信息 · 文件段开关（表尾追加：设计稿 §12 的 `details/summary` 只有收起态措辞，
+    // 原生按钮要随展开态改字，照 `i18n` 里 GPS 开关那一对的写法补齐两态）
+    InfoBasicExpand,
+    InfoBasicCollapse,
+}
+
+/// 页面键的全部成员，供文案自检遍历。
+///
+/// 只在测试构建里存在：它是「两张语言的页面文案是否逐键填满」这类交叉用例的守卫，
+/// 运行时取值一律走 `p()` 的 match，不遍历这份清单。
+#[cfg(test)]
+pub(crate) const ALL: &[PageKey] = &[
+    PageKey::SettingsAppTheme,
+    PageKey::SettingsDisplayLanguage,
+    PageKey::SettingsAccentNote,
+    PageKey::SettingsApplyNote,
+    PageKey::SettingsDefaultsHeading,
+    PageKey::SettingsDefaultsNote,
+    PageKey::SettingsConfirmInWindows,
+    PageKey::SettingsFilterOther,
+    PageKey::SettingsAssociationLoading,
+    PageKey::SettingsAssociationFailed,
+    PageKey::SettingsExplorerNote,
+    PageKey::SettingsExplorerAdded,
+    PageKey::SettingsExplorerRemoved,
+    PageKey::SettingsExplorerBlocked,
+    PageKey::InfoBasicDetails,
+    PageKey::InfoSummary,
+    PageKey::InfoExifHeading,
+    PageKey::InfoSampleBadge,
+    PageKey::InfoGroupCamera,
+    PageKey::InfoGroupCapture,
+    PageKey::InfoGroupImage,
+    PageKey::InfoManufacturer,
+    PageKey::InfoCameraModel,
+    PageKey::InfoFlash,
+    PageKey::InfoWhiteBalance,
+    PageKey::InfoColorSpace,
+    PageKey::InfoOrientation,
+    PageKey::InfoSoftware,
+    PageKey::InfoCopyright,
+    PageKey::InfoArchive,
+    PageKey::InfoFileLocation,
+    PageKey::InfoOther,
+    PageKey::InfoLocation,
+    PageKey::InfoNoFields,
+    PageKey::InfoPrivacyNote,
+    PageKey::InfoCoordValue,
+    PageKey::JumpFilter,
+    PageKey::JumpListLabel,
+    PageKey::JumpTryShorter,
+    PageKey::JumpFolderEmpty,
+    PageKey::JumpOpenOtherFolder,
+    PageKey::JumpClearFilter,
+    PageKey::JumpTotal,
+    PageKey::JumpShown,
+    PageKey::JumpFound,
+    PageKey::JumpTotalImages,
+    PageKey::JumpCurrent,
+    PageKey::JumpFullName,
+    PageKey::JumpFullPath,
+    PageKey::RecentListLabel,
+    PageKey::RecentTotal,
+    PageKey::RecentNone,
+    PageKey::RecentNoneHint,
+    PageKey::RecentOpened,
+    PageKey::RecentNoOther,
+    PageKey::RecentNoParent,
+    PageKey::EmptyHeading,
+    PageKey::EmptyFolderHeading,
+    PageKey::EmptyArchiveHint,
+    PageKey::EmptySelectFile,
+    PageKey::EmptyOpenAnother,
+    PageKey::TitleNoImages,
+    PageKey::StatusOpening,
+    PageKey::StatusReadingData,
+    PageKey::StatusFirstPage,
+    PageKey::StatusScanning,
+    PageKey::StatusVerifying,
+    PageKey::StatusSyncing,
+    PageKey::StatusWaitingDisk,
+    PageKey::StatusProgressValue,
+    PageKey::UnitRows,
+    PageKey::UnitTiles,
+    PageKey::UnitImages,
+    PageKey::UnitFrames,
+    PageKey::StatusDismiss,
+    PageKey::StatusPlaying,
+    PageKey::PlaybackGroup,
+    PageKey::PlaybackPause,
+    PageKey::PlaybackResume,
+    PageKey::ErrorImageHeading,
+    PageKey::ErrorImageSummary,
+    PageKey::ErrorFolderHeading,
+    PageKey::ErrorCopyHeading,
+    PageKey::ErrorCopyHint,
+    PageKey::ErrorDetails,
+    PageKey::ErrorCause,
+    PageKey::ErrorDismiss,
+    PageKey::ErrorNextImage,
+    PageKey::ErrorPreviousImage,
+    PageKey::ErrorBackToViewer,
+    PageKey::ErrorDecodeDetail,
+    PageKey::ErrorFolderDetail,
+    PageKey::ErrorCopyDetail,
+    PageKey::TitleOpening,
+    PageKey::TitleFolderEmptied,
+    PageKey::ErrorStartupArgument,
+    PageKey::ErrorCommandLineOpen,
+    PageKey::ErrorUnsupportedFormat,
+    PageKey::ErrorSettingsOpen,
+    PageKey::ErrorInputSettings,
+    PageKey::ErrorExplorerUpdate,
+    PageKey::ErrorOpenFile,
+    PageKey::ErrorNothingToCopyLong,
+    PageKey::ErrorSortSave,
+    PageKey::ErrorFolderOpen,
+    PageKey::ErrorChoiceOpen,
+    PageKey::ErrorInfoOpen,
+    PageKey::ErrorBoundaryOpen,
+    PageKey::ErrorMenuRebuild,
+    PageKey::RecycleLocation,
+    PageKey::RecycleConsequence,
+    PageKey::RecycleArchiveTitle,
+    PageKey::RecycleArchiveBody,
+    PageKey::InfoBasicExpand,
+    PageKey::InfoBasicCollapse,
+];
+
+impl PageKey {
+    /// 逐键返回中英两份。文案取自设计稿 `6c4a1e61` 的实测抽取（DESIGN-SPEC.md 各节表格），
+    /// 其中演示专用（样片名、`示例数据` 角标）在原生实现里含义不同的，按产品语义重写并注明。
+    fn pair(self) -> (&'static str, &'static str) {
+        use PageKey as P;
+        match self {
+            P::SettingsAppTheme => ("应用主题", "App theme"),
+            P::SettingsDisplayLanguage => ("界面语言", "Display language"),
+            P::SettingsAccentNote => (
+                "选中项和键盘焦点使用系统强调色。",
+                "Selection and keyboard focus use the system accent color.",
+            ),
+            P::SettingsApplyNote => ("改动立即生效，不需要点确定。", "Changes apply immediately."),
+            P::SettingsDefaultsHeading => ("默认看图应用", "Default image viewer"),
+            P::SettingsDefaultsNote => (
+                "下面是这些格式当前由哪个应用打开，取 Windows 的实际结果。",
+                "These are the apps Windows currently opens each format with.",
+            ),
+            P::SettingsConfirmInWindows => ("在 Windows 中确认…", "Confirm in Windows…"),
+            P::SettingsFilterOther => ("仅看其他或未知", "Other or unknown only"),
+            P::SettingsAssociationLoading => ("正在查询…", "Checking…"),
+            P::SettingsAssociationFailed => (
+                "查不到当前由哪个应用打开。",
+                "Could not tell which app opens it.",
+            ),
+            P::SettingsExplorerNote => (
+                "在资源管理器里右键点击图片即可使用。",
+                "You will see it when you right-click an image in File Explorer.",
+            ),
+            P::SettingsExplorerAdded => (
+                "已添加「用 Pixstride 打开」。Windows 11 请先选「显示更多选项」。",
+                "Added \u{201c}Open with Pixstride\u{201d}. On Windows 11, choose \u{201c}Show more options\u{201d} first.",
+            ),
+            P::SettingsExplorerRemoved => (
+                "已移除资源管理器右键入口。",
+                "Removed the File Explorer right-click entry.",
+            ),
+            P::SettingsExplorerBlocked => (
+                "某个后缀上的同名入口属于其他程序，未改动它。",
+                "An entry with the same name on one extension belongs to another program, so it was left alone.",
+            ),
+            P::InfoBasicDetails => ("文件信息", "File information"),
+            P::InfoSummary => ("{0} × {1} · {2}", "{0} × {1} · {2}"),
+            P::InfoExifHeading => ("EXIF", "EXIF"),
+            P::InfoSampleBadge => ("本机读取", "Read locally"),
+            P::InfoGroupCamera => ("相机与镜头", "Camera & lens"),
+            P::InfoGroupCapture => ("拍摄参数", "Capture settings"),
+            P::InfoGroupImage => ("图像属性", "Image properties"),
+            P::InfoManufacturer => ("制造商", "Manufacturer"),
+            P::InfoCameraModel => ("相机型号", "Camera model"),
+            P::InfoFlash => ("闪光灯", "Flash"),
+            P::InfoWhiteBalance => ("白平衡", "White balance"),
+            P::InfoColorSpace => ("色彩空间", "Color space"),
+            P::InfoOrientation => ("EXIF 方向", "EXIF orientation"),
+            P::InfoSoftware => ("处理软件", "Software"),
+            P::InfoCopyright => ("版权", "Copyright"),
+            P::InfoArchive => ("压缩包", "Archive"),
+            P::InfoFileLocation => ("文件位置", "File location"),
+            P::InfoOther => ("其他元数据", "Other metadata"),
+            P::InfoLocation => ("拍摄位置", "Location"),
+            P::InfoNoFields => (
+                "没有可显示的拍摄字段。",
+                "There are no camera fields to show.",
+            ),
+            P::InfoPrivacyNote => ("文件只在本机读取", "Files stay on this device"),
+            P::InfoCoordValue => ("{0}, {1}", "{0}, {1}"),
+            P::JumpFilter => ("筛选文件名", "Filter by Filename"),
+            P::JumpListLabel => ("图片", "Images"),
+            P::JumpTryShorter => ("试试更短的文件名。", "Try a shorter filename."),
+            P::JumpFolderEmpty => ("这个文件夹没有图片", "No images in this folder"),
+            P::JumpOpenOtherFolder => (
+                "打开其他文件夹继续浏览。",
+                "Open another folder to keep browsing.",
+            ),
+            P::JumpClearFilter => ("清除筛选", "Clear filter"),
+            P::JumpTotal => ("共 {0} 张", "{0} in total"),
+            P::JumpShown => ("{0} / {1} 张", "{0} / {1} images"),
+            P::JumpFound => ("找到 {0} 张图片", "{0} images found"),
+            P::JumpTotalImages => ("共 {0} 张图片", "{0} images in total"),
+            P::JumpCurrent => ("当前", "Current"),
+            P::JumpFullName => ("完整名称", "Full Name"),
+            P::JumpFullPath => ("完整路径", "Full Path"),
+            P::RecentListLabel => ("最近浏览的文件夹", "Recently Visited Folders"),
+            P::RecentTotal => ("共 {0} 个文件夹", "{0} folders total"),
+            P::RecentNone => ("还没有浏览记录", "No browsing history yet"),
+            P::RecentNoneHint => (
+                "打开一张图片后，可以从这里回到它所在的文件夹。",
+                "After opening an image, you can return to its folder from here.",
+            ),
+            P::RecentOpened => ("已打开「{0}」", "Opened \u{201c}{0}\u{201d}"),
+            P::RecentNoOther => (
+                "这个方向没有其他图片文件夹",
+                "There is no other image folder in that direction.",
+            ),
+            P::RecentNoParent => (
+                "上级目录没有可浏览的图片",
+                "The parent folder has no images to browse.",
+            ),
+            P::EmptyHeading => ("打开一张图片", "Open an image"),
+            P::EmptyFolderHeading => (
+                "这个文件夹里没有可浏览的图片",
+                "No browsable images in this folder.",
+            ),
+            P::EmptyArchiveHint => (
+                "也可以打开 ZIP 或 CBZ 漫画压缩包。",
+                "You can also open ZIP or CBZ comic archives.",
+            ),
+            P::EmptySelectFile => ("选择文件…", "Select file…"),
+            P::EmptyOpenAnother => ("打开其他文件…", "Open another file…"),
+            P::TitleNoImages => ("{0} | 没有可浏览的图片", "{0} | No images to browse"),
+            P::StatusOpening => ("正在打开图片", "Opening image"),
+            P::StatusReadingData => ("正在读取图像数据", "Reading image data"),
+            P::StatusFirstPage => ("正在读取第一页", "Reading the first page"),
+            P::StatusScanning => ("正在扫描图片", "Scanning image"),
+            P::StatusVerifying => ("正在校验分块", "Verifying tiles"),
+            P::StatusSyncing => ("正在同步缓存", "Syncing cache"),
+            P::StatusWaitingDisk => ("等待写入磁盘", "Waiting for the disk"),
+            P::StatusProgressValue => ("{0} / {1} {2}", "{0} / {1} {2}"),
+            P::UnitRows => ("行", "rows"),
+            P::UnitTiles => ("块", "tiles"),
+            P::UnitImages => ("张", "images"),
+            P::UnitFrames => ("帧", "frames"),
+            P::StatusDismiss => ("收起进度提示", "Hide progress"),
+            P::StatusPlaying => ("播放中", "Playing"),
+            P::PlaybackGroup => ("动画播放控制", "Animation playback controls."),
+            P::PlaybackPause => ("暂停播放", "Pause playback."),
+            P::PlaybackResume => ("继续播放", "Resume playback."),
+            P::ErrorImageHeading => ("这张图片无法打开", "Unable to open this image."),
+            P::ErrorImageSummary => (
+                "{0} · 图像数据无法读取",
+                "{0} · Image data could not be read",
+            ),
+            P::ErrorFolderHeading => ("无法读取文件夹", "Unable to read folder."),
+            P::ErrorCopyHeading => ("现在还不能复制这张图", "Cannot copy this image right now."),
+            P::ErrorCopyHint => (
+                "等图片显示完整后，再试一次。",
+                "Wait for the image to fully load, then try again.",
+            ),
+            P::ErrorDetails => ("错误详情", "Error Details."),
+            P::ErrorCause => ("查看原因", "View cause."),
+            P::ErrorDismiss => ("关闭提示", "Dismiss"),
+            P::ErrorNextImage => ("查看下一张", "View next image."),
+            P::ErrorPreviousImage => ("查看上一张", "View previous image."),
+            P::ErrorBackToViewer => ("返回看图", "Back to viewer."),
+            P::ErrorDecodeDetail => (
+                "读取「{0}」的图像数据时失败。可以用其他程序检查原文件是否完整。",
+                "Could not read image data from \u{201c}{0}\u{201d}. Check the original file with another program.",
+            ),
+            P::ErrorFolderDetail => (
+                "扫描目录「{0}」时无法访问该路径。请在资源管理器确认文件夹是否仍存在。",
+                "Cannot access \u{201c}{0}\u{201d}. Check that the folder still exists in File Explorer.",
+            ),
+            P::ErrorCopyDetail => (
+                "当前画面还没有可复制的像素。大图仍在构建时，复制命令也会返回这个提示。",
+                "No copyable pixels are available in the current frame yet. The copy command also returns this message while a large image is still loading.",
+            ),
+            P::TitleOpening => ("正在打开：{0}", "Opening: {0}"),
+            P::TitleFolderEmptied => (
+                "目录已空：最后一张图片已移入回收站",
+                "Folder is empty: the last image moved to the Recycle Bin",
+            ),
+            P::ErrorStartupArgument => (
+                "Pixstride 一次只接受一个图片路径参数。",
+                "Pixstride takes one image path argument at a time.",
+            ),
+            P::ErrorCommandLineOpen => (
+                "无法打开命令行图片：{0}",
+                "Could not open the image from the command line: {0}",
+            ),
+            P::ErrorUnsupportedFormat => (
+                "不支持该文件格式：{0}（支持 JPEG、PNG、BMP、GIF、WebP、APNG、ICO、TIFF，以及依赖系统组件的 AVIF/HEIC；压缩包可用 ZIP/CBZ）",
+                "Format not supported: {0} (JPEG, PNG, BMP, GIF, WebP, APNG, ICO and TIFF are supported, plus AVIF/HEIC through system codecs; ZIP and CBZ archives can be browsed)",
+            ),
+            P::ErrorSettingsOpen => ("无法打开设置：{0}", "Could not open Settings: {0}"),
+            P::ErrorInputSettings => (
+                "无法修改输入设置：{0}",
+                "Could not change the input settings: {0}",
+            ),
+            P::ErrorExplorerUpdate => (
+                "无法更新右键打开入口：{0}",
+                "Could not update the right-click Open entry: {0}",
+            ),
+            P::ErrorOpenFile => ("无法打开图片：{0}", "Could not open the image: {0}"),
+            P::ErrorNothingToCopyLong => (
+                "没有可复制的画面：等图片显示出来之后再按 Ctrl+C（大图仍在构建时也还没有可复制的像素）",
+                "Nothing to copy yet: wait for the image to appear, then press Ctrl+C (a large image that is still building has no copyable pixels either)",
+            ),
+            P::ErrorSortSave => (
+                "无法保存排序设置：{0}",
+                "Could not save the sort order: {0}",
+            ),
+            P::ErrorFolderOpen => ("无法打开文件夹：{0}", "Could not open the folder: {0}"),
+            P::ErrorChoiceOpen => ("无法打开选择列表：{0}", "Could not open the list: {0}"),
+            P::ErrorInfoOpen => ("无法打开图片信息：{0}", "Could not open Image info: {0}"),
+            P::ErrorBoundaryOpen => (
+                "无法打开翻图选项：{0}",
+                "Could not open the navigation options: {0}",
+            ),
+            P::ErrorMenuRebuild => (
+                "菜单没能按新语言重建：{0}",
+                "The menu could not be rebuilt in the new language: {0}",
+            ),
+            P::RecycleLocation => ("位置", "Location"),
+            P::RecycleConsequence => (
+                "之后可以从 Windows 回收站还原。",
+                "You can restore it from the Windows Recycle Bin later.",
+            ),
+            P::RecycleArchiveTitle => ("压缩包内的图片只读", "Images in archives are read-only"),
+            P::RecycleArchiveBody => (
+                "可以查看或复制这张图片。",
+                "You can view or copy this image.",
+            ),
+            P::InfoBasicExpand => ("展开文件信息", "Show file info"),
+            P::InfoBasicCollapse => ("收起文件信息", "Hide file info"),
+        }
+    }
+}
+
+/// 页面文案取值。与 `i18n::t` 同一套语言状态，切换语言后立即生效。
+pub(crate) fn p(key: PageKey) -> &'static str {
+    let (zh, en) = key.pair();
+    if crate::i18n::current_locale() == Locale::En {
+        en
+    } else {
+        zh
+    }
+}
+
+/// 带参数的页面文案。
+pub(crate) fn formatted(key: PageKey, arguments: &[&str]) -> String {
+    let mut result = p(key).to_owned();
+    for (index, argument) in arguments.iter().enumerate() {
+        result = result.replace(&format!("{{{index}}}"), argument);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::with_locale;
+
+    #[test]
+    fn every_page_key_is_listed_once() {
+        for &key in ALL {
+            let repeats = ALL.iter().filter(|other| **other == key).count();
+            assert_eq!(repeats, 1, "{key:?} 在 ALL 里登记了多次");
+        }
+    }
+
+    #[test]
+    fn both_languages_are_filled_for_pages() {
+        for &key in ALL {
+            let (zh, en) = key.pair();
+            assert!(!zh.trim().is_empty(), "{key:?} 缺中文");
+            assert!(!en.trim().is_empty(), "{key:?} 缺英文");
+            // 允许两侧同字的只有：品牌与技术名（EXIF）、以及纯占位符模板
+            // （`{0} × {1} · {2}`、`{0}, {1}` 这种没有词形的排版串）。
+            if zh == en {
+                assert!(
+                    matches!(
+                        key,
+                        PageKey::InfoExifHeading
+                            | PageKey::InfoSummary
+                            | PageKey::InfoCoordValue
+                            | PageKey::StatusProgressValue
+                    ),
+                    "{key:?} 中英完全一样，八成是没翻"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn page_placeholders_line_up_between_languages() {
+        for &key in ALL {
+            let (zh, en) = key.pair();
+            for index in 0..3 {
+                let marker = format!("{{{index}}}");
+                assert_eq!(
+                    zh.matches(&marker).count(),
+                    en.matches(&marker).count(),
+                    "{key:?} 的 {marker} 占位数中英不一致"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn formatting_fills_every_page_placeholder() {
+        with_locale(Locale::En, || {
+            let summary = formatted(PageKey::InfoSummary, &["764", "508", "110.1 KiB"]);
+            assert_eq!(summary, "764 × 508 · 110.1 KiB");
+            let progress = formatted(PageKey::StatusProgressValue, &["13,760", "32,768", "rows"]);
+            assert_eq!(progress, "13,760 / 32,768 rows");
+            assert!(!progress.contains('{'));
+        });
+        with_locale(Locale::ZhCn, || {
+            assert_eq!(
+                formatted(PageKey::TitleNoImages, &["山路选集.cbz"]),
+                "山路选集.cbz | 没有可浏览的图片"
+            );
+            // 数字与文件名不翻译，只有单位与连接词翻。
+            assert_eq!(
+                formatted(
+                    PageKey::StatusProgressValue,
+                    &["384", "1,536", t_unit(PageKey::UnitTiles)]
+                ),
+                "384 / 1,536 块"
+            );
+        });
+    }
+
+    /// 单位词单独取一次，避免把「行/块/张/帧」写死在断言里导致改文案就误红。
+    fn t_unit(key: PageKey) -> &'static str {
+        p(key)
+    }
+
+    /// 空窗口的两个按钮文案不能共用一条资源：设计稿明确 `尚未打开` 是「选择文件…」，
+    /// `目录已空` 是「打开其他文件…」，合并成一条就等于丢了一个状态。
+    #[test]
+    fn empty_state_buttons_stay_distinct() {
+        for locale in [Locale::ZhCn, Locale::En] {
+            with_locale(locale, || {
+                assert_ne!(p(PageKey::EmptySelectFile), p(PageKey::EmptyOpenAnother));
+                assert_ne!(p(PageKey::EmptyHeading), p(PageKey::EmptyFolderHeading));
+            });
+        }
+    }
+
+    /// 信息页的四种读取态必须是四句不同的话，否则「读不到」和「没有」在界面上无法区分。
+    #[test]
+    fn info_states_are_four_distinct_messages() {
+        for locale in [Locale::ZhCn, Locale::En] {
+            with_locale(locale, || {
+                // 四种读取态的文案键在 i18n 侧（跨入口共享），这里跨表取值要用 t() 而不是 p()。
+                let texts = [
+                    crate::i18n::t(crate::i18n::TextKey::InfoReading),
+                    crate::i18n::t(crate::i18n::TextKey::InfoNoCapture),
+                    crate::i18n::t(crate::i18n::TextKey::InfoBrokenCapture),
+                    crate::i18n::t(crate::i18n::TextKey::InfoPartialCapture),
+                ];
+                for (left, right) in texts.iter().zip(texts.iter().skip(1)) {
+                    assert_ne!(left, right, "{locale:?} 下两种读取态文案相同");
+                }
+                assert_ne!(p(PageKey::InfoNoFields), p(PageKey::InfoPrivacyNote));
+            });
+        }
+    }
+}

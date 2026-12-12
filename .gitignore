@@ -35,3 +35,4 @@ __pycache__/
 
 # Do not ignore image extensions: assets/ and tests/fixtures/ may contain
 # small, licensed, reviewed images. Never place private or stress images there.
+.alma-snapshots

@@ -113,25 +113,31 @@ fn slow_navigation_titles_follow_the_latest_target_and_clear_after_present() -> 
     assert_eq!(context.navigation.loading_title_due, Some(due));
     refresh_loading_title(&mut context, window.0, due - Duration::from_millis(1));
     assert!(window.title().starts_with("Pixstride — a.jpg | "));
-    refresh_loading_title(&mut context, window.0, due);
-    assert_eq!(window.title(), "Pixstride — 正在加载：c.bmp | 3/3");
+    // 这条断言比对的是界面文字，必须钉住语言：并发跑的文案用例会临时切 locale，
+    // 不包这层就会出现"只有全套件一起跑才红"的偶发结果。
+    crate::i18n::with_locale(crate::i18n::Locale::ZhCn, || {
+        refresh_loading_title(&mut context, window.0, due);
+        assert_eq!(window.title(), "Pixstride — 正在加载：c.bmp | 3 / 3");
 
-    let target = context.navigation.generation;
-    shared.record_presented_generation(target);
-    refresh_presented_title(&mut context, window.0);
-    assert!(window.title().starts_with("Pixstride — c.bmp | "));
-    assert!(!window.title().contains("正在加载"));
+        let target = context.navigation.generation;
+        shared.record_presented_generation(target);
+        refresh_presented_title(&mut context, window.0);
+        assert!(window.title().starts_with("Pixstride — c.bmp | "));
+        assert!(!window.title().contains("正在加载"));
+    });
 
     navigate(&mut context, &loader, -1);
     let quick_due = context
         .navigation
         .loading_title_due
         .context("翻图未安排加载提示")?;
-    shared.record_presented_generation(context.navigation.generation);
-    refresh_presented_title(&mut context, window.0);
-    refresh_loading_title(&mut context, window.0, quick_due);
-    assert!(window.title().starts_with("Pixstride — b.png | "));
-    assert!(!window.title().contains("正在加载"));
+    crate::i18n::with_locale(crate::i18n::Locale::ZhCn, || {
+        shared.record_presented_generation(context.navigation.generation);
+        refresh_presented_title(&mut context, window.0);
+        refresh_loading_title(&mut context, window.0, quick_due);
+        assert!(window.title().starts_with("Pixstride — b.png | "));
+        assert!(!window.title().contains("正在加载"));
+    });
     release.send(())?;
     Ok(())
 }

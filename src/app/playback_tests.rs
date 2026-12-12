@@ -84,6 +84,10 @@ fn release_gif_playback_viewer() -> Result<()> {
         preferences: Default::default(),
         reader: Default::default(),
         input: Default::default(),
+        appearance: crate::theme::ResolvedAppearance::default(),
+        info_window: None,
+        notices: Default::default(),
+        alert: None,
         action: None,
         navigation: UiNavigation::default(),
     });
@@ -274,6 +278,10 @@ fn release_animation_stale_underflow() -> Result<()> {
         preferences: Default::default(),
         reader: Default::default(),
         input: Default::default(),
+        appearance: crate::theme::ResolvedAppearance::default(),
+        info_window: None,
+        notices: Default::default(),
+        alert: None,
         action: None,
         navigation: UiNavigation::default(),
     });
@@ -360,6 +368,10 @@ fn release_gif_playback_profile() -> Result<()> {
         preferences: Default::default(),
         reader: Default::default(),
         input: Default::default(),
+        appearance: crate::theme::ResolvedAppearance::default(),
+        info_window: None,
+        notices: Default::default(),
+        alert: None,
         action: None,
         navigation: UiNavigation::default(),
     });

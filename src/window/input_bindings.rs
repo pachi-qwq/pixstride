@@ -7,7 +7,7 @@ use std::{fs, path::PathBuf};
 use anyhow::{Context, Result};
 use windows::Win32::Foundation::HWND;
 
-use crate::{app::WindowAction, settings::user_state_dir};
+use crate::{app::WindowAction, i18n::TextKey, settings::user_state_dir};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct KeyChord {
@@ -26,153 +26,178 @@ enum Assignment {
 
 struct ActionSpec {
     id: &'static str,
-    label: &'static str,
+    /// 动作名的唯一来源。右键菜单、主菜单与本表共用同一个 `TextKey`，所以「同一个动作在
+    /// 两处叫不同名字」在结构上写不出来；中文写法以 `src/i18n.rs` 的表为准。
+    label: TextKey,
     default_key: &'static str,
     action: WindowAction,
     repeats: bool,
 }
 
+impl ActionSpec {
+    /// 表里 `default_key` 字面量解析出的内置默认组合键 —— 「默认键是什么」只由这条字符串回答一次。
+    /// 解析与格式化共用 `dialog` 里的一对函数，菜单显示与反查就不会各说一套。
+    fn default_chord(&self) -> Option<KeyChord> {
+        dialog::chord_from_label(self.default_key)
+    }
+}
+
 const ACTIONS: &[ActionSpec; 20] = &[
     ActionSpec {
         id: "open",
-        label: "打开图片",
+        label: TextKey::ActionOpen,
         default_key: "Ctrl+O",
         action: WindowAction::Open,
         repeats: false,
     },
     ActionSpec {
         id: "previous",
-        label: "上一张",
+        label: TextKey::ActionPrevious,
         default_key: "左方向键",
         action: WindowAction::Previous,
         repeats: true,
     },
     ActionSpec {
         id: "next",
-        label: "下一张",
+        label: TextKey::ActionNext,
         default_key: "右方向键",
         action: WindowAction::Next,
         repeats: true,
     },
     ActionSpec {
         id: "first",
-        label: "第一张",
+        label: TextKey::ActionFirst,
         default_key: "Home",
         action: WindowAction::First,
         repeats: false,
     },
     ActionSpec {
         id: "last",
-        label: "最后一张",
+        label: TextKey::ActionLast,
         default_key: "End",
         action: WindowAction::Last,
         repeats: false,
     },
     ActionSpec {
         id: "page_previous",
-        label: "向前跳十张",
+        label: TextKey::ActionPagePrevious,
         default_key: "Page Up",
         action: WindowAction::PagePrevious,
         repeats: true,
     },
     ActionSpec {
         id: "page_next",
-        label: "向后跳十张",
+        label: TextKey::ActionPageNext,
         default_key: "Page Down",
         action: WindowAction::PageNext,
         repeats: true,
     },
     ActionSpec {
         id: "fit",
-        label: "适应窗口",
+        label: TextKey::ActionFit,
         default_key: "F",
         action: WindowAction::Fit,
         repeats: false,
     },
     ActionSpec {
         id: "native",
-        label: "原始像素 1:1",
+        label: TextKey::ActionNative,
         default_key: "1",
         action: WindowAction::NativePixels,
         repeats: false,
     },
     ActionSpec {
         id: "zoom_in",
-        label: "放大",
+        label: TextKey::ActionZoomIn,
         default_key: "+",
         action: WindowAction::ZoomIn,
         repeats: true,
     },
     ActionSpec {
         id: "zoom_out",
-        label: "缩小",
+        label: TextKey::ActionZoomOut,
         default_key: "-",
         action: WindowAction::ZoomOut,
         repeats: true,
     },
     ActionSpec {
         id: "reset_view",
-        label: "重置视图",
+        label: TextKey::ActionResetView,
         default_key: "0",
         action: WindowAction::ResetView,
         repeats: false,
     },
     ActionSpec {
         id: "mirror",
-        label: "水平镜像",
+        label: TextKey::ActionMirror,
         default_key: "H",
         action: WindowAction::FlipHorizontal,
         repeats: false,
     },
     ActionSpec {
         id: "rotate_cw",
-        label: "顺时针旋转",
+        label: TextKey::ActionRotateCw,
         default_key: "R",
         action: WindowAction::RotateClockwise,
         repeats: false,
     },
     ActionSpec {
         id: "rotate_ccw",
-        label: "逆时针旋转",
+        label: TextKey::ActionRotateCcw,
         default_key: "Shift+R",
         action: WindowAction::RotateCounterClockwise,
         repeats: false,
     },
     ActionSpec {
         id: "copy",
-        label: "复制图片",
+        label: TextKey::ActionCopy,
         default_key: "Ctrl+C",
         action: WindowAction::CopyImage,
         repeats: false,
     },
     ActionSpec {
         id: "animation",
-        label: "暂停 / 继续播放",
+        label: TextKey::ActionAnimation,
         default_key: "空格",
         action: WindowAction::ToggleAnimation,
         repeats: false,
     },
     ActionSpec {
         id: "frame_previous",
-        label: "上一帧",
+        label: TextKey::ActionFramePrevious,
         default_key: ",",
         action: WindowAction::FrameStepBackward,
         repeats: false,
     },
     ActionSpec {
         id: "sample",
-        label: "切换取样",
+        label: TextKey::ActionSample,
         default_key: "N",
         action: WindowAction::ToggleSampling,
         repeats: false,
     },
     ActionSpec {
         id: "frame_next",
-        label: "下一帧",
+        label: TextKey::ActionFrameNext,
         default_key: ".",
         action: WindowAction::FrameStepForward,
         repeats: false,
     },
+];
+
+/// 不随设置改变、也不提供重绑的固定快捷键：动作 → 组合键。菜单绑定列要靠它显示「Delete」，
+/// 键码必须与 `src/window.rs` 的 `key_action` 一致（由 `default_key_labels_agree_with_the_live_mapping`
+/// 盯住）。显示名不在这里重复一份，走 `dialog::RESERVED_KEYS`。
+const FIXED_ACTIONS: &[(WindowAction, KeyChord)] = &[
+    // 移入回收站：只有无修饰的 Delete，Ctrl/Shift 组合留给宿主。
+    (
+        WindowAction::DeleteImage,
+        KeyChord {
+            key: 0x2e,
+            control: false,
+            shift: false,
+        },
+    ),
 ];
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -247,7 +272,18 @@ impl Configuration {
         Some(action)
     }
 
-    fn conflicting_actions(&self) -> Option<(&'static str, &'static str)> {
+    /// 某动作当前真正生效的组合键：用户自定义优先，取消绑定就没有键，默认档取表里的内置默认键。
+    fn effective_chord(&self, index: usize) -> Option<KeyChord> {
+        match self.keyboard[index] {
+            Assignment::Key(chord) => Some(chord),
+            Assignment::Unassigned => None,
+            Assignment::Default => ACTIONS[index].default_chord(),
+        }
+    }
+
+    /// 返回撞键的两项动作名。第二项可能是 `BindingsFixedKey`：撞上了不可重绑的固定快捷键时，
+    /// 对方没有可显示的动作名，只能说「那是固定键」。
+    fn conflicting_actions(&self) -> Option<(TextKey, TextKey)> {
         for (index, &assignment) in self.keyboard.iter().enumerate() {
             let Assignment::Key(chord) = assignment else {
                 continue;
@@ -267,7 +303,7 @@ impl Configuration {
                 }
                 if !ACTIONS.iter().any(|spec| spec.action == default) {
                     // Delete 等固定功能保留原键，定制项不能覆盖。
-                    return Some((ACTIONS[index].label, "固定快捷键"));
+                    return Some((ACTIONS[index].label, TextKey::BindingsFixedKey));
                 }
             }
         }
@@ -384,6 +420,24 @@ impl InputBindings {
         )
     }
 
+    /// 某动作当前生效的组合键显示串；取消绑定或本来无键时返回 None。
+    ///
+    /// 右键菜单的绑定列与设置页都从这里取字，好让「菜单写着 Ctrl+Shift+K」与「按下
+    /// Ctrl+Shift+K 真能触发该动作」出自同一份数据：解析与格式化只在 `dialog` 里有一对函数。
+    pub(crate) fn binding_text(&self, action: &WindowAction) -> Option<String> {
+        if let Some(index) = ACTIONS.iter().position(|spec| &spec.action == action) {
+            return self
+                .configuration
+                .effective_chord(index)
+                .and_then(dialog::chord_to_label);
+        }
+        // DeleteImage 这类固定快捷键不在可重绑表里，但菜单同样要显示它占的键。
+        FIXED_ACTIONS
+            .iter()
+            .find(|(fixed, _)| fixed == action)
+            .and_then(|(_, chord)| dialog::chord_to_label(*chord))
+    }
+
     pub(super) fn track_key_down(&mut self, key: u32, action: Option<&WindowAction>) {
         let direction = match action {
             Some(WindowAction::Previous) => -1,
@@ -475,6 +529,14 @@ pub(crate) fn edit(owner: HWND, input: InputBindings) -> Result<Option<InputBind
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::i18n::{Locale, formatted, t, with_locale};
+
+    fn index_of(action: WindowAction) -> usize {
+        ACTIONS
+            .iter()
+            .position(|spec| spec.action == action)
+            .unwrap_or_else(|| panic!("ACTIONS 表里没有 {action:?}"))
+    }
 
     #[test]
     fn remapped_navigation_uses_the_pressed_key_until_release() {
@@ -507,7 +569,21 @@ mod tests {
         };
         let mut config = Configuration::default();
         config.keyboard[1] = Assignment::Key(next);
-        assert_eq!(config.conflicting_actions(), Some(("上一张", "下一张")));
+        let conflict = config.conflicting_actions();
+        // 自定义的「上一张」抢了仍走默认键的「下一张」：两项都要点名，且顺序是「抢的人在前」。
+        assert_eq!(
+            conflict,
+            Some((TextKey::ActionPrevious, TextKey::ActionNext)),
+            "撞键应报出「上一张」与「下一张」两个动作名"
+        );
+        with_locale(Locale::ZhCn, || {
+            let (first, second) = conflict.expect("上面已断言存在冲突");
+            let message = formatted(TextKey::BindingsConflict, &[t(first), t(second)]);
+            assert!(
+                message.contains("上一张") && message.contains("下一张"),
+                "冲突提示要把撞键的两项都写出来：{message}"
+            );
+        });
         config.keyboard[2] = Assignment::Unassigned;
         assert_eq!(config.conflicting_actions(), None);
         assert_eq!(config.key_action(next, true), Some(WindowAction::Previous));
@@ -515,5 +591,100 @@ mod tests {
             Configuration::decode("previous=39,0,0\nnext=39,0,0\n").keyboard,
             Configuration::default().keyboard
         );
+    }
+
+    /// 否证用例：把 `ACTIONS` 里任何一条 `default_key` 写错（例如 `"F"` 改成 `"G"`），或把
+    /// 显示串写成表里反查不到的名字，这里必须变红。`default_key` 字面量与 `window::key_action`
+    /// 的真实映射是两套说法，这是唯一把它们对齐的地方。
+    #[test]
+    fn default_key_labels_agree_with_the_live_mapping() {
+        // `default_key` 以中文键名书写，反格式化要和它逐字相同，只能钉住中文这一档语言。
+        with_locale(Locale::ZhCn, || {
+            for spec in ACTIONS {
+                let Some(chord) = spec.default_chord() else {
+                    panic!(
+                        "动作 {} 的默认键 {:?} 解析不出组合键（键名不在 dialog::KEYS 里）",
+                        spec.id, spec.default_key
+                    );
+                };
+                let mapped =
+                    crate::window::key_action(chord.key, chord.control, chord.shift, false);
+                assert_eq!(
+                    mapped,
+                    Some(spec.action.clone()),
+                    "动作 {} 的 default_key {:?} 与窗口过程的映射不符：映射给出 {mapped:?}，表里写的是 {:?}",
+                    spec.id,
+                    spec.default_key,
+                    spec.action,
+                );
+                let rendered = dialog::chord_to_label(chord).expect("默认键要能格式化回显示串");
+                assert_eq!(
+                    rendered, spec.default_key,
+                    "动作 {} 的默认键反格式化不一致：表里 {:?}，格式化得到 {rendered:?}",
+                    spec.id, spec.default_key
+                );
+            }
+            for (action, chord) in FIXED_ACTIONS {
+                let mapped =
+                    crate::window::key_action(chord.key, chord.control, chord.shift, false);
+                let rendered = dialog::chord_to_label(*chord).unwrap_or_else(|| {
+                    panic!("固定快捷键 {action:?} 的键码 {} 没有显示名", chord.key)
+                });
+                assert_eq!(
+                    mapped,
+                    Some(action.clone()),
+                    "固定快捷键表里 {action:?} 记作 {rendered:?}，窗口过程却给出 {mapped:?}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn binding_text_prefers_custom_and_honours_unassigned() {
+        // 显示名随语言变，两种语言各走一遍，确认自定义优先、取消绑定为 None 这条规则与语言无关。
+        for locale in [Locale::ZhCn, Locale::En] {
+            with_locale(locale, || {
+                let right = match locale {
+                    Locale::ZhCn => "右方向键",
+                    Locale::En => "Right Arrow",
+                };
+                let default = InputBindings::default();
+                assert_eq!(
+                    default.binding_text(&WindowAction::Next).as_deref(),
+                    Some(right),
+                    "默认档要显示内置默认键"
+                );
+
+                let mut configuration = Configuration::default();
+                configuration.keyboard[index_of(WindowAction::Next)] = Assignment::Key(KeyChord {
+                    key: u32::from(b'K'),
+                    control: true,
+                    shift: true,
+                });
+                configuration.keyboard[index_of(WindowAction::Previous)] = Assignment::Unassigned;
+                let input = InputBindings {
+                    configuration,
+                    ..InputBindings::default()
+                };
+                assert_eq!(
+                    input.binding_text(&WindowAction::Next).as_deref(),
+                    Some("Ctrl+Shift+K"),
+                    "改绑后要显示新键，修饰键一律 `Ctrl+Shift+<键名>`"
+                );
+                assert_eq!(
+                    input.binding_text(&WindowAction::Previous),
+                    None,
+                    "取消绑定的动作不该有绑定串"
+                );
+                // DeleteImage 不在 ACTIONS 表内，但固定占着 Delete，菜单照样要显示。
+                assert_eq!(
+                    input.binding_text(&WindowAction::DeleteImage).as_deref(),
+                    Some("Delete"),
+                    "固定快捷键也要给出显示串"
+                );
+                // 表里没有、也没有固定键的动作不编造绑定。
+                assert_eq!(input.binding_text(&WindowAction::JumpToImage), None);
+            });
+        }
     }
 }

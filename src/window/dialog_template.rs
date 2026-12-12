@@ -15,7 +15,11 @@ use windows::Win32::{
     },
 };
 
+/// 控件类原子。1 型（`0x00XX`）是 User32 内置类，直接写进模板的 `atom` 字段，
+/// 不必也不能给 `WNDCLASS` 名字。
 pub(super) const BUTTON: u16 = 0x0080;
+/// 编辑框。跳转列表的筛选输入用它，样式里要带 `ES_AUTOHSCROLL`，长文件名才不会把内容挤没。
+pub(super) const EDIT: u16 = 0x0081;
 pub(super) const STATIC: u16 = 0x0082;
 pub(super) const LISTBOX: u16 = 0x0083;
 pub(super) const COMBOBOX: u16 = 0x0085;
@@ -94,8 +98,46 @@ impl DialogTemplate {
             .collect()
     }
 
+    /// 以**非模态**方式创建对话框：建完立即返回，消息由调用方的消息泵分发。
+    ///
+    /// 设置窗口与图片信息用它——模态会把看图本身挡住，用户就没法一边翻图一边看信息。
+    /// 代价是调用方必须在消息泵里对它的消息先走一次 `IsDialogMessageW`，否则 Tab 键
+    /// 会在窗口和主窗口之间乱跳；见 `src/app.rs` 的消息循环。
+    ///
     /// # Safety
-    /// init 指向的回调状态须保持有效，直到调用者销毁返回的对话框。
+    /// owner 必须属于当前 UI 线程；`init` 指向的状态必须活过该窗口的整个生命期
+    /// （惯例是在 `WM_DESTROY` 里把它交还栈上所有者）。
+    pub(crate) unsafe fn create_modeless(
+        self,
+        owner: HWND,
+        callback: DLGPROC,
+        init: LPARAM,
+    ) -> Result<HWND> {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateDialogIndirectParamW, SW_SHOW, ShowWindow,
+        };
+
+        // SAFETY: 查询当前进程模块句柄，不读调用方内存。
+        let module = unsafe { GetModuleHandleW(None) }.context("无法获取对话框模块")?;
+        let aligned = self.into_aligned_words();
+        // SAFETY: 模板按 DWORD 对齐且在本调用返回前有效；owner 与回调归属由上文 Safety 约定。
+        let dialog = unsafe {
+            CreateDialogIndirectParamW(
+                Some(HINSTANCE(module.0)),
+                aligned.as_ptr().cast(),
+                Some(owner),
+                callback,
+                init,
+            )
+        }
+        .context("无法创建设置窗口")?;
+        // SAFETY: 刚创建的窗口属于当前线程；SW_SHOW 不带激活语义之外的副作用。
+        // ShowWindow 回的是「调用之前是否可见」，不是失败码：窗口是上一行刚创建成功的非模态
+        // 对话框，此前必然不可见，没有可上报的错误，因此显式丢掉返回值。
+        let _ = unsafe { ShowWindow(dialog, SW_SHOW) };
+        Ok(dialog)
+    }
+
     #[cfg(test)]
     pub(super) unsafe fn create_hidden(self, callback: DLGPROC, init: LPARAM) -> Result<HWND> {
         use windows::Win32::UI::WindowsAndMessaging::CreateDialogIndirectParamW;

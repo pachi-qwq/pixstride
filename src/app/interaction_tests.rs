@@ -8,6 +8,7 @@
 //! 屏幕像素级的旋转证据在 `src/renderer/interaction_tests.rs`（回读正式绘制的 Render Target）。
 
 use super::*;
+use crate::i18n::TextKey;
 use windows::Win32::{
     Foundation::{LPARAM, WPARAM},
     UI::{
@@ -142,22 +143,26 @@ fn key_table_binds_orientation_keys_and_leaves_every_existing_key_alone() {
         None
     );
     // 菜单里的"移入回收站"必须与 Delete 是同一个动作（同一张语义表，不另造一套）。
-    // 按标签查而不是按数字 ID：ID 由表内位置推导，插一行就全体位移。
+    // 按文案键查而不是按数字 ID：ID 由表内位置推导，插一行就全体位移。
     assert_eq!(
-        window::menu_action("移入回收站"),
+        window::menu_action(TextKey::ContextRecycle),
         window::key_action(vk(VK_DELETE.0), false, false, false),
         "菜单的移入回收站与 Delete 不是同一个动作"
     );
-    // 旋转的两个方向也各自与菜单同一，且互不相同（写成同一个动作，上面那条照样绿）。
+    // 顺时针那项在右键九项里，直接对表；逆时针已挪到主菜单，这里只钉住按键侧的语义，
+    // 并确认两个方向不是同一个动作（写成同一个，前一条断言照样绿）。
     assert_eq!(
-        window::menu_action("顺时针旋转 90°"),
+        window::menu_action(TextKey::ContextRotate),
         window::key_action(vk(VK_R.0), false, false, false),
         "菜单的顺时针旋转与 R 不是同一个动作"
     );
-    assert_eq!(
-        window::menu_action("逆时针旋转 90°"),
-        window::key_action(vk(VK_R.0), false, true, false),
-        "菜单的逆时针旋转与 Shift+R 不是同一个动作"
+    let clockwise = window::key_action(vk(VK_R.0), false, false, false);
+    let counterclockwise = window::key_action(vk(VK_R.0), false, true, false);
+    assert_eq!(clockwise, Some(WindowAction::RotateClockwise));
+    assert_eq!(counterclockwise, Some(WindowAction::RotateCounterClockwise));
+    assert_ne!(
+        clockwise, counterclockwise,
+        "两个旋转方向共用了一个动作，Shift+R 等于失灵"
     );
 
     // `.` / `,` 逐帧步进：不区分 Shift，但不吃 Ctrl，也不吃自动重复
@@ -684,6 +689,10 @@ fn real_key_presses_rotate_and_flip_through_the_production_path() -> Result<()> 
         preferences: Default::default(),
         reader: Default::default(),
         input: Default::default(),
+        appearance: crate::theme::ResolvedAppearance::default(),
+        info_window: None,
+        notices: Default::default(),
+        alert: None,
         action: None,
         navigation: UiNavigation::default(),
     });

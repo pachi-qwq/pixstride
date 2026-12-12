@@ -45,7 +45,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use windows::Win32::{
-    Foundation::{CloseHandle, HANDLE, WAIT_EVENT, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT},
+    Foundation::{CloseHandle, HANDLE, HWND, WAIT_EVENT, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT},
     System::Threading::{CreateEventW, GetCurrentThreadId, INFINITE, SetEvent},
     UI::Controls::Dialogs::{
         CommDlgExtendedError, GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
@@ -53,8 +53,8 @@ use windows::Win32::{
     },
     UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
     UI::WindowsAndMessaging::{
-        DestroyWindow, DispatchMessageW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW,
-        QS_ALLINPUT, TranslateMessage, WM_QUIT,
+        DestroyWindow, DispatchMessageW, IsDialogMessageW, IsWindow, MSG,
+        MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT, TranslateMessage, WM_QUIT,
     },
     UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW, SetWindowTextW},
 };
@@ -65,6 +65,7 @@ const LOADING_TITLE_DELAY: Duration = Duration::from_millis(150);
 
 use crate::{
     diagnostics::{self, Counter, ImageTaskTrace, Metric, Metrics},
+    i18n::{self},
     image::{
         DecodedImage, ImageBudget, SourceIdentity,
         navigation::{
@@ -74,6 +75,7 @@ use crate::{
     },
     renderer,
     settings::{Preference, Preferences},
+    theme::{self, LanguageChoice, ResolvedAppearance},
     view_transform::{MAX_ZOOM, MIN_ZOOM, ViewTransform},
     window,
 };
@@ -1138,6 +1140,17 @@ pub(crate) struct WindowContext {
     pub(crate) preferences: Preferences,
     pub(crate) reader: reading::ReadingState,
     pub(crate) input: window::input_bindings::InputBindings,
+    /// 当前生效的外观（深浅、高对比、强调色与取色）。启动时按兜底值建立，
+    /// 之后由 `WM_SETTINGCHANGE`/`WM_THEMECHANGED` 与设置页改动刷新，标题栏和菜单都读它。
+    pub(crate) appearance: ResolvedAppearance,
+    /// 同一时刻只允许一个非模态窗口（图片信息）。这里存它的句柄，消息泵据此把键盘消息
+    /// 先交给对话框管理器处理，否则 Tab 键会在主窗口和它之间乱跳。
+    pub(crate) info_window: Option<HWND>,
+    /// 画布上的反馈层（空态 / 进度 / 播放 / 失败），由 `sync_feedback` 统一决定该显示哪一块。
+    pub(crate) notices: window::notice::Notices,
+    /// 待发的一次性失败卡。放进上下文而不是直接画，是为了让"显示反馈"只有一个入口，
+    /// 不会出现某条错误路径忘了刷卡片、或者卡片每帧重弹。
+    pub(crate) alert: Option<window::notice::Notice>,
     pub(crate) close_started: bool,
     pub(crate) drag_position: Option<(i32, i32)>,
     pub(crate) action: Option<WindowAction>,
@@ -1149,6 +1162,8 @@ pub(crate) struct WindowContext {
 pub(crate) enum WindowAction {
     ToggleAnimation,
     Open,
+    /// 设置：从菜单条、Alt+S 或画布上的入口打开**同一个**设置窗口。
+    OpenSettings,
     FileAssociations,
     SetExplorerOpenCommand(bool),
     TogglePreference(Preference),
@@ -1359,6 +1374,215 @@ fn run_render_worker(shared: &Shared, render: impl FnOnce() -> Result<()>) {
     shared.record_shutdown();
 }
 
+/// 把语言选项落到文案层。启动时与设置页改动共用这一条解析，避免出现「设置里选了 English
+/// 但下次启动又回到中文」这种两处解释不一致的情况。
+fn apply_language(choice: LanguageChoice) {
+    i18n::set_locale(match choice {
+        LanguageChoice::System => i18n::system_locale(),
+        LanguageChoice::ZhCn => i18n::Locale::ZhCn,
+        LanguageChoice::En => i18n::Locale::En,
+    });
+}
+
+/// 重新查询系统外观并刷新所有受它影响的表面：标题栏、菜单条、正在显示的对话框。
+///
+/// 调用时机有三处：设置页改动、`WM_SETTINGCHANGE`（用户在 Windows 里换主题或强调色）、
+/// `WM_THEMECHANGED`（切换高对比度方案）。返回是否真的变了，调用方据此决定要不要重画，
+/// 避免把每次广播都当成变更去 present 一帧。
+pub(crate) fn refresh_appearance(
+    context: &mut WindowContext,
+    hwnd: windows::Win32::Foundation::HWND,
+) -> bool {
+    let next = theme::SystemAppearance::query().resolve(context.preferences.theme);
+    if next == context.appearance {
+        return false;
+    }
+    context.appearance = next;
+    theme::apply_title_bar(hwnd, next.dark);
+    // 菜单条不需要在这里重画：弹层每次打开时都会在 `WM_INITMENUPOPUP` 里取当时的外观。
+    // 非模态的图片信息窗口自己处理 `WM_SETTINGCHANGE`，见 `src/window/info.rs`。
+    // 标题栏深浅变了也要重发一次标题：无障碍叙述与 Win32 缓存不该停在旧值上。
+    // 没有当前图片时不重发——那时标题由 `restore_navigation` 一类路径管，硬发会写出空字段。
+    if let Some(path) = context.navigation.current_path.clone() {
+        refresh_image_title(context, hwnd, &path);
+    }
+    true
+}
+
+/// 设置窗口关闭后，把窗口里的改动落到主窗口上。
+///
+/// 分四件事，缺一件就会出现"设置里改了、界面上没变"：
+/// 1. 语言换了 → 重解析文案、重建菜单条、重发标题；
+/// 2. 外观换了 → 重查系统外观并重贴标题栏（`refresh_appearance` 里顺带重发标题）；
+/// 3. 启动视图/取样偏好换了 → 立刻发布新的渲染快照，让画布跟着变；
+/// 4. 用户点了「键盘和鼠标…」 → 设置窗口已经退出，这时再开键鼠对话框，避免两层模态嵌套。
+fn apply_settings_outcome(
+    context: &mut WindowContext,
+    hwnd: windows::Win32::Foundation::HWND,
+    outcome: &window::settings::SettingsOutcome,
+) {
+    if outcome.language_changed {
+        apply_language(context.preferences.language);
+        // 菜单条整条重建：标签在装填时就被转成 UTF-16 写进 HMENU，逐项改文本既慢又容易漏助记符。
+        if let Err(error) = window::rebuild_menu(context, hwnd) {
+            show_non_modal_error(hwnd, &format!("菜单没能按新语言重建：{error:#}"));
+        }
+    }
+    if outcome.appearance_changed {
+        refresh_appearance(context, hwnd);
+    } else if outcome.language_changed {
+        // 只换语言时标题也得重写一遍，否则标题栏还留着上一语言的"已暂停 · 双线性"。
+        if let Some(path) = context.navigation.current_path.clone() {
+            refresh_image_title(context, hwnd, &path);
+        }
+    }
+    if outcome.startup_view_changed {
+        window::cancel_drag(context);
+        context
+            .shared
+            .set_view_mode(context.preferences.startup_view);
+    }
+    if outcome.nearest_changed {
+        let nearest = context.preferences.nearest;
+        context
+            .shared
+            .publish(RequestOrigin::KeyInput, move |pending| {
+                pending.snapshot.nearest = nearest;
+            });
+    }
+}
+
+/// 客户区此刻该显示哪一块反馈。四类互斥，优先级写死在这里：
+/// 失败卡 > 进行中的进度 > 动画播放条 > 空窗口提示 > 什么都不显示。
+///
+/// 之所以是单块而不是叠加：空态与播放条在语义上不可能同时成立（没有图就没有动画），
+/// 而进度与失败同时出现时，用户需要先看到失败。定稿里这四态也是分开的场景。
+fn desired_feedback(context: &WindowContext) -> Option<window::notice::Notice> {
+    if let Some(alert) = context.alert.clone() {
+        return Some(alert);
+    }
+    if let Some(progress) = in_flight_progress(context) {
+        return Some(progress);
+    }
+    let has_image = context.navigation.current_path.is_some();
+    if has_image && context.shared.animation_done_handle().is_some() {
+        // 帧号与总帧数故意留 0：`image::animation` 的有界流水线才是帧序号的唯一真值，
+        // UI 里再存一份就会在步进与连播之间漂移。notice 层收到 0 时不画读数。
+        return Some(window::notice::Notice::Playback {
+            paused: context.shared.animation_paused(),
+            frame: 0,
+            frames: 0,
+        });
+    }
+    if !has_image {
+        // folder=true 表示"目录读到了但里面没有可浏览的图"，与"还没打开过任何东西"文案不同。
+        return Some(window::notice::Notice::Empty {
+            folder: context.navigation.directory.is_some(),
+        });
+    }
+    None
+}
+
+/// 进行中的读取/构建。大图阶段带真实计数（扫描行数、校验块数），普通读取只有阶段名。
+fn in_flight_progress(context: &WindowContext) -> Option<window::notice::Notice> {
+    use crate::large::progress::Stage;
+    use crate::page_text::PageKey as K;
+    use crate::window::notice::Notice;
+    let generation = context.navigation.generation;
+    let building = {
+        let progress = context
+            .shared
+            .large_progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        progress
+            .as_ref()
+            .filter(|(known, stage, _)| *known == generation && !matches!(stage, Stage::Ready))
+            .map(|(_, stage, _)| *stage)
+    };
+    let subject = context
+        .navigation
+        .current_path
+        .as_ref()
+        .and_then(|path| path.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if let Some(stage) = building {
+        let (heading, done, total, unit) = match stage {
+            Stage::Scanning { rows, total } => {
+                (K::StatusScanning, Some(rows), Some(total), K::UnitRows)
+            }
+            // 计数统一成 u32：进度卡的读数用来画条，超过 u32 的块数在这台机器上不可能出现，
+            // 真出现时钳到上限也比让两个分支类型打架好。
+            Stage::Checksumming { tiles, total } => (
+                K::StatusVerifying,
+                Some(tiles.min(u32::MAX as usize) as u32),
+                Some(total.min(u32::MAX as usize) as u32),
+                K::UnitTiles,
+            ),
+            Stage::Syncing => (K::StatusSyncing, None, None, K::UnitImages),
+            Stage::Reserving | Stage::Checking => (K::StatusWaitingDisk, None, None, K::UnitImages),
+            Stage::Publishing | Stage::Preview => (K::StatusReadingData, None, None, K::UnitImages),
+            Stage::Ready => return None,
+        };
+        return Some(Notice::Progress {
+            heading,
+            subject,
+            done,
+            total,
+            unit,
+        });
+    }
+    // 压缩包与大图的读取都从 150ms 延迟计时开始，快图不会闪一张卡出来。
+    if context.navigation.loading_title_due.is_some() {
+        // 压缩包在读取时用户关心的是"第一页什么时候出来"，单张图则是"这张图什么时候能看"。
+        let heading = if context.navigation.archive.is_some() {
+            crate::page_text::PageKey::StatusFirstPage
+        } else {
+            crate::page_text::PageKey::StatusOpening
+        };
+        return Some(window::notice::Notice::Progress {
+            heading,
+            subject,
+            done: None,
+            total: None,
+            unit: crate::page_text::PageKey::UnitImages,
+        });
+    }
+    None
+}
+
+/// 把反馈层刷成 `desired_feedback` 算出的样子。**所有状态变更点都只调这一个函数**，
+/// 这样不会出现"标题更新了、卡片还留着上一次"的两处真相。
+fn sync_feedback(context: &mut WindowContext, hwnd: windows::Win32::Foundation::HWND) {
+    // 信息窗口是非模态的，用户随时能关。句柄失效后必须清掉，否则 `info::show` 会试图
+    // 向一个已销毁的窗口发消息，"重新打开信息窗口"也会变成没反应。
+    if let Some(dialog) = context.info_window {
+        // SAFETY: IsWindow 只做句柄有效性判断，不解引用任何内存。
+        if !unsafe { IsWindow(Some(dialog)) }.as_bool() {
+            context.info_window = None;
+        }
+    }
+    let want = desired_feedback(context);
+    if let Err(error) = context
+        .notices
+        .sync(hwnd, &context.appearance, want.as_ref())
+    {
+        // 反馈层自己坏了不能再盖住它本来要报的错，只留 stderr。
+        eprintln!("画布反馈层更新失败：{error:#}");
+    }
+}
+
+/// 模态对话框结束后的统一收尾：恢复动画时钟，并把键盘焦点明确还给画布。
+///
+/// 这两件事必须成对发生。只恢复动画会出现"对话框关了但焦点还在里面的按钮上，方向键不翻图"；
+/// 只设焦点会出现"对话框还开着，动画在背后继续跑"。所有对话框出口都走这里，
+/// 漏一处就是一个只有某条路径才复现的焦点 bug。
+fn end_dialog(context: &WindowContext, hwnd: windows::Win32::Foundation::HWND) {
+    context.shared.animation_dialog(false);
+    window::focus_canvas(hwnd);
+}
+
 pub(crate) fn run() -> Result<()> {
     // 冷启动探针在这里登记进程锚点；未配置 PIXSTRIDE_COLD_START_PROBE 时等价于 Instant::now()。
     let process_started = diagnostics::cold_start_begin(
@@ -1428,6 +1652,10 @@ pub(crate) fn run() -> Result<()> {
 
     let mut loader = ImageLoader::start(ImageBudget::default(), Arc::clone(&shared))?;
     shared.set_ui_ready_event(loader.ready_handle());
+    // 语言与外观必须在建窗口之前定下来：窗口标题、菜单条标签和首次标题栏刷新都用它们，
+    // 晚一步就会先闪一帧错误语言/错误深浅的界面。
+    apply_language(preferences.language);
+    let appearance = theme::SystemAppearance::query().resolve(preferences.theme);
     let mut context = Box::new(WindowContext {
         shared: Arc::clone(&shared),
         close_started: false,
@@ -1436,6 +1664,10 @@ pub(crate) fn run() -> Result<()> {
         preferences,
         reader: Default::default(),
         input: window::input_bindings::InputBindings::load(),
+        appearance,
+        info_window: None,
+        notices: Default::default(),
+        alert: None,
         action: None,
         navigation: UiNavigation {
             recent: RecentDirectories::load(),
@@ -1497,13 +1729,17 @@ pub(crate) fn run() -> Result<()> {
     let mut startup_argument_error = None;
     let has_extra_arguments = std::env::args_os().nth(2).is_some();
     if has_extra_arguments {
-        startup_argument_error = Some("Pixstride 一次只接受一个图片路径参数。".to_owned());
+        startup_argument_error =
+            Some(crate::page_text::p(crate::page_text::PageKey::ErrorStartupArgument).to_owned());
     }
     if let Some(path) = initial_argument.filter(|_| !has_extra_arguments) {
         let opened = request_open_target(&mut context, &loader, hwnd, path);
         diagnostics::cold_start_mark("open_requested");
         if let Err(error) = opened {
-            startup_argument_error = Some(format!("无法打开命令行图片：{error:#}"));
+            startup_argument_error = Some(crate::page_text::formatted(
+                crate::page_text::PageKey::ErrorCommandLineOpen,
+                &[&format!("{error:#}")],
+            ));
         }
     }
     if let Some(error) = startup_argument_error {
@@ -1597,6 +1833,8 @@ pub(crate) fn run() -> Result<()> {
                 process_loader_messages(&mut context, &loader, hwnd);
                 process_gpu_probe_reply(&mut context, &loader, hwnd);
                 refresh_presented_title(&mut context, hwnd);
+                // 读取结果落地之后统一刷一次画布反馈（进度卡该出现还是该消失）。
+                sync_feedback(&mut context, hwnd);
             }
             Some(WaitTarget::LoaderDone) => {
                 loader_done = true;
@@ -1622,6 +1860,16 @@ pub(crate) fn run() -> Result<()> {
                         shared.request_shutdown();
                         continue;
                     }
+                    // 非模态窗口（图片信息）的消息要先过对话框管理器，否则 Tab / 方向键 /
+                    // 默认按钮都不生效——User32 只在模态循环里替我们做这件事。
+                    // 消息已被它消费时直接进下一轮，不能再 Translate/Dispatch 一次。
+                    if let Some(dialog) = context.info_window {
+                        // SAFETY: dialog 由本线程创建且仍在世（销毁时会被置回 None）；
+                        // message 是刚从本线程队列取出的消息。
+                        if unsafe { IsDialogMessageW(dialog, &message) }.as_bool() {
+                            continue;
+                        }
+                    }
                     // SAFETY: 消息已从当前线程队列取出；Translate/Dispatch 与窗口线程归属一致。
                     unsafe {
                         let _ = TranslateMessage(&message);
@@ -1629,6 +1877,9 @@ pub(crate) fn run() -> Result<()> {
                     }
                     process_window_action(&mut context, &loader, hwnd);
                 }
+                // 一轮消息处理完之后刷一次反馈层：动作可能改了图片、暂停态或失败卡，
+                // 而 sync 是幂等的，同一状态反复调用不会重建行。
+                sync_feedback(&mut context, hwnd);
             }
             None if result == WAIT_TIMEOUT
                 && loader_shutdown_started.is_some()
@@ -1720,13 +1971,16 @@ fn request_open(
             loader,
             LocateImage::OpenArchive(absolute_path(&path)?),
         );
-        set_window_title(hwnd, "正在读取压缩包");
+        set_window_title(hwnd, i18n::t(i18n::TextKey::StatusOpeningArchive));
         return Ok(());
     }
     if !crate::image::is_supported_path(&path) {
         bail!(
-            "不支持该文件格式：{}（支持 JPEG、PNG、BMP、GIF、WebP、APNG、ICO、TIFF，以及依赖系统组件的 AVIF/HEIC；压缩包可用 ZIP/CBZ）",
-            path.display()
+            "{}",
+            crate::page_text::formatted(
+                crate::page_text::PageKey::ErrorUnsupportedFormat,
+                &[&path.display().to_string()],
+            )
         );
     }
     let path = absolute_path(&path)?;
@@ -1751,7 +2005,13 @@ fn request_open(
         context.navigation.requested_at.unwrap_or_else(Instant::now),
         context.preferences.sort,
     );
-    set_window_title(hwnd, &format!("正在打开：{}", path.display()));
+    set_window_title(
+        hwnd,
+        &crate::page_text::formatted(
+            crate::page_text::PageKey::TitleOpening,
+            &[&path.display().to_string()],
+        ),
+    );
     Ok(())
 }
 
@@ -1764,6 +2024,32 @@ fn process_window_action(
         return;
     };
     match action {
+        // 设置：菜单条、Alt+S、画布入口三条路都落到同一个窗口。窗口内改主题/语言即刻自绘，
+        // 主窗口的菜单与标题在窗口关闭后按返回结果刷新（模态期间主循环本就不在跑）。
+        WindowAction::OpenSettings => {
+            window::cancel_drag(context);
+            stop_navigation(context, loader);
+            context.shared.animation_dialog(true);
+            let outcome = window::settings::show(hwnd, &mut context.preferences);
+            end_dialog(context, hwnd);
+            match outcome {
+                Ok(outcome) => {
+                    let open_bindings = outcome.open_input_dialog;
+                    apply_settings_outcome(context, hwnd, &outcome);
+                    if open_bindings {
+                        // 键鼠对话框在设置窗口之后再开，避免两层模态嵌套。
+                        context.action = Some(WindowAction::ConfigureInput);
+                    }
+                }
+                Err(error) => show_error(
+                    hwnd,
+                    &crate::page_text::formatted(
+                        crate::page_text::PageKey::ErrorSettingsOpen,
+                        &[&format!("{error:#}")],
+                    ),
+                ),
+            }
+        }
         WindowAction::ToggleAnimation => {
             context.shared.toggle_animation_pause();
             // 暂停状态要立刻反映到标题栏，否则用户只能靠画面静止来判断。
@@ -1776,11 +2062,17 @@ fn process_window_action(
             stop_navigation(context, loader);
             context.shared.animation_dialog(true);
             let choice = window::input_bindings::edit(hwnd, context.input);
-            context.shared.animation_dialog(false);
+            end_dialog(context, hwnd);
             match choice {
                 Ok(Some(input)) => context.input = input,
                 Ok(None) => {}
-                Err(error) => show_error(hwnd, &format!("无法修改输入设置：{error:#}")),
+                Err(error) => show_error(
+                    hwnd,
+                    &crate::page_text::formatted(
+                        crate::page_text::PageKey::ErrorInputSettings,
+                        &[&format!("{error:#}")],
+                    ),
+                ),
             }
         }
         WindowAction::SortBy(key) => set_sort(
@@ -1835,24 +2127,31 @@ fn process_window_action(
         WindowAction::SetExplorerOpenCommand(enabled) => {
             match window::set_explorer_open_command(enabled) {
                 Ok(()) => {
+                    // 文案要说清"去哪里用得着这个入口"，否则用户只会看到"已添加"而不知道下一步。
                     let message = if enabled {
-                        w!(
-                            "已添加「用 Pixstride 打开」。在资源管理器中右键点击图片即可使用。Windows 11 请在右键菜单中选择「显示更多选项」。"
-                        )
+                        crate::page_text::p(crate::page_text::PageKey::SettingsExplorerAdded)
                     } else {
-                        w!("已移除资源管理器右键菜单里的「用 Pixstride 打开」。")
+                        crate::page_text::p(crate::page_text::PageKey::SettingsExplorerRemoved)
                     };
-                    // SAFETY: hwnd 属于当前 UI 线程，标题和正文都是静态 UTF-16 字符串。
+                    let wide = i18n::WideString::new(message);
+                    let title = i18n::WideString::new(i18n::t(i18n::TextKey::ErrorTitle));
+                    // SAFETY: hwnd 属于当前 UI 线程；两个 WideString 缓冲活到 MessageBoxW 返回。
                     unsafe {
                         MessageBoxW(
                             Some(hwnd),
-                            message,
-                            w!("Pixstride"),
+                            wide.pcwstr(),
+                            title.pcwstr(),
                             MB_OK | windows::Win32::UI::WindowsAndMessaging::MB_ICONINFORMATION,
                         );
                     }
                 }
-                Err(error) => show_error(hwnd, &format!("无法更新右键打开入口：{error:#}")),
+                Err(error) => show_error(
+                    hwnd,
+                    &crate::page_text::formatted(
+                        crate::page_text::PageKey::ErrorExplorerUpdate,
+                        &[&format!("{error:#}")],
+                    ),
+                ),
             }
         }
         WindowAction::TogglePreference(preference) => {
@@ -1883,11 +2182,17 @@ fn process_window_action(
             stop_navigation(context, loader);
             context.shared.animation_dialog(true);
             let chosen = choose_image(hwnd);
-            context.shared.animation_dialog(false);
+            end_dialog(context, hwnd);
             match chosen {
                 Ok(Some(path)) => {
                     if let Err(error) = request_open(context, loader, hwnd, path) {
-                        show_error(hwnd, &format!("无法打开图片：{error:#}"));
+                        show_error(
+                            hwnd,
+                            &crate::page_text::formatted(
+                                crate::page_text::PageKey::ErrorOpenFile,
+                                &[&format!("{error:#}")],
+                            ),
+                        );
                     }
                 }
                 Ok(None) => {}
@@ -1959,7 +2264,7 @@ fn process_window_action(
             match context.shared.displayed_image() {
                 None => show_error(
                     hwnd,
-                    "没有可复制的画面：等图片显示出来之后再按 Ctrl+C（大图仍在构建时也还没有可复制的像素）",
+                    crate::page_text::p(crate::page_text::PageKey::ErrorNothingToCopyLong),
                 ),
                 Some(image) => {
                     let dib = crate::image::build_dib(&image);
@@ -1967,7 +2272,13 @@ fn process_window_action(
                     let png = crate::image::build_png(&image).ok();
                     if let Err(error) = window::copy_image_to_clipboard(hwnd, &dib, png.as_deref())
                     {
-                        show_error(hwnd, &format!("复制失败：{error:#}"));
+                        show_error(
+                            hwnd,
+                            &i18n::formatted(
+                                i18n::TextKey::ErrorClipboard,
+                                &[&format!("{error:#}")],
+                            ),
+                        );
                     }
                 }
             }
@@ -2004,7 +2315,7 @@ fn request_open_target(
             loader,
             LocateImage::FirstInFolder(absolute_path(&path)?, context.preferences.sort),
         );
-        set_window_title(hwnd, "正在读取文件夹");
+        set_window_title(hwnd, i18n::t(i18n::TextKey::StatusScanningFolder));
         return Ok(());
     }
     request_open(context, loader, hwnd, path)
@@ -2042,7 +2353,13 @@ fn set_sort(
     order: SortOrder,
 ) {
     if let Err(error) = context.preferences.set_sort(order) {
-        show_error(hwnd, &format!("无法保存排序设置：{error:#}"));
+        show_error(
+            hwnd,
+            &crate::page_text::formatted(
+                crate::page_text::PageKey::ErrorSortSave,
+                &[&format!("{error:#}")],
+            ),
+        );
         return;
     }
     stop_navigation(context, loader);
@@ -2080,7 +2397,7 @@ fn change_folder(
         .and_then(std::path::Path::parent)
         .map(std::path::Path::to_owned)
     else {
-        show_non_modal_error(hwnd, "请先打开图片或文件夹");
+        show_non_modal_error(hwnd, i18n::t(i18n::TextKey::ErrorNoImage));
         return;
     };
     locate_image(
@@ -2096,13 +2413,52 @@ fn choose_recent_folder(
     hwnd: windows::Win32::Foundation::HWND,
 ) {
     let paths = context.navigation.recent.entries().to_vec();
-    let labels: Vec<_> = paths
+    let labels: Vec<String> = paths
         .iter()
         .map(|path| path.display().to_string())
         .collect();
-    if let Some(index) = choose_label(context, hwnd, "最近文件夹", &labels, 0) {
+    let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+    // 主行用"最短唯一后缀"区分重名目录（定稿 §11），完整路径放次要行与详情块。
+    let mains = window::choice::fold_recent_rows(&refs);
+    let current_folder = context
+        .navigation
+        .current_path
+        .as_ref()
+        .and_then(|path| path.parent())
+        .map(|parent| parent.display().to_string());
+    let entries: Vec<window::choice::ChoiceEntry> = mains
+        .iter()
+        .zip(&labels)
+        .map(|(main, full)| window::choice::ChoiceEntry {
+            main: main.clone(),
+            hint: Some(full.clone()),
+            full: full.clone(),
+            current: current_folder.as_deref() == Some(full.as_str()),
+        })
+        .collect();
+    let request = window::choice::ChoiceList {
+        title: i18n::t(i18n::TextKey::RecentTitle),
+        list_label: crate::page_text::p(crate::page_text::PageKey::RecentListLabel),
+        entries: &entries,
+        initial: 0,
+        search: false,
+        empty: entries.is_empty().then(|| {
+            (
+                crate::page_text::p(crate::page_text::PageKey::RecentNone),
+                crate::page_text::p(crate::page_text::PageKey::RecentNoneHint),
+            )
+        }),
+        count_template: crate::page_text::PageKey::RecentTotal,
+    };
+    if let Some(index) = choose_list(context, hwnd, &request) {
         if let Err(error) = request_open_target(context, loader, hwnd, paths[index].clone()) {
-            show_error(hwnd, &format!("无法打开文件夹：{error:#}"));
+            show_error(
+                hwnd,
+                &crate::page_text::formatted(
+                    crate::page_text::PageKey::ErrorFolderOpen,
+                    &[&format!("{error:#}")],
+                ),
+            );
         }
     }
 }
@@ -2140,29 +2496,79 @@ fn choose_browse_target(
     } else {
         (Vec::new(), 0)
     };
-    if let Some(index) = choose_label(context, hwnd, "跳转到图片", &labels, initial) {
+    // 压缩包成员可能带包内目录（`第01卷/封面.jpg`），主行只写文件名、目录留在次要行，
+    // 完整路径进详情块；普通目录的条目没有层级，主行即文件名。
+    let archive = context.navigation.archive.is_some();
+    let entries: Vec<window::choice::ChoiceEntry> = labels
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            let (main, hint) = if archive {
+                match name.rsplit_once(['/', '\\']) {
+                    Some((head, tail)) => (tail.to_owned(), Some(format!("{head}/"))),
+                    None => (name.clone(), None),
+                }
+            } else {
+                (name.clone(), None)
+            };
+            window::choice::ChoiceEntry {
+                main,
+                hint,
+                full: name.clone(),
+                current: index == initial,
+            }
+        })
+        .collect();
+    let request = window::choice::ChoiceList {
+        title: i18n::t(if archive {
+            i18n::TextKey::JumpArchiveTitle
+        } else {
+            i18n::TextKey::JumpTitle
+        }),
+        list_label: crate::page_text::p(crate::page_text::PageKey::JumpListLabel),
+        entries: &entries,
+        initial,
+        search: true,
+        // 空文件夹给出"这个文件夹没有图片"这一支；筛不出结果时列表自己会显示"没有匹配的图片"。
+        empty: if entries.is_empty() {
+            Some((
+                crate::page_text::p(crate::page_text::PageKey::JumpFolderEmpty),
+                crate::page_text::p(crate::page_text::PageKey::JumpOpenOtherFolder),
+            ))
+        } else {
+            None
+        },
+        count_template: crate::page_text::PageKey::JumpTotal,
+    };
+    if let Some(index) = choose_list(context, hwnd, &request) {
         navigate_to(context, loader, index);
     }
 }
 
-fn choose_label(
+/// 打开一个列表对话框。动画在模态期间暂停，与其他对话框同一条路径。
+/// 空集合且调用方没给空态文案时，写一次标题栏提示而不是弹一个空窗口。
+fn choose_list(
     context: &WindowContext,
     hwnd: windows::Win32::Foundation::HWND,
-    title: &str,
-    labels: &[String],
-    initial: usize,
+    request: &window::choice::ChoiceList<'_>,
 ) -> Option<usize> {
-    if labels.is_empty() {
-        show_non_modal_error(hwnd, "当前没有可选的项目");
+    if request.entries.is_empty() && request.empty.is_none() {
+        show_non_modal_error(hwnd, i18n::t(i18n::TextKey::ErrorEmptyChoice));
         return None;
     }
     context.shared.animation_dialog(true);
-    let chosen = window::choice::choose(hwnd, title, labels, initial);
-    context.shared.animation_dialog(false);
+    let chosen = window::choice::choose(hwnd, request);
+    end_dialog(context, hwnd);
     match chosen {
         Ok(index) => index,
         Err(error) => {
-            show_error(hwnd, &format!("无法打开选择列表：{error:#}"));
+            show_error(
+                hwnd,
+                &crate::page_text::formatted(
+                    crate::page_text::PageKey::ErrorChoiceOpen,
+                    &[&format!("{error:#}")],
+                ),
+            );
             None
         }
     }
@@ -2200,11 +2606,12 @@ fn window_title(
     let mut parts = vec![file_name.to_string()];
     // 还没上图（尺寸为 0）时不写假数据，只保留文件名与缩放。
     if size.0 > 0 && size.1 > 0 {
-        parts.push(format!("{}×{}", size.0, size.1));
+        parts.push(format!("{} × {}", size.0, size.1));
     }
     parts.push(format!("{:.0}%", zoom * 100.0));
     if let Some((index, total)) = position {
-        parts.push(format!("{index}/{total}"));
+        // 斜杠两侧留空格并按定稿用等宽数字排版，快速翻图时序号不会左右跳动。
+        parts.push(format!("{index} / {total}"));
     }
     if let Some(state) = state.filter(|text| !text.is_empty()) {
         parts.push(state.to_string());
@@ -2238,13 +2645,13 @@ fn title_state(context: &WindowContext) -> Option<String> {
             context
                 .shared
                 .animation_paused()
-                .then(|| "已暂停".to_string())
+                .then(|| i18n::t(i18n::TextKey::StatusPaused).to_string())
         }
     };
     let sampling = if context.shared.current_snapshot().nearest {
-        "最近邻"
+        i18n::t(i18n::TextKey::StatusNearest)
     } else {
-        "双线性"
+        i18n::t(i18n::TextKey::StatusBilinear)
     };
     Some(match transient {
         Some(transient) => format!("{transient} · {sampling}"),
@@ -2297,11 +2704,14 @@ fn refresh_loading_title(
     }
     if let Some(path) = context.navigation.current_path.as_ref() {
         let (file_name, position) = image_title_location(context, path);
-        let mut title = format!("正在加载：{file_name}");
-        if let Some((index, count)) = position {
-            title.push_str(&format!(" | {index}/{count}"));
-        }
-        set_window_title(hwnd, &title);
+        // 序号没有到达时只报文件名，不能编一个 "3 / 0" 出来。
+        let counter = position
+            .map(|(index, count)| format!("{index} / {count}"))
+            .unwrap_or_default();
+        set_window_title(
+            hwnd,
+            &i18n::formatted(i18n::TextKey::StatusLoading, &[&file_name, &counter]),
+        );
     }
 }
 
@@ -2350,6 +2760,8 @@ fn refresh_image_title(
         hwnd,
         &window_title(&file_name, size, zoom, position, state.as_deref()),
     );
+    // 信息窗口是非模态的，翻图时它必须跟着换页：同一处收口，标题与信息不会各走各的时机。
+    reading::sync_info(context);
 }
 
 /// 删除点的静默动作，三件事钉死在这一个具名函数里：**代际失效 → 取消预载队列 → 取消动画
@@ -2402,7 +2814,7 @@ fn delete_current_image(
         {
             context.shared.animation_dialog(true);
             let confirmed = window::confirm_recycle(hwnd, directory.current());
-            context.shared.animation_dialog(false);
+            end_dialog(context, hwnd);
             if !confirmed {
                 return;
             }
@@ -2454,7 +2866,10 @@ fn delete_current_image(
                     context.navigation.current_path = None;
                     context.navigation.requested_at = None;
                     context.navigation.loading_title_due = None;
-                    set_window_title(hwnd, "目录已空：最后一张图片已移入回收站");
+                    set_window_title(
+                        hwnd,
+                        crate::page_text::p(crate::page_text::PageKey::TitleFolderEmptied),
+                    );
                 }
             }
         }
@@ -2552,7 +2967,7 @@ fn navigate_manually(
     stop_navigation(context, loader);
     context.shared.animation_dialog(true);
     let choice = window::boundary::ask(hwnd, forward, count > 1, !archive);
-    context.shared.animation_dialog(false);
+    end_dialog(context, hwnd);
     match choice {
         Ok(Some(window::boundary::Choice::Wrap)) => {
             navigate_to(context, loader, if forward { 0 } else { usize::MAX });
@@ -2566,7 +2981,10 @@ fn navigate_manually(
             change_folder(context, loader, hwnd, direction);
         }
         Ok(None) => {}
-        Err(error) => show_error(hwnd, &format!("无法打开翻图选项：{error:#}")),
+        Err(error) => show_error(
+            hwnd,
+            &i18n::formatted(i18n::TextKey::ErrorBoundaryDialog, &[&format!("{error:#}")]),
+        ),
     }
 }
 
@@ -2742,7 +3160,14 @@ fn process_loader_messages(
                     Err(error) => {
                         context.shared.increment(Counter::ImageLoadFailed);
                         restore_navigation(context, hwnd);
-                        show_non_modal_error(hwnd, &format!("图片读取失败：{error}"));
+                        // 摘要给"哪一步失败"，详情给原始错误链：定稿要求错误可继续浏览但原因可查。
+                        report_failure(
+                            context,
+                            hwnd,
+                            crate::page_text::PageKey::ErrorImageHeading,
+                            i18n::formatted(i18n::TextKey::ErrorDecode, &[&error.to_string()]),
+                            Some(error.to_string()),
+                        );
                     }
                 }
             }
@@ -2782,7 +3207,13 @@ fn process_loader_messages(
                         }
                         context.shared.increment(Counter::ImageLoadFailed);
                         restore_navigation(context, hwnd);
-                        show_non_modal_error(hwnd, &format!("图片加载失败：{error}"));
+                        report_failure(
+                            context,
+                            hwnd,
+                            crate::page_text::PageKey::ErrorImageHeading,
+                            i18n::formatted(i18n::TextKey::ErrorDecode, &[&error.to_string()]),
+                            Some(error.to_string()),
+                        );
                     }
                 }
             }
@@ -2853,7 +3284,13 @@ fn process_loader_messages(
                     }
                     Err(error) => {
                         reading::set_slideshow(context, hwnd, None);
-                        show_non_modal_error(hwnd, &format!("图片目录扫描失败：{error}"));
+                        report_failure(
+                            context,
+                            hwnd,
+                            crate::page_text::PageKey::ErrorFolderHeading,
+                            i18n::formatted(i18n::TextKey::ErrorFolderScan, &[&error.to_string()]),
+                            Some(error.to_string()),
+                        );
                     }
                 }
             }
@@ -2881,7 +3318,13 @@ fn accept_location(
     match result {
         Ok(LocatedImage::File(path)) => {
             if let Err(error) = request_open(context, loader, hwnd, path) {
-                show_non_modal_error(hwnd, &format!("无法打开图片：{error:#}"));
+                show_non_modal_error(
+                    hwnd,
+                    &crate::page_text::formatted(
+                        crate::page_text::PageKey::ErrorOpenFile,
+                        &[&format!("{error:#}")],
+                    ),
+                );
             }
         }
         Ok(LocatedImage::Archive {
@@ -2907,6 +3350,27 @@ fn accept_location(
             show_non_modal_error(hwnd, &format!("打开失败：{error}"));
         }
     }
+}
+
+/// 报一次**可以继续浏览**的失败：标题栏保留原文（读屏与远程协助看得见），同时在画布上挂
+/// 一张失败卡（定稿 §15：说明哪一步失败、详情按需展开、动作可以继续）。
+///
+/// 卡片是一次性的：`context.alert` 被下一次 `desired_feedback` 取走后就交给普通状态，
+/// 用户翻到下一张图或成功读取时卡片自然消失，不会赖在屏幕上。
+fn report_failure(
+    context: &mut WindowContext,
+    hwnd: windows::Win32::Foundation::HWND,
+    heading: crate::page_text::PageKey,
+    summary: String,
+    detail: Option<String>,
+) {
+    show_non_modal_error(hwnd, &summary);
+    context.alert = Some(window::notice::Notice::Alert {
+        heading,
+        summary,
+        detail,
+    });
+    sync_feedback(context, hwnd);
 }
 
 fn show_non_modal_error(hwnd: windows::Win32::Foundation::HWND, message: &str) {
@@ -3019,22 +3483,23 @@ pub(crate) mod tests {
         System::Threading::{CreateEventW, GetCurrentThreadId, WaitForSingleObject},
     };
 
-    /// 标题栏是"文件名 | 宽x高 | 缩放% | 序号/总数 | 状态"的纯函数，格式必须稳定可测。
+    /// 标题栏是"文件名 | 宽 × 高 | 缩放% | 序号 / 总数 | 状态"的纯函数，格式必须稳定可测。
+    /// 尺寸与序号两侧留空格按定稿 §10 的实测串（`764 × 508`、`1 / 5`）来，不是随手加的装饰。
     #[test]
     fn window_title_composes_the_daily_useful_fields() {
         assert_eq!(
             window_title("cat.png", (2400, 1600), 1.0, Some((3, 42)), None),
-            "cat.png | 2400×1600 | 100% | 3/42"
+            "cat.png | 2400 × 1600 | 100% | 3 / 42"
         );
         // 非整倍缩放取整显示，不出现 33.33333% 这种噪声。
         assert_eq!(
             window_title("a.bmp", (800, 600), 0.3333, Some((1, 9)), None),
-            "a.bmp | 800×600 | 33% | 1/9"
+            "a.bmp | 800 × 600 | 33% | 1 / 9"
         );
         // 状态段用于 GIF 暂停与大图构建进度。
         assert_eq!(
             window_title("x.gif", (10, 10), 2.0, None, Some("已暂停")),
-            "x.gif | 10×10 | 200% | 已暂停"
+            "x.gif | 10 × 10 | 200% | 已暂停"
         );
         // 还没上图时不写假尺寸；空状态也不留孤立分隔符。
         assert_eq!(
@@ -3055,6 +3520,10 @@ pub(crate) mod tests {
             preferences: Default::default(),
             reader: Default::default(),
             input: Default::default(),
+            appearance: crate::theme::ResolvedAppearance::default(),
+            info_window: None,
+            notices: Default::default(),
+            alert: None,
             close_started: false,
             drag_position: None,
             action: None,
@@ -3400,6 +3869,10 @@ pub(crate) mod tests {
             preferences: Default::default(),
             reader: Default::default(),
             input: Default::default(),
+            appearance: crate::theme::ResolvedAppearance::default(),
+            info_window: None,
+            notices: Default::default(),
+            alert: None,
             action: None,
             navigation: super::UiNavigation {
                 generation: 10,
@@ -3924,6 +4397,10 @@ pub(crate) mod tests {
             preferences: Default::default(),
             reader: Default::default(),
             input: Default::default(),
+            appearance: crate::theme::ResolvedAppearance::default(),
+            info_window: None,
+            notices: Default::default(),
+            alert: None,
             action: None,
             navigation: super::UiNavigation::default(),
         });
@@ -4082,6 +4559,10 @@ pub(crate) mod tests {
             preferences: Default::default(),
             reader: Default::default(),
             input: Default::default(),
+            appearance: crate::theme::ResolvedAppearance::default(),
+            info_window: None,
+            notices: Default::default(),
+            alert: None,
             action: None,
             navigation: super::UiNavigation::default(),
         });
@@ -4346,6 +4827,10 @@ pub(crate) mod tests {
             preferences: Default::default(),
             reader: Default::default(),
             input: Default::default(),
+            appearance: crate::theme::ResolvedAppearance::default(),
+            info_window: None,
+            notices: Default::default(),
+            alert: None,
             action: None,
             navigation: super::UiNavigation::default(),
         });
@@ -4480,6 +4965,10 @@ pub(crate) mod tests {
             preferences: Default::default(),
             reader: Default::default(),
             input: Default::default(),
+            appearance: crate::theme::ResolvedAppearance::default(),
+            info_window: None,
+            notices: Default::default(),
+            alert: None,
             action: None,
             navigation: super::UiNavigation::default(),
         });
@@ -5311,6 +5800,10 @@ pub(crate) mod tests {
             preferences: Default::default(),
             reader: Default::default(),
             input: Default::default(),
+            appearance: crate::theme::ResolvedAppearance::default(),
+            info_window: None,
+            notices: Default::default(),
+            alert: None,
             action: None,
             navigation: super::UiNavigation::default(),
         });

@@ -8,6 +8,7 @@ mod diagnostics;
 mod i18n;
 mod image;
 mod large;
+mod page_text;
 mod renderer;
 mod settings;
 mod theme;

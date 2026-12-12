@@ -60,6 +60,10 @@ fn release_webp_playback_viewer() -> Result<()> {
         preferences: Default::default(),
         reader: Default::default(),
         input: Default::default(),
+        appearance: crate::theme::ResolvedAppearance::default(),
+        info_window: None,
+        notices: Default::default(),
+        alert: None,
         action: None,
         navigation: UiNavigation::default(),
     });

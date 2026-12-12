@@ -5,8 +5,18 @@ pub(crate) mod boundary;
 pub(crate) mod choice;
 mod dialog_template;
 pub(crate) mod fullscreen;
+pub(crate) mod info;
 pub(crate) mod input_bindings;
 mod menu_bar;
+pub(crate) mod notice;
+pub(crate) mod settings;
+pub(crate) mod surface;
+
+/// 按当前语言与状态重建整条菜单。语言切换之后必须走这里，因为标签在装填时就被拷成
+/// UTF-16 写进 `HMENU`，改 `TextKey` 表不会自动传到一个已经建好的菜单上。
+pub(crate) fn rebuild_menu(context: &WindowContext, hwnd: HWND) -> Result<()> {
+    menu_bar::install(hwnd, menu_bar::MenuState::from(context))
+}
 
 pub(crate) fn open_association_settings(hwnd: HWND) -> Result<()> {
     associations::open_settings(hwnd)
@@ -37,6 +47,7 @@ use windows::{
         Graphics::Gdi::{BeginPaint, EndPaint, HBRUSH, PAINTSTRUCT, ScreenToClient},
         System::LibraryLoader::GetModuleHandleW,
         UI::{
+            HiDpi::GetDpiForWindow,
             Input::KeyboardAndMouse::{
                 GetKeyState, ReleaseCapture, SetCapture, VK_0, VK_1, VK_C, VK_CONTROL, VK_DELETE,
                 VK_END, VK_F, VK_F4, VK_H, VK_HOME, VK_LEFT, VK_N, VK_NEXT, VK_O, VK_OEM_COMMA,
@@ -45,15 +56,16 @@ use windows::{
             Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP},
             WindowsAndMessaging::{
                 CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW,
-                DefWindowProcW, GWLP_USERDATA, GetClientRect, GetCursorPos, GetWindowLongPtrW,
-                IDC_ARROW, IsZoomed, LoadCursorW, PostMessageW, RegisterClassW, SC_MAXIMIZE,
-                SC_RESTORE, SIZE_MINIMIZED, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowLongPtrW,
-                SetWindowPos, ShowWindow, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND,
-                WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
-                WM_INITMENUPOPUP, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
-                WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP,
-                WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SIZE,
-                WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+                DefWindowProcW, EndMenu, FindWindowExW, GWLP_USERDATA, GetClientRect, GetCursorPos,
+                GetWindowLongPtrW, IDC_ARROW, IsZoomed, LoadCursorW, MINMAXINFO, PostMessageW,
+                RegisterClassW, SC_MAXIMIZE, SC_RESTORE, SIZE_MINIMIZED, SWP_NOACTIVATE,
+                SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CANCELMODE,
+                WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED,
+                WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_INITMENUPOPUP, WM_KEYDOWN,
+                WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+                WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+                WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOMMAND,
+                WM_SYSKEYDOWN, WM_THEMECHANGED, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
             },
         },
     },
@@ -63,11 +75,37 @@ use windows::{
 use crate::{
     app::{WindowAction, WindowContext},
     diagnostics::Metric,
+    i18n::{self, TextKey, t},
     settings::user_state_dir,
+    theme,
 };
 
 const WINDOW_WIDTH: i32 = 1100;
 const WINDOW_HEIGHT: i32 = 760;
+
+/// 最小跟踪尺寸（逻辑像素）。宽度下限要容得下菜单条五项与标题栏最短的一条信息；
+/// 高度下限要容得下菜单条加一条能用的画布。低于这个尺寸，界面已经无法完成任务，
+/// 而不是"有点挤"。公开给用例做换算比对，避免测试自己抄一份数字导致两边一起错。
+pub(crate) const MIN_TRACK_WIDTH_DIP: i32 = 420;
+pub(crate) const MIN_TRACK_HEIGHT_DIP: i32 = 260;
+
+/// 把键盘焦点明确还给画布。
+///
+/// 模态对话框关闭后系统会把激活还给 owner 窗口，但"激活"不等于"焦点落在客户区"：画布上现在
+/// 叠着反馈层的子控件（空态按钮、播放条），焦点可能停在它们身上，方向键就不再翻图。
+/// 非前台时这次调用会失败，那是可接受的——用户此刻在别的程序里，回来时系统会给回焦点。
+pub(crate) fn focus_canvas(hwnd: HWND) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+    // SAFETY: hwnd 属于当前 UI 线程；SetFocus 只改焦点，不移动窗口也不改 Z 序。
+    let _ = unsafe { SetFocus(Some(hwnd)) };
+}
+
+/// 窗口当前的 DPI。取不到（窗口还没关联 DPI 上下文）时按 96 处理，绝不让 0 参与除法。
+pub(crate) fn window_dpi(hwnd: HWND) -> u32 {
+    // SAFETY: 只查询窗口属性，不改动窗口状态。
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    if dpi == 0 { 96 } else { dpi }
+}
 
 /// 普通运行记住的窗口位置与尺寸。只记几何，不记最大化状态：恢复时保持普通窗口更可控，
 /// 也不会与无边框全屏的事务互相干扰。
@@ -254,6 +292,10 @@ pub(crate) fn create_main_window(context: &mut Box<WindowContext>) -> Result<HWN
     // SAFETY: hwnd 刚由本线程创建且仍然有效，DragAcceptFiles 只设置窗口状态位。
     unsafe { DragAcceptFiles(hwnd, true) };
 
+    // 标题栏深浅要在窗口可见前贴好，否则会先闪一帧与设置不符的亮色标题栏。
+    // 画布本身不上色：棋盘两档灰与照片像素按设计稿保持原色，换肤只影响窗口外壳。
+    theme::apply_title_bar(hwnd, context.appearance.dark);
+
     if let Err(error) = menu_bar::install(hwnd, menu_bar::MenuState::from(&**context)) {
         // SAFETY: hwnd 属于当前 UI 线程。先解除上下文绑定，再销毁创建失败的窗口。
         unsafe {
@@ -266,24 +308,107 @@ pub(crate) fn create_main_window(context: &mut Box<WindowContext>) -> Result<HWN
     Ok(hwnd)
 }
 
+/// 回收站确认对话框。定稿（§4）要求：确认前能核对目标、**取消是默认动作**、按钮写清动作而不是
+/// 「是 / 否」，并说明后果（可以从 Windows 回收站还原）。
+///
+/// 相对 MessageBox 的三点改变都对应真实失误：`MB_YESNO` 的两个字不含动作信息、回车默认落在
+/// 第一个按钮上、正文只有一行路径没有后果说明。缩略图这一项没做：把已解码帧交给一个模态
+/// 对话框需要额外的跨线程句柄交接，而核对用的关键信息（文件名 + 位置 + 后果）文字已经给全。
 pub(crate) fn confirm_recycle(hwnd: HWND, path: &Path) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{
-        IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_YESNO, MessageBoxW,
+        BS_DEFPUSHBUTTON, IDOK, IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_YESNO, MessageBoxW,
+        WS_TABSTOP,
     };
 
-    let text: Vec<u16> = format!("将这张图片移入回收站？\n\n{}", path.display())
-        .encode_utf16()
-        .chain(Some(0))
-        .collect();
-    // SAFETY: hwnd 属于当前 UI 线程，text 在整个同步对话框调用中保持有效。
-    unsafe {
-        MessageBoxW(
-            Some(hwnd),
-            windows::core::PCWSTR(text.as_ptr()),
-            w!("移入回收站"),
-            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
-        ) == IDYES
+    // 对话框里「取消」用 IDOK（回车默认落点）、「移入回收站」用 IDYES：这两个标准值同时也是
+    // 对话框管理器对 Esc / 关闭按钮的返回值来源，换成自定义 ID 会让 Esc 不再等于取消。
+    // `MESSAGEBOX_RESULT` 在 windows 0.62 里包的是 i32，控件 ID 要 u16，这里显式取一次。
+    let cancel_id = IDOK.0 as u16;
+    let confirm_id = IDYES.0 as u16;
+
+    let title = t(TextKey::RecycleTitle);
+    let body = i18n::formatted(TextKey::RecycleBody, &[&path.display().to_string()]);
+    let consequence = crate::page_text::p(crate::page_text::PageKey::RecycleConsequence);
+    let cancel = t(TextKey::DialogCancel);
+    let confirm = t(TextKey::ContextRecycle);
+
+    let mut template = dialog_template::DialogTemplate::new(title, 330, 108);
+    template.add(
+        dialog_template::STATIC,
+        u16::MAX,
+        &body,
+        [10, 10, 310, 26],
+        0,
+    );
+    template.add(
+        dialog_template::STATIC,
+        u16::MAX,
+        consequence,
+        [10, 40, 310, 14],
+        0,
+    );
+    template.add(
+        dialog_template::BUTTON,
+        cancel_id,
+        cancel,
+        [148, 72, 80, 18],
+        WS_TABSTOP.0 | BS_DEFPUSHBUTTON as u32,
+    );
+    template.add(
+        dialog_template::BUTTON,
+        confirm_id,
+        confirm,
+        [234, 72, 86, 18],
+        WS_TABSTOP.0,
+    );
+    // SAFETY: owner 属于当前 UI 线程；模板在构造时把标签拷成 UTF-16，四个 String
+    // 在整个同步调用期间存活。
+    let answer = unsafe { template.run(hwnd, Some(recycle_proc), LPARAM(0)) };
+    let answer = match answer {
+        Ok(value) => value,
+        Err(_) => {
+            // 模板创建失败就退回系统消息框：确认这一步不能因为样式问题被跳过。
+            let text: Vec<u16> = format!("{body}\n\n{consequence}")
+                .encode_utf16()
+                .chain(Some(0))
+                .collect();
+            let wide_title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+            // SAFETY: hwnd 属于当前 UI 线程，两个缓冲在整个同步调用中保持有效。
+            return unsafe {
+                MessageBoxW(
+                    Some(hwnd),
+                    windows::core::PCWSTR(text.as_ptr()),
+                    windows::core::PCWSTR(wide_title.as_ptr()),
+                    MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+                ) == IDYES
+            };
+        }
+    };
+    // 只有确认按钮算数；取消、Esc、点关闭都返回 false。
+    answer == i64::from(confirm_id) as isize
+}
+
+/// 回收站确认框的回调：三个出口（取消 / 确认 / Esc）都直接结束对话框，其余消息交回管理器。
+unsafe extern "system" fn recycle_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    _: LPARAM,
+) -> isize {
+    if message != windows::Win32::UI::WindowsAndMessaging::WM_COMMAND {
+        return 0;
     }
+    // wparam 低 16 位是控件 ID。三个出口都直接结束对话框，其余通知交回对话框管理器。
+    let id = (wparam.0 & 0xFFFF) as u16;
+    if [1u16, 2, 6].contains(&id) {
+        // SAFETY: 本线程创建的模态对话框，EndDialog 只结束它自己的循环。
+        // 1=IDOK（取消按钮）、6=IDYES（移入回收站）、2=IDCANCEL（Esc 与关闭按钮）。
+        let _ = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::EndDialog(hwnd, i64::from(id) as isize)
+        };
+        return 1;
+    }
+    0
 }
 
 /// 从 shell 传入的 HDROP 中读出全部拖放路径。
@@ -488,6 +613,8 @@ unsafe extern "system" fn window_proc(
                         (client.right - client.left).max(0) as u32,
                         (client.bottom - client.top).max(0) as u32,
                     );
+                    // 画布反馈层是贴在客户区边角的子窗口，尺寸一变就要重新量位置。
+                    context.notices.relayout(hwnd);
                 }
             }
             LRESULT(0)
@@ -561,18 +688,28 @@ unsafe extern "system" fn window_proc(
                     point = cursor;
                 }
             }
-            if let Some(action) =
-                show_context_menu(hwnd, point, menu_bar::MenuState::from(&*context))
-            {
+            // 九项命令的绑定串来自当前键位配置，菜单条与按键入口用同一份 InputBindings。
+            if let Some(action) = show_context_menu(hwnd, point, context.input) {
                 context.action = Some(action);
             }
             LRESULT(0)
         }
+        // 定稿把「设置」做成**直接开窗**而不是下拉：鼠标点、Alt+S、在菜单条上按 Enter 三条入口
+        // 都必须落到同一个设置窗口。菜单条的顶层项只能挂子菜单，所以在系统即将弹出它的那一刻
+        // 用 `EndMenu()` 取消这次弹出，改发一个开窗动作。
+        // 位置取自 `menu_bar::install` 的安装顺序：文件 0、设置 1、浏览 2、查看 3、阅读 4。
         WM_INITMENUPOPUP if !context.close_started => {
-            menu_bar::update_checks(
-                windows::Win32::UI::WindowsAndMessaging::HMENU(wparam.0 as *mut c_void),
-                menu_bar::MenuState::from(&*context),
-            );
+            let position = ((lparam.0 >> 16) & 0xFFFF) as usize;
+            if position == SETTINGS_MENU_POSITION {
+                // SAFETY: 在 WM_INITMENUPOPUP 内取消本次待弹出的菜单是 EndMenu 的设计用法。
+                let _ = unsafe { EndMenu() };
+                context.action = Some(WindowAction::OpenSettings);
+                return LRESULT(0);
+            }
+            let menu = windows::Win32::UI::WindowsAndMessaging::HMENU(wparam.0 as *mut c_void);
+            menu_bar::update_checks(menu, menu_bar::MenuState::from(&*context));
+            // 弹出菜单的窗口由系统在本次弹出时创建，此时才存在，只能在这里找到它并贴外观。
+            theme_open_menu(context.appearance.dark);
             LRESULT(0)
         }
         WM_TIMER if !context.close_started && wparam.0 == crate::app::reading::SLIDESHOW_TIMER => {
@@ -582,12 +719,28 @@ unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         WM_COMMAND if !context.close_started => {
-            // 菜单与加速键都从这里回来。lparam 非 0 表示通知来自控件或子窗口，
-            // 本窗口没有任何子控件，那种通知一律忽略，避免把别人的 ID 认成自己的动作。
+            // lparam 为 0 表示来自菜单或加速键；非 0 表示来自子窗口控件——画布反馈层
+            // （空态按钮、播放条、失败卡）就是子窗口。两类各有各的 ID 空间，互不解释对方。
             let from_menu = lparam.0 == 0;
             let id = (wparam.0 & 0xFFFF) as u32;
             if from_menu {
                 if let Some(action) = action_for_command(id) {
+                    context.action = Some(action);
+                }
+            } else if let Some(intent) = context.notices.command(wparam) {
+                // 反馈层的按钮只转成**已有动作**，不发明第二套语义：与菜单、按键同一条路。
+                let action = match intent {
+                    notice::NoticeIntent::Open => WindowAction::Open,
+                    notice::NoticeIntent::RecentFolders => WindowAction::RecentFolders,
+                    notice::NoticeIntent::Previous => WindowAction::Previous,
+                    notice::NoticeIntent::Next => WindowAction::Next,
+                    notice::NoticeIntent::TogglePlay => WindowAction::ToggleAnimation,
+                    notice::NoticeIntent::FrameBack => WindowAction::FrameStepBackward,
+                    notice::NoticeIntent::FrameForward => WindowAction::FrameStepForward,
+                    // 收起卡片只是让反馈层重画，不产生任何浏览动作。
+                    notice::NoticeIntent::Dismiss => return LRESULT(0),
+                };
+                if context.action.is_none() {
                     context.action = Some(action);
                 }
             }
@@ -621,9 +774,31 @@ unsafe extern "system" fn window_proc(
             context.action = Some(WindowAction::StopNavigation);
             LRESULT(0)
         }
+        // 最小跟踪尺寸。不设这一条，用户能把窗口缩到菜单条折行、标题栏字段全被省略号吃掉的
+        // 宽度——到那时界面已经不能完成它的本职工作。数值按 DPI 换算一次，逻辑像素口径与
+        // 设计稿一致（稿子的窄容器断点是 410/480/500px，这里取比它们更宽松的硬下限）。
+        WM_GETMINMAXINFO => {
+            // SAFETY: WM_GETMINMAXINFO 规定 lParam 指向本线程在本次调用期间可读写的 MINMAXINFO。
+            let info = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
+            let dpi = window_dpi(hwnd);
+            let scale = |dip: i32| -> i32 { (dip * dpi as i32 + 48) / 96 };
+            info.ptMinTrackSize.x = scale(MIN_TRACK_WIDTH_DIP);
+            info.ptMinTrackSize.y = scale(MIN_TRACK_HEIGHT_DIP);
+            LRESULT(0)
+        }
+        // 用户在 Windows 设置里换主题、强调色或高对比度方案时，系统会广播这两个消息。
+        // 设计稿要求"实时变化"，所以不能等下次启动：这里重查一次外观并贴回标题栏，
+        // 菜单在下次弹出时自然取到新值，非模态窗口各自处理自己收到的同一条广播。
+        WM_SETTINGCHANGE | WM_THEMECHANGED if !context.close_started => {
+            crate::app::refresh_appearance(context, hwnd);
+            LRESULT(0)
+        }
         WM_DPICHANGED if !context.close_started => {
             // DPI 切换会改变客户区坐标系，不能延续旧拖动的起点。
             cancel_drag(context);
+            // 反馈层的尺寸是 DIP 值，DPI 一变就要按新比例重排。下面的 SetWindowPos 会再触发一次
+            // WM_SIZE，那里也会重排一次；这里先排一次是为了让新 DPI 立刻生效，不等系统回调。
+            context.notices.relayout(hwnd);
             // SAFETY: WM_DPICHANGED 规定 lParam 指向建议的 RECT，且仅在本回调期间有效；SetWindowPos 会同步复制坐标。
             let suggested = unsafe { &*(lparam.0 as *const RECT) };
             let width = suggested.right - suggested.left;
@@ -680,6 +855,8 @@ unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            // 子窗口随父窗口销毁是系统行为，但画刷与句柄记录要在这里交还，不能等 Drop 兜底。
+            context.notices.destroy();
             context.fullscreen.destroy_detached_menu(hwnd);
             // SAFETY: PostQuitMessage 只向当前 UI 线程的消息队列投递退出消息。
             unsafe { windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(0) };
@@ -1029,40 +1206,48 @@ pub(crate) fn key_action(
     }
 }
 
-/// 右键菜单的唯一来源表：命令 ID、菜单标签、以及它映射回的**既有** `WindowAction`。
-///
-/// 这张表同时喂给 `TrackPopupMenu` 与 `WM_COMMAND`，所以菜单不可能发明第二套动作语义——
-/// 想在菜单里加一项，就必须先有一个已存在的动作。ID 从 1 起（0 表示"用户没选任何东西"），
-/// 且由数组下标推导，杜绝手写 ID 撞号。
+/// 菜单条上「设置」的位置。`menu_bar::install` 按 文件 0、设置 1、浏览 2、查看 3、阅读 4 装填，
+/// 这里要与之同序；`menu_bar::install` 里有断言核对位置，装填顺序改了那边就会红。
+const SETTINGS_MENU_POSITION: usize = 1;
+
+/// 文件菜单里"打开图片或压缩包"的命令 ID。它不属于画布右键那九项，但和它们共用
+/// `action_for_command` 这一条解释路径，所以单独留个常量而不是混进 `CONTEXT_BASE`。
 const OPEN_COMMAND: u32 = 1;
 
-fn menu_commands() -> Vec<(u32, &'static str, WindowAction)> {
-    vec![
-        (OPEN_COMMAND, "打开图片…", WindowAction::Open),
-        (2, "复制图片", WindowAction::CopyImage),
-        (3, "水平镜像", WindowAction::FlipHorizontal),
-        // 旋转与镜像并排：三者都是"只改显示方向"，菜单里挨着放，用户能看出它们是一组。
-        (4, "顺时针旋转 90°", WindowAction::RotateClockwise),
-        (5, "逆时针旋转 90°", WindowAction::RotateCounterClockwise),
-        (6, "上一张", WindowAction::Previous),
-        (7, "下一张", WindowAction::Next),
-        (8, "第一张", WindowAction::First),
-        (9, "最后一张", WindowAction::Last),
-        (10, "适应窗口", WindowAction::Fit),
-        (11, "原始像素 1:1", WindowAction::NativePixels),
-        (12, "放大", WindowAction::ZoomIn),
-        (13, "缩小", WindowAction::ZoomOut),
-        (14, "重置视图", WindowAction::ResetView),
-        (15, "切换取样：最近邻", WindowAction::ToggleSampling),
-        (16, "暂停 / 继续播放", WindowAction::ToggleAnimation),
-        // 破坏性动作排在分隔线之后、且写明去向：菜单里的这一行就是"进回收站"，
-        // 不是"删除"。ID 仍然由表内位置决定，测试会钉住连续性。
-        (17, "移入回收站", WindowAction::DeleteImage),
+/// 右键命令的 ID 起点。菜单条占用 100–313 与 1，这段留给画布右键，互不重叠：
+/// `WM_COMMAND` 只有一张解释表，撞号就等于两个入口做同一件事时行为分叉。
+const CONTEXT_BASE: u32 = 400;
+
+/// 画布右键的唯一来源表：命令 ID、文案键、以及它映射回的**既有** `WindowAction`。
+///
+/// 设计稿定稿只有一层九项，顺序照抄，不再挂任何二级菜单；其余命令留在菜单条里。
+/// 这张表同时喂给 `TrackPopupMenu` 与 `WM_COMMAND`，所以右键、菜单条、按键三条入口必然落在
+/// 同一个动作上——想在右键里加一项，就得先有一个已存在的动作，并让它在主菜单里也能走到。
+/// 标签走 `TextKey`：菜单文案与「键盘和鼠标」设置页里的动作名同源，切换语言时两处一起变。
+fn menu_commands() -> Vec<(u32, TextKey, WindowAction)> {
+    [
+        (TextKey::ContextPrevious, WindowAction::Previous),
+        (TextKey::ContextNext, WindowAction::Next),
+        (TextKey::ContextJump, WindowAction::JumpToImage),
+        (TextKey::ContextFit, WindowAction::Fit),
+        (TextKey::ContextNative, WindowAction::NativePixels),
+        (TextKey::ContextRotate, WindowAction::RotateClockwise),
+        (TextKey::ContextCopy, WindowAction::CopyImage),
+        (TextKey::ContextInfo, WindowAction::ImageInfo),
+        // 破坏性动作放最后，写明去向是"进回收站"而不是"删除"。
+        (TextKey::ContextRecycle, WindowAction::DeleteImage),
     ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, (key, action))| (CONTEXT_BASE + index as u32, key, action))
+    .collect()
 }
 
-/// 命令 ID → 既有动作。菜单与 WM_COMMAND 两条入口共用它，因此只有一份解释。
+/// 命令 ID → 既有动作。画布右键、菜单条与 `WM_COMMAND` 三条入口共用这一份解释。
 pub(crate) fn action_for_command(id: u32) -> Option<WindowAction> {
+    if id == OPEN_COMMAND {
+        return Some(WindowAction::Open);
+    }
     menu_commands()
         .into_iter()
         .find(|(known, _, _)| *known == id)
@@ -1070,15 +1255,46 @@ pub(crate) fn action_for_command(id: u32) -> Option<WindowAction> {
         .or_else(|| menu_bar::action(id))
 }
 
-/// 按**菜单标签**取动作。只给测试用：ID 由表内位置推导，插一行就全体位移，
-/// 用字面 ID 断言"菜单某项 == 某按键"等于把行的位置当成契约。标签才是用户看见的东西，
-/// 所以键表/菜单一致这类断言应当按标签查（本轮接入 R 时正被这个坑咬到两次）。
+/// 按**文案键**取动作。只给测试用：ID 由表内位置推导，插一行就全体位移，用字面 ID 断言
+/// "菜单某项 == 某按键"等于把行的位置当成契约。`TextKey` 才是用户看见的那个东西，
+/// 而且它不随语言变化，比拿中文字面量当查询键更稳（本轮接入 R 时正被位置契约咬到两次）。
 #[cfg(test)]
-pub(crate) fn menu_action(label: &str) -> Option<WindowAction> {
+pub(crate) fn menu_action(key: TextKey) -> Option<WindowAction> {
     menu_commands()
         .into_iter()
-        .find(|(_, known, _)| *known == label)
+        .find(|(_, known, _)| *known == key)
         .map(|(_, _, action)| action)
+}
+
+/// 给正在弹出的菜单贴外观。菜单窗口（类名 `#32768`）由系统在本次弹出时创建，
+/// `WM_INITMENUPOPUP` 是唯一"它已存在但还没画第一帧"的时机。两处都要设：DWM 属性决定
+/// Windows 11 那层深色圆角弹层底，子主题名决定条目文字与高亮。只碰本线程的菜单窗口，
+/// 免得把别的程序的同类窗口一起改了。失败只会退回系统配色，不影响可读性判据。
+fn theme_open_menu(dark: bool) {
+    use windows::Win32::{
+        System::Threading::GetCurrentThreadId, UI::WindowsAndMessaging::GetWindowThreadProcessId,
+    };
+    let own_thread = unsafe { GetCurrentThreadId() };
+    // FindWindowExW 在 windows 0.62 里把"没找到"返回成 Err，枚举到这里就该收束。
+    let mut found = unsafe { FindWindowExW(None, None, w!("#32768"), None) };
+    while let Ok(popup) = found {
+        // SAFETY: popup 来自刚才的枚举结果且仍在同一轮消息处理内；不关心进程，只比线程。
+        let thread = unsafe { GetWindowThreadProcessId(popup, None) };
+        if thread == own_thread {
+            theme::apply_title_bar(popup, dark);
+            theme::apply_control_theme(popup, dark);
+        }
+        found = unsafe { FindWindowExW(None, Some(popup), w!("#32768"), None) };
+    }
+}
+
+/// 菜单项标签 + 当前绑定。Win32 会把 `\t` 之后的文字右对齐成 accelerator 列，
+/// 所以这里只需要把绑定串接在后面；没有键的动作只留标签，不留一个孤零零的制表符。
+fn menu_item_text(key: TextKey, binding: Option<&str>) -> String {
+    match binding {
+        Some(chord) => format!("{}\t{chord}", t(key)),
+        None => t(key).to_owned(),
+    }
 }
 
 /// 弹出上下文菜单并返回用户选中的动作。
@@ -1087,26 +1303,38 @@ pub(crate) fn menu_action(label: &str) -> Option<WindowAction> {
 /// `SetForegroundWindow` 才能让菜单在点外面时正常关闭，而那会把前台从用户正在用的程序上抢走
 /// （负责人明确反对过）。返回 0 表示用户按 Esc 或直接点了别处，此时不产生任何动作。
 /// 菜单项由 `menu_commands()` 生成，命令 ID 与 `action_for_command` 共用同一张表。
-fn show_context_menu(hwnd: HWND, at: POINT, state: menu_bar::MenuState) -> Option<WindowAction> {
+/// 只有一层：设计稿定稿把九项直接摆在右键上，不再收进「更多操作」这类二级菜单。
+fn show_context_menu(
+    hwnd: HWND,
+    at: POINT,
+    input: input_bindings::InputBindings,
+) -> Option<WindowAction> {
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, DestroyMenu, MF_STRING, TPM_NONOTIFY, TPM_RETURNCMD,
         TPM_RIGHTBUTTON, TrackPopupMenu,
     };
 
     let menu = unsafe { CreatePopupMenu() }.ok()?;
-    // 标签转 UTF-16：AppendMenuW 要的是以 0 结尾的宽字符串，生命周期必须覆盖整个调用。
-    let labels: Vec<Vec<u16>> = menu_commands()
+    // 绑定串必须在转 UTF-16 之前先活过整个函数：String 一旦 drop，PCWSTR 就是悬垂指针。
+    let commands = menu_commands();
+    let labels: Vec<String> = commands
         .iter()
-        .map(|(_, label, _)| label.encode_utf16().chain(Some(0)).collect())
+        .map(|(_, key, action)| menu_item_text(*key, input.binding_text(action).as_deref()))
         .collect();
-    for ((id, _, _), label) in menu_commands().iter().zip(&labels) {
-        // SAFETY: `label` 是本函数持有的 UTF-16 缓冲，调用为同步且 wID 只取表内的正整数。
+    // 标签转 UTF-16：AppendMenuW 要的是以 0 结尾的宽字符串，生命周期必须覆盖整个调用。
+    let wide: Vec<Vec<u16>> = labels
+        .iter()
+        .map(|label| label.encode_utf16().chain(Some(0)).collect())
+        .collect();
+    for ((id, _, _), units) in commands.iter().zip(&wide) {
+        // SAFETY: `units` 是本函数持有的 UTF-16 缓冲且以 0 结尾，调用为同步，
+        // wID 只取表内的正整数。
         if unsafe {
             AppendMenuW(
                 menu,
                 MF_STRING,
                 *id as usize,
-                windows::core::PCWSTR(label.as_ptr()),
+                windows::core::PCWSTR(units.as_ptr()),
             )
         }
         .is_err()
@@ -1117,11 +1345,6 @@ fn show_context_menu(hwnd: HWND, at: POINT, state: menu_bar::MenuState) -> Optio
             }
             return None;
         }
-    }
-    if menu_bar::append_sections(menu, state).is_err() {
-        // SAFETY: 右键菜单尚未显示，当前线程持有并销毁。
-        let _ = unsafe { DestroyMenu(menu) };
-        return None;
     }
     // SAFETY: hwnd 属于当前 UI 线程且仍在消息处理栈内；坐标来自系统；菜单在返回后立即销毁。
     let chosen = unsafe {
@@ -1147,32 +1370,59 @@ fn show_context_menu(hwnd: HWND, at: POINT, state: menu_bar::MenuState) -> Optio
 mod tests {
     use super::*;
 
-    /// 右键菜单表的自检：ID 连续无空洞、标签不重复、每个 ID 都能映射回一个既有动作，
-    /// 而且菜单里绝不出现"只该由机器产生"的动作。弹出菜单本身要人点，见文档的人工验收项。
+    /// 右键菜单表的自检：定稿就是一层九项且顺序固定、ID 连续无空洞、每项都能映射回一个既有
+    /// 动作，而且菜单里绝不出现"只该由机器产生"的动作。弹出菜单本身要人点，见文档人工验收项。
     #[test]
     fn menu_command_table_is_the_single_source_of_action_meaning() {
         let commands = menu_commands();
-        assert!(
-            commands.len() >= 8,
-            "菜单项太少，说明表被误删：{}",
-            commands.len()
+
+        // 定稿的九项与顺序。写成整表比对，是为了让"顺手加回一项"或"调个顺序"必须显式改这里，
+        // 而不是在某次改动里静默发生——设计稿把这一层当成契约。
+        let order: Vec<TextKey> = commands.iter().map(|(_, key, _)| *key).collect();
+        assert_eq!(
+            order,
+            vec![
+                TextKey::ContextPrevious,
+                TextKey::ContextNext,
+                TextKey::ContextJump,
+                TextKey::ContextFit,
+                TextKey::ContextNative,
+                TextKey::ContextRotate,
+                TextKey::ContextCopy,
+                TextKey::ContextInfo,
+                TextKey::ContextRecycle,
+            ],
+            "画布右键必须是一层九项且顺序照定稿"
         );
 
-        // ID 必须是从 1 起连续的整数：这样"手写 ID 撞号"在结构上不可能发生。
+        // ID 必须从 CONTEXT_BASE 起连续：这样"手写 ID 撞号"在结构上不可能发生，
+        // 且不会与菜单条（100–313）或文件菜单（OPEN_COMMAND=1）重叠。
         let ids: Vec<u32> = commands.iter().map(|(id, _, _)| *id).collect();
-        let expected: Vec<u32> = (1..=commands.len() as u32).collect();
-        assert_eq!(ids, expected, "菜单 ID 必须从 1 起连续，不得有洞或重号");
-
-        // 标签非空且不重复（两项同名会让菜单变成谜面）。
-        let mut labels: Vec<&str> = commands.iter().map(|(_, label, _)| *label).collect();
+        let expected: Vec<u32> = (CONTEXT_BASE..CONTEXT_BASE + commands.len() as u32).collect();
+        assert_eq!(ids, expected, "右键命令 ID 必须连续且不与其他入口重叠");
         assert!(
-            labels.iter().all(|label| !label.trim().is_empty()),
-            "菜单标签不能为空"
+            !ids.contains(&OPEN_COMMAND),
+            "右键 ID 段不得吃掉文件菜单的 OPEN_COMMAND"
         );
-        labels.sort_unstable();
-        let before = labels.len();
-        labels.dedup();
-        assert_eq!(labels.len(), before, "菜单标签出现重复");
+        assert!(
+            ids.iter().all(|id| menu_bar::action(*id).is_none()),
+            "右键 ID 与菜单条的命令号撞了，同一个 WM_COMMAND 会有两种解释"
+        );
+
+        // 标签非空且不重复（两项同名会让菜单变成谜面）。两种语言各查一遍。
+        for locale in [crate::i18n::Locale::ZhCn, crate::i18n::Locale::En] {
+            crate::i18n::with_locale(locale, || {
+                let mut labels: Vec<&str> = commands.iter().map(|(_, key, _)| t(*key)).collect();
+                assert!(
+                    labels.iter().all(|label| !label.trim().is_empty()),
+                    "菜单标签不能为空"
+                );
+                labels.sort_unstable();
+                let before = labels.len();
+                labels.dedup();
+                assert_eq!(labels.len(), before, "菜单标签出现重复");
+            });
+        }
 
         // 每个 ID 都要能被解回动作；0（用户没选）与越界 ID 必须是 None。
         // WindowAction 只有部分变体实现 PartialEq，因此用 Debug 文本做逐 ID 回读比对。
@@ -1206,38 +1456,71 @@ mod tests {
 
     /// 键表与菜单表必须给出**同一套**动作语义：同一个意图在两条入口上是同一个枚举值。
     ///
-    /// 查行按**菜单标签**而不是数字 ID：ID 由表内位置推导，插一行就全体位移，
-    /// 拿字面 ID 断言等于把"这一行在第几位"当成了契约（本轮加旋转项时正踩在这个坑上）。
-    /// 标签才是用户看得见、也因此真正需要与按键保持一致的东西。
+    /// 查行按**文案键**而不是数字 ID：ID 由表内位置推导，插一行就全体位移，拿字面 ID 断言
+    /// 等于把"这一行在第几位"当成了契约（本轮加旋转项时正踩在这个坑上）。文案键既不随位置
+    /// 漂移，也不随语言变化，正是用户看见的那一项。
     #[test]
     fn menu_and_keyboard_agree_on_the_same_actions() {
-        // H 与"水平镜像"、N 与"切换取样"、Ctrl+C 与"复制图片"必须落在同一个动作上。
-        let action_of = |label: &str| -> Option<WindowAction> {
-            menu_action(label).or_else(|| panic!("菜单里没有 {label:?} 这一项"))
+        let action_of = |key: TextKey| -> WindowAction {
+            menu_action(key).unwrap_or_else(|| panic!("右键菜单里没有 {key:?} 这一项"))
         };
+        // 定稿九项里凡是有按键的，按键与菜单项必须落在同一个动作上。
         let pairs = [
-            ("复制图片", VK_C.0 as u32, true, false),
-            ("水平镜像", VK_H.0 as u32, false, false),
-            ("顺时针旋转 90°", VK_R.0 as u32, false, false),
-            ("逆时针旋转 90°", VK_R.0 as u32, false, true),
-            ("切换取样：最近邻", VK_N.0 as u32, false, false),
-            ("重置视图", VK_0.0 as u32, false, false),
-            ("适应窗口", VK_F.0 as u32, false, false),
-            ("暂停 / 继续播放", 0x20, false, false),
+            (TextKey::ContextPrevious, VK_LEFT.0 as u32, false, false),
+            (TextKey::ContextNext, VK_RIGHT.0 as u32, false, false),
+            (TextKey::ContextFit, VK_F.0 as u32, false, false),
+            (TextKey::ContextNative, VK_1.0 as u32, false, false),
+            (TextKey::ContextRotate, VK_R.0 as u32, false, false),
+            (TextKey::ContextCopy, VK_C.0 as u32, true, false),
+            (TextKey::ContextRecycle, VK_DELETE.0 as u32, false, false),
         ];
-        for (label, vkey, control, shift) in pairs {
+        for (key, vkey, control, shift) in pairs {
             assert_eq!(
-                action_of(label),
-                key_action(vkey, control, shift, false),
-                "菜单的 {label:?} 与按键 (vkey={vkey:#X}, ctrl={control}, shift={shift}) 不是同一个动作"
+                action_of(key),
+                key_action(vkey, control, shift, false)
+                    .unwrap_or_else(|| panic!("{key:?} 对应的按键 (vkey={vkey:#X}) 没有动作")),
+                "菜单的 {key:?} 与按键 (vkey={vkey:#X}, ctrl={control}, shift={shift}) 不是同一个动作"
             );
         }
-        // 旋转的两个方向必须是**不同**动作；写成同一个就等于 Shift+R 失灵而上面那条断言照样绿。
-        assert_ne!(
-            action_of("顺时针旋转 90°"),
-            action_of("逆时针旋转 90°"),
-            "两个旋转方向共用了一个动作"
-        );
+        // 右键每一项都要在菜单条或按键上也有同一条动作：右键不得发明第二套语义。
+        for (_, key, action) in menu_commands() {
+            assert!(
+                menu_bar::covers(&action) || key_action_matches(&action),
+                "右键项 {key:?} 的动作 {action:?} 只有右键一条路，菜单条和按键里没有它"
+            );
+        }
+    }
+
+    /// 某个动作是否由按键产生。扫描本项目键表里用到的键码，修饰键组合枚举三种常用情况。
+    fn key_action_matches(action: &WindowAction) -> bool {
+        // 这两个键只在测试断言里用到，导入留在测试模块内，免得正式构建出现未使用导入。
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_UP};
+        let scan = [
+            VK_LEFT.0 as u32,
+            VK_RIGHT.0 as u32,
+            VK_UP.0 as u32,
+            VK_DOWN.0 as u32,
+            VK_F.0 as u32,
+            VK_0.0 as u32,
+            VK_1.0 as u32,
+            VK_R.0 as u32,
+            VK_C.0 as u32,
+            VK_H.0 as u32,
+            VK_N.0 as u32,
+            VK_DELETE.0 as u32,
+            VK_HOME.0 as u32,
+            VK_END.0 as u32,
+            VK_PRIOR.0 as u32,
+            VK_NEXT.0 as u32,
+            0x20, // VK_SPACE，暂停/继续播放
+        ];
+        scan.into_iter().any(|vk| {
+            [(false, false), (true, false), (false, true)]
+                .into_iter()
+                .any(|(control, shift)| {
+                    key_action(vk, control, shift, false).as_ref() == Some(action)
+                })
+        })
     }
 
     /// 几何记忆的三段纯逻辑：编解码、坏文件拒绝、越界钳制。测试构建里 state_path() 恒为 None，

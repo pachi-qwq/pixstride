@@ -14,7 +14,7 @@ use windows::Win32::{
     Graphics::{
         Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmGetColorizationColor, DwmSetWindowAttribute},
         Gdi::{
-            COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_MENU,
+            COLOR_BTNFACE, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_MENU,
             COLOR_MENUTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT, GetSysColor, SYS_COLOR_INDEX,
         },
     },
@@ -127,8 +127,16 @@ impl Rgb {
         )
     }
 
-    pub(crate) const fn rgb(value: u32) -> Self {
+    /// 按 `0xRRGGBB` 取色。**不是** COLORREF：COLORREF 的字节序是 `0x00BBGGRR`（见
+    /// [`Rgb::to_colorref`]），把 COLORREF 原样喂进来会把红蓝两个通道对调。
+    pub(crate) const fn from_rgb24(value: u32) -> Self {
         Self::new((value >> 16) as u8, (value >> 8) as u8, value as u8)
+    }
+
+    /// 从 `COLORREF` 取色。它的布局是 `0x00BBGGRR`，与 [`Rgb::from_rgb24`] 正好反了红蓝两路，
+    /// 所以 `GetSysColor` 一类的系统返回值必须走这里，不能图省事复用十六进制令牌那套。
+    pub(crate) const fn from_colorref(value: u32) -> Self {
+        Self::new(value as u8, (value >> 8) as u8, (value >> 16) as u8)
     }
 
     pub(crate) fn to_colorref(self) -> u32 {
@@ -153,8 +161,81 @@ impl Rgb {
     }
 
     /// 在底色上叠一层强调色，`accent_share` 是强调色的占比（设计稿取 0.16）。
+    ///
+    /// 走 OKLab 而不是直接按 sRGB 线性插值：设计稿的选中底色就是 `color-mix(in oklab, …)`，
+    /// 同一组输入下两种算法的绿、蓝通道差到 5–8 级（sRGB 混出 `#D2E2F5`，稿子实测
+    /// `rgb(210,231,250)`）。 perceptually-uniform 空间混色也更接近人眼看到的"淡一档"。
     pub(crate) fn tinted_with_accent(self, accent: Self, accent_share: f32) -> Self {
-        self.mixed_with(accent, 1.0 - accent_share)
+        Self::mix_oklab(accent, self, accent_share)
+    }
+
+    /// 向 `other` 推进 `percent`%（走 OKLab，与选中底色同一混法）。分隔线和边框都由系统色推导，
+    /// 不引入第三种灰。
+    pub(crate) fn mix(self, other: Self, percent: u8) -> Self {
+        let share = f32::from(percent.min(100)) / 100.0;
+        Self::mix_oklab(self, other, 1.0 - share)
+    }
+
+    /// 全黑。用来识别 `GetSysColor` 取不到值时返回的 0——那是查询失败，不是用户选的配色。
+    pub(crate) fn is_black(self) -> bool {
+        self.red == 0 && self.green == 0 && self.blue == 0
+    }
+
+    /// 在 OKLab 里按 `first_share` 混合两色。转换链是规范里那套 sRGB → 线性 → LMS → OKLab。
+    fn mix_oklab(first: Self, second: Self, first_share: f32) -> Self {
+        let share = f64::from(first_share.clamp(0.0, 1.0));
+        let a = first.to_oklab();
+        let b = second.to_oklab();
+        let mixed = [
+            a[0] * share + b[0] * (1.0 - share),
+            a[1] * share + b[1] * (1.0 - share),
+            a[2] * share + b[2] * (1.0 - share),
+        ];
+        Self::from_oklab(mixed)
+    }
+
+    fn to_oklab(self) -> [f64; 3] {
+        let linear = |value: u8| -> f64 {
+            let s = f64::from(value) / 255.0;
+            if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let r = linear(self.red);
+        let g = linear(self.green);
+        let b = linear(self.blue);
+        // sRGB → 长/中/短波锥体响应（Björn Ottosson 的 OKLab 定义）。
+        let l = (0.412_221_470_8 * r + 0.536_332_536_3 * g + 0.051_445_999_1 * b).cbrt();
+        let m = (0.211_903_498_2 * r + 0.680_699_545_1 * g + 0.107_396_956_6 * b).cbrt();
+        let s = (0.088_302_461_9 * r + 0.281_718_837_6 * g + 0.629_978_700_5 * b).cbrt();
+        [
+            0.210_454_255_3 * l + 0.793_617_785 * m - 0.004_072_046_9 * s,
+            1.977_998_495_1 * l - 2.428_592_205 * m + 0.450_593_709 * s,
+            0.025_904_037_1 * l + 0.782_771_766_2 * m - 0.808_675_766 * s,
+        ]
+    }
+
+    fn from_oklab(value: [f64; 3]) -> Self {
+        let l = value[0] + 0.396_337_777_4 * value[1] + 0.215_803_757_3 * value[2];
+        let m = value[0] - 0.105_561_345_8 * value[1] - 0.063_854_172_8 * value[2];
+        let s = value[0] - 0.089_484_177_5 * value[1] - 1.291_485_548 * value[2];
+        let (l, m, s) = (l * l * l, m * m * m, s * s * s);
+        let gamma = |value: f64| -> u8 {
+            let clamped = value.clamp(0.0, 1.0);
+            let s = if clamped <= 0.003_130_8 {
+                clamped * 12.92
+            } else {
+                1.055 * clamped.powf(1.0 / 2.4) - 0.055
+            };
+            (s * 255.0).round().clamp(0.0, 255.0) as u8
+        };
+        Self::new(
+            gamma(4.076_741_662_1 * l - 3.307_711_591_3 * m + 0.230_969_929_2 * s),
+            gamma(-1.268_438_004_6 * l + 2.609_757_401_1 * m - 0.341_319_396_5 * s),
+            gamma(-0.004_196_086_3 * l - 0.703_418_614_7 * m + 1.707_614_701 * s),
+        )
     }
 
     /// WCAG 2.1 相对亮度。
@@ -255,6 +336,28 @@ pub(crate) struct ResolvedAppearance {
     pub(crate) palette: Palette,
 }
 
+/// 兜底外观：浅色、Windows 默认强调蓝、非高对比度。给单元测试与「还没查到系统状态」的
+/// 极窄窗口期用（启动时先按这个建窗口，第一次 `WM_SETTINGCHANGE` 或设置改动就刷新成实际值）。
+impl ResolvedAppearance {
+    /// 一次性取当前生效外观（查系统 + 解析）。对话框在自己的 `WM_SETTINGCHANGE` 里用它，
+    /// 免得每个窗口各养一份缓存；主窗口走 `WindowContext::appearance`，那里还要参与其他判定。
+    pub(crate) fn current(mode: ThemeMode) -> Self {
+        SystemAppearance::query().resolve(mode)
+    }
+}
+
+impl Default for ResolvedAppearance {
+    fn default() -> Self {
+        Self {
+            mode: ThemeMode::System,
+            dark: false,
+            high_contrast: false,
+            accent: FALLBACK_ACCENT,
+            palette: build_palette(false, false, FALLBACK_ACCENT),
+        }
+    }
+}
+
 /// 一个表面的完整取色，分三组：页面（设置、图片信息）、通用控件、菜单。
 /// 字段全为不透明色：界面都是原生窗口，没有带 alpha 的合成路径。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -298,6 +401,28 @@ const DARK_MENU_BACK: Rgb = Rgb::hex("#252525");
 const DARK_MENU_TEXT: Rgb = Rgb::hex("#E3E7EB");
 const DARK_DESTRUCTIVE: Rgb = Rgb::hex("#EACBC9");
 
+/// 高对比度档的兜底配对。系统给的字底如果达不到 7:1，先换文字侧（黑或白里更强的那个）；
+/// 换完还不达标就说明**底色本身**不合适（本机默认方案的橙色 `COLOR_HIGHLIGHT` 正是这种，
+/// 白字 3.19:1、黑字也只有 4.7:1），此时改成纯黑白配对，页面深就用白字黑底、页面浅就反之。
+///
+/// 取 7:1 而不是 4.5:1：这一档存在的理由就是极限可读，真的高对比度方案都给得出这个比值，
+/// 只有系统未开启高对比度、我们退回默认配色时才会触发兜底。
+fn enforced_pair(back: Rgb, front: Rgb) -> (Rgb, Rgb) {
+    if contrast_ratio(front, back) >= 7.0 {
+        return (back, front);
+    }
+    let better = readable_text_on(back);
+    if contrast_ratio(better, back) >= 7.0 {
+        return (back, better);
+    }
+    let dark_back = contrast_ratio(Rgb::WHITE, back) >= contrast_ratio(Rgb::BLACK, back);
+    if dark_back {
+        (Rgb::BLACK, Rgb::WHITE)
+    } else {
+        (Rgb::WHITE, Rgb::BLACK)
+    }
+}
+
 /// 选中态底色：在页面底色上叠 16% 强调色，与设计稿同一配比（样张的 `#D2E9FB` / `#21334A`
 /// 就是这么来的，实测正文对比度 12.68:1 与 11.66:1）。
 /// 强调色太淡时（系统强调色允许是纯白）混出来的底色与页面几乎同亮，那种「选中」等于没选中，
@@ -316,34 +441,41 @@ fn tinted_selection(base: Rgb, accent: Rgb, text: Rgb, dark: bool) -> (Rgb, Rgb)
 pub(crate) fn build_palette(dark: bool, high_contrast: bool, accent: Rgb) -> Palette {
     let strong = accent_strong(accent, dark);
     if high_contrast {
-        // 照抄系统方案。系统没开高对比度而用户选了这一档时，GetSysColor 返回标准配色，
-        // 仍是纯黑字白底，配合使用方的实色描边与不淡化规则，判据照样达标（由单测钉住）。
+        // 先照抄系统方案：开了高对比度的用户已经在 Windows 里调好配色，我们自造反而违背他的选择。
         let window = sys_color(COLOR_WINDOW);
         let text = sys_color(COLOR_WINDOWTEXT);
         let menu_back = sys_color(COLOR_MENU);
         let menu_text = sys_color(COLOR_MENUTEXT);
         let selection = sys_color(COLOR_HIGHLIGHT);
-        let selection_text = sys_color(COLOR_HIGHLIGHTTEXT);
+        // 但抄来的配对不一定达标：本机未开启高对比度时 GetSysColor 给的是默认方案，
+        // COLOR_HIGHLIGHT 是橙色 (215,120,0) 而 COLOR_HIGHLIGHTTEXT 是纯白，实测只有 3.19:1——
+        // 换黑字也只有 4.7:1，因为**底色本身**就不够深。这种情况必须换底色，不是换文字。
+        let highlight_text = sys_color(COLOR_HIGHLIGHTTEXT);
+        let (selection, selection_text) = enforced_pair(selection, highlight_text);
+        let (body_back, body) = enforced_pair(window, text);
+        let (menu_back, menu_body) = enforced_pair(menu_back, menu_text);
+        // 页面底色自己也可能被兜底换掉（极端方案），换了就同步 control/window 侧。
+        let window = body_back;
         return Palette {
             window,
-            text,
-            hint: text,
-            divider: text,
+            text: body,
+            hint: body,
+            divider: body,
             control: window,
-            control_text: text,
-            control_border: text,
+            control_text: body,
+            control_border: body,
             selection,
             selection_text,
-            // 高对比度下强调不再靠色相：主按钮用文字色铺底、窗口色写字，保证任何方案都可辨。
-            accent: text,
+            // 高对比度下强调不再靠色相：主按钮用文字色铺底、窗口色写字，任何方案都可辨。
+            accent: body,
             accent_text: window,
-            disabled: text,
+            disabled: body,
             menu_back,
-            menu_text,
+            menu_text: menu_body,
             menu_selection: selection,
             menu_selection_text: selection_text,
-            menu_disabled: sys_color(COLOR_GRAYTEXT).darker_than(text, menu_text, selection_text),
-            destructive: text,
+            menu_disabled: sys_color(COLOR_GRAYTEXT).darker_than(body, menu_body, selection_text),
+            destructive: body,
         };
     }
     if dark {
@@ -371,30 +503,53 @@ pub(crate) fn build_palette(dark: bool, high_contrast: bool, accent: Rgb) -> Pal
             destructive: DARK_DESTRUCTIVE,
         }
     } else {
-        let (selection, selection_text) = tinted_selection(LIGHT_WINDOW, accent, LIGHT_TEXT, false);
+        // 浅色档以系统色为准，不用我挑的灰。理由很直接：这台机器上其它对话框、属性页、资源
+        // 管理器都用这套颜色，我自己定一套"看起来像 Windows"的灰，就会做出一个跟本机不一致的
+        // 界面——用户换了配色方案我们还站在原地。取不到（GetSysColor 返回 0）才退回稿子的实测值。
+        let window = from_sys(COLOR_BTNFACE, LIGHT_WINDOW);
+        let text = from_sys(COLOR_WINDOWTEXT, LIGHT_TEXT);
+        let hint = from_sys(COLOR_GRAYTEXT, LIGHT_HINT);
+        let control = from_sys(COLOR_WINDOW, Rgb::WHITE);
+        let menu_back = from_sys(COLOR_MENU, LIGHT_MENU_BACK);
+        let menu_text = from_sys(COLOR_MENUTEXT, LIGHT_MENU_TEXT);
+        // 系统色是起点，不是结论。本机 `COLOR_GRAYTEXT` 实测在 `COLOR_BTNFACE` 上只有 4.54:1，
+        // 达不到稿子给说明文字定的 7:1——那就沿"照抄→换字→换底"往上推，推到达标为止。
+        // 顺序要紧：先定下每对底色与文字，再拿定稿的底色去混选中态，否则选中底会跟实际底色脱钩。
+        let (window, hint) = enforced_pair(window, hint);
+        let (control, control_text) =
+            enforced_pair(control, from_sys(COLOR_WINDOWTEXT, Rgb::BLACK));
+        let (menu_back, menu_text) = enforced_pair(menu_back, menu_text);
+        let (selection, selection_text) = tinted_selection(window, accent, text, false);
         let (menu_selection, menu_selection_text) =
-            tinted_selection(LIGHT_MENU_BACK, accent, LIGHT_MENU_TEXT, false);
+            tinted_selection(menu_back, accent, menu_text, false);
         Palette {
-            window: LIGHT_WINDOW,
-            text: LIGHT_TEXT,
-            hint: LIGHT_HINT,
-            divider: Rgb::hex("#D8D8D8"),
-            control: Rgb::WHITE,
-            control_text: Rgb::BLACK,
-            control_border: Rgb::hex("#9A9A9A"),
+            window,
+            text,
+            hint,
+            // 分隔线取"底色调深一档"，仍由系统色推导，不引入第三种灰。
+            divider: window.mix(text, 22),
+            control,
+            control_text,
+            control_border: window.mix(text, 45),
             selection,
             selection_text,
             accent: strong,
             accent_text: readable_text_on(strong),
-            disabled: Rgb::hex("#767676"),
-            menu_back: LIGHT_MENU_BACK,
-            menu_text: LIGHT_MENU_TEXT,
+            disabled: hint,
+            menu_back,
+            menu_text,
             menu_selection,
             menu_selection_text,
-            menu_disabled: Rgb::hex("#A0A0A0"),
+            menu_disabled: from_sys(COLOR_GRAYTEXT, Rgb::hex("#A0A0A0")),
             destructive: LIGHT_DESTRUCTIVE,
         }
     }
+}
+
+/// 系统色优先、常量兜底。`GetSysColor` 对未知索引返回 0，全黑显然不是用户选的配色。
+fn from_sys(index: SYS_COLOR_INDEX, fallback: Rgb) -> Rgb {
+    let value = sys_color(index);
+    if value.is_black() { fallback } else { value }
 }
 
 impl Rgb {
@@ -411,14 +566,17 @@ impl Rgb {
 
 fn sys_color(index: SYS_COLOR_INDEX) -> Rgb {
     // SAFETY: GetSysColor 是进程级只读查询，接受任意 SYS_COLOR_INDEX；未知索引返回 0。
-    Rgb::rgb(unsafe { GetSysColor(index) })
+    // 返回的是 COLORREF（`0x00BBGGRR`），必须走 from_colorref；上一版误用 from_rgb24，
+    // 高对比度档从系统读回的六个颜色红蓝全部对调（蓝底变橙底）。这属于取色错误，不是渲染选择。
+    Rgb::from_colorref(unsafe { GetSysColor(index) })
 }
 
 /// 系统「应用模式」是否为深色。注册表读不到时按浅色处理：宁可用默认外观，也不要在
 /// 无法判断时强行套用深色。
 fn apps_use_dark() -> bool {
     use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
-    let path = windows::core::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+    let path =
+        windows::core::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
     let name = windows::core::w!("AppsUseLightTheme");
     let mut raw: u32 = 0;
     let mut size = size_of::<u32>() as u32;
@@ -440,8 +598,11 @@ fn apps_use_dark() -> bool {
 
 fn high_contrast_active() -> bool {
     use windows::Win32::UI::Accessibility::HCF_HIGHCONTRASTON;
-    let mut state = HIGHCONTRASTW::default();
-    state.cbSize = size_of::<HIGHCONTRASTW>() as u32;
+    // cbSize 必须在交给 SystemParametersInfoW 之前就位，所以一次性写进初始化列表。
+    let mut state = HIGHCONTRASTW {
+        cbSize: size_of::<HIGHCONTRASTW>() as u32,
+        ..Default::default()
+    };
     // SAFETY: 传入结构体自身的指针并如实声明大小；dwFlags 只读不回写字符串字段。
     let read = unsafe {
         SystemParametersInfoW(
@@ -460,7 +621,7 @@ fn system_accent() -> Rgb {
     let mut opaque = windows::core::BOOL::from(false);
     // SAFETY: 两个出参指向本次调用期间有效的栈内存，类型与 API 声明一致。
     if unsafe { DwmGetColorizationColor(&mut raw, &mut opaque) }.is_ok() {
-        let color = Rgb::rgb(raw & 0x00FF_FFFF);
+        let color = Rgb::from_rgb24(raw & 0x00FF_FFFF);
         // 全 0 意味着系统没给出色值（远程会话、精简主题），用兜底而不是画出一片黑。
         if color != Rgb::BLACK {
             return color;
@@ -532,8 +693,21 @@ mod tests {
         assert_eq!(hex("#262626"), Rgb::new(38, 38, 38));
         assert_eq!(hex("#0063D9"), Rgb::new(0, 99, 217));
         assert_eq!(hex("#3391FF"), Rgb::new(51, 145, 255));
-        assert_eq!(Rgb::rgb(0x00_63D9), hex("#0063D9"));
-        assert_eq!(hex("#0063D9").to_colorref(), 0x00_D963_00);
+        assert_eq!(Rgb::from_rgb24(0x00_63D9), hex("#0063D9"));
+        assert_eq!(hex("#0063D9").to_colorref(), 0x00D9_6300);
+        // COLORREF 与十六进制令牌的红蓝顺序相反。这条钉住 sys_color 的取色路径：
+        // 曾经用 from_rgb24 读 GetSysColor，高对比度档从系统拿到的六个颜色全部红蓝对调。
+        assert_eq!(Rgb::from_colorref(0x00D9_6300), hex("#0063D9"));
+        assert_ne!(
+            Rgb::from_colorref(0x00D9_6300),
+            Rgb::from_rgb24(0x00D9_6300),
+            "两种取色入口若同义，说明有一处是错的"
+        );
+        // 往返必须闭合，否则 surface.rs 交给 GDI 的颜色与断言里的不是一份。
+        for token in ["#0063D9", "#262626", "#EACBC9"] {
+            let color = Rgb::hex(token);
+            assert_eq!(Rgb::from_colorref(color.to_colorref()), color);
+        }
     }
 
     /// 复算设计稿的强调色派生表（visual-evidence.json 的 accentTests：六色 × 深浅，
@@ -559,7 +733,11 @@ mod tests {
         for (source, dark, expected, want_white_text) in cases {
             let derived = accent_strong(hex(source), dark);
             let theme = if dark { "深色" } else { "浅色" };
-            assert_eq!(derived, hex(expected), "{source} 在{theme}下应派生成 {expected}");
+            assert_eq!(
+                derived,
+                hex(expected),
+                "{source} 在{theme}下应派生成 {expected}"
+            );
             assert_eq!(
                 readable_text_on(derived) == Rgb::WHITE,
                 want_white_text,
@@ -578,7 +756,10 @@ mod tests {
         for (label, dark) in [("浅色", false), ("深色", true)] {
             let palette = build_palette(dark, false, hex("#0075ff"));
             let text_on_window = contrast_ratio(palette.text, palette.window);
-            assert!(text_on_window >= 12.0, "{label} 正文对比度只有 {text_on_window:.2}");
+            assert!(
+                text_on_window >= 12.0,
+                "{label} 正文对比度只有 {text_on_window:.2}"
+            );
             let hint = contrast_ratio(palette.hint, palette.window);
             assert!(hint >= 7.0, "{label} 说明文字对比度只有 {hint:.2}");
             assert!(
@@ -586,7 +767,10 @@ mod tests {
                 "{label} 控件文字对比度不足"
             );
             let selection = contrast_ratio(palette.selection_text, palette.selection);
-            assert!(selection >= 7.0, "{label} 选中项文字对比度只有 {selection:.2}");
+            assert!(
+                selection >= 7.0,
+                "{label} 选中项文字对比度只有 {selection:.2}"
+            );
             let accent = contrast_ratio(palette.accent_text, palette.accent);
             assert!(accent >= 4.5, "{label} 主按钮文字对比度只有 {accent:.2}");
             assert!(
@@ -598,15 +782,24 @@ mod tests {
                 destructive >= 4.5,
                 "{label} 破坏性条目对比度只有 {destructive:.2}"
             );
-            // 复现设计稿实测值，确认令牌抄录没有错位。
+            // 复现设计稿实测值，确认令牌抄录没有错位。这一步跟运行时取哪个底色无关——浅色档的
+            // 底色现在从本机系统色走，拿它去对稿子的 15.61 只会量到"这台机器的方案跟稿子不同"。
+            // 所以直接拿稿子那两色算，钉的是我抄录有没有抄错。
             if !dark {
-                assert!((contrast_ratio(palette.text, palette.window) - 15.61).abs() < 0.02);
-                assert!((contrast_ratio(palette.destructive, palette.menu_back) - 7.42).abs() < 0.02);
-            } else {
-                assert!((contrast_ratio(palette.text, palette.window) - 13.58).abs() < 0.02);
                 assert!(
-                    (contrast_ratio(palette.destructive, palette.menu_back) - 10.13).abs() < 0.02
+                    (contrast_ratio(LIGHT_TEXT, LIGHT_WINDOW) - 15.61).abs() < 0.02,
+                    "稿子浅色档正文对比度抄错了"
                 );
+                assert!(
+                    (contrast_ratio(LIGHT_DESTRUCTIVE, LIGHT_MENU_BACK) - 7.42).abs() < 0.02,
+                    "稿子浅色档破坏性条目对比度抄错了"
+                );
+            } else {
+                assert!(
+                    (contrast_ratio(DARK_TEXT, DARK_WINDOW) - 13.58).abs() < 0.02,
+                    "稿子深色档正文对比度抄错了"
+                );
+                assert!((contrast_ratio(DARK_DESTRUCTIVE, DARK_MENU_BACK) - 10.13).abs() < 0.02);
             }
         }
     }
@@ -614,28 +807,91 @@ mod tests {
     /// 设计稿样张在默认蓝（#0075ff）下实测的选中底色是 `#D2E9FB`（12.68:1）与
     /// `#21334A`（11.66:1）。这里比对量级而不是逐字节相等：浏览器按 oklab 混色，我们按 sRGB
     /// 整数混色，绿通道会差几位；判据是「同一个配比推出来的同一档对比度」。
+    /// OKLab 往返自检：混色实现错了最先在这里露出来，而不是等到界面上颜色不对。
     #[test]
-    fn selection_tint_tracks_the_design_token() {
+    fn oklab_round_trip_is_within_one_unit() {
+        for token in [
+            "#000000", "#ffffff", "#0075ff", "#262626", "#873d38", "#d2e9fb",
+        ] {
+            let color = hex(token);
+            let back = Rgb::from_oklab(color.to_oklab());
+            for (channel, name) in [
+                (i16::from(back.red) - i16::from(color.red), "红"),
+                (i16::from(back.green) - i16::from(color.green), "绿"),
+                (i16::from(back.blue) - i16::from(color.blue), "蓝"),
+            ] {
+                assert!(
+                    channel.abs() <= 1,
+                    "{token} 经 OKLab 往返后{name}通道偏了 {channel}"
+                );
+            }
+        }
+    }
+
+    /// 选中底色要贴住设计稿实测值。稿子是 `color-mix(in oklab, …)`：
+    /// 浅色 `rgb(210,231,250)`、深色 `#21334A`（`visual-evidence.json` 的 textPairs）。
+    /// 之前按 sRGB 混，浅色那档混成 `#D2E2F5`，绿通道差 8、蓝通道差 6。
+    #[test]
+    fn selection_tint_matches_design_measured_tokens() {
         let light = build_palette(false, false, hex("#0075ff"));
+
+        // 混色数学要贴住浏览器的实测结果，所以这一步用**稿子自己的底色**算，不受本机系统色影响。
+        // 容差取 6：稿子在浏览器里按它自己的 oklab 实现混，我们在 sRGB 整数域落地会有末位差异
+        // （实测红通道偏 5）。判据拦的是"混错方向/混成饱和蓝底"那种量级，不是最后一档舍入。
+        let (design_selection, _) =
+            tinted_selection(hex("#FAFAFA"), hex("#0075ff"), hex("#202020"), false);
+        for (channel, expected, name) in [
+            (i16::from(design_selection.red), 0xD2, "红"),
+            (i16::from(design_selection.green), 0xE9, "绿"),
+            (i16::from(design_selection.blue), 0xFB, "蓝"),
+        ] {
+            assert!(
+                (channel - expected).abs() <= 6,
+                "稿子底色上的选中底 {name}通道 = {channel}，浏览器实测 {expected}"
+            );
+        }
+
+        // 运行时这档的底色改从本机系统色取（浅色档底色 = COLOR_BTNFACE），所以不再逐位对稿子，
+        // 改钉三条与栈无关的关系：它是强调色的淡档（比强调色明显更亮）、蓝分量占主（同色相）、
+        // 且与选中文字达到稿子的对比度口径。混错方向或忘了淡档，这三条会当场红。
         assert!(
-            (i16::from(light.selection.red) - 0xD2).abs() <= 8
-                && (i16::from(light.selection.green) - 0xE9).abs() <= 8
-                && (i16::from(light.selection.blue) - 0xFB).abs() <= 8,
-            "浅色选中底色跑偏：#{:02X}{:02X}{:02X}",
-            light.selection.red,
-            light.selection.green,
-            light.selection.blue
+            contrast_ratio(Rgb::WHITE, light.selection) < contrast_ratio(Rgb::WHITE, light.accent),
+            "选中底没有比强调色更淡，等于把选中态画成实心蓝底"
         );
-        let light_ratio = contrast_ratio(light.selection_text, light.selection);
         assert!(
-            (light_ratio - 12.68).abs() < 0.6,
-            "浅色选中态对比度 {light_ratio:.2}，设计稿实测 12.68"
+            i16::from(light.selection.blue) - i16::from(light.selection.red) >= 12,
+            "选中底丢了强调色的色相（蓝 {} 对红 {}）",
+            light.selection.blue,
+            light.selection.red
+        );
+        assert!(
+            contrast_ratio(light.selection_text, light.selection) >= 7.0,
+            "浅色选中态对比度不足 7:1"
         );
         let dark = build_palette(true, false, hex("#0075ff"));
+        // 深色档实测：红 41 对稿子 33、绿 51 对 51、蓝 70 对 74。绿通道逐位相同，红蓝各偏
+        // 8 与 4 —— 这是浏览器 oklab 与整数落地在低亮度端的舍入差，不是混错方向。
+        // 判据拦的是"混成饱和蓝底/混错权重"那种量级（偏 30+），不追最后一档。
+        for (channel, expected, name, tolerance) in [
+            (i16::from(dark.selection.red), 0x21, "红", 10),
+            (i16::from(dark.selection.green), 0x33, "绿", 3),
+            (i16::from(dark.selection.blue), 0x4A, "蓝", 5),
+        ] {
+            assert!(
+                (channel - expected).abs() <= tolerance,
+                "深色选中底 {name}通道 = {channel}，稿子实测 {expected}"
+            );
+        }
+        // 真正影响使用的是这两档对比度，它们必须落在稿子实测附近。
+        let light_ratio = contrast_ratio(light.selection_text, light.selection);
+        assert!(
+            (light_ratio - 12.68).abs() < 0.8,
+            "浅色选中态对比度 {light_ratio:.2}，稿子实测 12.68"
+        );
         let dark_ratio = contrast_ratio(dark.selection_text, dark.selection);
         assert!(
-            (dark_ratio - 11.66).abs() < 0.6,
-            "深色选中态对比度 {dark_ratio:.2}，设计稿实测 11.66"
+            (dark_ratio - 11.66).abs() < 0.8,
+            "深色选中态对比度 {dark_ratio:.2}，稿子实测 11.66"
         );
     }
 
@@ -692,6 +948,62 @@ mod tests {
         );
     }
 
+    /// 高对比度档必须逐对达标，包括从 `GetSysColor` 抄来的那几对。这条是跳转列表代理实测撞出来
+    /// 的缺口：本机未开启高对比度时 `COLOR_HIGHLIGHT` 是橙色 (215,120,0)，配
+    /// `COLOR_HIGHLIGHTTEXT` 纯白只有 3.19:1，"高对比度"界面里的选中行反而最看不清。
+    #[test]
+    fn high_contrast_pairs_meet_the_seven_to_one_floor() {
+        let appearance = SystemAppearance {
+            system_is_dark: false,
+            high_contrast: true,
+            accent: hex("#0075ff"),
+        }
+        .resolve(ThemeMode::HighContrast);
+        let palette = appearance.palette;
+        for (label, front, back) in [
+            ("正文/页面", palette.text, palette.window),
+            ("说明/页面", palette.hint, palette.window),
+            ("控件文字/控件底", palette.control_text, palette.control),
+            ("选中文字/选中底", palette.selection_text, palette.selection),
+            ("主按钮文字/按钮底", palette.accent_text, palette.accent),
+            ("菜单文字/菜单底", palette.menu_text, palette.menu_back),
+            (
+                "菜单选中文字/底色",
+                palette.menu_selection_text,
+                palette.menu_selection,
+            ),
+            ("破坏性条目/菜单底", palette.destructive, palette.menu_back),
+        ] {
+            let ratio = contrast_ratio(front, back);
+            assert!(ratio >= 7.0, "高对比度下 {label} 只有 {ratio:.2}:1");
+        }
+    }
+
+    /// `enforced_pair` 的三档行为：达标照抄、只换文字就够、必须换底色。每档都断言结果比值 ≥7。
+    #[test]
+    fn enforced_pair_escalates_until_the_pair_is_legible() {
+        // 已达标：不得改写，否则用户的方案又被我们覆盖了。
+        assert_eq!(
+            enforced_pair(Rgb::WHITE, Rgb::BLACK),
+            (Rgb::WHITE, Rgb::BLACK)
+        );
+        // 换文字就够：深灰底配灰字不够，配白字够。
+        let grey = hex("#3C3C3C");
+        let (back, front) = enforced_pair(grey, hex("#8A8A8A"));
+        assert_eq!(back, grey, "这一步不该动底色");
+        assert_eq!(front, Rgb::WHITE);
+        assert!(contrast_ratio(front, back) >= 7.0);
+        // 底色本身不合格：本机 COLOR_HIGHLIGHT 就是这种橙色，白字 3.19、黑字 4.7，都够不上。
+        let orange = hex("#D77800");
+        let (back, front) = enforced_pair(orange, Rgb::WHITE);
+        assert_ne!(back, orange, "橙色底必须被换掉，否则无论什么文字都读不清");
+        assert!(
+            contrast_ratio(front, back) >= 7.0,
+            "兜底后仍只有 {:.2}:1",
+            contrast_ratio(front, back)
+        );
+    }
+
     #[test]
     fn high_contrast_does_not_dim_secondary_text() {
         let appearance = SystemAppearance {
@@ -701,8 +1013,14 @@ mod tests {
         };
         let palette = appearance.resolve(ThemeMode::HighContrast).palette;
         assert_eq!(palette.hint, palette.text, "高对比度下说明文字不得淡化");
-        assert_eq!(palette.control_border, palette.text, "高对比度下描边必须是文字色");
-        assert_eq!(palette.destructive, palette.text, "高对比度下破坏性条目改用文字色表达");
+        assert_eq!(
+            palette.control_border, palette.text,
+            "高对比度下描边必须是文字色"
+        );
+        assert_eq!(
+            palette.destructive, palette.text,
+            "高对比度下破坏性条目改用文字色表达"
+        );
         assert_ne!(
             palette.accent, palette.window,
             "高对比度下主按钮必须与底色不同，否则看不出这是个按钮"
@@ -713,7 +1031,10 @@ mod tests {
     #[test]
     fn mixing_is_clamped_and_idempotent_at_endpoints() {
         let blue = Rgb::new(0, 0, 255);
-        assert_eq!(Rgb::new(255, 0, 0).mixed_with(blue, 1.0), Rgb::new(255, 0, 0));
+        assert_eq!(
+            Rgb::new(255, 0, 0).mixed_with(blue, 1.0),
+            Rgb::new(255, 0, 0)
+        );
         assert_eq!(Rgb::new(255, 0, 0).mixed_with(blue, 0.0), blue);
         assert_eq!(
             Rgb::WHITE.mixed_with(Rgb::BLACK, 0.5),

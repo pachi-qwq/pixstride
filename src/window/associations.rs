@@ -1,4 +1,8 @@
-//! 按需登记默认应用候选和资源管理器右键命令。
+//! 按需登记默认应用候选和资源管理器右键命令，并提供**只读**的当前归属查询。
+//!
+//! 两条路径互不干涉：写入侧（`register`、`add_explorer_verb`）只在用户明确点按钮时跑；
+//! 查询侧（`probe_all`）绝不创建、写入或删除任何注册表键，也不调用 `register`。设置页要在
+//! 用户取消 Windows 确认后仍显示真实归属，靠的就是这条边界。
 
 use std::{ffi::OsStr, fs, os::windows::ffi::OsStrExt, path::Path};
 
@@ -16,15 +20,21 @@ use windows::{
             RegGetValueW, RegOpenKeyExW, RegSetValueExW,
         },
         UI::{
-            Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify, ShellExecuteW},
+            Shell::{
+                ASSOCF, ASSOCSTR, ASSOCSTR_FRIENDLYAPPNAME, ASSOCSTR_PROGID, AssocCreate,
+                AssocQueryStringW, IQueryAssociations, SHCNE_ASSOCCHANGED, SHCNF_IDLIST,
+                SHChangeNotify, ShellExecuteW,
+            },
             WindowsAndMessaging::SW_SHOWNORMAL,
         },
     },
-    core::{PCWSTR, w},
+    core::{GUID, PCWSTR, PWSTR, w},
 };
 
 const APP_NAME: &str = "Pixstride";
-const PROG_ID: &str = "Pixstride.Image";
+/// 本应用的 ProgID。归属查询拿到的 ProgID 与它比对才算「归属 Pixstride」，
+/// 因此设置页要用它做判定，见 `src/window/settings.rs` 的 `classify`。
+pub(crate) const PROG_ID: &str = "Pixstride.Image";
 const CAPABILITIES: &str = r"Software\Pixstride\Capabilities";
 const REGISTERED_APPS: &str = r"Software\RegisteredApplications";
 const CLASSES: &str = r"Software\Classes";
@@ -324,6 +334,206 @@ fn launch(owner: HWND, uri: PCWSTR) -> isize {
         )
     }
     .0 as isize
+}
+
+/// `HKCU\Software\Classes\.{后缀}\UserChoice` 这个 shell 关联处理器的 CLSID。
+/// 只在内存里用于 `AssocCreate`，不涉及任何写入。
+const ASSOC_HANDLER_CLSID: GUID = GUID {
+    data1: 0x4720_83B0,
+    data2: 0xC522,
+    data3: 0x11CF,
+    data4: [0x87, 0x63, 0x00, 0x60, 0x8C, 0xC0, 0x2F, 0x24],
+};
+
+/// 查询结果里可读出的最大字符数。友好应用名和 ProgID 都远小于它；超出即视为读不到，
+/// 由调用方落到「未知」，不做截断猜测。
+const PROBE_BUFFER: usize = 1024;
+
+/// 单个后缀的原始归属事实。三态判定不在这里做——那是 `src/window/settings.rs` 的纯函数职责，
+/// 这里只负责「Windows 说了什么」，包括「Windows 没说清」（`read_failed`）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AssociationProbe {
+    /// 不带点的小写后缀，与 `crate::image::ASSOCIATION_EXTENSIONS` 同序同值。
+    pub(crate) extension: &'static str,
+    /// 生效的 ProgID。优先取用户显式选择的 `UserChoice\ProgID`，取不到再取 shell 解析结果。
+    pub(crate) prog_id: Option<String>,
+    /// 系统给出的友好应用名，例如「照片」或 `Photos`。可能为空（应用没登记友好名）。
+    pub(crate) friendly_app: Option<String>,
+    /// 读取过程出错（权限被拒、值类型不对、缓冲区不足、shell 查询失败）。为真时界面必须显示未知。
+    pub(crate) read_failed: bool,
+}
+
+/// 只读查询全部候选后缀的当前归属。注册表与 shell 查询可能慢，调用方应放到后台线程，
+/// 见 `src/window/settings.rs` 的 `start_probe`。
+pub(crate) fn probe_all() -> Vec<AssociationProbe> {
+    let _apartment = Apartment::initialize();
+    crate::image::ASSOCIATION_EXTENSIONS
+        .iter()
+        .map(|extension| probe(extension))
+        .collect()
+}
+
+/// `UserChoice` 读不到（键或值不存在）时走 shell 兜底，因此该后缀的最终状态。
+fn probe(extension: &'static str) -> AssociationProbe {
+    let user_choice = match read_user_choice_prog_id(extension) {
+        Ok(value) => value,
+        // `UserChoice` 存在但读坏（拒绝访问、类型不对、超长）时不能拿兜底结果冒充归属：
+        // 那正是最容易把「别的程序」显示成「Pixstride」的场合，直接判未知。
+        Err(_) => {
+            return AssociationProbe {
+                extension,
+                prog_id: None,
+                friendly_app: None,
+                read_failed: true,
+            };
+        }
+    };
+    if let Some(prog_id) = user_choice {
+        // 用户显式选过默认程序：ProgID 是权威值，友好名只是给界面用的补充，取不到也不算失败。
+        return AssociationProbe {
+            extension,
+            prog_id: Some(prog_id),
+            friendly_app: friendly_app_name(extension),
+            read_failed: false,
+        };
+    }
+    // 没有 UserChoice：可能系统装了默认关联，也可能这个后缀根本没人接管。
+    let friendly = friendly_app_name(extension);
+    let resolved = assoc_string(ASSOCSTR_PROGID, extension);
+    let read_failed = friendly.is_none() && resolved.is_none();
+    AssociationProbe {
+        extension,
+        prog_id: resolved,
+        friendly_app: friendly,
+        read_failed,
+    }
+}
+
+/// 读 `HKCU\Software\Classes\.{后缀}\UserChoice` 的 `ProgID`。
+/// `Ok(None)` 表示键或值不存在（正常情况），`Err` 表示读取出错（必须显示未知）。
+fn read_user_choice_prog_id(extension: &str) -> Result<Option<String>> {
+    let path = wide(OsStr::new(&format!(r"{CLASSES}\.{extension}\UserChoice")));
+    let mut handle = HKEY::default();
+    // SAFETY: path 以 NUL 结尾；handle 由系统在调用期间写入。
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(path.as_ptr()),
+            None,
+            KEY_QUERY_VALUE,
+            &mut handle,
+        )
+    };
+    if matches!(status, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) {
+        return Ok(None);
+    }
+    status.ok().context("无法打开 UserChoice 项")?;
+    let key = RegistryKey(handle);
+    let mut buffer = [0u16; PROBE_BUFFER];
+    let mut bytes = size_of_val(&buffer) as u32;
+    // SAFETY: key 是本函数刚打开的句柄；name 以 NUL 结尾；buffer 与 bytes 在本次调用期间可写，
+    // bytes 初值是缓冲区字节数，系统会回写实际所需大小。
+    let status = unsafe {
+        RegGetValueW(
+            key.0,
+            PCWSTR::null(),
+            w!("ProgID"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buffer.as_mut_ptr().cast()),
+            Some(&mut bytes),
+        )
+    };
+    if matches!(status, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) {
+        return Ok(None);
+    }
+    if status == ERROR_MORE_DATA {
+        bail!("UserChoice 的 ProgID 超出查询缓冲区");
+    }
+    status.ok().context("无法读取 UserChoice 的 ProgID")?;
+    let chars = (bytes as usize).saturating_sub(1).min(PROBE_BUFFER);
+    let value =
+        String::from_utf16(&buffer[..chars]).context("UserChoice 的 ProgID 不是合法 UTF-16")?;
+    Ok(Some(value).filter(|text| !text.trim().is_empty()))
+}
+
+/// 友好应用名：先问 `IQueryAssociations`（它会带资源串与本地化），失败再问 `AssocQueryStringW`。
+fn friendly_app_name(extension: &str) -> Option<String> {
+    query_friendly_name(extension).or_else(|| assoc_string(ASSOCSTR_FRIENDLYAPPNAME, extension))
+}
+
+fn query_friendly_name(extension: &str) -> Option<String> {
+    let associations: IQueryAssociations = unsafe { AssocCreate(ASSOC_HANDLER_CLSID) }.ok()?;
+    let dotted = wide(OsStr::new(&format!(".{extension}")));
+    // SAFETY: dotted 以 NUL 结尾且在调用期间存活；后两个参数是显式的空句柄，表示「按后缀解析」。
+    unsafe { associations.Init(ASSOCF::default(), PCWSTR(dotted.as_ptr()), None, None) }.ok()?;
+    let mut buffer = [0u16; PROBE_BUFFER];
+    let mut chars = PROBE_BUFFER as u32;
+    // SAFETY: buffer 与 chars 在本次调用期间可写，chars 初值是缓冲区字符数；
+    // pszextra 传空表示使用 Init 里的后缀，verb 由友好名查询自身决定。
+    let status = unsafe {
+        associations.GetString(
+            ASSOCF::default(),
+            ASSOCSTR_FRIENDLYAPPNAME,
+            PCWSTR::null(),
+            Some(PWSTR(buffer.as_mut_ptr())),
+            &mut chars,
+        )
+    };
+    if status.is_err() {
+        return None;
+    }
+    let end = (chars as usize).saturating_sub(1).min(PROBE_BUFFER);
+    let name = String::from_utf16(&buffer[..end]).ok()?;
+    Some(name).filter(|text| !text.trim().is_empty())
+}
+
+/// `AssocQueryStringW` 的单次读取。返回 `None` 表示系统给不出答案（无关联或缓冲区不足）。
+fn assoc_string(kind: ASSOCSTR, extension: &str) -> Option<String> {
+    let dotted = wide(OsStr::new(&format!(".{extension}")));
+    let mut buffer = [0u16; PROBE_BUFFER];
+    let mut chars = PROBE_BUFFER as u32;
+    // SAFETY: dotted 以 NUL 结尾且调用期间有效；buffer/chars 是本次调用的可写缓冲区，
+    // chars 初值为字符容量。pszextra 传空表示默认动词 open。
+    let status = unsafe {
+        AssocQueryStringW(
+            ASSOCF::default(),
+            kind,
+            PCWSTR(dotted.as_ptr()),
+            PCWSTR::null(),
+            Some(PWSTR(buffer.as_mut_ptr())),
+            &mut chars,
+        )
+    };
+    if status.is_err() {
+        return None;
+    }
+    let end = (chars as usize).saturating_sub(1).min(PROBE_BUFFER);
+    let text = String::from_utf16(&buffer[..end]).ok()?;
+    Some(text).filter(|value| !value.trim().is_empty())
+}
+
+/// COM 套间守卫。`AssocCreate` 是 OLE 对象工厂，未初始化套间时创建直接失败，
+/// 于是友好名整条兜底链都会落到「未知」——那是假阴性，必须先把套间初始化好。
+struct Apartment;
+
+impl Apartment {
+    fn initialize() -> Option<Self> {
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+        // SAFETY: 本函数只在工作线程入口调用一次；pvreserved 必须为 None。
+        let status = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        // S_FALSE 表示该线程早已初始化过套间，此时与本结构配对的 CoUninitialize 仍是安全收敛。
+        // 套间状态由线程自己持有，结构体不需要记住 HRESULT。
+        status.is_ok().then_some(Self)
+    }
+}
+
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        use windows::Win32::System::Com::CoUninitialize;
+        // SAFETY: 只有 initialize 判定套间归本线程所有（返回 S_OK/S_FALSE）才会构造本结构。
+        unsafe { CoUninitialize() };
+    }
 }
 
 #[cfg(test)]
