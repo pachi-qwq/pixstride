@@ -15,6 +15,7 @@ use windows::Win32::{
 
 use crate::{
     image::navigation::{SortKey, SortOrder},
+    theme::{LanguageChoice, ThemeMode},
     view_transform::ViewMode,
 };
 
@@ -25,6 +26,10 @@ pub(crate) struct Preferences {
     pub(crate) nearest: bool,
     pub(crate) confirm_recycle: bool,
     pub(crate) sort: SortOrder,
+    /// 外观模式。默认跟随系统，绝不拿自造配色盖掉用户的 Windows 选择。
+    pub(crate) theme: ThemeMode,
+    /// 界面语言。默认跟随系统首选语言。
+    pub(crate) language: LanguageChoice,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +48,8 @@ impl Default for Preferences {
             nearest: false,
             confirm_recycle: false,
             sort: SortOrder::default(),
+            theme: ThemeMode::System,
+            language: LanguageChoice::System,
         }
     }
 }
@@ -80,6 +87,28 @@ impl Preferences {
             Self::save_change(&dir, |next| next.sort = sort)?;
         }
         self.sort = sort;
+        Ok(())
+    }
+
+    /// 外观与语言各自独立落盘：设置窗口改一项就立即生效，不能等到关闭时统一提交，
+    /// 否则窗口被系统回收（比如进程异常退出）时这一项就丢了。
+    pub(crate) fn set_theme(&mut self, theme: ThemeMode) -> Result<()> {
+        if theme != self.theme {
+            if let Some(dir) = user_state_dir() {
+                Self::save_change(&dir, |next| next.theme = theme)?;
+            }
+            self.theme = theme;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_language(&mut self, language: LanguageChoice) -> Result<()> {
+        if language != self.language {
+            if let Some(dir) = user_state_dir() {
+                Self::save_change(&dir, |next| next.language = language)?;
+            }
+            self.language = language;
+        }
         Ok(())
     }
 
@@ -142,6 +171,14 @@ impl Preferences {
                 ("sort", "extension") => preferences.sort.key = SortKey::Extension,
                 ("sort_reverse", "true") => preferences.sort.reverse = true,
                 ("sort_reverse", "false") => preferences.sort.reverse = false,
+                // 值不认识时回到默认而不是保留上一次的字面量：写坏的值多半来自手工编辑。
+                ("theme", value) => {
+                    preferences.theme = ThemeMode::from_key(value).unwrap_or(ThemeMode::System);
+                }
+                ("language", value) => {
+                    preferences.language =
+                        LanguageChoice::from_key(value).unwrap_or(LanguageChoice::System);
+                }
                 _ => {}
             }
             let Some((preference, _)) = KEYS.iter().find(|(_, name)| *name == key.trim()) else {
@@ -163,7 +200,12 @@ impl Preferences {
             SortKey::Size => "size",
             SortKey::Extension => "extension",
         };
-        let mut output = format!("sort={sort}\nsort_reverse={}\n", self.sort.reverse);
+        let mut output = format!(
+            "sort={sort}\nsort_reverse={}\ntheme={}\nlanguage={}\n",
+            self.sort.reverse,
+            self.theme.key(),
+            self.language.key()
+        );
         for (preference, key) in KEYS {
             use std::fmt::Write;
             let _ = writeln!(output, "{key}={}", self.enabled(*preference));
@@ -237,5 +279,64 @@ mod tests {
                 ..Preferences::default()
             },
         );
+    }
+
+    #[test]
+    fn appearance_and_language_round_trip_through_the_file() {
+        for mode in [
+            ThemeMode::System,
+            ThemeMode::Light,
+            ThemeMode::Dark,
+            ThemeMode::HighContrast,
+        ] {
+            let preferences = Preferences {
+                theme: mode,
+                ..Preferences::default()
+            };
+            assert_eq!(
+                Preferences::decode(&preferences.encode()).theme,
+                mode,
+                "{mode:?} 落盘后再读回来变了，键名可能不一致"
+            );
+        }
+        for choice in [
+            LanguageChoice::System,
+            LanguageChoice::ZhCn,
+            LanguageChoice::En,
+        ] {
+            let preferences = Preferences {
+                language: choice,
+                ..Preferences::default()
+            };
+            assert_eq!(Preferences::decode(&preferences.encode()).language, choice);
+        }
+    }
+
+    /// 「保留旧配置」的字面判据：本分支之前那份 settings.ini 里没有 theme 与 language，
+    /// 老文件必须照原样读出来，新键落到跟随系统。
+    #[test]
+    fn settings_written_before_appearance_keys_existed_still_load() {
+        let legacy = "sort=modified\nsort_reverse=true\nremember_window=false\n\
+                      startup_native_pixels=true\nnearest_sampling=true\nconfirm_recycle=true\n";
+        let preferences = Preferences::decode(legacy);
+        assert_eq!(preferences.sort.key, SortKey::Modified);
+        assert!(preferences.sort.reverse);
+        assert!(!preferences.remember_window);
+        assert_eq!(preferences.startup_view, ViewMode::NativePixels);
+        assert!(preferences.nearest);
+        assert!(preferences.confirm_recycle);
+        assert_eq!(preferences.theme, ThemeMode::System);
+        assert_eq!(preferences.language, LanguageChoice::System);
+    }
+
+    #[test]
+    fn unreadable_appearance_values_fall_back_to_following_the_system() {
+        let preferences = Preferences::decode("theme=neon\nlanguage=fr\n");
+        assert_eq!(preferences.theme, ThemeMode::System);
+        assert_eq!(preferences.language, LanguageChoice::System);
+        // 空值与大小写不同都不算有效值：写入端只发小写规范形式。
+        let blank = Preferences::decode("theme=\nlanguage=EN\n");
+        assert_eq!(blank.theme, ThemeMode::System);
+        assert_eq!(blank.language, LanguageChoice::System);
     }
 }

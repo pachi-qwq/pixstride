@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!--
+  Pixstride 的应用清单。链接期由 build.rs 交给 link.exe 嵌入（/MANIFESTINPUT）。
+
+  作用边界：
+  - Common-Controls 6.0 依赖决定按钮、列表、组合框、滚动条走主题绘制，也就是 Windows 11 的
+    原生外观。缺这一条时进程加载 comctl32 v5，控件退回经典立体边框。
+  - requestedExecutionLevel=asInvoker 保持不申请提权，与嵌入清单前的隐式默认一致。
+  - longPathAware 让内核放宽 MAX_PATH，翻图与图片信息才可能处理超过 260 字符的真实路径。
+  - 这里刻意不声明 dpiAware / dpiAwareness：进程在创建任何窗口前用
+    SetProcessDpiAwarenessContext 设置 Per-Monitor V2（见 src/app.rs 的 run），清单若抢先设好，
+    那次调用会以「已设置」失败并让启动直接报错。
+  @ARCH@ 由 build.rs 换成当前目标架构（x86 / amd64 / arm64）。
+-->
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity
+      type="win32"
+      name="Pixstride.Viewer"
+      version="0.1.0.0"
+      processorArchitecture="@ARCH@" />
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false" />
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity
+          type="win32"
+          name="Microsoft.Windows.Common-Controls"
+          version="6.0.0.0"
+          processorArchitecture="*"
+          publicKeyToken="6595b64144ccf1df"
+          language="*" />
+    </dependentAssembly>
+  </dependency>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
+    </windowsSettings>
+  </application>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <!-- Windows 10 与 11：声明受支持版本，让通用控件按新版本行为绘制。 -->
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}" />
+    </application>
+  </compatibility>
+</assembly>

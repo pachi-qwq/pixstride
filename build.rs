@@ -8,7 +8,10 @@ use std::{
 
 fn main() {
     println!("cargo:rerun-if-changed=shaders/test_pattern.hlsl");
+    println!("cargo:rerun-if-changed=app.manifest");
     println!("cargo:rerun-if-env-changed=PIXSTRIDE_FXC");
+
+    embed_application_manifest();
 
     let shader = Path::new("shaders/test_pattern.hlsl");
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo 未提供 OUT_DIR"));
@@ -71,6 +74,36 @@ fn main() {
     digest
         .write_all(format!("{:016x}", fnv1a64(&source)).as_bytes())
         .unwrap_or_else(|error| panic!("写入源摘要失败：{error}"));
+}
+
+/// 把 `app.manifest` 准备好交给链接器嵌入。清单决定 Windows 是否按主题绘制通用控件（按钮、
+/// 列表、组合框、滚动条），也是长路径支持的开关：缺它时进程加载 comctl32 v5，控件退回经典立体
+/// 边框。只在 MSVC 工具链上走 link.exe 的 `/MANIFESTINPUT`，避免给构建新增 rc.exe 或 mt.exe
+/// 前置条件；其它工具链保持原有行为，不产出清单参数。
+fn embed_application_manifest() {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
+        || env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc")
+    {
+        return;
+    }
+    let source = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("Cargo 未提供 CARGO_MANIFEST_DIR"))
+        .join("app.manifest");
+    let text =
+        fs::read_to_string(&source).unwrap_or_else(|error| panic!("读取应用清单 {source:?} 失败：{error}"));
+    let arch = match env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default().as_str() {
+        "x86" => "x86",
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        other => panic!("应用清单不认识的构建目标架构：{other:?}"),
+    };
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo 未提供 OUT_DIR"));
+    let prepared = out_dir.join("pixstride.manifest");
+    fs::write(&prepared, text.replace("@ARCH@", arch))
+        .unwrap_or_else(|error| panic!("写入 {prepared:?} 失败：{error}"));
+    // 两个开关必须成对：只给 INPUT 时 link.exe 把清单写在 exe 旁边（.exe.manifest），
+    // 那种外置文件在拷贝单个 exe 给用户的发布方式下会丢，控件又会退回 v5。
+    println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
+    println!("cargo:rustc-link-arg=/MANIFESTINPUT:{}", prepared.display());
 }
 
 /// FNV-1a 64 位散列。与 `src/checker.rs` 里的同名副本必须完全一致，两边任何改动都要同步。

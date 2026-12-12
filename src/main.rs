@@ -5,10 +5,12 @@
 mod app;
 mod checker;
 mod diagnostics;
+mod i18n;
 mod image;
 mod large;
 mod renderer;
 mod settings;
+mod theme;
 mod view_transform;
 mod window;
 
