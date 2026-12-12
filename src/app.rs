@@ -1826,6 +1826,22 @@ fn refresh_image_title(
     );
 }
 
+/// 删除点的静默动作，三件事钉死在这一个具名函数里：**代际失效 → 取消预载队列 → 取消动画
+/// 会话**。`delete_current_image` 的 quiesce 闭包只做参数转发，写不出漏掉其中一件的静默。
+/// 为什么收进函数而不是留在闭包（P7 收口）：执行器 `recycle_with_quiesce` 的注入用例钉得住
+/// "静默先于尝试"的**顺序**，钉不住闭包**内容**——删掉其中一行没有任何用例会红；现在默认
+/// 套件用真实 `Shared` 与计数回调逐件判在（见 `quiesce_delete_target_*` 用例）。
+fn quiesce_delete_target(
+    shared: &Shared,
+    generation: u64,
+    progress_floor: Option<u64>,
+    cancel_animation: impl FnOnce(),
+) {
+    shared.set_navigation_generation(generation, progress_floor);
+    shared.cancel_pending_preloads();
+    cancel_animation();
+}
+
 /// Delete：把当前图片**移入回收站**，然后把浏览位置交给下一张（删的是最后一张就交给上一张）。
 ///
 /// 顺序很关键，写死在这里：**先摘列表 → 静默旧源的活句柄 → 再删文件 → 最后调度新目标**。
@@ -1873,11 +1889,9 @@ fn delete_current_image(
     let path = removed.path;
     let outcome = window::recycle_with_quiesce(
         &|| {
-            context
-                .shared
-                .set_navigation_generation(generation, progress_floor);
-            context.shared.cancel_pending_preloads();
-            loader.cancel_animation();
+            quiesce_delete_target(&context.shared, generation, progress_floor, || {
+                loader.cancel_animation()
+            })
         },
         &|| window::recycle_file(&path),
         &|| std::thread::sleep(RECYCLE_RETRY_DELAY),
@@ -2550,6 +2564,38 @@ pub(crate) mod tests {
         assert!(work.preloads.is_empty());
         assert!(work.cancel_preloads);
         assert!(!shared.take_pending().cancel_preloads);
+        Ok(())
+    }
+
+    /// quiesce 闭包的接线自证（P7 收口新增，零剪贴板/零回收站副作用）：一次
+    /// `quiesce_delete_target` 必须**同时**推进代际、清空并标记预载取消、调用动画取消。
+    /// 执行器的注入用例只钉顺序、钉不住闭包内容，这三件缺任何一件默认套件都必须红——
+    /// 变异检验 M-B4a 注释掉 `cancel_animation()` 行、M-B4b 注释掉
+    /// `cancel_pending_preloads()` 行，本用例分别变红（不依赖 dead_code 警告）。
+    #[test]
+    fn quiesce_delete_target_wires_all_three_silence_steps() -> Result<()> {
+        let (shared, _event) = test_shared()?;
+        shared.set_navigation_generation(6, None);
+        let image = Arc::new(crate::image::DecodedImage {
+            source: crate::image::SourceIdentity::read(std::path::Path::new("Cargo.toml"))?,
+            width: 1,
+            height: 1,
+            format: crate::image::PixelFormat::Bgra8Premultiplied,
+            stride: 4,
+            pixels: vec![0; 4],
+            animation_poster: None,
+            _charge: None,
+        });
+        shared.preload_image(image);
+        let cancels = std::cell::Cell::new(0u32);
+
+        super::quiesce_delete_target(&shared, 9, Some(7), || cancels.set(cancels.get() + 1));
+
+        assert_eq!(shared.pending().image_generation, 9, "代际必须推进到新值");
+        let work = shared.take_pending();
+        assert!(work.preloads.is_empty(), "预载队列必须被清空");
+        assert!(work.cancel_preloads, "预载取消标记必须落下");
+        assert_eq!(cancels.get(), 1, "动画取消必须恰好调用一次");
         Ok(())
     }
 

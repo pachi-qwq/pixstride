@@ -573,6 +573,45 @@ const CLIPBOARD_FORMAT_DIB: u32 = 8;
 /// CF_BITMAP 的标准格式编号，同上按文档常量写死。
 const CLIPBOARD_FORMAT_BITMAP: u32 = 2;
 
+/// 把 CF_DIB 负载解析成 `CreateDIBSection` 所需的节区描述：表头长度检查、正几何校验
+/// （bottom-up 方向、宽高 > 0）、负载长度与几何一致、`BITMAPINFO` 构造。纯函数、零剪贴板
+/// 副作用，默认套件直接单测（P7 收口：这四道护栏原先埋在 `copy_image_to_clipboard` 体内，
+/// 而真实剪贴板探针 `#[ignore]` 不进默认套件也不进门禁，`biHeight` 翻负在探针之外无网）。
+/// 返回的负载切片就是表头之后的原字节，调用方逐字搬入节区，两个位图格式按构造一致。
+pub(crate) fn clipboard_dib_section_info(
+    dib: &[u8],
+) -> Result<(windows::Win32::Graphics::Gdi::BITMAPINFO, &[u8])> {
+    use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFO, BITMAPINFOHEADER};
+    // 表头就是 build_dib 刚写的那 40 字节，从这里取宽高而不是加参数：格式自洽由它独家保证。
+    if dib.len() < crate::image::DIB_HEADER_BYTES {
+        bail!("CF_DIB 负载不足 40 字节表头");
+    }
+    let width = i32::from_le_bytes(dib[4..8].try_into().expect("4 字节切片"));
+    let height = i32::from_le_bytes(dib[8..12].try_into().expect("4 字节切片"));
+    if width <= 0 || height <= 0 {
+        bail!("CF_DIB 表头方向或尺寸非法：{width}x{height}");
+    }
+    let payload = &dib[crate::image::DIB_HEADER_BYTES..];
+    if (width as u64) * 4 * (height as u64) != payload.len() as u64 {
+        bail!("CF_DIB 负载长度与表头几何不符");
+    }
+    // DIB 节区即 HBITMAP：用与 CF_DIB 相同的 bottom-up 32bpp 几何建位图，像素由调用方把
+    // 同一份负载逐字节搬进去——两个格式的像素必然一致，不存在"位图和 DIB 各画一份"的漂移面。
+    let bitmap_info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    Ok((bitmap_info, payload))
+}
+
 /// 把画面按**主流查看器交付的格式组合**放进剪贴板：
 /// - `CF_BITMAP`（HBITMAP）：老派 GDI 程序唯一认识的图像格式——只交 CF_DIB 时它们在
 ///   "有没有位图"这一步就判无；
@@ -592,40 +631,15 @@ const CLIPBOARD_FORMAT_BITMAP: u32 = 2;
 /// - `CloseClipboard` 必须无条件执行，否则失败路径会把整机的剪贴板锁死。
 pub(crate) fn copy_image_to_clipboard(hwnd: HWND, dib: &[u8], png: Option<&[u8]>) -> Result<()> {
     use windows::Win32::Foundation::GlobalFree;
-    use windows::Win32::Graphics::Gdi::{
-        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS, DeleteObject,
-        HGDIOBJ,
-    };
+    use windows::Win32::Graphics::Gdi::{CreateDIBSection, DIB_RGB_COLORS, DeleteObject, HGDIOBJ};
     use windows::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
     };
     use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 
-    // 表头就是 build_dib 刚写的那 40 字节，从这里取宽高而不是加参数：格式自洽由它独家保证。
-    if dib.len() < crate::image::DIB_HEADER_BYTES {
-        bail!("CF_DIB 负载不足 40 字节表头");
-    }
-    let width = i32::from_le_bytes(dib[4..8].try_into().expect("4 字节切片"));
-    let height = i32::from_le_bytes(dib[8..12].try_into().expect("4 字节切片"));
-    if width <= 0 || height <= 0 {
-        bail!("CF_DIB 表头方向或尺寸非法：{width}x{height}");
-    }
-    let payload = &dib[crate::image::DIB_HEADER_BYTES..];
-
-    // DIB 节区即 HBITMAP：用与 CF_DIB 相同的 bottom-up 32bpp 几何建位图，再把同一份
-    // 像素逐字节搬进去——两个格式的像素必然一致，不存在"位图和 DIB 各画一份"的漂移面。
-    let bitmap_info = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: width,
-            biHeight: height,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    // 表头解析、正几何、负载长度与 BITMAPINFO 构造全在纯函数里，护栏由默认套件单测兜住；
+    // 本函数只剩"建区 → 搬像素 → 移交"。
+    let (bitmap_info, payload) = clipboard_dib_section_info(dib)?;
     let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
     // SAFETY: bmi 在调用期间存活；bits 由系统在本进程地址空间内分配并回传，长度由
     // 表头几何（width*4*height）决定，与下面拷贝的 payload 一致。
@@ -647,13 +661,8 @@ pub(crate) fn copy_image_to_clipboard(hwnd: HWND, dib: &[u8], png: Option<&[u8]>
         }
         bail!("CreateDIBSection 返回空像素指针");
     }
-    if (width as u64) * 4 * (height as u64) != payload.len() as u64 {
-        unsafe {
-            let _ = DeleteObject(HGDIOBJ(hbitmap.0));
-        }
-        bail!("CF_DIB 负载长度与表头几何不符");
-    }
-    // SAFETY: bits 指向刚由本函数请求分配的 width*4*height 字节区；payload 与其等长且不重叠。
+    // SAFETY: bits 指向刚由本函数按表头几何请求分配的 width*4*height 字节区；
+    // `clipboard_dib_section_info` 已证明 payload 与其等长且区域不重叠。
     unsafe {
         std::ptr::copy_nonoverlapping(payload.as_ptr(), bits as *mut u8, payload.len());
     }
@@ -1443,11 +1452,105 @@ mod tests {
         assert_eq!(ok, Ok(3), "第 3 次成功应上抛总尝试数");
         assert_eq!(waits.get(), 2, "失败两次之间等待两次，成功之后不再等待");
 
-        let exhausted = recycle_with_quiesce(&|| {}, &|| Err::<(), &str>("locked"), &|| {}, 4);
+        // P7 收口补强：耗尽分支用**递增**错误值并记录等待次数。旧写法三次尝试交回的都是
+        // 同一个常量错误，实现缓存首次错误照样绿；也没有任何断言钉"耗尽前恰好等待
+        // attempts-1 次"。现在两个失败方向各有一行对账。
+        let waits = std::cell::Cell::new(0u32);
+        let tries = std::cell::Cell::new(0u32);
+        let exhausted = recycle_with_quiesce(
+            &|| {},
+            &|| -> std::result::Result<(), u32> {
+                tries.set(tries.get() + 1);
+                Err(tries.get())
+            },
+            &|| waits.set(waits.get() + 1),
+            4,
+        );
         assert_eq!(
             exhausted,
-            Err((4, "locked")),
-            "耗尽时必须带回末次错误与总次数"
+            Err((4, 4)),
+            "耗尽时必须带回**末次**错误与总次数，不是首次"
+        );
+        assert_eq!(waits.get(), 3, "耗尽前恰好等待 attempts-1 次");
+        assert_eq!(tries.get(), 4, "预算 4 次就必须尝试满 4 次");
+    }
+
+    /// `CreateDIBSection` 护栏的纯函数单测（P7 收口新增，零剪贴板副作用）：
+    /// 正常 bottom-up DIB 必须解析出 biHeight 为正且与几何逐字段一致的 BITMAPINFO，
+    /// 负载切片与表头之后的原字节逐字节相同。变异检验 M-B5：把 helper 的
+    /// `biHeight: height` 改成 `-height`，本用例立刻红。
+    #[test]
+    fn clipboard_dib_section_info_pins_bottom_up_geometry() {
+        use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFOHEADER};
+        let (width, height): (i32, i32) = (3, 2);
+        let payload: Vec<u8> = (0..(width * height * 4).unsigned_abs())
+            .map(|i| i as u8 + 10)
+            .collect();
+        let mut dib = Vec::new();
+        dib.extend_from_slice(&40u32.to_le_bytes());
+        dib.extend_from_slice(&width.to_le_bytes());
+        dib.extend_from_slice(&height.to_le_bytes()); // 正高度 = bottom-up
+        dib.extend_from_slice(&1u16.to_le_bytes());
+        dib.extend_from_slice(&32u16.to_le_bytes());
+        dib.extend_from_slice(&BI_RGB.0.to_le_bytes());
+        dib.resize(crate::image::DIB_HEADER_BYTES, 0);
+        dib.extend_from_slice(&payload);
+
+        let (info, got) = clipboard_dib_section_info(&dib).expect("合法 bottom-up DIB 不该被拒");
+        let header = &info.bmiHeader;
+        assert_eq!(
+            header.biSize as usize,
+            std::mem::size_of::<BITMAPINFOHEADER>(),
+            "biSize 必须是 40 字节表头本身"
+        );
+        assert_eq!(header.biWidth, width);
+        assert_eq!(header.biHeight, height);
+        assert!(
+            header.biHeight > 0,
+            "交给 CreateDIBSection 的方向位必须为正（bottom-up）"
+        );
+        assert_eq!(header.biPlanes, 1);
+        assert_eq!(header.biBitCount, 32);
+        assert_eq!(header.biCompression, BI_RGB.0);
+        assert_eq!(
+            got,
+            &payload[..],
+            "负载必须就是表头之后的原字节，不许重排或截断"
+        );
+    }
+
+    /// 四类坏输入必须全被拒绝（纯函数，零剪贴板副作用）：负高度、零宽、零高、截断表头、
+    /// 负载长度与几何失配。任何一条放行，都会在探针之外的默认套件里无声流向真 clipboard API。
+    #[test]
+    fn clipboard_dib_section_info_rejects_bad_inputs() {
+        let build = |width: i32, height: i32, payload_len: usize| -> Vec<u8> {
+            let mut dib = vec![0u8; crate::image::DIB_HEADER_BYTES + payload_len];
+            dib[0..4].copy_from_slice(&40u32.to_le_bytes());
+            dib[4..8].copy_from_slice(&width.to_le_bytes());
+            dib[8..12].copy_from_slice(&height.to_le_bytes());
+            dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+            dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+            dib
+        };
+        assert!(
+            clipboard_dib_section_info(&[0u8; crate::image::DIB_HEADER_BYTES - 1]).is_err(),
+            "截断表头必须拒"
+        );
+        assert!(
+            clipboard_dib_section_info(&build(3, -2, 24)).is_err(),
+            "负高度必须拒"
+        );
+        assert!(
+            clipboard_dib_section_info(&build(0, 2, 16)).is_err(),
+            "零宽必须拒"
+        );
+        assert!(
+            clipboard_dib_section_info(&build(3, 0, 12)).is_err(),
+            "零高必须拒"
+        );
+        assert!(
+            clipboard_dib_section_info(&build(3, 2, 20)).is_err(),
+            "3x2 声称 24 字节负载却只给 20，必须拒"
         );
     }
 

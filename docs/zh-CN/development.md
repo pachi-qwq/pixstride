@@ -1,6 +1,6 @@
 [English](../en/development.md) | [简体中文](development.md)
 
-<!-- doc-id: development; revision: 47; status: fullscreen-review -->
+<!-- doc-id: development; revision: 48; status: fullscreen-review -->
 
 # 开发状态与检查
 
@@ -171,7 +171,14 @@ Ctrl/Shift 让给宿主，自动重复一律忽略——按住不该连着把一
 而报成外部删除，那是误导；第二步不是可选项——正在播放的动画会话（GIF/WebP/APNG）与大图标构建都持有源文件句柄，
 WIC 自己开出的解码器句柄甚至没有删除共享位（`image::recycle_share_tests` 实测：`OnDemand` 解码器存活期间同卷改名
 报 `ERROR_SHARING_VIOLATION`）。这个执行序由可注入的执行器 `window::recycle_with_quiesce` 固定（静默 → 最多 20 次
-尝试、间隔 25 ms），调用点写不出"没静默就删"的顺序；单元测试通过三个闭包观察执行序，不碰真 shell。会话的守卫句柄
+尝试、间隔 25 ms），调用点写不出"没静默就删"的顺序；单元测试通过三个闭包观察执行序，不碰真 shell。
+静默本身的三件事现在收进一个具名函数 `app::quiesce_delete_target`（代际失效 → 取消预载队列 →
+取消动画会话），默认套件的纯单测 `quiesce_delete_target_wires_all_three_silence_steps` 钉住"调用一次
+就把三件都做全"——执行器用例钉得住顺序，钉不住闭包内容。超大 JPEG/TIFF 的分带扫描
+（`stream::scan_wic_bands`）同样落在这条边界内：`OnDemand` 解码器存活期间 WIC 的内部句柄也不含
+`DELETE` 位，扫描期间按下 Delete 靠代际失效让扫描在条带边界退出、再叠加 20 次 × 25 ms 的重试窗口
+收敛；若单个大条带的 `CopyPixels` 超过约 500 ms 预算，删除会安全报错、条目放回原位并重新调度，
+状态不会损毁。会话的守卫句柄
 因此改用 `FILE_SHARE_READ | FILE_SHARE_DELETE`（常量 `image::SOURCE_SHARE_MODE`）：句柄存活期间仍然拒绝改内容，
 但不再阻止 shell 改名或删除名字。删除后停在**下一张**，删的是最后一张就停在上一张（不是跳回开头）；删掉唯一一张
 则明确进入"目录已空"状态。移入失败时条目**放回原位并重新调度这张图**（会话刚被静默，必须恢复续播），列表不会
@@ -199,8 +206,12 @@ ID 由表内位置决定且必须从 1 起连续，测试会钉住这一点（�
 `(c*255 + a/2)/a` 舍入：全透明像素归 `[0,0,0,0]`，不透明像素恒等通过。DIB 本身保留解码端的**预乘**语义——
 Windows 没有规定 CF_DIB 的 32bpp alpha 该怎么解释，真需要 alpha 的接收端读的是 PNG 那份。PNG 编码失败只降级
 为两个位图格式，不让整次复制失败。没有可复制的画面（还没上图、大图还在构建、或缓存已淘汰这份像素）与剪贴板
-被别的程序占着时，都会弹出可行动的中文提示，不会静默留下上一张。真实的剪贴板读写用例标记了 `#[ignore]`，
-读回时逐字节核对**三种格式**：**默认 `cargo test` 绝不碰宿主剪贴板**。
+被别的程序占着时，都会弹出可行动的中文提示，不会静默留下上一张。真实的剪贴板读写用例标记了 `#[ignore]`：
+读回时对 `CF_DIB` 与注册格式 `"PNG"` 的负载**逐字节核对**，对 `CF_BITMAP` 只验格式存在且句柄非空
+（两种位图格式的像素一致由构造保证，不靠读回）。建区护栏——表头解析、正几何、负载长度与交给
+`CreateDIBSection` 的 `BITMAPINFO`——已抽成纯函数 `window::clipboard_dib_section_info`，由默认套件的
+`clipboard_dib_section_info_pins_bottom_up_geometry` 与 `clipboard_dib_section_info_rejects_bad_inputs` 钉住：
+**默认 `cargo test` 绝不碰宿主剪贴板**。
 显示方向有三个键：`H` 沿屏幕竖直轴镜像（`WindowAction::FlipHorizontal`），`R`/`Shift+R` 顺时针与逆时针转 90°
 （`RotateClockwise` / `RotateCounterClockwise`）；右键菜单给的是同样三个动作，所以菜单行与按键是一个语义而不是两个。
 三者都是纯显示变换——不写文件、不重新解码、不改纹理，只换 UV 的读法。`0` 会把方向连同额外 Zoom/Pan 一起复位，

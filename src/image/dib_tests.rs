@@ -182,19 +182,34 @@ fn top_down_same_order_would_disagree() -> Result<()> {
     let (w, h) = (4u32, 3u32);
     let source = image(w, h, w * 4, grid(w, h))?;
     let dib = build_dib(&source);
-    assert_eq!(i32_at(&dib, 8), h as i32);
-    // 手工构造旧形状：负高度、像素原样。它必须在高度与行序两处都和现实现不同。
+    // 手工构造旧形状：负高度、**其余表头字段与现实现逐字节对齐**、像素原样。
     let mut legacy = Vec::new();
     legacy.extend_from_slice(&40u32.to_le_bytes());
     legacy.extend_from_slice(&(w as i32).to_le_bytes());
     legacy.extend_from_slice(&(-(h as i32)).to_le_bytes());
+    legacy.extend_from_slice(&1u16.to_le_bytes()); // biPlanes（偏移 12，P7 收口补齐）
+    legacy.extend_from_slice(&32u16.to_le_bytes()); // biBitCount（偏移 14，同上）
     legacy.resize(DIB_HEADER_BYTES, 0);
     legacy.extend_from_slice(&source.pixels[..]);
+    // P7 收口补强：先把 biHeight 之外（0..8 与 12..40）的表头字节钉成**相等**，再断言整个
+    // 表头不等——否则 planes/bitcount 从 0 到 1/32 的差异就让 assert_ne 恒真，"表头在判方向"
+    // 是假象。钉完之后，表头唯一允许的差异区间只剩 8..12 的 biHeight 本身。
+    assert_eq!(
+        &dib[..8],
+        &legacy[..8],
+        "biSize/biWidth 段不该不同，它不等是判据之外的噪声"
+    );
+    assert_eq!(
+        &dib[12..DIB_HEADER_BYTES],
+        &legacy[12..DIB_HEADER_BYTES],
+        "biPlanes 起的表头尾段不该不同"
+    );
     assert_ne!(
         &dib[..DIB_HEADER_BYTES],
         &legacy[..DIB_HEADER_BYTES],
-        "表头方向位没在判"
+        "表头方向位没在判（两段相等时表头必须仍因 biHeight 不等）"
     );
+    assert_eq!(i32_at(&dib, 8), h as i32);
     assert_ne!(
         &dib[DIB_HEADER_BYTES..],
         &legacy[DIB_HEADER_BYTES..],

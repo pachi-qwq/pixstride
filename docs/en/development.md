@@ -1,6 +1,6 @@
 [English](development.md) | [简体中文](../zh-CN/development.md)
 
-<!-- doc-id: development; revision: 47; status: fullscreen-review -->
+<!-- doc-id: development; revision: 48; status: fullscreen-review -->
 
 # Development status and checks
 
@@ -220,6 +220,14 @@ file, and WIC's own decoder handle grants no delete sharing — measured in `ima
 which an `OnDemand` WIC decoder is still alive fails with `ERROR_SHARING_VIOLATION`. The order itself is encoded in the
 injectable executor `window::recycle_with_quiesce` (quiesce → up to 20 attempts, 25 ms apart), so a call site cannot
 express "recycle without quiescing"; unit tests observe the ordering through the closures without touching the shell.
+The three silence steps themselves now live in one named function, `app::quiesce_delete_target` (generation
+invalidation → cancel pending preloads → cancel the animation session), and a pure default-suite test
+(`quiesce_delete_target_wires_all_three_silence_steps`) pins that a single call performs all three — the executor test
+pins the order, it cannot pin the closure contents. The oversized JPEG/TIFF band scan (`stream::scan_wic_bands`) sits
+inside the same boundary: while its `OnDemand` decoder lives, WIC's internal handle also lacks `DELETE`, so a Delete
+pressed mid-scan converges through generation invalidation ending the scan at band boundaries plus the 20 × 25 ms
+retry window; if one band's `CopyPixels` outlasts that ~500 ms budget, the delete fails safely — the entry is restored
+and rescheduled — and no state corrupts.
 Session file guards therefore open with `FILE_SHARE_READ | FILE_SHARE_DELETE` (constant `image::SOURCE_SHARE_MODE`), which
 still forbids content changes while a handle lives but lets the shell rename or remove the name. After a delete the viewer
 lands on the **next** picture, or on the previous one if the last was deleted (never back to the start), and deleting the
@@ -258,8 +266,12 @@ premultiplied semantics — Windows never defined how a 32-bit CF_DIB alpha shou
 want alpha read the PNG format instead. A PNG-encoding failure degrades to the two bitmap formats rather than failing
 the copy. When there is nothing to copy (no image up yet, a large picture still building, or the cache having dropped
 those pixels) or another program holds the clipboard, an actionable Chinese message appears instead of silently leaving
-the previous picture there. The test that really touches the clipboard is marked `#[ignore]` and reads back all three
-formats byte-for-byte: **the default `cargo test` never writes to the host clipboard**.
+the previous picture there. The test that really touches the clipboard is marked `#[ignore]`: it reads the `CF_DIB` and
+registered `"PNG"` payloads back byte-for-byte and verifies `CF_BITMAP` is present with a non-null handle (the two bitmap
+formats carry identical pixels by construction, not by read-back). Its section-building guards — header parse, positive
+geometry, payload length, and the `BITMAPINFO` handed to `CreateDIBSection` — are now a pure function
+(`window::clipboard_dib_section_info`) pinned by default-suite tests `clipboard_dib_section_info_pins_bottom_up_geometry`
+and `clipboard_dib_section_info_rejects_bad_inputs`: **the default `cargo test` never writes to the host clipboard**.
 `H` mirrors the current picture along the screen's vertical axis (`WindowAction::FlipHorizontal`), and `R`/`Shift+R`
 turn it 90° clockwise / counter-clockwise (`RotateClockwise` / `RotateCounterClockwise`); the context menu offers the
 same three actions, so a menu row and its key are one meaning, not two. All three are display-only transforms: nothing
