@@ -302,6 +302,14 @@ fn play(
     })?;
     let mut produced = 0;
     let mut queued_peak = 0;
+    // 确定性预填（P7 收口后 main push CI 修复，2026-12-12）：旧形状把 `credit_peak==2`
+    // 寄托在"生产者在消费者 drop 当前帧之前抢到下一张 Credit"的调度运气上——本机恒赢，
+    // windows-latest 连红两次（fa0e3ca 的 main run 48931239808 两个 attempt，408 行读到 1）。
+    // Credit 与帧 Arc 同寿：消费未启动时两帧必然同时躺在队列里、两次申领必然重叠，
+    // peak=2 从概率变成构造保证；队列深度 2 本就是流水线合法稳态（下面的 queued_peak≤2
+    // 钉的就是这个上界），且这里没有从队列里"抓帧在手上"，不违背本函数的消费契约。
+    // 单帧会话等不到 produced==2，由 Completed 分支放行，play 不会死等。
+    wait_state(worker, |s| s.produced == 2 || s.phase == Phase::Completed);
     loop {
         let frame = next(worker, key)?;
         check(produced, &frame);
