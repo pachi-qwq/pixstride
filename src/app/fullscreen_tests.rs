@@ -45,6 +45,68 @@ fn quiet(context: &mut WindowContext, loader: &ImageLoader, hwnd: HWND) -> Resul
 }
 
 #[test]
+fn native_settings_menu_dispatches_preferences_and_restores_after_fullscreen() -> Result<()> {
+    let _dpi = window::fullscreen::tests::Dpi::new();
+    let (shared, _wake) = tests::test_shared()?;
+    let loader = ImageLoader::start(ImageBudget::default(), Arc::clone(&shared))?;
+    let mut context = tests::window_context(Arc::clone(&shared));
+    let hwnd = window::create_main_window(&mut context)?;
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: hwnd 在测试线程创建且保持隐藏，两个菜单句柄都由当前窗口持有。
+        let (menu, settings_menu) = unsafe {
+            let menu = GetMenu(hwnd);
+            (menu, GetSubMenu(menu, 1))
+        };
+        assert!(!settings_menu.is_invalid());
+        // SAFETY: 读取自有菜单的位置和命令 ID，只向当前线程的窗口同步发送值类型消息。
+        let nearest = unsafe {
+            let association = GetMenuItemID(settings_menu, 0);
+            assert_eq!(
+                window::action_for_command(association),
+                Some(WindowAction::FileAssociations)
+            );
+            let nearest = GetMenuItemID(settings_menu, 4);
+            assert_eq!(
+                GetMenuState(settings_menu, nearest, MF_BYCOMMAND) & MF_CHECKED.0,
+                0
+            );
+            SendMessageW(hwnd, WM_COMMAND, Some(WPARAM(nearest as usize)), None);
+            nearest
+        };
+        process_window_action(&mut context, &loader, hwnd);
+        assert!(context.preferences.nearest);
+        assert!(shared.current_snapshot().nearest);
+        // SAFETY: 选择命令完成后模拟再次展开，同一个子菜单在消息处理期间保持有效。
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_INITMENUPOPUP,
+                Some(WPARAM(settings_menu.0 as usize)),
+                None,
+            );
+            assert_eq!(
+                GetMenuState(settings_menu, nearest, MF_BYCOMMAND) & MF_CHECKED.0,
+                MF_CHECKED.0
+            );
+        }
+        key(hwnd, &mut context, &loader, VK_F11.0);
+        assert!(context.fullscreen.is_fullscreen());
+        // SAFETY: 只查询当前诊断窗口是否仍关联菜单栏。
+        assert!(unsafe { GetMenu(hwnd) }.is_invalid());
+        key(hwnd, &mut context, &loader, VK_ESCAPE.0);
+        assert!(!context.fullscreen.is_fullscreen());
+        // SAFETY: 窗口仍存活，恢复后的菜单必须是进入全屏前的同一实例。
+        assert_eq!(unsafe { GetMenu(hwnd) }, menu);
+    }));
+    // SAFETY: 当前线程销毁自己的诊断窗口，context 在销毁返回前有效。
+    unsafe { DestroyWindow(hwnd) }?;
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+    Ok(())
+}
+
+#[test]
 fn duplicate_client_size_does_not_publish_work_or_reset_view() -> Result<()> {
     let (shared, _wake) = tests::test_shared()?;
     shared.resize(800, 600);

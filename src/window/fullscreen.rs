@@ -45,6 +45,7 @@ struct Saved {
     style: u32,
     ex_style: u32,
     placement: WINDOWPLACEMENT,
+    menu: HMENU,
     // 屏幕坐标仅用于显示器可用性判断；绝不把 placement 的工作区坐标传给 SetWindowPos。
     monitor: Display,
 }
@@ -57,6 +58,19 @@ struct Display {
 }
 
 impl State {
+    pub(super) fn destroy_detached_menu(&self, hwnd: HWND) {
+        let saved = match self.mode {
+            Mode::Fullscreen(saved) | Mode::Recovery(saved) => saved,
+            _ => return,
+        };
+        // SAFETY: 当前 UI 线程正在销毁窗口。已分离的菜单由全屏事务持有，已关联的由系统销毁。
+        unsafe {
+            if !saved.menu.is_invalid() && GetMenu(hwnd) != saved.menu {
+                let _ = DestroyMenu(saved.menu);
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn is_fullscreen(self) -> bool {
         matches!(self.mode, Mode::Fullscreen(_))
@@ -238,12 +252,19 @@ fn capture(hwnd: HWND) -> Result<Saved> {
         style: get_style(hwnd, GWL_STYLE)?,
         ex_style: get_style(hwnd, GWL_EXSTYLE)?,
         placement,
+        // SAFETY: 当前 UI 线程拥有窗口，菜单挂在该窗口上。
+        menu: unsafe { GetMenu(hwnd) },
         monitor: display_for_window(hwnd)?,
     })
 }
 
 fn cover(hwnd: HWND, saved: Saved) -> Result<()> {
     let target = display_for_window(hwnd)?.rect;
+    // SAFETY: 窗口属于当前 UI 线程，事务保存了已关联的菜单句柄，全屏期间继续持有它。
+    if !unsafe { GetMenu(hwnd) }.is_invalid() {
+        // SAFETY: GetMenu 确认菜单已关联，分离后句柄仍有效。
+        unsafe { SetMenu(hwnd, None) }.context("全屏时隐藏菜单失败")?;
+    }
     set_style(
         hwnd,
         GWL_STYLE,
@@ -262,6 +283,11 @@ fn restore(hwnd: HWND, saved: Saved) -> Result<()> {
     // 只恢复曾修改的扩展边框位，保留其余扩展样式；不增加 Topmost。
     let ex = (get_style(hwnd, GWL_EXSTYLE)? & !FRAME_EX) | (saved.ex_style & FRAME_EX);
     set_style(hwnd, GWL_EXSTYLE, ex)?;
+    // SAFETY: 已分离菜单在事务结束前有效，SetMenu 成功后窗口重新持有。
+    if !saved.menu.is_invalid() && unsafe { GetMenu(hwnd) } != saved.menu {
+        // SAFETY: saved.menu 来自同一窗口，全屏事务仍持有它。
+        unsafe { SetMenu(hwnd, Some(saved.menu)) }.context("退出全屏时恢复菜单失败")?;
+    }
     checkpoint(Step::Placement)?;
     // SAFETY: saved 来自当前 HWND 的 GetWindowPlacement，length 未改变；工作区坐标原样交还同一 API。
     // SetWindowPlacement 自行处理完全屏外的旧位置和显示器配置变化。

@@ -25,7 +25,10 @@ use crate::{
 
 use super::{
     BudgetRejection, ComMta, DecodeCancelled, DecodedImage, ImageBudget, SourceIdentity,
-    cache::CpuCache, check_decode_current, decode_wic_reserved, navigation::ImageDirectory,
+    archive::{ArchiveReader, StagedPage},
+    cache::CpuCache,
+    check_decode_current, decode_wic_reserved,
+    navigation::{FolderDirection, ImageDirectory, SortOrder, folder_image},
 };
 
 const PRELOAD_IDLE_DELAY: Duration = Duration::from_millis(10);
@@ -52,13 +55,59 @@ pub(crate) enum LoaderMessage {
     },
     Directory {
         generation: u64,
+        order: SortOrder,
         result: std::result::Result<ImageDirectory, String>,
+    },
+    Located {
+        generation: u64,
+        result: std::result::Result<LocatedImage, String>,
     },
     Preloaded {
         generation: u64,
         image: Arc<DecodedImage>,
     },
     Fatal(String),
+}
+
+pub(crate) enum LocateImage {
+    FirstInFolder(PathBuf, SortOrder),
+    AdjacentFolder(PathBuf, FolderDirection, SortOrder),
+    OpenArchive(PathBuf),
+    ArchivePage(ArchiveReader, usize),
+}
+
+#[derive(Debug)]
+pub(crate) enum LocatedImage {
+    File(PathBuf),
+    Archive {
+        reader: ArchiveReader,
+        index: usize,
+        page: StagedPage,
+    },
+}
+
+impl LocateImage {
+    fn run(self, is_current: impl Fn() -> bool) -> Result<LocatedImage> {
+        match self {
+            Self::FirstInFolder(path, order) => {
+                ImageDirectory::first_image_with_order(&path, order).map(LocatedImage::File)
+            }
+            Self::AdjacentFolder(path, direction, order) => folder_image(&path, direction, order)?
+                .map(LocatedImage::File)
+                .context("这个方向没有可浏览的图片文件夹"),
+            Self::OpenArchive(path) => {
+                Self::ArchivePage(ArchiveReader::open(&path, &is_current)?, 0).run(is_current)
+            }
+            Self::ArchivePage(reader, index) => {
+                let page = reader.stage(index, is_current)?;
+                Ok(LocatedImage::Archive {
+                    reader,
+                    index,
+                    page,
+                })
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -125,6 +174,7 @@ struct ScanJob {
     generation: u64,
     directory: PathBuf,
     current: PathBuf,
+    order: SortOrder,
 }
 
 #[derive(Default)]
@@ -136,6 +186,7 @@ struct WorkState {
     active_current_generation: Option<u64>,
     current: Option<DecodeJob>,
     scan: Option<ScanJob>,
+    locate: Option<(u64, LocateImage)>,
     preloads: VecDeque<DecodeJob>,
     preload_not_before: Option<Instant>,
     stopping: bool,
@@ -179,6 +230,11 @@ impl WorkerControl {
             #[cfg(test)]
             if let Some((started, release)) = state.test_gate.take() {
                 return Some(Work::TestGate(started, release));
+            }
+            if let Some((generation, request)) = state.locate.take() {
+                if generation == state.generation {
+                    return Some(Work::Locate(generation, request));
+                }
             }
             if let Some(job) = state.current.take() {
                 state.active_current_generation = Some(job.generation);
@@ -241,6 +297,7 @@ impl WorkerControl {
 enum Work {
     Current(DecodeJob),
     Scan(ScanJob),
+    Locate(u64, LocateImage),
     Preload(DecodeJob),
     #[cfg(test)]
     TestGate(mpsc::SyncSender<()>, mpsc::Receiver<()>),
@@ -434,7 +491,13 @@ impl ImageLoader {
         self.messages.try_recv().ok()
     }
 
-    pub(crate) fn request_open(&self, generation: u64, path: PathBuf, requested_at: Instant) {
+    pub(crate) fn request_open(
+        &self,
+        generation: u64,
+        path: PathBuf,
+        requested_at: Instant,
+        order: SortOrder,
+    ) {
         let directory = path.parent().unwrap_or_else(|| Path::new(".")).to_owned();
         let mut state = self.control.lock();
         state.generation = generation;
@@ -444,12 +507,50 @@ impl ImageLoader {
             generation,
             directory,
             current: path.clone(),
+            order,
         });
         state.preloads.clear();
         state.preload_not_before = None;
         self.control.changed.notify_one();
         drop(state);
         self.request_identity(generation, path, requested_at, Vec::new(), None);
+    }
+
+    pub(crate) fn rescan(&self, generation: u64, current: PathBuf, order: SortOrder) {
+        let Some(directory) = current.parent().map(Path::to_owned) else {
+            return;
+        };
+        let mut state = self.control.lock();
+        if !state.stopping && state.generation == generation {
+            state.scan = Some(ScanJob {
+                generation,
+                directory,
+                current,
+                order,
+            });
+            self.control.changed.notify_one();
+        }
+    }
+
+    pub(crate) fn locate(&self, generation: u64, request: LocateImage) {
+        {
+            let mut state = self.control.lock();
+            if state.stopping {
+                return;
+            }
+            state.generation = generation;
+            state.progress_floor = None;
+            state.selection_pending = false;
+            state.current = None;
+            state.scan = None;
+            state.preloads.clear();
+            state.preload_not_before = None;
+            state.locate = Some((generation, request));
+            self.control.changed.notify_one();
+        }
+        let mut identity = self.identity_control.lock();
+        identity.generation = generation;
+        identity.current = None;
     }
 
     /// 替换待处理身份校验和预加载；同方向长按中的活动解码可按进度下界完成，不在调用线程读文件。
@@ -474,6 +575,7 @@ impl ImageLoader {
             decode.progress_floor = progress_floor;
             decode.selection_pending = true;
             decode.current = None;
+            decode.locate = None;
             if decode
                 .scan
                 .as_ref()
@@ -589,6 +691,7 @@ impl ImageLoader {
         state.stopping = true;
         state.current = None;
         state.scan = None;
+        state.locate = None;
         state.preloads.clear();
         state.preload_not_before = None;
         self.control.changed.notify_all();
@@ -699,13 +802,22 @@ fn worker_loop(
                 }
                 control.lock().active_current_generation = None;
             }
+            Work::Locate(generation, request) => {
+                let result = request
+                    .run(|| control.is_current(generation))
+                    .map_err(|error| format!("{error:#}"));
+                if control.is_current(generation) {
+                    send(sender, ready, LoaderMessage::Located { generation, result });
+                }
+            }
             Work::Scan(job) => {
                 if !control.is_current(job.generation) {
                     continue;
                 }
                 let started = Instant::now();
                 crate::diagnostics::cold_start_mark("scan_started");
-                let result = ImageDirectory::scan(&job.directory, &job.current);
+                let result =
+                    ImageDirectory::scan_with_order(&job.directory, &job.current, job.order);
                 crate::diagnostics::cold_start_mark("scan_done");
                 shared.record(Metric::DirectoryScan, started.elapsed());
                 if control.is_current(job.generation) {
@@ -714,6 +826,7 @@ fn worker_loop(
                         ready,
                         LoaderMessage::Directory {
                             generation: job.generation,
+                            order: job.order,
                             result: result.map_err(|error| format!("{error:#}")),
                         },
                     );

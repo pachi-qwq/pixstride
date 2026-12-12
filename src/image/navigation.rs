@@ -1,15 +1,43 @@
 //! 扫描当前目录并维护确定性的图片浏览顺序。
 
 use std::{
-    fs,
+    cmp::Ordering,
+    ffi::OsString,
+    fs::{self, File},
+    io::{self, Read},
+    os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 
 use anyhow::{Context, Result};
 
 use super::is_supported_path;
+use crate::settings::{SettingsLock, user_state_dir};
 
-/// 一个目录内按文件名排序的图片集合及当前选择。
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SortKey {
+    #[default]
+    Name,
+    Modified,
+    Size,
+    Extension,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SortOrder {
+    pub(crate) key: SortKey,
+    pub(crate) reverse: bool,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FolderDirection {
+    Previous,
+    Next,
+    Parent,
+}
+
+/// 一个目录内按当前排序选项排列的图片集合及当前选择。
 #[derive(Debug)]
 pub(crate) struct ImageDirectory {
     pub(crate) files: Vec<PathBuf>,
@@ -27,7 +55,7 @@ pub(crate) struct RemovedEntry {
 impl ImageDirectory {
     /// 列出目录内受支持的图片并按浏览顺序排序。`scan` 与拖放取首张共用这条顺序，
     /// 避免两处各写一遍过滤和排序而日后分叉。
-    fn collect(directory: &Path) -> Result<Vec<PathBuf>> {
+    fn collect(directory: &Path, order: SortOrder) -> Result<Vec<PathBuf>> {
         let entries = fs::read_dir(directory)
             .with_context(|| format!("无法扫描图片目录：{}", directory.display()))?;
         let mut files = Vec::new();
@@ -46,41 +74,45 @@ impl ImageDirectory {
                 files.push(path);
             }
         }
-        files.sort_by_cached_key(|path| {
-            let name = path.file_name().unwrap_or_default();
-            (name.to_string_lossy().to_lowercase(), name.to_os_string())
-        });
-        Ok(files)
+        Ok(sorted(files, order))
     }
 
-    /// 返回目录里第一张可浏览图片，供拖放整个文件夹时使用。空目录给出可读中文错误。
+    /// 返回目录里第一张可浏览图片，供拖放整个文件夹时使用。
+    #[cfg(test)]
     pub(crate) fn first_image(directory: &Path) -> Result<PathBuf> {
-        Self::collect(directory)?
+        Self::first_image_with_order(directory, SortOrder::default())
+    }
+
+    pub(crate) fn first_image_with_order(directory: &Path, order: SortOrder) -> Result<PathBuf> {
+        Self::collect(directory, order)?
             .into_iter()
             .next()
             .with_context(|| format!("目录里没有可浏览的图片：{}", directory.display()))
     }
 
-    /// 扫描目录，按 Unicode 小写文件名排序，并以原始 `OsString` 打破同名大小写平局。
+    /// 按默认的自然文件名顺序扫描目录。
+    #[cfg(test)]
     pub(crate) fn scan(directory: &Path, current: &Path) -> Result<Self> {
-        let files = Self::collect(directory)?;
+        Self::scan_with_order(directory, current, SortOrder::default())
+    }
 
-        let current_key = path_key(current);
-        // 空目录与"当前文件不见了"是两件事，混成一句会让人以为程序丢了文件。
+    pub(crate) fn scan_with_order(
+        directory: &Path,
+        current: &Path,
+        order: SortOrder,
+    ) -> Result<Self> {
+        let files = Self::collect(directory, order)?;
         anyhow::ensure!(
             !files.is_empty(),
             "该目录里没有可显示的图片：{}",
             directory.display()
         );
-        let selected = files
-            .iter()
-            .position(|path| path_key(path) == current_key)
-            .with_context(|| {
-                format!(
-                    "当前图片已被删除、改名，或格式不再受支持：{}",
-                    current.display()
-                )
-            })?;
+        let selected = find_path(&files, current).with_context(|| {
+            format!(
+                "当前图片已被删除、改名，或格式不再受支持：{}",
+                current.display()
+            )
+        })?;
         Ok(Self { files, selected })
     }
 
@@ -162,18 +194,280 @@ pub(crate) fn absolute_path(path: &Path) -> Result<PathBuf> {
     }
 }
 
+fn find_path(paths: &[PathBuf], current: &Path) -> Option<usize> {
+    // 支持启用大小写区分的 Windows 目录，也接受命令行传入的不同大小写。
+    paths.iter().position(|path| path == current).or_else(|| {
+        let key = path_key(current);
+        paths.iter().position(|path| path_key(path) == key)
+    })
+}
+
 fn path_key(path: &Path) -> String {
     path.to_string_lossy().to_lowercase()
 }
 
+#[derive(Ord, PartialOrd, Eq, PartialEq)]
+enum SortValue {
+    Name,
+    Modified(SystemTime),
+    Size(u64),
+    Extension(String),
+}
+
+fn sorted(files: Vec<PathBuf>, order: SortOrder) -> Vec<PathBuf> {
+    let mut entries: Vec<_> = files
+        .into_iter()
+        .map(|path| {
+            let name = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_lowercase();
+            let value = match order.key {
+                SortKey::Name => Some(SortValue::Name),
+                SortKey::Modified => fs::metadata(&path)
+                    .ok()
+                    .and_then(|data| data.modified().ok())
+                    .map(SortValue::Modified),
+                SortKey::Size => fs::metadata(&path)
+                    .ok()
+                    .map(|data| SortValue::Size(data.len())),
+                SortKey::Extension => Some(SortValue::Extension(
+                    path.extension()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_lowercase(),
+                )),
+            };
+            (path, name, value)
+        })
+        .collect();
+    entries.sort_by(|left, right| {
+        // 文件可能在扫描后消失，拿不到属性的条目始终排在有属性的图片之后。
+        left.2.is_none().cmp(&right.2.is_none()).then_with(|| {
+            let ordering = left
+                .2
+                .cmp(&right.2)
+                .then_with(|| natural_cmp(&left.1, &right.1))
+                .then_with(|| left.0.cmp(&right.0));
+            if order.reverse {
+                ordering.reverse()
+            } else {
+                ordering
+            }
+        })
+    });
+    entries.into_iter().map(|(path, _, _)| path).collect()
+}
+
+/// 按数字值比较 ASCII 数字段，其余字符按输入文本比较。调用方负责大小写折叠。
+pub(crate) fn natural_cmp(left: &str, right: &str) -> Ordering {
+    let (mut left, mut right) = (left.as_bytes(), right.as_bytes());
+    let mut padding = Ordering::Equal;
+    while let (Some(&a), Some(&b)) = (left.first(), right.first()) {
+        if a.is_ascii_digit() && b.is_ascii_digit() {
+            let (a_digits, a_rest) = split_digits(left);
+            let (b_digits, b_rest) = split_digits(right);
+            let a_value = trim_leading_zeros(a_digits);
+            let b_value = trim_leading_zeros(b_digits);
+            let value = a_value
+                .len()
+                .cmp(&b_value.len())
+                .then_with(|| a_value.cmp(b_value));
+            if value != Ordering::Equal {
+                return value;
+            }
+            padding = padding.then_with(|| a_digits.len().cmp(&b_digits.len()));
+            (left, right) = (a_rest, b_rest);
+        } else {
+            let ordering = a.cmp(&b);
+            if ordering != Ordering::Equal {
+                return ordering;
+            }
+            (left, right) = (&left[1..], &right[1..]);
+        }
+    }
+    left.len().cmp(&right.len()).then(padding)
+}
+
+fn split_digits(bytes: &[u8]) -> (&[u8], &[u8]) {
+    bytes.split_at(
+        bytes
+            .iter()
+            .position(|byte| !byte.is_ascii_digit())
+            .unwrap_or(bytes.len()),
+    )
+}
+
+fn trim_leading_zeros(digits: &[u8]) -> &[u8] {
+    &digits[digits
+        .iter()
+        .position(|&byte| byte != b'0')
+        .unwrap_or(digits.len())..]
+}
+
+/// 在相邻兄弟目录中寻找可浏览的图片，继续上一目录时从末张进入。
+pub(crate) fn folder_image(
+    directory: &Path,
+    direction: FolderDirection,
+    order: SortOrder,
+) -> Result<Option<PathBuf>> {
+    let Some(parent) = directory.parent() else {
+        return Ok(None);
+    };
+    if direction == FolderDirection::Parent {
+        return Ok(ImageDirectory::collect(parent, order)?.into_iter().next());
+    }
+
+    let entries = fs::read_dir(parent)
+        .with_context(|| format!("无法扫描上一级目录：{}", parent.display()))?;
+    let mut siblings = Vec::new();
+    for entry in entries {
+        let entry = entry.with_context(|| format!("无法读取目录条目：{}", parent.display()))?;
+        // 仅搜索同级目录，FileType 查询不会跟随符号链接。
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            siblings.push(entry.path());
+        }
+    }
+    let siblings = sorted(siblings, SortOrder::default());
+    let Some(mut index) = find_path(&siblings, directory) else {
+        return Ok(None);
+    };
+    let forward = direction == FolderDirection::Next;
+    let delta = if forward { 1 } else { -1 };
+    while let Some(next) = index
+        .checked_add_signed(delta)
+        .filter(|&next| next < siblings.len())
+    {
+        index = next;
+        let mut images = match ImageDirectory::collect(&siblings[index], order) {
+            Ok(images) => images,
+            Err(error)
+                if error.downcast_ref::<io::Error>().is_some_and(|cause| {
+                    matches!(
+                        cause.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                    )
+                }) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let path = if forward {
+            images.into_iter().next()
+        } else {
+            images.pop()
+        };
+        if path.is_some() {
+            return Ok(path);
+        }
+    }
+    Ok(None)
+}
+
+const RECENT_LIMIT: usize = 12;
+const MAX_PATH_UNITS: usize = 32_767;
+const RECENT_FILE: &str = "recent-folders.dat";
+
+#[derive(Debug, Default)]
+pub(crate) struct RecentDirectories {
+    entries: Vec<PathBuf>,
+}
+
+impl RecentDirectories {
+    pub(crate) fn load() -> Self {
+        user_state_dir()
+            .and_then(|root| Self::load_from(&root.join(RECENT_FILE)).ok())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn entries(&self) -> &[PathBuf] {
+        &self.entries
+    }
+
+    pub(crate) fn record(&mut self, directory: &Path) -> Result<()> {
+        if !directory.is_absolute() {
+            return Ok(());
+        }
+        let Some(root) = user_state_dir() else {
+            self.remember(directory);
+            return Ok(());
+        };
+        self.record_in(directory, &root)
+    }
+
+    fn record_in(&mut self, directory: &Path, root: &Path) -> Result<()> {
+        fs::create_dir_all(root).context("无法创建最近文件夹设置目录")?;
+        let _lock = SettingsLock::acquire(root)?;
+        let path = root.join(RECENT_FILE);
+        let mut latest = Self::load_from(&path)?;
+        if latest.entries.first().is_some_and(|path| path == directory) {
+            *self = latest;
+            return Ok(());
+        }
+        latest.remember(directory);
+        // 以 NUL 分隔 UTF-16 路径，保留 Windows 路径的原始编码。
+        let bytes: Vec<_> = latest
+            .entries
+            .iter()
+            .flat_map(|path| path.as_os_str().encode_wide().chain([0]))
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let temporary = root.join("recent-folders.tmp");
+        let saved = fs::write(&temporary, bytes).and_then(|()| fs::rename(&temporary, &path));
+        if saved.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        saved.context("无法保存最近文件夹")?;
+        *self = latest;
+        Ok(())
+    }
+
+    fn load_from(path: &Path) -> Result<Self> {
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(error) => return Err(error).context("无法读取最近文件夹"),
+        };
+        let mut bytes = Vec::new();
+        file.take((2 * RECENT_LIMIT * (MAX_PATH_UNITS + 1)) as u64)
+            .read_to_end(&mut bytes)
+            .context("无法读取最近文件夹")?;
+        let units: Vec<_> = bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        let entries = units
+            .split_inclusive(|&unit| unit == 0)
+            .filter_map(|record| record.strip_suffix(&[0]))
+            .filter(|record| record.len() <= MAX_PATH_UNITS)
+            .map(|units| PathBuf::from(OsString::from_wide(units)))
+            .filter(|path| path.is_absolute())
+            .take(RECENT_LIMIT)
+            .collect();
+        Ok(Self { entries })
+    }
+
+    fn remember(&mut self, directory: &Path) {
+        let key = path_key(directory);
+        self.entries.retain(|path| path_key(path) != key);
+        self.entries.insert(0, directory.to_owned());
+        self.entries.truncate(RECENT_LIMIT);
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{ImageDirectory, absolute_path};
+    use super::{
+        FolderDirection, ImageDirectory, RECENT_FILE, RECENT_LIMIT, RecentDirectories, SortKey,
+        SortOrder, absolute_path, folder_image, natural_cmp,
+    };
     use std::{
         ffi::OsString,
         fs,
         path::{Path, PathBuf},
-        time::{SystemTime, UNIX_EPOCH},
+        time::{Duration, SystemTime, UNIX_EPOCH},
     };
 
     struct TestDirectory(PathBuf);
@@ -217,6 +511,100 @@ mod tests {
 
         let result = ImageDirectory::scan(&directory.0, &lower).unwrap();
         assert_eq!(result.files, vec![lower, upper, gif, z]);
+    }
+
+    #[test]
+    fn selected_image_survives_each_sort_order_and_reverse() {
+        let directory = TestDirectory::new();
+        let a = directory.file("第2页.PNG");
+        let b = directory.file("第10页.bmp");
+        let c = directory.file("第02页.jpg");
+        for (path, bytes, date) in [(&a, 2, 30), (&b, 1, 20), (&c, 3, 10)] {
+            fs::write(path, vec![0; bytes]).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_times(
+                    fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(date)),
+                )
+                .unwrap();
+        }
+        for (key, names) in [
+            (SortKey::Name, [&c, &a, &b]),
+            (SortKey::Modified, [&c, &b, &a]),
+            (SortKey::Size, [&b, &a, &c]),
+            (SortKey::Extension, [&b, &c, &a]),
+        ] {
+            for reverse in [false, true] {
+                let order = SortOrder { key, reverse };
+                let directory = ImageDirectory::scan_with_order(&directory.0, &b, order).unwrap();
+                let mut expected = names;
+                if reverse {
+                    expected.reverse();
+                }
+                assert_eq!(directory.files.iter().collect::<Vec<_>>(), expected);
+                assert_eq!(directory.current(), b);
+            }
+        }
+        assert!(natural_cmp("第99999999999999999999页", "第100000000000000000000页").is_lt());
+        assert!(natural_cmp("第2页.png", "第02页.png").is_lt());
+    }
+
+    #[test]
+    fn sibling_commands_skip_empty_folders_and_enter_at_the_expected_edge() {
+        let root = TestDirectory::new();
+        for name in ["相册2", "相册3", "相册10", "相册11"] {
+            fs::create_dir(root.0.join(name)).unwrap();
+        }
+        root.file("相册2/page1.png");
+        let previous = root.file("相册2/page11.png");
+        root.file("相册3/notes.txt");
+        let current = root.file("相册10/page1.png");
+        let next = root.file("相册11/page1.png");
+        let parent_view = root.file("parent.png");
+        let directory = current.parent().unwrap();
+        let sort = SortOrder::default();
+        assert_eq!(
+            folder_image(directory, FolderDirection::Previous, sort).unwrap(),
+            Some(previous)
+        );
+        assert_eq!(
+            folder_image(directory, FolderDirection::Next, sort).unwrap(),
+            Some(next)
+        );
+        assert_eq!(
+            folder_image(directory, FolderDirection::Parent, sort).unwrap(),
+            Some(parent_view)
+        );
+        assert_eq!(
+            folder_image(&root.0.join("相册11"), FolderDirection::Next, sort).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn recent_folders_merge_with_existing_file_and_keep_the_latest_entries() {
+        let root = TestDirectory::new();
+        let mut first = RecentDirectories::default();
+        let mut second = RecentDirectories::default();
+        let repeated = root.0.join("已读相册");
+        first.record_in(&repeated, &root.0).unwrap();
+        for number in 1..=RECENT_LIMIT {
+            second
+                .record_in(&root.0.join(format!("相册{number}")), &root.0)
+                .unwrap();
+        }
+        first.record_in(&root.0.join("相册1"), &root.0).unwrap();
+        let result = RecentDirectories::load_from(&root.0.join(RECENT_FILE)).unwrap();
+        assert_eq!(result.entries().len(), RECENT_LIMIT);
+        assert_eq!(result.entries()[0], root.0.join("相册1"));
+        assert_eq!(
+            result.entries()[1],
+            root.0.join(format!("相册{RECENT_LIMIT}"))
+        );
+        assert!(!result.entries().contains(&repeated));
+        assert_eq!(result.entries(), first.entries());
     }
 
     #[test]

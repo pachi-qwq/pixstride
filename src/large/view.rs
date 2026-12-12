@@ -179,7 +179,6 @@ mod tests {
             .first;
         let mut s = RenderSnapshot {
             sequence: 0,
-            texture_index: 0,
             width: 1100,
             height: 760,
             requested_at: std::time::Instant::now(),
@@ -219,7 +218,6 @@ mod tests {
             .first;
         let mut s = RenderSnapshot {
             sequence: 0,
-            texture_index: 0,
             width: 401,
             height: 301,
             requested_at: std::time::Instant::now(),
@@ -285,7 +283,6 @@ mod tests {
             .first;
         let s = RenderSnapshot {
             sequence: 0,
-            texture_index: 0,
             width: 1100,
             height: 760,
             requested_at: std::time::Instant::now(),
@@ -389,7 +386,6 @@ mod tests {
         let client = (1025u32, 2049u32);
         let mut snapshot = RenderSnapshot {
             sequence: 0,
-            texture_index: 0,
             width: client.0,
             height: client.1,
             requested_at: std::time::Instant::now(),
@@ -471,7 +467,6 @@ mod tests {
             .first;
         let mut snapshot = RenderSnapshot {
             sequence: 0,
-            texture_index: 0,
             width: 1100,
             height: 760,
             requested_at: std::time::Instant::now(),

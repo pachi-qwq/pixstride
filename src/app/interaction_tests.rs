@@ -681,6 +681,9 @@ fn real_key_presses_rotate_and_flip_through_the_production_path() -> Result<()> 
         close_started: false,
         drag_position: None,
         fullscreen: Default::default(),
+        preferences: Default::default(),
+        reader: Default::default(),
+        input: Default::default(),
         action: None,
         navigation: UiNavigation::default(),
     });

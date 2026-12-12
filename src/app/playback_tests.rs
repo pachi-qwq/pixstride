@@ -81,6 +81,9 @@ fn release_gif_playback_viewer() -> Result<()> {
         close_started: false,
         drag_position: None,
         fullscreen: Default::default(),
+        preferences: Default::default(),
+        reader: Default::default(),
+        input: Default::default(),
         action: None,
         navigation: UiNavigation::default(),
     });
@@ -268,6 +271,9 @@ fn release_animation_stale_underflow() -> Result<()> {
         close_started: false,
         drag_position: None,
         fullscreen: Default::default(),
+        preferences: Default::default(),
+        reader: Default::default(),
+        input: Default::default(),
         action: None,
         navigation: UiNavigation::default(),
     });
@@ -351,6 +357,9 @@ fn release_gif_playback_profile() -> Result<()> {
         close_started: false,
         drag_position: None,
         fullscreen: Default::default(),
+        preferences: Default::default(),
+        reader: Default::default(),
+        input: Default::default(),
         action: None,
         navigation: UiNavigation::default(),
     });

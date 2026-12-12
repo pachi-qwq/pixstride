@@ -95,6 +95,9 @@ fn release_gif_poster_viewer() -> Result<()> {
         close_started: false,
         drag_position: None,
         fullscreen: Default::default(),
+        preferences: Default::default(),
+        reader: Default::default(),
+        input: Default::default(),
         action: None,
         navigation: UiNavigation::default(),
     });

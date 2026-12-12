@@ -1,4 +1,4 @@
-//! 在专属线程中创建 D3D11 设备、Swap Chain 和测试纹理，并按需绘制。
+//! 在专属线程中创建 D3D11 设备和 Swap Chain，并按需绘制。
 
 #[path = "animation.rs"]
 mod animation;
@@ -76,7 +76,6 @@ use crate::{
     view_transform::{ViewOrientation, ViewTransform},
 };
 
-const TEST_TEXTURE_SIZE: u32 = 256;
 const VERTEX_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tile_vs.cso"));
 const PIXEL_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/test_ps.cso"));
 /// 棋盘背景复用 VSMain 的 `SV_VertexID` 全屏三角形，只换 Pixel Shader；不新建输入布局。
@@ -166,7 +165,6 @@ struct Renderer {
     point_sampler: ID3D11SamplerState,
     blend: ID3D11BlendState,
     rasterizer: ID3D11RasterizerState,
-    textures: [ID3D11ShaderResourceView; 2],
     image_cache: HashMap<SourceIdentity, (ID3D11ShaderResourceView, u64, u32, u32)>,
     image_lru: VecDeque<SourceIdentity>,
     pending_preloads: VecDeque<Arc<DecodedImage>>,
@@ -348,14 +346,6 @@ impl Renderer {
         shared.record(Metric::ShaderInitialization, shader_started.elapsed());
         crate::diagnostics::cold_start_mark("shaders_ready");
 
-        let texture_upload_started = Instant::now();
-        let textures = [
-            create_test_texture(&device, TestPattern::Checkerboard)?,
-            create_test_texture(&device, TestPattern::Gradient)?,
-        ];
-        shared.record(Metric::TextureUpload, texture_upload_started.elapsed());
-        crate::diagnostics::cold_start_mark("test_textures_ready");
-
         let mut renderer = Self {
             #[cfg(test)]
             batch_gate: None,
@@ -383,14 +373,13 @@ impl Renderer {
             point_sampler,
             blend,
             rasterizer,
-            textures,
             image_cache: HashMap::new(),
             image_lru: VecDeque::new(),
             pending_preloads: VecDeque::new(),
             current_image: None,
             selection_generation: None,
             presented_generation: None,
-            current_dimensions: (TEST_TEXTURE_SIZE, TEST_TEXTURE_SIZE),
+            current_dimensions: (0, 0),
             gpu_cache_bytes: 0,
             gpu_cache_budget: ImageBudget::default().gpu_cache_bytes,
             width: 0,
@@ -402,14 +391,7 @@ impl Renderer {
             tiles: None,
         };
 
-        // 起始画面是程序自带的测试纹理，没有源图方向可言，base 取恒等。
-        let snapshot = shared
-            .activate_view(
-                0,
-                (TEST_TEXTURE_SIZE, TEST_TEXTURE_SIZE),
-                ViewOrientation::IDENTITY,
-            )
-            .unwrap_or_else(|| shared.current_snapshot());
+        let snapshot = shared.current_snapshot();
         if snapshot.width > 0 && snapshot.height > 0 {
             renderer.resize_resources(snapshot.width, snapshot.height, false, shared)?;
         }
@@ -790,45 +772,16 @@ impl Renderer {
             bail!("渲染目标尚未创建");
         };
 
-        let (srv, image_width, image_height) = if let Some(key) = self.current_image.as_ref() {
-            let (srv, _, _, _) = self
-                .image_cache
-                .get(key)
-                .context("当前图片纹理不在 GPU 缓存中")?;
-            (
-                self.animation_gpu
-                    .view(key, self.selection_generation)
-                    .unwrap_or_else(|| srv.clone()),
-                self.current_dimensions.0,
-                self.current_dimensions.1,
-            )
-        } else {
-            (
-                self.textures[snapshot.texture_index].clone(),
-                TEST_TEXTURE_SIZE,
-                TEST_TEXTURE_SIZE,
-            )
-        };
-        let view = ViewTransform::oriented(
-            (image_width, image_height),
-            (snapshot.width, snapshot.height),
-            snapshot.view_mode,
-            snapshot.zoom,
-            snapshot.pan,
-            snapshot.orientation,
-        );
-        // 棋盘与视图无关：公式只读 SV_Position，所以这里既不取 offset 也不取 zoom，
-        // 背景 quad 因此是无条件绘制——没有"几何非法所以画不出棋盘"这一条分支可走。
-        // `quad()` 给的是几何（两对角点），方向对 uv 轴的要求在这里补上：90°/270° 时
-        // uv.x 随屏幕 y 变，所以 shader 要改用 corner.yx 插值 uv，而 position 照旧。
-        let quad = view
-            .as_ref()
-            .and_then(|view| view.quad())
-            .map(|[destination, tile_uv]| QuadConstants {
-                destination,
-                tile_uv,
-                swap_uv: [u32::from(snapshot.orientation.swaps_axes()), 0, 0, 0],
-            });
+        // SAFETY: Renderer 持有该 Render Target，Immediate Context 仅由当前 Render Thread 使用。
+        unsafe {
+            self.context
+                .ClearRenderTargetView(render_target, &CHECKER_CLEAR);
+        }
+        let tiles = self.tiles.as_ref().filter(|tiles| tiles.active());
+        if tiles.is_none() && self.current_image.is_none() {
+            return Ok(());
+        }
+
         let viewport = D3D11_VIEWPORT {
             TopLeftX: 0.0,
             TopLeftY: 0.0,
@@ -837,60 +790,77 @@ impl Renderer {
             MinDepth: 0.0,
             MaxDepth: 1.0,
         };
-        // SAFETY: Renderer 在调用期间持有所有绑定的 COM 接口；Viewport、Render Target、SRV 和 Sampler 切片在调用期间有效。
-        // SAFETY: Immediate Context 和 Swap Chain 只由当前 Render Thread 使用。
+        // SAFETY: Renderer 持有绑定的 COM 接口；Viewport 和 Render Target 切片在调用期间有效。
+        // Immediate Context 和 Swap Chain 只由当前 Render Thread 使用。
         unsafe {
             self.context
                 .OMSetRenderTargets(Some(&[Some(render_target.clone())]), None);
-            // 清屏色取棋盘暗格那一档：背景 quad 无条件绘制，这里只是把"任何一帧都有确定底色"这件事
-            // 交给驱动保证，不再充当几何非法时的兜底路径（那条分支已随 P08-G 删除）。
-            self.context
-                .ClearRenderTargetView(render_target, &CHECKER_CLEAR);
             self.context.RSSetViewports(Some(&[viewport]));
             self.context.RSSetState(&self.rasterizer);
             self.context.OMSetBlendState(&self.blend, None, u32::MAX);
             self.context
                 .IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            // 图像/瓦片之前先铺满整个视口的棋盘背景：透明像素下面必须是棋盘，而不是纯色。
-            // 一次 Draw、无纹理、无 SRV/Sampler 绑定变化；随后的图像与瓦片绘制各自重绑自己的 shader。
+            // 棋盘与视图无关，图片或瓦片透明处显示屏幕空间棋盘。
             self.context
                 .VSSetShader(&self.background_vertex_shader, None);
             self.context
                 .PSSetShader(&self.background_pixel_shader, None);
             self.context.Draw(3, 0);
-            self.context.VSSetShader(&self.vertex_shader, None);
-            self.context.PSSetShader(&self.pixel_shader, None);
-            self.context.PSSetShaderResources(0, Some(&[Some(srv)]));
-            // 默认仍绑定那张双线性采样器；只有 N 切到最近邻才换第二张，两条路径互不影响。
-            self.context.PSSetSamplers(
-                0,
-                Some(&[Some(if snapshot.nearest {
-                    self.point_sampler.clone()
-                } else {
-                    self.sampler.clone()
-                })]),
-            );
-            if !self.tiles.as_ref().is_some_and(|t| t.active()) {
-                if let Some(constants) = quad {
-                    // SAFETY: QuadConstants 是 #[repr(C)] 的 48 字节（编译期断言钉住），
-                    // 与创建缓冲时用的 size_of 同源；调用返回前完成复制；
-                    // 同一 Render Thread 更新并使用常量，不改变原图片/GIF 纹理和计时器。
-                    self.context.UpdateSubresource(
-                        &self.quad_constants,
-                        0,
-                        None,
-                        (&constants as *const QuadConstants).cast(),
-                        0,
-                        0,
-                    );
-                    self.context
-                        .VSSetConstantBuffers(0, Some(&[Some(self.quad_constants.clone())]));
-                    self.context.Draw(6, 0);
-                }
-            }
         }
-        if let Some(tiles) = self.tiles.as_ref().filter(|t| t.active()) {
+        if let Some(tiles) = tiles {
             tiles.draw(&self.context, snapshot);
+        } else if let Some(key) = self.current_image.as_ref() {
+            let (srv, _, _, _) = self
+                .image_cache
+                .get(key)
+                .context("当前图片纹理不在 GPU 缓存中")?;
+            let srv = self
+                .animation_gpu
+                .view(key, self.selection_generation)
+                .unwrap_or_else(|| srv.clone());
+            let view = ViewTransform::oriented(
+                self.current_dimensions,
+                (snapshot.width, snapshot.height),
+                snapshot.view_mode,
+                snapshot.zoom,
+                snapshot.pan,
+                snapshot.orientation,
+            );
+            let Some([destination, tile_uv]) = view.as_ref().and_then(|view| view.quad()) else {
+                return Ok(());
+            };
+            // 90°/270° 时 uv.x 随屏幕 y 变化，shader 对调 UV 轴，屏幕坐标仍用原轴序。
+            let constants = QuadConstants {
+                destination,
+                tile_uv,
+                swap_uv: [u32::from(snapshot.orientation.swaps_axes()), 0, 0, 0],
+            };
+            // SAFETY: Renderer 持有所有绑定的 COM 接口；SRV/Sampler 切片覆盖调用期间。
+            // QuadConstants 是 48 字节的 repr(C) 结构，和缓冲大小同源，UpdateSubresource 返回前完成复制。
+            unsafe {
+                self.context.VSSetShader(&self.vertex_shader, None);
+                self.context.PSSetShader(&self.pixel_shader, None);
+                self.context.PSSetShaderResources(0, Some(&[Some(srv)]));
+                self.context.PSSetSamplers(
+                    0,
+                    Some(&[Some(if snapshot.nearest {
+                        self.point_sampler.clone()
+                    } else {
+                        self.sampler.clone()
+                    })]),
+                );
+                self.context.UpdateSubresource(
+                    &self.quad_constants,
+                    0,
+                    None,
+                    (&constants as *const QuadConstants).cast(),
+                    0,
+                    0,
+                );
+                self.context
+                    .VSSetConstantBuffers(0, Some(&[Some(self.quad_constants.clone())]));
+                self.context.Draw(6, 0);
+            }
         }
         Ok(())
     }
@@ -1262,12 +1232,6 @@ impl Drop for Renderer {
     }
 }
 
-#[derive(Clone, Copy)]
-enum TestPattern {
-    Checkerboard,
-    Gradient,
-}
-
 fn create_device() -> Result<(
     ID3D11Device,
     D3D_FEATURE_LEVEL,
@@ -1414,95 +1378,10 @@ fn create_rasterizer(device: &ID3D11Device) -> Result<ID3D11RasterizerState> {
     rasterizer.context("D3D11 未返回 Rasterizer State")
 }
 
-fn create_test_texture(
-    device: &ID3D11Device,
-    pattern: TestPattern,
-) -> Result<ID3D11ShaderResourceView> {
-    let pixels = make_test_pixels(pattern);
-    let desc = D3D11_TEXTURE2D_DESC {
-        Width: TEST_TEXTURE_SIZE,
-        Height: TEST_TEXTURE_SIZE,
-        MipLevels: 1,
-        ArraySize: 1,
-        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        Usage: windows::Win32::Graphics::Direct3D11::D3D11_USAGE_DEFAULT,
-        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-        CPUAccessFlags: 0,
-        MiscFlags: 0,
-    };
-    let data = D3D11_SUBRESOURCE_DATA {
-        pSysMem: pixels.as_ptr().cast(),
-        SysMemPitch: TEST_TEXTURE_SIZE * 4,
-        SysMemSlicePitch: 0,
-    };
-    let mut texture = None;
-    // SAFETY: `pixels` 含有 Width × Height × 4 个已初始化 RGBA 字节，并保持到 CreateTexture2D 返回。
-    // SAFETY: 行跨度等于紧密排列的 RGBA8 行字节数，输出槽有效，成功后 D3D11 持有自己的资源引用。
-    unsafe { device.CreateTexture2D(&desc, Some(&data), Some(&mut texture)) }
-        .context("创建测试 GPU Texture 失败")?;
-    let texture = texture.context("D3D11 未返回测试 Texture")?;
-    let mut view = None;
-    // SAFETY: 调用期间仍持有 `texture`，输出槽有效；返回的 View 持有独立 COM 引用并交给 Renderer。
-    unsafe { device.CreateShaderResourceView(&texture, None, Some(&mut view)) }
-        .context("创建测试纹理 Shader Resource View 失败")?;
-    view.context("D3D11 未返回 Shader Resource View")
-}
-
-fn make_test_pixels(pattern: TestPattern) -> Vec<u8> {
-    let mut pixels = vec![0; (TEST_TEXTURE_SIZE * TEST_TEXTURE_SIZE * 4) as usize];
-    for y in 0..TEST_TEXTURE_SIZE {
-        for x in 0..TEST_TEXTURE_SIZE {
-            let offset = ((y * TEST_TEXTURE_SIZE + x) * 4) as usize;
-            let rgba = match pattern {
-                TestPattern::Checkerboard => {
-                    let light = ((x / 32) + (y / 32)) % 2 == 0;
-                    if light {
-                        [40, 180, 235, 255]
-                    } else {
-                        [20, 30, 50, 255]
-                    }
-                }
-                TestPattern::Gradient => [
-                    (x * 255 / (TEST_TEXTURE_SIZE - 1)) as u8,
-                    (y * 255 / (TEST_TEXTURE_SIZE - 1)) as u8,
-                    ((x + y) * 255 / (2 * (TEST_TEXTURE_SIZE - 1))) as u8,
-                    255,
-                ],
-            };
-            pixels[offset..offset + 4].copy_from_slice(&rgba);
-        }
-    }
-    pixels
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{TEST_TEXTURE_SIZE, TestPattern, fit_viewport, make_test_pixels};
+    use super::fit_viewport;
     use crate::app::ViewMode;
-
-    #[test]
-    fn generated_test_images_have_expected_rgba_size_and_alpha() {
-        for pattern in [TestPattern::Checkerboard, TestPattern::Gradient] {
-            let pixels = make_test_pixels(pattern);
-            assert_eq!(
-                pixels.len(),
-                (TEST_TEXTURE_SIZE * TEST_TEXTURE_SIZE * 4) as usize
-            );
-            assert!(pixels.chunks_exact(4).all(|pixel| pixel[3] == 255));
-        }
-    }
-
-    #[test]
-    fn generated_patterns_are_distinct() {
-        assert_ne!(
-            make_test_pixels(TestPattern::Checkerboard),
-            make_test_pixels(TestPattern::Gradient)
-        );
-    }
 
     #[test]
     fn fit_and_native_viewports_preserve_image_aspect_and_pixel_size() {

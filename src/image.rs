@@ -1,6 +1,7 @@
 //! 定义图片像素契约、WIC 解码和普通图片的资源预算。
 
 pub(crate) mod animation;
+pub(crate) mod archive;
 mod cache;
 #[cfg(test)]
 pub(crate) mod dib_tests;
@@ -495,34 +496,20 @@ fn widest_ico_frame(decoder: &IWICBitmapDecoder) -> Result<u32> {
     Ok(best)
 }
 
-/// 返回可以浏览与解码的图片扩展名：普通静态格式（jpg/jpeg/png/bmp/gif/webp/apng/ico/cur/tif/tiff）
-/// 加上依赖系统扩展的 avif/heic/heif。后者在没有对应 WIC 组件的机器上会以可读中文提示失败，
-/// 但仍在目录里可见，避免"文件名看得见却整目录被过滤掉"。
+/// 可声明为 Windows 文件关联候选的格式，解码无需安装可选的 WIC 扩展。
+pub(crate) const ASSOCIATION_EXTENSIONS: &[&str] = &[
+    "jpg", "jpeg", "png", "bmp", "gif", "webp", "apng", "ico", "cur", "tif", "tiff",
+];
+
+/// 可选的 WIC 格式也参与浏览；缺少解码器时，由打开路径报告缺失组件。
 pub(crate) fn is_supported_path(path: &Path) -> bool {
     path.extension()
         .and_then(OsStr::to_str)
         .is_some_and(|extension| {
-            matches!(
-                extension.to_ascii_lowercase().as_str(),
-                "jpg"
-                    | "jpeg"
-                    | "png"
-                    | "bmp"
-                    | "gif"
-                    | "webp"
-                    // APNG 与 PNG 同一个容器，动画身份只由这条扩展名决定：带 acTL 的 `.png`
-                    // 仍按 PNG 的后向兼容定义显示为静态默认图，本仓库不去嗅探它。
-                    | "apng"
-                    | "ico"
-                    | "cur"
-                    | "tif"
-                    | "tiff"
-                    // AVIF/HEIC 依赖系统已装的 WIC 扩展；没有扩展时走可读的失败提示而不是崩溃，
-                    // 所以仍然列入可浏览集合，否则目录里会出现"看得见文件名却完全无法打开"的黑洞。
-                    | "avif"
-                    | "heic"
-                    | "heif"
-            )
+            ASSOCIATION_EXTENSIONS
+                .iter()
+                .chain(["avif", "heic", "heif"].iter())
+                .any(|supported| extension.eq_ignore_ascii_case(supported))
         })
 }
 

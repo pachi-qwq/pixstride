@@ -723,7 +723,6 @@ impl Metrics {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn presented_generation(&self) -> u64 {
         self.presented_generation
     }

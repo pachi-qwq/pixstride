@@ -23,6 +23,45 @@ impl Drop for Window {
 }
 
 #[test]
+#[ignore = "Windows Release：回读无图片启动时的实际画布"]
+fn release_empty_startup_gpu_pixels() -> Result<()> {
+    // SAFETY: 系统 STATIC 类无外部指针；窗口由本线程创建并保持隐藏，且晚于 Renderer 析构。
+    let window = Window(unsafe {
+        CreateWindowExW(
+            Default::default(),
+            w!("STATIC"),
+            w!("empty startup"),
+            windows::Win32::UI::WindowsAndMessaging::WS_POPUP,
+            0,
+            0,
+            128,
+            96,
+            None,
+            None,
+            None,
+            None,
+        )
+    }?);
+    let (shared, _wake) = crate::app::tests::test_shared()?;
+    shared.resize(128, 96);
+    let renderer = Renderer::new(window.0, &shared, Instant::now())?;
+    renderer.draw_content(&shared.current_snapshot())?;
+    let pixels = renderer.target_pixels()?;
+    assert_eq!(pixels.len(), 128 * 96 * 4);
+    let expected = [38, 38, 38, 255];
+    let different = pixels
+        .chunks_exact(4)
+        .filter(|pixel| *pixel != expected)
+        .count();
+    assert_eq!(different, 0, "空画布包含 {different} 个非背景像素");
+    println!(
+        "EMPTY_STARTUP field_pixels={} non_background_pixels={different}",
+        pixels.len() / 4
+    );
+    Ok(())
+}
+
+#[test]
 #[ignore = "Windows Release：过期帧取消后保留已取得的 DXGI 准入，工作通知仍优先"]
 fn release_frame_admission_survives_stale_selection() -> Result<()> {
     use windows::Win32::{

@@ -8,6 +8,7 @@ mod diagnostics;
 mod image;
 mod large;
 mod renderer;
+mod settings;
 mod view_transform;
 mod window;
 

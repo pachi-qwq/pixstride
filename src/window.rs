@@ -1,6 +1,15 @@
 //! 创建 Win32 主窗口，并把输入和尺寸变化转换为最新渲染状态。
 
+mod associations;
+pub(crate) mod choice;
+mod dialog_template;
 pub(crate) mod fullscreen;
+pub(crate) mod input_bindings;
+mod menu_bar;
+
+pub(crate) fn open_association_settings(hwnd: HWND) -> Result<()> {
+    associations::open_settings(hwnd)
+}
 
 use std::{
     ffi::{OsString, c_void},
@@ -31,9 +40,10 @@ use windows::{
                 IDC_ARROW, LoadCursorW, PostMessageW, RegisterClassW, SIZE_MINIMIZED,
                 SWP_NOACTIVATE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow,
                 WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
-                WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
-                WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-                WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SIZE, WM_SYSKEYDOWN, WNDCLASSW,
+                WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_INITMENUPOPUP, WM_KEYDOWN, WM_KEYUP,
+                WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK,
+                WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
+                WM_NCDESTROY, WM_PAINT, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW,
                 WS_OVERLAPPEDWINDOW,
             },
         },
@@ -44,6 +54,7 @@ use windows::{
 use crate::{
     app::{WindowAction, WindowContext},
     diagnostics::Metric,
+    settings::user_state_dir,
 };
 
 const WINDOW_WIDTH: i32 = 1100;
@@ -61,11 +72,7 @@ struct WindowGeometry {
 
 /// 状态文件路径。测试构建里一律返回 `None`，探针不得在宿主机器上留文件。
 fn state_path() -> Option<PathBuf> {
-    if cfg!(test) {
-        return None;
-    }
-    let root = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
-    Some(root.join("Pixstride").join("state.json"))
+    Some(user_state_dir()?.join("state.json"))
 }
 
 /// 序列化成扁平 JSON。手写而不是引入 serde：只有四个整数，多一个依赖不划算，
@@ -206,7 +213,11 @@ pub(crate) fn create_main_window(context: &mut Box<WindowContext>) -> Result<HWN
     // SAFETY: Box 中的 WindowContext 地址稳定，且其生命周期长于 HWND。WM_NCCREATE 将指针存入 GWLP_USERDATA。
     // SAFETY: UI 线程在 Box 析构前通过 WM_NCDESTROY 清除此指针；创建期间 lpCreateParams 保持有效。
     // 有历史几何就用它，没有就交给系统默认位置。测试构建永远走后者。
-    let restored = load_geometry();
+    let restored = context
+        .preferences
+        .remember_window
+        .then(load_geometry)
+        .flatten();
     let (x, y, width, height) = match restored {
         Some(geometry) => (geometry.x, geometry.y, geometry.width, geometry.height),
         None => (CW_USEDEFAULT, CW_USEDEFAULT, WINDOW_WIDTH, WINDOW_HEIGHT),
@@ -215,7 +226,7 @@ pub(crate) fn create_main_window(context: &mut Box<WindowContext>) -> Result<HWN
         CreateWindowExW(
             Default::default(),
             class_name,
-            w!("Pixstride — Stage A D3D11 test window"),
+            w!("Pixstride"),
             WS_OVERLAPPEDWINDOW,
             x,
             y,
@@ -234,7 +245,36 @@ pub(crate) fn create_main_window(context: &mut Box<WindowContext>) -> Result<HWN
     // SAFETY: hwnd 刚由本线程创建且仍然有效，DragAcceptFiles 只设置窗口状态位。
     unsafe { DragAcceptFiles(hwnd, true) };
 
+    if let Err(error) = menu_bar::install(hwnd, menu_bar::MenuState::from(&**context)) {
+        // SAFETY: hwnd 属于当前 UI 线程。先解除上下文绑定，再销毁创建失败的窗口。
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd)
+                .context("窗口菜单安装失败，窗口也无法销毁")?;
+        }
+        return Err(error);
+    }
     Ok(hwnd)
+}
+
+pub(crate) fn confirm_recycle(hwnd: HWND, path: &Path) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_YESNO, MessageBoxW,
+    };
+
+    let text: Vec<u16> = format!("将这张图片移入回收站？\n\n{}", path.display())
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    // SAFETY: hwnd 属于当前 UI 线程，text 在整个同步对话框调用中保持有效。
+    unsafe {
+        MessageBoxW(
+            Some(hwnd),
+            windows::core::PCWSTR(text.as_ptr()),
+            w!("移入回收站"),
+            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+        ) == IDYES
+    }
 }
 
 /// 从 shell 传入的 HDROP 中读出全部拖放路径。
@@ -330,20 +370,49 @@ unsafe extern "system" fn window_proc(
 
     match message {
         WM_MOUSEWHEEL if !context.close_started => {
+            use input_bindings::Wheel;
             let delta = ((wparam.0 >> 16) as u16) as i16;
-            let (x, y) = mouse_position(lparam);
-            let mut point = POINT { x, y };
-            // SAFETY: HWND 属于本 UI 线程且仍有效；point 是栈上的可写 POINT。
-            // WM_MOUSEWHEEL 是有符号屏幕坐标；Per-Monitor V2 下转换结果为客户区物理像素。
-            if unsafe { ScreenToClient(hwnd, &mut point) }.as_bool() {
-                context.shared.zoom_at(
-                    1.2f64.powf(f64::from(delta) / 120.0),
-                    (f64::from(point.x), f64::from(point.y)),
-                );
+            match context.input.wheel() {
+                Wheel::Zoom
+                    if context.reader.mode != crate::app::reading::ReadingMode::Off
+                        && wparam.0 & 0x0008 == 0 =>
+                {
+                    context.shared.scroll_reading(f64::from(delta) * 0.8);
+                }
+                Wheel::Zoom => {
+                    let (x, y) = mouse_position(lparam);
+                    let mut point = POINT { x, y };
+                    // SAFETY: HWND 属于本 UI 线程且仍有效；point 是栈上的可写 POINT。
+                    if unsafe { ScreenToClient(hwnd, &mut point) }.as_bool() {
+                        context.shared.zoom_at(
+                            1.2f64.powf(f64::from(delta) / 120.0),
+                            (f64::from(point.x), f64::from(point.y)),
+                        );
+                    }
+                }
+                Wheel::Browse => {
+                    let by = context.input.wheel_navigation_delta(delta);
+                    if by != 0 {
+                        context.action =
+                            Some(context.orient_input_action(WindowAction::NavigateOnce(by)));
+                    }
+                }
+                Wheel::PanVertical => context.shared.pan_by(0.0, f64::from(delta) * 0.8),
+                Wheel::Disabled => {}
             }
             LRESULT(0)
         }
-        WM_LBUTTONDOWN if !context.close_started => {
+        WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_MBUTTONDBLCLK
+            if !context.close_started
+                && matches!(
+                    (context.input.pan_button(), message),
+                    (input_bindings::PanButton::Left, WM_LBUTTONDOWN)
+                        | (
+                            input_bindings::PanButton::Middle,
+                            WM_MBUTTONDOWN | WM_MBUTTONDBLCLK
+                        )
+                ) =>
+        {
             context.drag_position = Some(mouse_position(lparam));
             // SAFETY: 当前 UI 线程的 HWND 仍有效；捕获在松键、失焦或系统取消时释放。
             unsafe {
@@ -362,12 +431,18 @@ unsafe extern "system" fn window_proc(
             }
             LRESULT(0)
         }
-        WM_LBUTTONUP | WM_CAPTURECHANGED => {
-            if message == WM_LBUTTONUP {
+        WM_LBUTTONUP | WM_MBUTTONUP => {
+            if matches!(
+                (context.input.pan_button(), message),
+                (input_bindings::PanButton::Left, WM_LBUTTONUP)
+                    | (input_bindings::PanButton::Middle, WM_MBUTTONUP)
+            ) {
                 cancel_drag(context);
-            } else {
-                context.drag_position = None;
             }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            context.drag_position = None;
             LRESULT(0)
         }
         WM_CANCELMODE => {
@@ -395,13 +470,19 @@ unsafe extern "system" fn window_proc(
             let control_down = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
             // SAFETY: 同上，Shift 也只读当前线程的键盘状态。
             let shift_down = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
-            context.action = key_action(
-                wparam.0 as u32,
-                control_down,
-                shift_down,
-                // lparam bit 30 = 自动重复前缀；按住不放时系统会连续投 WM_KEYDOWN。
-                lparam.0 & (1 << 30) != 0,
-            );
+            let key = wparam.0 as u32;
+            let action = context
+                .input
+                .key_action(
+                    key,
+                    control_down,
+                    shift_down,
+                    // lparam bit 30 标记系统自动重复。
+                    lparam.0 & (1 << 30) != 0,
+                )
+                .map(|action| context.orient_input_action(action));
+            context.input.track_key_down(key, action.as_ref());
+            context.action = action;
             context
                 .shared
                 .record(Metric::InputHandling, input_started.elapsed());
@@ -419,15 +500,11 @@ unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK if !context.close_started => {
-            // 双击在"适应窗口"与"原始像素"之间切换，与 F / 1 两个键保持同一套语义。
             let snapshot = context.shared.current_snapshot();
-            context.action = Some(
-                if snapshot.view_mode == crate::view_transform::ViewMode::Fit {
-                    WindowAction::NativePixels
-                } else {
-                    WindowAction::Fit
-                },
-            );
+            context.action = context
+                .input
+                .double_click(snapshot.view_mode)
+                .map(|action| context.orient_input_action(action));
             LRESULT(0)
         }
         WM_CONTEXTMENU if !context.close_started => {
@@ -447,8 +524,23 @@ unsafe extern "system" fn window_proc(
                     point = cursor;
                 }
             }
-            if let Some(action) = show_context_menu(hwnd, point) {
+            if let Some(action) =
+                show_context_menu(hwnd, point, menu_bar::MenuState::from(&*context))
+            {
                 context.action = Some(action);
+            }
+            LRESULT(0)
+        }
+        WM_INITMENUPOPUP if !context.close_started => {
+            menu_bar::update_checks(
+                windows::Win32::UI::WindowsAndMessaging::HMENU(wparam.0 as *mut c_void),
+                menu_bar::MenuState::from(&*context),
+            );
+            LRESULT(0)
+        }
+        WM_TIMER if !context.close_started && wparam.0 == crate::app::reading::SLIDESHOW_TIMER => {
+            if context.action.is_none() {
+                context.action = Some(WindowAction::SlideshowTick);
             }
             LRESULT(0)
         }
@@ -464,15 +556,29 @@ unsafe extern "system" fn window_proc(
             }
             LRESULT(0)
         }
-        WM_KEYUP
-            if !context.close_started
-                && matches!(wparam.0 as u16, key if key == VK_LEFT.0 || key == VK_RIGHT.0) =>
-        {
-            let direction = if wparam.0 as u16 == VK_LEFT.0 { -1 } else { 1 };
-            context.navigation_key_released(direction, Instant::now());
+        WM_KEYUP if !context.close_started => {
+            let key = wparam.0 as u32;
+            let direction = context.input.release_key(key);
+            #[cfg(test)]
+            let direction = direction.or_else(|| {
+                // 诊断可直接注入导航进度，再用默认方向键发 WM_KEYUP。
+                // 正式路径只接受在 WM_KEYDOWN 中实际记录过的物理键。
+                if context.input.has_held_navigation() {
+                    return None;
+                }
+                match key as u16 {
+                    key if key == VK_LEFT.0 => Some(-1),
+                    key if key == VK_RIGHT.0 => Some(1),
+                    _ => None,
+                }
+            });
+            if let Some(direction) = direction {
+                context.navigation_key_released(direction, Instant::now());
+            }
             LRESULT(0)
         }
         WM_KILLFOCUS if !context.close_started => {
+            context.input.clear_navigation_key();
             cancel_drag(context);
             context.shared.end_navigation_progress();
             context.action = Some(WindowAction::StopNavigation);
@@ -528,13 +634,16 @@ unsafe extern "system" fn window_proc(
             if !context.close_started {
                 cancel_drag(context);
                 // 在窗口仍处正常态时保存几何；再晚就只能读到已销毁或已缩放的矩形。
-                save_geometry(hwnd);
+                if context.preferences.remember_window {
+                    save_geometry(hwnd);
+                }
                 context.close_started = true;
                 context.shared.request_shutdown();
             }
             LRESULT(0)
         }
         WM_DESTROY => {
+            context.fullscreen.destroy_detached_menu(hwnd);
             // SAFETY: PostQuitMessage 只向当前 UI 线程的消息队列投递退出消息。
             unsafe { windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(0) };
             LRESULT(0)
@@ -888,9 +997,11 @@ pub(crate) fn key_action(
 /// 这张表同时喂给 `TrackPopupMenu` 与 `WM_COMMAND`，所以菜单不可能发明第二套动作语义——
 /// 想在菜单里加一项，就必须先有一个已存在的动作。ID 从 1 起（0 表示"用户没选任何东西"），
 /// 且由数组下标推导，杜绝手写 ID 撞号。
+const OPEN_COMMAND: u32 = 1;
+
 fn menu_commands() -> Vec<(u32, &'static str, WindowAction)> {
     vec![
-        (1, "打开图片…", WindowAction::Open),
+        (OPEN_COMMAND, "打开图片…", WindowAction::Open),
         (2, "复制图片", WindowAction::CopyImage),
         (3, "水平镜像", WindowAction::FlipHorizontal),
         // 旋转与镜像并排：三者都是"只改显示方向"，菜单里挨着放，用户能看出它们是一组。
@@ -919,6 +1030,7 @@ pub(crate) fn action_for_command(id: u32) -> Option<WindowAction> {
         .into_iter()
         .find(|(known, _, _)| *known == id)
         .map(|(_, _, action)| action)
+        .or_else(|| menu_bar::action(id))
 }
 
 /// 按**菜单标签**取动作。只给测试用：ID 由表内位置推导，插一行就全体位移，
@@ -938,7 +1050,7 @@ pub(crate) fn menu_action(label: &str) -> Option<WindowAction> {
 /// `SetForegroundWindow` 才能让菜单在点外面时正常关闭，而那会把前台从用户正在用的程序上抢走
 /// （负责人明确反对过）。返回 0 表示用户按 Esc 或直接点了别处，此时不产生任何动作。
 /// 菜单项由 `menu_commands()` 生成，命令 ID 与 `action_for_command` 共用同一张表。
-fn show_context_menu(hwnd: HWND, at: POINT) -> Option<WindowAction> {
+fn show_context_menu(hwnd: HWND, at: POINT, state: menu_bar::MenuState) -> Option<WindowAction> {
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, DestroyMenu, MF_STRING, TPM_NONOTIFY, TPM_RETURNCMD,
         TPM_RIGHTBUTTON, TrackPopupMenu,
@@ -968,6 +1080,11 @@ fn show_context_menu(hwnd: HWND, at: POINT) -> Option<WindowAction> {
             }
             return None;
         }
+    }
+    if menu_bar::append_sections(menu, state).is_err() {
+        // SAFETY: 右键菜单尚未显示，当前线程持有并销毁。
+        let _ = unsafe { DestroyMenu(menu) };
+        return None;
     }
     // SAFETY: hwnd 属于当前 UI 线程且仍在消息处理栈内；坐标来自系统；菜单在返回后立即销毁。
     let chosen = unsafe {

@@ -217,6 +217,10 @@ function Measure-ColdStart {
     }
     foreach ($key in $segmentMap.Keys) {
         $pair = $segmentMap[$key]
+        if ($key -eq 'renderer_finish_us' -and !$marks.ContainsKey('test_textures_ready')) {
+            # 新版本无演示纹理；旧二进制仍按原分段汇总。
+            $pair = @('shaders_ready', 'renderer_ready')
+        }
         if ($marks.ContainsKey($pair[0]) -and $marks.ContainsKey($pair[1])) {
             $row[$key] = [long]($marks[$pair[1]] - $marks[$pair[0]])
         }

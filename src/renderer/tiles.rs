@@ -1477,7 +1477,6 @@ mod tests {
     fn snapshot(mode: crate::app::ViewMode, width: u32, height: u32) -> RenderSnapshot {
         RenderSnapshot {
             sequence: 0,
-            texture_index: 0,
             width,
             height,
             requested_at: Instant::now(),
