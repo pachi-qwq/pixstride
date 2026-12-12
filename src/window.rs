@@ -1,6 +1,7 @@
 //! 创建 Win32 主窗口，并把输入和尺寸变化转换为最新渲染状态。
 
 mod associations;
+pub(crate) mod boundary;
 pub(crate) mod choice;
 mod dialog_template;
 pub(crate) mod fullscreen;
@@ -9,6 +10,14 @@ mod menu_bar;
 
 pub(crate) fn open_association_settings(hwnd: HWND) -> Result<()> {
     associations::open_settings(hwnd)
+}
+
+pub(crate) fn set_explorer_open_command(enabled: bool) -> Result<()> {
+    if enabled {
+        associations::add_explorer_verb()
+    } else {
+        associations::remove_explorer_verb()
+    }
 }
 
 use std::{
@@ -35,7 +44,7 @@ use windows::{
             },
             Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP},
             WindowsAndMessaging::{
-                CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW,
+                CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW,
                 DefWindowProcW, GWLP_USERDATA, GetClientRect, GetCursorPos, GetWindowLongPtrW,
                 IDC_ARROW, LoadCursorW, PostMessageW, RegisterClassW, SIZE_MINIMIZED,
                 SWP_NOACTIVATE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow,
@@ -188,7 +197,7 @@ pub(crate) fn create_main_window(context: &mut Box<WindowContext>) -> Result<HWN
     // SAFETY: None 表示加载 IDC_ARROW 标识的系统光标资源；该资源不依赖调用方缓冲区或短期句柄。
     let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.context("加载系统箭头光标失败")?;
     let window_class = WNDCLASSW {
-        style: CS_HREDRAW | CS_VREDRAW,
+        style: CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW,
         lpfnWndProc: Some(window_proc),
         hInstance: instance,
         hCursor: cursor,
@@ -482,7 +491,16 @@ unsafe extern "system" fn window_proc(
                 )
                 .map(|action| context.orient_input_action(action));
             context.input.track_key_down(key, action.as_ref());
-            context.action = action;
+            let repeated = lparam.0 & (1 << 30) != 0;
+            context.action = match (repeated, action) {
+                (true, Some(WindowAction::Next)) => Some(WindowAction::ContinueNavigation(1)),
+                (true, Some(WindowAction::Previous)) => Some(WindowAction::ContinueNavigation(-1)),
+                (true, Some(WindowAction::PageNext)) => Some(WindowAction::ContinueNavigation(10)),
+                (true, Some(WindowAction::PagePrevious)) => {
+                    Some(WindowAction::ContinueNavigation(-10))
+                }
+                (_, action) => action,
+            };
             context
                 .shared
                 .record(Metric::InputHandling, input_started.elapsed());

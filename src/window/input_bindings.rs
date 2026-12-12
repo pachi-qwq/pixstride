@@ -190,15 +190,22 @@ impl Wheel {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum DoubleClick {
-    #[default]
     ToggleFit,
     Previous,
     Next,
     Disabled,
+    #[default]
+    ToggleFullscreen,
 }
 
 impl DoubleClick {
-    const VALUES: [Self; 4] = [Self::ToggleFit, Self::Previous, Self::Next, Self::Disabled];
+    const VALUES: [Self; 5] = [
+        Self::ToggleFit,
+        Self::Previous,
+        Self::Next,
+        Self::Disabled,
+        Self::ToggleFullscreen,
+    ];
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -415,6 +422,10 @@ impl InputBindings {
         -(units / 120) as isize
     }
 
+    pub(super) fn double_click_fullscreen(&self) -> bool {
+        self.configuration.double_click == DoubleClick::ToggleFullscreen
+    }
+
     pub(super) fn double_click(
         &self,
         mode: crate::view_transform::ViewMode,
@@ -425,7 +436,7 @@ impl InputBindings {
             DoubleClick::ToggleFit => Some(WindowAction::Fit),
             DoubleClick::Previous => Some(WindowAction::NavigateOnce(-1)),
             DoubleClick::Next => Some(WindowAction::NavigateOnce(1)),
-            DoubleClick::Disabled => None,
+            DoubleClick::Disabled | DoubleClick::ToggleFullscreen => None,
         }
     }
 

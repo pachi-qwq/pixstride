@@ -21,6 +21,8 @@ use crate::{
 
 const ASSOCIATIONS: u32 = 100;
 const INPUT_SETTINGS: u32 = 105;
+const ADD_EXPLORER_OPEN: u32 = 106;
+const REMOVE_EXPLORER_OPEN: u32 = 107;
 type MenuItem = (u32, PCWSTR, WindowAction);
 const BROWSE: &[MenuItem] = &[
     (200, w!("跳转到图片…"), WindowAction::JumpToImage),
@@ -149,6 +151,11 @@ pub(super) fn action(id: u32) -> Option<WindowAction> {
     if id == INPUT_SETTINGS {
         return Some(WindowAction::ConfigureInput);
     }
+    if id == ADD_EXPLORER_OPEN || id == REMOVE_EXPLORER_OPEN {
+        return Some(WindowAction::SetExplorerOpenCommand(
+            id == ADD_EXPLORER_OPEN,
+        ));
+    }
     if let Some((_, _, action)) = SECTIONS
         .iter()
         .flat_map(|(_, items)| items.iter())
@@ -186,7 +193,12 @@ fn settings_popup(state: MenuState) -> Result<OwnedMenu> {
     let menu = OwnedMenu(unsafe { CreatePopupMenu() }?);
     // SAFETY: 句柄由 menu 持有，菜单标签为静态宽字符串。
     unsafe {
-        AppendMenuW(menu.0, MF_STRING, ASSOCIATIONS as usize, w!("文件关联…"))?;
+        AppendMenuW(
+            menu.0,
+            MF_STRING,
+            ASSOCIATIONS as usize,
+            w!("Windows 默认应用…"),
+        )?;
         AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null())?;
         for &(id, label, _) in SETTINGS {
             AppendMenuW(menu.0, MF_STRING, id as usize, label)?;
@@ -197,6 +209,19 @@ fn settings_popup(state: MenuState) -> Result<OwnedMenu> {
             MF_STRING,
             INPUT_SETTINGS as usize,
             w!("键盘和鼠标…"),
+        )?;
+        AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null())?;
+        AppendMenuW(
+            menu.0,
+            MF_STRING,
+            ADD_EXPLORER_OPEN as usize,
+            w!("添加右键打开入口"),
+        )?;
+        AppendMenuW(
+            menu.0,
+            MF_STRING,
+            REMOVE_EXPLORER_OPEN as usize,
+            w!("移除右键打开入口"),
         )?;
     }
     update_checks(menu.0, state);

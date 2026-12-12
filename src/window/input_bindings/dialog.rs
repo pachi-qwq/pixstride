@@ -258,7 +258,13 @@ fn initialize(dialog: HWND, draft: &Draft) {
     populate(
         dialog,
         DOUBLE_CLICK,
-        ["切换适应窗口 / 原始像素", "上一张", "下一张", "关闭"],
+        [
+            "切换适应窗口 / 原始像素",
+            "上一张",
+            "下一张",
+            "关闭",
+            "切换全屏",
+        ],
     );
     populate(dialog, PAN, ["按住左键", "按住中键", "关闭"]);
     refresh(dialog, draft);

@@ -45,6 +45,34 @@ fn quiet(context: &mut WindowContext, loader: &ImageLoader, hwnd: HWND) -> Resul
 }
 
 #[test]
+fn native_background_double_click_changes_fullscreen_and_restores_the_menu() -> Result<()> {
+    let _dpi = window::fullscreen::tests::Dpi::new();
+    let (shared, _wake) = tests::test_shared()?;
+    let mut context = tests::window_context(shared);
+    let hwnd = window::create_main_window(&mut context)?;
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: 只查询和向当前线程拥有的隐藏窗口发送值类型消息。
+        unsafe {
+            assert_ne!(GetClassLongPtrW(hwnd, GCL_STYLE) & CS_DBLCLKS.0 as usize, 0);
+            let menu = GetMenu(hwnd);
+            assert!(!menu.is_invalid());
+            SendMessageW(hwnd, WM_LBUTTONDBLCLK, Some(WPARAM(1)), Some(LPARAM(0)));
+            assert!(context.fullscreen.is_fullscreen());
+            assert!(GetMenu(hwnd).is_invalid());
+            SendMessageW(hwnd, WM_LBUTTONDBLCLK, Some(WPARAM(1)), Some(LPARAM(0)));
+            assert!(!context.fullscreen.is_fullscreen());
+            assert_eq!(GetMenu(hwnd), menu);
+        }
+    }));
+    // SAFETY: 当前线程销毁其隐藏窗口，回调上下文保持有效直到销毁返回。
+    unsafe { DestroyWindow(hwnd) }?;
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+    Ok(())
+}
+
+#[test]
 fn native_settings_menu_dispatches_preferences_and_restores_after_fullscreen() -> Result<()> {
     let _dpi = window::fullscreen::tests::Dpi::new();
     let (shared, _wake) = tests::test_shared()?;

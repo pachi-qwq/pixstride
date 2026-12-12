@@ -95,25 +95,29 @@ pub(super) unsafe fn handle_message(
     }
     // SAFETY: 同一 UI 线程拥有状态，复制不产生跨回调的引用。
     let mode = unsafe { (*context).fullscreen.mode };
-    if message == WM_KEYDOWN {
-        let key = wparam.0 as u16;
-        if key == VK_F11.0 || (key == VK_ESCAPE.0 && !matches!(mode, Mode::Windowed)) {
-            // 重复只被消费，不改变现有导航动作；KeyUp 仍走原有导航清理。
-            if lparam.0 & (1 << 30) == 0 {
-                // SAFETY: 拖动字段先清空再释放 Capture，不在重入期间保留上下文借用。
-                let dragging = unsafe { (*context).drag_position.take().is_some() };
-                if dragging {
-                    // SAFETY: 只释放当前 UI 线程的 Capture；不会操作其他应用的窗口。
-                    let _ =
-                        unsafe { windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture() };
-                }
-                // SAFETY: 同一窗口和 UI 线程，事务仅短暂访问 context。
-                if let Err(error) = unsafe { change(hwnd, context, key == VK_F11.0) } {
-                    eprintln!("全屏切换失败：{error:#}");
-                }
+    let key = (message == WM_KEYDOWN).then_some(wparam.0 as u16);
+    // SAFETY: 只检查当前窗口的双击设置，借用在切换全屏之前结束。
+    let double_click =
+        message == WM_LBUTTONDBLCLK && unsafe { (*context).input.double_click_fullscreen() };
+    if double_click
+        || key == Some(VK_F11.0)
+        || (key == Some(VK_ESCAPE.0) && !matches!(mode, Mode::Windowed))
+    {
+        if double_click || lparam.0 & (1 << 30) == 0 {
+            // SAFETY: 拖动字段先清空再释放 Capture，不在回调期间保留上下文借用。
+            let dragging = unsafe { (*context).drag_position.take().is_some() };
+            if dragging {
+                // SAFETY: 只释放当前 UI 线程的 Capture。
+                let _ = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture() };
             }
-            return Some(LRESULT(0));
+            // SAFETY: 同一窗口和 UI 线程，窗体状态改变时只短暂访问 context。
+            if let Err(error) =
+                unsafe { change(hwnd, context, double_click || key == Some(VK_F11.0)) }
+            {
+                eprintln!("全屏切换失败：{error:#}");
+            }
         }
+        return Some(LRESULT(0));
     }
     if message == WM_DPICHANGED && matches!(mode, Mode::Entering | Mode::Fullscreen(_)) {
         // 全屏按当前显示器物理范围定位，不能使用带窗口边框假设的 DPI 建议矩形。

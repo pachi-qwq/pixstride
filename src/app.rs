@@ -1149,6 +1149,7 @@ pub(crate) enum WindowAction {
     ToggleAnimation,
     Open,
     FileAssociations,
+    SetExplorerOpenCommand(bool),
     TogglePreference(Preference),
     ConfigureInput,
     SortBy(SortKey),
@@ -1163,6 +1164,7 @@ pub(crate) enum WindowAction {
     SlideshowTick,
     ReadingMode(reading::ReadingMode),
     NavigateOnce(isize),
+    ContinueNavigation(isize),
     /// 拖放进来的单个路径：目录直接浏览，图片直接打开。
     OpenPath(PathBuf),
     Previous,
@@ -1803,10 +1805,40 @@ fn process_window_action(
         WindowAction::Slideshow(interval) => reading::set_slideshow(context, hwnd, interval),
         WindowAction::SlideshowTick => reading::tick(context, loader, hwnd),
         WindowAction::ReadingMode(mode) => reading::set_mode(context, mode),
-        WindowAction::NavigateOnce(delta) => navigate_once(context, loader, delta),
+        WindowAction::NavigateOnce(delta) => navigate_manually(context, loader, hwnd, delta, true),
+        WindowAction::ContinueNavigation(delta) => {
+            if delta.unsigned_abs() == 1 {
+                navigate(context, loader, delta);
+            } else {
+                navigate_once(context, loader, delta);
+            }
+        }
         WindowAction::FileAssociations => {
             if let Err(error) = window::open_association_settings(hwnd) {
                 show_error(hwnd, &format!("无法打开文件关联设置：{error:#}"));
+            }
+        }
+        WindowAction::SetExplorerOpenCommand(enabled) => {
+            match window::set_explorer_open_command(enabled) {
+                Ok(()) => {
+                    let message = if enabled {
+                        w!(
+                            "已添加「用 Pixstride 打开」。在资源管理器中右键点击图片即可使用。Windows 11 请在右键菜单中选择「显示更多选项」。"
+                        )
+                    } else {
+                        w!("已移除资源管理器右键菜单里的「用 Pixstride 打开」。")
+                    };
+                    // SAFETY: hwnd 属于当前 UI 线程，标题和正文都是静态 UTF-16 字符串。
+                    unsafe {
+                        MessageBoxW(
+                            Some(hwnd),
+                            message,
+                            w!("Pixstride"),
+                            MB_OK | windows::Win32::UI::WindowsAndMessaging::MB_ICONINFORMATION,
+                        );
+                    }
+                }
+                Err(error) => show_error(hwnd, &format!("无法更新右键打开入口：{error:#}")),
             }
         }
         WindowAction::TogglePreference(preference) => {
@@ -1848,8 +1880,8 @@ fn process_window_action(
                 Err(error) => show_error(hwnd, &format!("文件选择失败：{error:#}")),
             }
         }
-        WindowAction::Previous => navigate(context, loader, -1),
-        WindowAction::Next => navigate(context, loader, 1),
+        WindowAction::Previous => navigate_manually(context, loader, hwnd, -1, false),
+        WindowAction::Next => navigate_manually(context, loader, hwnd, 1, false),
         WindowAction::Fit => {
             window::cancel_drag(context);
             context.shared.set_view_mode(ViewMode::Fit);
@@ -1928,8 +1960,8 @@ fn process_window_action(
         }
         WindowAction::First => navigate_to(context, loader, 0),
         WindowAction::Last => navigate_to(context, loader, usize::MAX),
-        WindowAction::PagePrevious => navigate(context, loader, -10),
-        WindowAction::PageNext => navigate(context, loader, 10),
+        WindowAction::PagePrevious => navigate_manually(context, loader, hwnd, -10, true),
+        WindowAction::PageNext => navigate_manually(context, loader, hwnd, 10, true),
         WindowAction::OpenPath(path) => {
             if let Err(error) = request_open_target(context, loader, hwnd, path) {
                 show_non_modal_error(hwnd, &format!("{error:#}"));
@@ -2406,7 +2438,12 @@ fn navigate(context: &mut WindowContext, loader: &ImageLoader, delta: isize) {
             Some(context.navigation.generation.wrapping_add(1).max(1));
     }
     if let Some(directory) = context.navigation.directory.as_mut() {
-        if directory.step(delta) {
+        let moved = if delta.unsigned_abs() == 1 {
+            directory.step(delta)
+        } else {
+            directory.jump_to(directory.selected.saturating_add_signed(delta))
+        };
+        if moved {
             let path = directory.current().to_owned();
             schedule_selection(context, loader, path);
         }
@@ -2416,6 +2453,64 @@ fn navigate(context: &mut WindowContext, loader: &ImageLoader, delta: isize) {
             .pending_steps
             .saturating_add(delta as i32)
             .clamp(-10_000, 10_000);
+    }
+}
+
+fn navigate_manually(
+    context: &mut WindowContext,
+    loader: &ImageLoader,
+    hwnd: windows::Win32::Foundation::HWND,
+    delta: isize,
+    once: bool,
+) {
+    if delta == 0 {
+        return;
+    }
+    let forward = delta > 0;
+    let (index, count, archive) = if let Some(archive) = context.navigation.archive.as_ref() {
+        let target = context.navigation.archive_target.unwrap_or(archive.index);
+        (target, archive.reader.entries().len(), true)
+    } else if let Some(directory) = context.navigation.directory.as_ref() {
+        (directory.selected, directory.files.len(), false)
+    } else {
+        (0, 0, false)
+    };
+    let at_edge = count != 0
+        && if forward {
+            index == count - 1
+        } else {
+            index == 0
+        };
+    if !at_edge {
+        if once {
+            navigate_once(context, loader, delta);
+        } else {
+            navigate(context, loader, delta);
+        }
+        return;
+    }
+    if archive && count == 1 {
+        return;
+    }
+    window::cancel_drag(context);
+    stop_navigation(context, loader);
+    context.shared.animation_dialog(true);
+    let choice = window::boundary::ask(hwnd, forward, count > 1, !archive);
+    context.shared.animation_dialog(false);
+    match choice {
+        Ok(Some(window::boundary::Choice::Wrap)) => {
+            navigate_to(context, loader, if forward { 0 } else { usize::MAX });
+        }
+        Ok(Some(window::boundary::Choice::Folder)) => {
+            let direction = if forward {
+                FolderDirection::Next
+            } else {
+                FolderDirection::Previous
+            };
+            change_folder(context, loader, hwnd, direction);
+        }
+        Ok(None) => {}
+        Err(error) => show_error(hwnd, &format!("无法打开翻图选项：{error:#}")),
     }
 }
 

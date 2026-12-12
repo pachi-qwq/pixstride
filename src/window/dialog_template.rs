@@ -3,10 +3,15 @@
 use anyhow::{Context, Result};
 use windows::Win32::{
     Foundation::{HINSTANCE, HWND, LPARAM},
+    Graphics::Gdi::{DEFAULT_CHARSET, LOGFONTW},
     System::LibraryLoader::GetModuleHandleW,
-    UI::WindowsAndMessaging::{
-        DLGPROC, DS_CENTER, DS_MODALFRAME, DS_SETFONT, DialogBoxIndirectParamW, WS_CAPTION,
-        WS_CHILD, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+    UI::{
+        HiDpi::SystemParametersInfoForDpi,
+        WindowsAndMessaging::{
+            DLGPROC, DS_CENTER, DS_MODALFRAME, DS_SETFONT, DialogBoxIndirectParamW,
+            NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU,
+            WS_VISIBLE,
+        },
     },
 };
 
@@ -19,39 +24,44 @@ pub(super) struct DialogTemplate(Vec<u16>);
 
 impl DialogTemplate {
     pub(super) fn new(title: &str, width: u16, height: u16) -> Self {
+        Self::with_font(title, width, height, &system_message_font())
+    }
+
+    fn with_font(title: &str, width: u16, height: u16, font: &LOGFONTW) -> Self {
         let style = WS_POPUP.0
             | WS_CAPTION.0
             | WS_SYSMENU.0
             | (DS_CENTER | DS_MODALFRAME | DS_SETFONT) as u32;
-        let mut words = vec![
-            style as u16,
-            (style >> 16) as u16,
+        // DIALOGEX 保留系统字体的斜体与字符集。User32 自动以正常字重显示。
+        let mut words = vec![1, 0xffff, 0, 0, 0, 0, style as u16, (style >> 16) as u16];
+        words.extend([0, 0, 0, width, height, 0, 0]);
+        words.extend(title.encode_utf16().chain([0]));
+        words.extend([
+            points_at_96_dpi(font.lfHeight),
             0,
-            0,
-            0,
-            0,
-            0,
-            width,
-            height,
-            0,
-            0,
-        ];
-        words.extend(title.encode_utf16().chain([0, 9]));
-        words.extend("Segoe UI".encode_utf16().chain([0]));
+            u16::from(font.lfItalic) | (u16::from(font.lfCharSet.0) << 8),
+        ]);
+        words.extend(
+            font.lfFaceName
+                .into_iter()
+                .take_while(|&unit| unit != 0)
+                .chain([0]),
+        );
         Self(words)
     }
 
     pub(super) fn add(&mut self, class: u16, id: u16, label: &str, rect: [u16; 4], style: u32) {
         let words = &mut self.0;
-        words[4] += 1;
-        // 每个 DLGITEMTEMPLATE 的起始位置需按 DWORD 对齐。
+        words[8] += 1;
+        // DIALOGEX 每个控件记录的起始位置须按 DWORD 对齐。
         if words.len() % 2 != 0 {
             words.push(0);
         }
         let style = style | WS_CHILD.0 | WS_VISIBLE.0;
-        words.extend([style as u16, (style >> 16) as u16, 0, 0]);
+        words.extend([0, 0, 0, 0, style as u16, (style >> 16) as u16]);
         words.extend(rect);
-        words.extend([id, 0xffff, class]);
+        let high_id = if id == u16::MAX { u16::MAX } else { 0 };
+        words.extend([id, high_id, 0xffff, class]);
         words.extend(label.encode_utf16().chain([0, 0]));
     }
 
@@ -104,5 +114,124 @@ impl DialogTemplate {
             )
         }?;
         Ok(dialog)
+    }
+}
+
+fn points_at_96_dpi(height: i32) -> u16 {
+    let points = (u64::from(height.unsigned_abs()) * 72 + 48) / 96;
+    u16::try_from(points).unwrap_or(u16::MAX).max(1)
+}
+
+fn system_message_font() -> LOGFONTW {
+    let mut metrics = NONCLIENTMETRICSW {
+        cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: metrics 是同步调用的可写结构，大小与 cbSize 一致。取 96 DPI 逻辑字体，
+    // 由 User32 把模板中的点数换成目标窗口实际 DPI 下的像素，避免重复缩放。
+    let available = unsafe {
+        SystemParametersInfoForDpi(
+            SPI_GETNONCLIENTMETRICS.0,
+            metrics.cbSize,
+            Some(&mut metrics as *mut NONCLIENTMETRICSW as *mut std::ffi::c_void),
+            0,
+            96,
+        )
+    };
+    if available.is_ok()
+        && metrics.lfMessageFont.lfHeight != 0
+        && metrics.lfMessageFont.lfFaceName[0] != 0
+    {
+        return metrics.lfMessageFont;
+    }
+    let mut fallback = LOGFONTW {
+        lfHeight: -12,
+        lfWeight: 400,
+        lfCharSet: DEFAULT_CHARSET,
+        ..Default::default()
+    };
+    for (destination, unit) in fallback
+        .lfFaceName
+        .iter_mut()
+        .zip("Segoe UI".encode_utf16())
+    {
+        *destination = unit;
+    }
+    fallback
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::{
+        Graphics::Gdi::{GetObjectW, HGDIOBJ},
+        UI::{
+            HiDpi::GetDpiForWindow,
+            WindowsAndMessaging::{
+                DestroyWindow, GetDlgItem, IsWindowVisible, SendMessageW, WM_GETFONT,
+            },
+        },
+    };
+
+    #[test]
+    fn hidden_dialog_controls_use_system_font_and_scale_points_once() -> Result<()> {
+        struct HiddenDialog(HWND);
+
+        impl Drop for HiddenDialog {
+            fn drop(&mut self) {
+                // SAFETY: 当前测试线程创建并持有此隐藏对话框。
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+
+        fn verify(mut template: DialogTemplate, expected: LOGFONTW) -> Result<()> {
+            template.add(STATIC, 42, "像素 Pixel", [10, 10, 70, 20], 0);
+            // SAFETY: 模板创建为隐藏窗口，无回调或 init 状态；测试线程负责销毁。
+            let dialog = HiddenDialog(unsafe { template.create_hidden(None, LPARAM(0)) }?);
+            // SAFETY: HWND 由当前测试线程持有，查询不会改变其可见性。
+            assert!(!unsafe { IsWindowVisible(dialog.0) }.as_bool());
+            // SAFETY: 对话框包含刚创建的静态控件 42。
+            let control = unsafe { GetDlgItem(Some(dialog.0), 42) }?;
+            // SAFETY: 控件 HWND 有效，WM_GETFONT 不读写消息参数缓冲区。
+            let font = unsafe { SendMessageW(control, WM_GETFONT, None, None) }.0;
+            assert_ne!(font, 0);
+            let mut actual = LOGFONTW::default();
+            let size = std::mem::size_of::<LOGFONTW>() as i32;
+            // SAFETY: 字体由活动控件持有。actual 在读取时仍是长度为 size 的可写结构。
+            let written = unsafe {
+                GetObjectW(
+                    HGDIOBJ(font as *mut _),
+                    size,
+                    Some(&mut actual as *mut LOGFONTW as *mut std::ffi::c_void),
+                )
+            };
+            assert_eq!(written, size);
+            // SAFETY: 查询本测试线程的控件 DPI，不修改窗口或系统设置。
+            let dpi = unsafe { GetDpiForWindow(control) };
+            assert_ne!(dpi, 0);
+            let pixels = (u32::from(points_at_96_dpi(expected.lfHeight)) * dpi + 36) / 72;
+            assert_eq!(actual.lfHeight, -(pixels as i32));
+            assert_eq!(actual.lfWeight, 400);
+            assert_eq!(actual.lfItalic, expected.lfItalic);
+            assert_eq!(
+                actual.lfFaceName.split(|&unit| unit == 0).next(),
+                expected.lfFaceName.split(|&unit| unit == 0).next(),
+            );
+            println!("dialog dpi={dpi}, font={}px", -actual.lfHeight);
+            Ok(())
+        }
+
+        let system = system_message_font();
+        verify(DialogTemplate::new("字体检查", 116, 40), system)?;
+        let larger = LOGFONTW {
+            lfHeight: -20,
+            lfItalic: 1,
+            ..system
+        };
+        verify(
+            DialogTemplate::with_font("字体检查", 116, 40, &larger),
+            larger,
+        )?;
+        Ok(())
     }
 }
