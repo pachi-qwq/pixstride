@@ -1,0 +1,149 @@
+diff --git a/src/app.rs b/src/app.rs
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -421,6 +421,8 @@
+             if pending.shutdown || pending.image_generation != selection.generation {
+                 return;
+             }
++            #[cfg(test)]
++            crate::diagnostics::issue11_trace::begin(selection.generation, selection.requested_at, Instant::now());
+             pending.gpu_probe = Some(selection);
+         }
+         self.wake_render_thread();
+@@ -2398,6 +2400,7 @@
+         unsafe {
+             DestroyWindow(hwnd)?;
+         }
++        crate::diagnostics::issue11_trace::dump();
+         println!("{}", shared.metrics_report());
+         result?;
+         render_result?;
+diff --git a/src/diagnostics.rs b/src/diagnostics.rs
+--- a/src/diagnostics.rs
++++ b/src/diagnostics.rs
+@@ -988,3 +988,45 @@
+         );
+     }
+ }
++
++#[cfg(test)]
++pub(crate) mod issue11_trace {
++    use std::{
++        collections::BTreeMap,
++        sync::{Mutex, OnceLock},
++        time::Instant,
++    };
++
++    type Row = [Option<Instant>; 9];
++    static ROWS: OnceLock<Mutex<BTreeMap<u64, Row>>> = OnceLock::new();
++
++    pub(crate) fn mark(generation: u64, stage: usize, at: Instant) {
++        ROWS.get_or_init(Default::default)
++            .lock().unwrap().entry(generation).or_default()[stage] = Some(at);
++    }
++
++    pub(crate) fn begin(generation: u64, requested: Instant, published: Instant) {
++        let mut rows = ROWS.get_or_init(Default::default).lock().unwrap();
++        let row = rows.entry(generation).or_default();
++        row[0] = Some(requested);
++        row[1] = Some(published);
++    }
++
++    pub(crate) fn dump() {
++        let Some(rows) = ROWS.get() else { return };
++        for (id, row) in rows.lock().unwrap().iter() {
++            if let [Some(requested), Some(published), Some(wake), Some(handled),
++                    Some(draw), Some(present), Some(returned), frame_wait_start, frame_wait_end] = *row {
++                if requested <= published && published <= wake && wake <= handled
++                    && handled <= draw && draw <= present && present <= returned {
++                    println!("ISSUE11 generation={id} publish={} wake={} handle={} admission_path={} draw={} present={} total={} frame_wait={}",
++                        (published - requested).as_micros(), (wake - published).as_micros(),
++                        (handled - wake).as_micros(), (draw - handled).as_micros(),
++                        (present - draw).as_micros(), (returned - present).as_micros(),
++                        (returned - requested).as_micros(),
++                        frame_wait_start.zip(frame_wait_end).map_or(0, |(a,b)| (b-a).as_micros()));
++                }
++            }
++        }
++    }
++}
+diff --git a/src/renderer/d3d11.rs b/src/renderer/d3d11.rs
+--- a/src/renderer/d3d11.rs
++++ b/src/renderer/d3d11.rs
+@@ -260,6 +260,8 @@
+
+         loop {
+             let wait_result = self.wait_for_work(shared, needs_render)?;
++            #[cfg(test)]
++            let trace_wake = Instant::now();
+             shared.increment(crate::diagnostics::Counter::AnimationRenderWake);
+             if wait_result == WaitResult::Work {
+                 let work = shared.take_pending();
+@@ -394,6 +396,12 @@
+                                 generation: selection.generation,
+                                 path: selection.path,
+                             });
++                            #[cfg(test)]
++                            {
++                                let handled = Instant::now();
++                                crate::diagnostics::issue11_trace::mark(selection.generation, 2, trace_wake);
++                                crate::diagnostics::issue11_trace::mark(selection.generation, 3, handled);
++                            }
+                             probe_hit = true;
+                         } else {
+                             shared.publish_gpu_probe_reply(GpuProbeReply::Miss(selection));
+@@ -489,7 +497,20 @@
+
+         // SAFETY: Shared 的工作事件、Player 保活的 Worker/Timer 和 DXGI 句柄均活到本次等待返回。
+         // Render Thread 独占计时器和 Swap Chain，UI 在 Render join 后才释放工作事件。
++        #[cfg(test)]
++        let trace_wait_start = Instant::now();
+         let result = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
++        #[cfg(test)]
++        if self.pending_selection_present.is_some_and(|(_, hit, _)| hit)
++            && matches!(targets.get(result.0.wrapping_sub(WAIT_OBJECT_0.0) as usize), Some(WaitResult::FrameReady))
++        {
++            if let Some(generation) = self.selection_generation {
++                let returned = Instant::now();
++                crate::diagnostics::issue11_trace::mark(generation, 7, trace_wait_start);
++                crate::diagnostics::issue11_trace::mark(generation, 8, returned);
++            }
++        }
++
+         targets
+             .get(result.0.wrapping_sub(WAIT_OBJECT_0.0) as usize)
+             .copied()
+@@ -632,6 +653,8 @@
+         }
+         shared.record(Metric::RenderCommands, started.elapsed());
+
++        #[cfg(test)]
++        let trace_generation = self.selection_generation;
+         let present_started = Instant::now();
+         // SAFETY: 当前 Render Thread 独占 Swap Chain；UI 收到渲染线程完成消息前会保持 HWND 有效。
+         let present_status = unsafe {
+@@ -655,6 +678,13 @@
+         }
+         if !self.first_present_reported {
+             shared.record(Metric::FirstPresent, self.render_thread_started.elapsed());
++        }
++        #[cfg(test)]
++        if let Some(generation) = trace_generation.filter(|_| self.pending_selection_present.is_some_and(|(_, hit, _)| hit)) {
++            let returned = Instant::now();
++            crate::diagnostics::issue11_trace::mark(generation, 4, started);
++            crate::diagnostics::issue11_trace::mark(generation, 5, present_started);
++            crate::diagnostics::issue11_trace::mark(generation, 6, returned);
+         }
+         shared.record(Metric::Present, present_started.elapsed());
+         if let Some(generation) = self
+diff --git a/src/window.rs b/src/window.rs
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -84,6 +84,6 @@
+ pub(crate) fn show_main_window(hwnd: HWND) {
+     // SAFETY: 当前 UI 线程只对自己创建的 HWND 调用 ShowWindow。
+     unsafe {
+-        let _ = ShowWindow(hwnd, windows::Win32::UI::WindowsAndMessaging::SW_SHOW);
++        let _ = ShowWindow(hwnd, windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE);
+     }
+ }

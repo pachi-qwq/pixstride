@@ -425,7 +425,7 @@
       "id": "view-transform",
       "en": "docs/en/stage-d3a1.md",
       "zh-CN": "docs/zh-CN/stage-d3a1.md",
-      "revision": 6,
+      "revision": 7,
       "shared_literals": [
         "ViewTransform",
         "0.01",
