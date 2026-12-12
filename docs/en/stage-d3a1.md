@@ -1,6 +1,6 @@
 [English](stage-d3a1.md) | [简体中文](../zh-CN/stage-d3a1.md)
 
-<!-- doc-id: view-transform; revision: 6; status: view-transform-merged -->
+<!-- doc-id: view-transform; revision: 7; status: view-transform-merged -->
 
 # D3-a1: shared zoom, pan and view geometry
 
@@ -184,6 +184,69 @@ This round's synthetic pan comparison, cold pan included, is recorded with its w
 [development](development.md#synthetic-performance-suite-results). The real-sample 53-viewport pan figure was
 not re-measured after these changes, so neither the historical 4.433 ms P50 nor the sub-1.5 ms target is
 updated here; [Stage C](stage-c.md#re-measured-extreme-sample-build) states that boundary.
+
+## Static GPU-hit latency follow-up
+
+The five paired untraced runs did not reproduce a consistent D3-a1 increase ([Issue #11](https://github.com/pachi-qwq/pixstride/issues/11)).
+The paired D3-a1 minus baseline P95 differences were +275, +2, −604, +124, and −162 µs.
+The original comparison above remains a separate observation.
+
+The retest used the same RTX 4080 SUPER and D3D11 Feature Level 11.1. Each run started a fresh
+Release process with generated BMPs, warmed its GPU cache, then measured 110 GPU-hit selections.
+Cold startup is excluded from this selection metric. Build order rotated across the baseline
+`751023f`, D3-a1 `614ce9f`, and current code `70c9ade`. Both historical builds used
+`SW_SHOWNOACTIVATE`. The original probe used the default window show behavior. Its
+foreground state, refresh rate, and desktop scheduling were not logged.
+
+| Untraced build | P50 range (µs) | P95 range (µs) | Median run P95 (µs) |
+|---|---:|---:|---:|
+| `751023f` | 312–350 | 6397–6859 | 6650 |
+| `614ce9f` | 318–369 | 6252–6697 | 6652 |
+| `70c9ade` | 285–944 | 6497–6771 | 6679 |
+
+Two additional historical builds logged monotonic timestamps by selection Generation. Each ran
+five times in alternating order with 110 complete records per run. The table gives the ranges
+of each run's nearest-rank P50 and P95 in µs.
+
+| Stage | `751023f` P50 / P95 | `614ce9f` P50 / P95 |
+|---|---:|---:|
+| Selection start to UI publication | 151–177 / 257–356 | 165–190 / 270–409 |
+| UI publication to Render Thread wake return | 6–7 / 9–12 | 6–7 / 10–12 |
+| Render Thread wake to accepted work | 5 / 7–9 | 5 / 8–10 |
+| Accepted work to draw start | 2–3 / 5972–6754 | 3 / 6329–6602 |
+| DXGI wait that returned FrameReady | 1 / 5970–6752 | 1 / 6326–6599 |
+| Draw start to Present call | 4 / 6–7 | 4–5 / 7–10 |
+| Present call to post-Present sample | 71–78 / 110–174 | 73–85 / 108–171 |
+| Selection start to post-Present sample | 318–338 / 6379–7004 | 330–356 / 6647–6919 |
+
+The post-Present sample is taken after return and the success check, at the existing Present metric site.
+The DXGI row is part of accepted-work-to-draw. The wait records the kernel call that returned
+FrameReady. A retained admission skips waiting for a new FrameReady signal. Its nonblocking
+check remains in the pre-draw interval.
+Across 30 tail selections per build, the median DXGI wait share was 95.6% on the baseline and
+95.9% on D3-a1. This locates the retest's tail. It leaves the cause of the original difference open.
+With tracing, the median run P95 shifted by −35 µs and +93 µs respectively. Those differences also
+include run-to-run variation, so they give no fixed estimate of trace overhead.
+
+[Per-run data](../../scripts/issue-11/measurements.tsv) includes both series. Use fresh checkouts and
+apply the matching test-only patch for [the baseline](../../scripts/issue-11/751023f.patch) or
+[D3-a1](../../scripts/issue-11/614ce9f.patch). For the untraced series, apply only
+`src/window.rs` from each patch with `git apply --include=src/window.rs <patch>`.
+Set `PIXSTRIDE_TEST_ROOT` to a writable directory outside the checkout and run:
+
+```powershell
+cargo test --release --locked app::tests::release_navigation_cache_probe -- --exact --ignored --nocapture
+```
+
+Interleave fresh processes on the same display. For the next experiment, alternate default
+window show and no activation on each revision. Record actual foreground state, refresh rate, and
+occlusion. Separate held admission from new FrameReady waits in every trace. This tests whether
+the old difference depends on window state.
+
+The current probe checks that 100 warmed selections issue no repeated WIC decode or texture
+upload. The separate DXGI admission and long-hold probes cover stale selection rejection, retained
+admission, and progress. The static-idle probe checks that no periodic Present or render wake occurs.
+The follow-up changes only test code and evidence. Timing ends at the app-side Present return.
 
 ## Manual acceptance and remaining limits
 

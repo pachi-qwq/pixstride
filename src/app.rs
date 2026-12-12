@@ -3359,7 +3359,7 @@ pub(crate) mod tests {
     #[ignore = "需要可创建 HWND 的 Windows 会话和 D3D11；手动运行 Release 诊断"]
     fn release_navigation_cache_probe() -> Result<()> {
         use crate::{
-            diagnostics::Counter,
+            diagnostics::{Counter, Metric},
             image::{ImageBudget, worker::ImageLoader},
             window,
         };
@@ -3404,6 +3404,13 @@ pub(crate) mod tests {
             crate::renderer::render_thread_with_animation(raw_hwnd, render_shared, animation)
         });
         let count = |counter| shared.metrics.lock().unwrap().counter(counter);
+        let uploads = || {
+            shared
+                .metrics
+                .lock()
+                .unwrap()
+                .sample_count(Metric::ImageTextureUpload)
+        };
         let result = (|| -> Result<()> {
             super::request_open(&mut context, &loader, hwnd, root.join("0.bmp"))?;
             pump(&mut context, &loader, hwnd, || {
@@ -3414,8 +3421,9 @@ pub(crate) mod tests {
                 vec![root.join("1.bmp"), root.join("2.bmp")],
             );
             pump(&mut context, &loader, hwnd, || {
-                count(Counter::GpuPreloadMiss) >= 2
+                count(Counter::GpuPreloadMiss) >= 2 && uploads() >= 3
             })?;
+            let preloaded_uploads = uploads();
             let decodes_before = count(Counter::CpuCacheMiss);
             let presents_before = count(Counter::ImageSelectionPresented);
             let (gate_started, gate_release) = loader.hold_decode_for_test();
@@ -3435,6 +3443,7 @@ pub(crate) mod tests {
                 decodes_before,
                 "GPU 命中不应进入 WIC"
             );
+            assert_eq!(uploads(), preloaded_uploads, "GPU 命中不应重新上传纹理");
             assert!(count(Counter::GpuCurrentHit) >= 100);
             assert_eq!(
                 count(Counter::AnimationStarted),
