@@ -68,10 +68,12 @@ fn checked_file(
     current: &impl Fn() -> bool,
     animation: bool,
 ) -> Result<CheckedGif> {
-    // FILE_SHARE_READ=1：预检和 WIC 都可读；此 guard 存活期间不允许更改已预检的文件。
+    // FILE_SHARE_READ|FILE_SHARE_DELETE=5：预检和 WIC 都可读，此 guard 存活期间不允许改内容；
+    // 但必须允许 DELETE，否则用户在播放窗口按 Delete 时连"改名进回收站"都会被系统拒绝
+    // （2026-12-09 人工验收实测：share 1 的存活句柄让同卷 rename 报 ERROR_SHARING_VIOLATION）。
     let file = OpenOptions::new()
         .read(true)
-        .share_mode(1)
+        .share_mode(super::SOURCE_SHARE_MODE)
         .open(path)
         .context("无法只读锁定 GIF")?;
     ensure!(

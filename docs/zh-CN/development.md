@@ -1,6 +1,6 @@
 [English](../en/development.md) | [简体中文](development.md)
 
-<!-- doc-id: development; revision: 46; status: fullscreen-review -->
+<!-- doc-id: development; revision: 48; status: fullscreen-review -->
 
 # 开发状态与检查
 
@@ -167,11 +167,25 @@ cargo run --release
 `FOF_ALLOWUNDO | FOF_SILENT | FOF_NOCONFIRMATION`（另加 `FOF_NOERRORUI`，因为失败由程序自己用中文提示，
 让系统再弹一个模态框会让用户看到两份并且卡住消息循环）。按键门槛是全分支最高的一档：必须无修饰且首次按下，
 Ctrl/Shift 让给宿主，自动重复一律忽略——按住不该连着把一整叠照片送进回收站。顺序固定为**先摘目录列表、
-再删文件、最后调度新目标**：反过来做的话中途任何一次重扫都会因为"当前图片不见了"而报成外部删除，那是误导。
-删除后停在**下一张**，删的是最后一张就停在上一张（不是跳回开头）；删掉唯一一张则明确进入"目录已空"状态。
-移入失败时条目**放回原位**，列表不会凭空少一张。菜单里对应"移入回收站"一项，与 Delete 是同一个动作。
-真实回收站通路 `window::tests::release_recycle_removes_a_synthetic_file_without_abort` 标记了 `#[ignore]`，
-**默认 `cargo test` 绝不碰任何真实文件、也绝不往宿主回收站里塞东西**；显式运行时只操作该用例自己创建的合成文件。
+再静默活句柄、然后尝试 shell 删除、最后调度新目标**：第一步反过来做的话中途任何一次重扫都会因为"当前图片不见了"
+而报成外部删除，那是误导；第二步不是可选项——正在播放的动画会话（GIF/WebP/APNG）与大图标构建都持有源文件句柄，
+WIC 自己开出的解码器句柄甚至没有删除共享位（`image::recycle_share_tests` 实测：`OnDemand` 解码器存活期间同卷改名
+报 `ERROR_SHARING_VIOLATION`）。这个执行序由可注入的执行器 `window::recycle_with_quiesce` 固定（静默 → 最多 20 次
+尝试、间隔 25 ms），调用点写不出"没静默就删"的顺序；单元测试通过三个闭包观察执行序，不碰真 shell。
+静默本身的三件事现在收进一个具名函数 `app::quiesce_delete_target`（代际失效 → 取消预载队列 →
+取消动画会话），默认套件的纯单测 `quiesce_delete_target_wires_all_three_silence_steps` 钉住"调用一次
+就把三件都做全"——执行器用例钉得住顺序，钉不住闭包内容。超大 JPEG/TIFF 的分带扫描
+（`stream::scan_wic_bands`）同样落在这条边界内：`OnDemand` 解码器存活期间 WIC 的内部句柄也不含
+`DELETE` 位，扫描期间按下 Delete 靠代际失效让扫描在条带边界退出、再叠加 20 次 × 25 ms 的重试窗口
+收敛；若单个大条带的 `CopyPixels` 超过约 500 ms 预算，删除会安全报错、条目放回原位并重新调度，
+状态不会损毁。会话的守卫句柄
+因此改用 `FILE_SHARE_READ | FILE_SHARE_DELETE`（常量 `image::SOURCE_SHARE_MODE`）：句柄存活期间仍然拒绝改内容，
+但不再阻止 shell 改名或删除名字。删除后停在**下一张**，删的是最后一张就停在上一张（不是跳回开头）；删掉唯一一张
+则明确进入"目录已空"状态。移入失败时条目**放回原位并重新调度这张图**（会话刚被静默，必须恢复续播），列表不会
+凭空少一张。菜单里对应"移入回收站"一项，与 Delete 是同一个动作。`show_error` 同时向 stderr 回显一行，人工验收的
+控制台日志能留下错误原文与 shell 错误码。真实回收站通路 `window::tests::release_recycle_removes_a_synthetic_file_without_abort`
+标记了 `#[ignore]`，**默认 `cargo test` 绝不碰任何真实文件、也绝不往宿主回收站里塞东西**；显式运行时只操作该用例
+自己创建的合成文件。默认套件里的新用例改用自建临时文件的同卷改名钉住同一机制——完全不经过回收站。
 右键弹出上下文菜单（`WM_CONTEXTMENU` → `CreatePopupMenu`/`AppendMenuW`/`TrackPopupMenu`）。菜单项来自唯一的一张表
 `menu_commands()`，每行是「命令 ID、标签、既有 `WindowAction`」，`WM_COMMAND` 与 `TrackPopupMenu` 的返回值都经
 `action_for_command` 这同一个函数解释——所以菜单不可能发明第二套动作语义，想加一项就必须先有一个已存在的动作。
@@ -183,13 +197,21 @@ ID 由表内位置决定且必须从 1 起连续，测试会钉住这一点（�
 当前档位写在标题栏状态段里（"双线性"或"最近邻"），因为这是静默切换，没有标题就无从确认。取样模式是显示偏好，
 **不随切图复位**——连续对比多张图的像素时不该被切图打断。像素级证据：2×2 源图放大 4 倍后两种模式有 48/64 个像素不同、
 双线性侧出现 48 个源图里不存在的中间灰度、最近邻侧外来灰度为 0；1:1 时两次回读的 144 字节逐位相同。
-`Ctrl+C` 把当前显示的那张解码图作为 32bpp `CF_DIB` 放进剪贴板（`WindowAction::CopyImage`）。复制的是图片本身，
-不是屏幕截图：棋盘背景、缩放与显示镜像都不参与。负载是 40 字节 BITMAPINFOHEADER 加像素，`biHeight` 取负值表示
-行序自上而下，因此像素逐字节原样搬运、不翻行；32bpp 下 `width*4` 天然 4 字节对齐，不需要补 pad。alpha 保留
-解码端的**预乘**语义——Windows 没有规定 CF_DIB 的 32bpp alpha 该怎么解释，反预乘要引入有损除法，还会与查看器
-自己合成出的画面不一致，代价是期望直通 alpha 的接收端在半透明边缘会偏暗。没有可复制的画面（还没上图、大图还在
-构建、或缓存已淘汰这份像素）与剪贴板被别的程序占着时，都会弹出可行动的中文提示，不会静默留下上一张。
-真实的剪贴板读写用例标记了 `#[ignore]`：**默认 `cargo test` 绝不碰宿主剪贴板**，只有显式运行才验证这条通路。
+`Ctrl+C` 把当前显示的那张解码图按主流查看器交付的格式组合——`CF_BITMAP`、`CF_DIB` 与注册格式 `"PNG"`——放进
+剪贴板（`WindowAction::CopyImage`）。复制的是图片本身，不是屏幕截图：棋盘背景、缩放与显示镜像都不参与。
+早期版本只交一份 top-down 的 `CF_DIB`，2026-12-09 的人工验收测出的正是被预言的分歧——画图能贴、QQ 拒收。
+现在 DIB 走**自下而上**的正统行序——40 字节 BITMAPINFOHEADER，`biHeight` 为正，复制时逐行倒置；
+`CreateDIBSection` 建的 HBITMAP 用的就是这同一份字节，两个位图格式按构造像素一致。PNG 负载则把预乘还原回
+直通 alpha——这是 PNG 规范的要求，按
+`(c*255 + a/2)/a` 舍入：全透明像素归 `[0,0,0,0]`，不透明像素恒等通过。DIB 本身保留解码端的**预乘**语义——
+Windows 没有规定 CF_DIB 的 32bpp alpha 该怎么解释，真需要 alpha 的接收端读的是 PNG 那份。PNG 编码失败只降级
+为两个位图格式，不让整次复制失败。没有可复制的画面（还没上图、大图还在构建、或缓存已淘汰这份像素）与剪贴板
+被别的程序占着时，都会弹出可行动的中文提示，不会静默留下上一张。真实的剪贴板读写用例标记了 `#[ignore]`：
+读回时对 `CF_DIB` 与注册格式 `"PNG"` 的负载**逐字节核对**，对 `CF_BITMAP` 只验格式存在且句柄非空
+（两种位图格式的像素一致由构造保证，不靠读回）。建区护栏——表头解析、正几何、负载长度与交给
+`CreateDIBSection` 的 `BITMAPINFO`——已抽成纯函数 `window::clipboard_dib_section_info`，由默认套件的
+`clipboard_dib_section_info_pins_bottom_up_geometry` 与 `clipboard_dib_section_info_rejects_bad_inputs` 钉住：
+**默认 `cargo test` 绝不碰宿主剪贴板**。
 显示方向有三个键：`H` 沿屏幕竖直轴镜像（`WindowAction::FlipHorizontal`），`R`/`Shift+R` 顺时针与逆时针转 90°
 （`RotateClockwise` / `RotateCounterClockwise`）；右键菜单给的是同样三个动作，所以菜单行与按键是一个语义而不是两个。
 三者都是纯显示变换——不写文件、不重新解码、不改纹理，只换 UV 的读法。`0` 会把方向连同额外 Zoom/Pan 一起复位，

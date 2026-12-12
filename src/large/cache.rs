@@ -1521,8 +1521,13 @@ fn build_reporting(
             .as_nanos()
     ));
     let guard = PartialBuild::create(&temporary, |owner| owner.write_all(MAGIC))?;
-    // 原图只读，在整个扫描期间拒绝写入/删除，避免构建中途被替换；作用域结束释放共享限制。
-    let _source_guard = OpenOptions::new().read(true).share_mode(1).open(source)?;
+    // 原图只读，在整个扫描期间拒绝改内容，避免构建中途被替换；作用域结束释放共享限制。
+    // DELETE 位必须放开：用户在构建中按 Delete 时，shell 的改名/删除不该被本 guard 卡死
+    // （构建本身另有代际取消，源消失只会让构建报错，不会写出坏缓存）。
+    let _source_guard = OpenOptions::new()
+        .read(true)
+        .share_mode(crate::image::SOURCE_SHARE_MODE)
+        .open(source)?;
     let mut phases = BuildProfile::default();
     let at = Instant::now();
     progress.report(Stage::Reserving);

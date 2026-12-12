@@ -176,9 +176,15 @@ pub(crate) fn layout_any(size: StreamSize, budget: StreamBudget) -> Result<usize
 }
 
 /// 以顺序读取提示打开文件；大图路径只读，不改写源文件。
+/// 显式锁定 `FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE=7`：2026-12-12 复核实测
+/// std 默认共享位本身**含** DELETE（默认只读句柄存活期间同卷改名成功，`share_mode(1|2)`
+/// 则报 ERROR_SHARING_VIOLATION，探针两个方向都验过）。这里仍写死而不依赖默认值，是为了
+/// 防止未来 std 行为变化或本行改动把共享位收窄，让大图扫描/构建期间的存活句柄重新吃掉
+/// 用户按 Delete 时的共享冲突。
 fn open_source(path: &Path) -> Result<File> {
     OpenOptions::new()
         .read(true)
+        .share_mode(crate::image::SOURCE_SHARE_MODE_RW)
         .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
         .open(path)
         .with_context(|| format!("打开图片头失败：{}", path.display()))
@@ -589,6 +595,11 @@ fn scan_wic_bands(
     let factory = crate::image::wic_factory()?;
     let open = Instant::now();
     let wide = crate::image::wide_nul(path);
+    // 边界（P7 收口补充）：`OnDemand` 解码器存活期间，WIC 内部自开的文件句柄同样不含
+    // DELETE 共享位（实测见 `image::recycle_share_tests`）。用户在这段扫描里按 Delete 时，
+    // 删除流靠**代际失效让扫描在下一个个条带边界退出**、叠加执行器 20 次 × 25ms 的重试
+    // 窗口收敛；若单个大条带的 `CopyPixels` 超过约 500ms 预算，删除会安全报错、条目放回
+    // 原位并重新调度，状态不会损毁。
     // SAFETY: `wide` 是以 NUL 结尾的 UTF-16 缓冲，在本函数返回前保持有效；只读打开源文件。
     let decoder = unsafe {
         factory.CreateDecoderFromFilename(
@@ -782,8 +793,10 @@ fn scan_png(
     ensure!(valid(), "PNG 扫描已取消");
     let size = inspect(path)?;
     let rgba_len = row_layout(size, budget)?;
+    // 与 open_source 同一共享位（含 DELETE）：这个句柄会随 BufReader 活到整场扫描结束。
     let mut file = OpenOptions::new()
         .read(true)
+        .share_mode(crate::image::SOURCE_SHARE_MODE_RW)
         .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
         .open(path)?;
     check_chunks(&mut file, &valid)?;

@@ -13,6 +13,8 @@ pub(crate) mod memory;
 pub(crate) mod navigation;
 #[cfg(test)]
 pub(crate) mod orientation_tests;
+#[cfg(test)]
+mod recycle_share_tests;
 pub(crate) mod worker;
 
 use std::{
@@ -218,16 +220,27 @@ pub(crate) struct AnimationPoster {
 /// CF_DIB 负载开头 `BITMAPINFOHEADER` 的固定长度。DIB 没有 BMP 文件头，也没有文件偏移字段。
 pub(crate) const DIB_HEADER_BYTES: usize = 40;
 
+/// 源文件守卫句柄的共享位：`FILE_SHARE_READ(1) | FILE_SHARE_DELETE(4)`。
+/// 拒绝改内容（不放 WRITE），但必须放 DELETE：活句柄缺 DELETE 位时，播放窗口里按 Delete
+/// 连"同卷改名进回收站"都会被系统拒绝（P7 人工验收实测，`recycle_share_tests` 里正反
+/// 两条对照钉着）。内容一致性不受影响——删除挂起期间句柄读到的仍是同一份字节。
+pub(crate) const SOURCE_SHARE_MODE: u32 = 1 | 4;
+
+/// 大图路径的源句柄共享位：历史上就额外放开了 WRITE（扫描与别的读者共存），只补 DELETE。
+pub(crate) const SOURCE_SHARE_MODE_RW: u32 = 1 | 2 | 4;
+
 /// 把已解码画面打包成剪贴板 `CF_DIB` 负载：40 字节头 + 像素，无调色板、无 AND 掩码。
 ///
 /// 三个决定都有代价，写清楚：
 ///
-/// - `biHeight` 取**负值**，即"行序自上而下"。解码缓冲本来就是自上而下，所以像素逐字节
-///   原样搬运；若写成正高度就得翻行，漏翻一次贴出去的就是上下颠倒的图。
+/// - `biHeight` 取**正值**，即"行序自下而上"的正统方向。解码缓冲是自上而下的，所以这里
+///   必须逐行倒置搬运。P6 曾取负高度（字节原样搬），人工验收换来的是"画图能贴、QQ 拒收"：
+///   top-down 的兼容风险摊在接收端各家解析器上，而主流查看器（IrfanView/ShareX）交出的
+///   都是 bottom-up——剪贴板是对外契约，正统方向是成本最低的确定性。
 /// - 行宽 `width * 4` 天然 4 字节对齐，因此不需要补 pad（`checked_layout` 保证 stride 就是这个值）。
 /// - alpha 保留解码端的**预乘**语义。Windows 并未规定 32bpp CF_DIB 的 alpha 该怎么解释，
-///   反预乘要引入有损除法，而且会和查看器自己合成出的画面不一致；这里选择与屏幕显示一致，
-///   代价是"期望直通 alpha"的接收端在半透明边缘会偏暗。完全透明的像素就是 `[0,0,0,0]`。
+///   反预乘要引入有损除法；需要同质 alpha 契约的接收端走同一次复制里的 `"PNG"` 负载
+///   （见 `build_png`），忽略 alpha 的 GDI 接收端则不受影响。完全透明像素仍是 `[0,0,0,0]`。
 ///
 /// 缓冲长度与表头不符时（只可能来自 cfg(test) 手工构造的极小 Fixture）按表头补齐或截断，
 /// 让返回值永远自洽，而不是叫接收端读到半张图。
@@ -237,7 +250,7 @@ pub(crate) fn build_dib(image: &DecodedImage) -> Vec<u8> {
     let mut out = Vec::with_capacity(DIB_HEADER_BYTES + payload_bytes);
     out.extend_from_slice(&40u32.to_le_bytes()); // biSize
     out.extend_from_slice(&(image.width as i32).to_le_bytes()); // biWidth
-    out.extend_from_slice(&(-(image.height as i32)).to_le_bytes()); // biHeight：负 = 自上而下
+    out.extend_from_slice(&(image.height as i32).to_le_bytes()); // biHeight：正 = 自下而上
     out.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
     out.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
     out.extend_from_slice(&windows::Win32::Graphics::Gdi::BI_RGB.0.to_le_bytes());
@@ -251,10 +264,71 @@ pub(crate) fn build_dib(image: &DecodedImage) -> Vec<u8> {
         usize::try_from(image.width).unwrap_or(usize::MAX) * 4,
         "CF_DIB 假定行宽就是 width*4；stride 变了就要逐行补 pad"
     );
-    out.extend_from_slice(&image.pixels);
+    // bottom-up 复制：负载第 0 行是源图最底行。短缓冲逐行补零、多给的尾巴丢弃，
+    // 与旧实现"整段搬运再 truncate/resize"在缺失/多余语义上等价。
+    for row in (0..image.height as usize).rev() {
+        let start = row.saturating_mul(row_bytes).min(image.pixels.len());
+        let take = (image.pixels.len() - start).min(row_bytes);
+        out.extend_from_slice(&image.pixels[start..start + take]);
+        if take < row_bytes {
+            out.resize(out.len() + (row_bytes - take), 0);
+        }
+    }
     out.truncate(DIB_HEADER_BYTES + payload_bytes);
-    out.resize(DIB_HEADER_BYTES + payload_bytes, 0);
     out
+}
+
+/// 把已解码画面编成**直通 alpha** 的 RGBA PNG，供剪贴板注册格式 `"PNG"` 使用。
+///
+/// PNG 规范只允许直通 alpha，而像素是预乘的，这里做还原：`alpha = 0` 归 `[0,0,0,0]`，
+/// 其余 `(c * 255 + a / 2) / a` 四舍五入并钳位。不透明像素是恒等变换；半透明边缘的
+/// 舍入损耗是格式要求，不是本函数的选择。Chromium 系应用（新版 QQ / 微信 / Discord）
+/// 粘贴图像时优先读这个格式。长度语义与 `build_dib` 同一套：缺行补零、尾巴丢弃。
+pub(crate) fn build_png(image: &DecodedImage) -> Result<Vec<u8>> {
+    let row_bytes = image.stride as usize;
+    let width = image.width as usize;
+    let height = image.height as usize;
+    // PNG 是直通 alpha：先整幅还原（BGRA 预乘 → RGBA 直通），再一次性编码。
+    let mut rgba = vec![0u8; width * height * 4];
+    for y in 0..height {
+        let start = y.saturating_mul(row_bytes).min(image.pixels.len());
+        for x in 0..width {
+            let offset = start + x * 4;
+            let quad = image
+                .pixels
+                .get(offset..offset + 4)
+                .unwrap_or([0; 4].as_slice());
+            let (blue, green, red, alpha) = (quad[0], quad[1], quad[2], quad[3]);
+            let (straight_b, straight_g, straight_r) = if alpha == 0 {
+                (0u8, 0u8, 0u8)
+            } else {
+                let unpremultiply = |channel: u8| -> u8 {
+                    (u32::from(channel) * 255 + u32::from(alpha) / 2)
+                        .div_euclid(u32::from(alpha))
+                        .min(255) as u8
+                };
+                (
+                    unpremultiply(blue),
+                    unpremultiply(green),
+                    unpremultiply(red),
+                )
+            };
+            let out = (y * width + x) * 4;
+            rgba[out] = straight_r;
+            rgba[out + 1] = straight_g;
+            rgba[out + 2] = straight_b;
+            rgba[out + 3] = alpha;
+        }
+    }
+    let mut buffer = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut buffer, image.width, image.height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header()?;
+        writer.write_image_data(&rgba)?;
+    }
+    Ok(buffer)
 }
 
 /// 离开一个阶段时立即记录耗时；`?` 提前返回也保留失败路径的样本。

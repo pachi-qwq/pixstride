@@ -1,6 +1,6 @@
 [English](development.md) | [简体中文](../zh-CN/development.md)
 
-<!-- doc-id: development; revision: 46; status: fullscreen-review -->
+<!-- doc-id: development; revision: 48; status: fullscreen-review -->
 
 # Development status and checks
 
@@ -213,14 +213,31 @@ oracle rather than comparing against internal state. Endpoints clamp instead of 
 program reports failures itself in Chinese and a second, modal system dialog would both duplicate the message and stall the
 message loop). This key has the strictest gate in the branch: no modifiers and first press only — Ctrl and Shift are left to
 the host and auto-repeat is ignored, so holding the key cannot walk a stack of photos into the bin. The order is fixed as
-**remove from the listing → delete the file → schedule the new target**; inverting it would make any rescan mid-flight report
-"the current image was deleted externally", which is misleading. After a delete the viewer lands on the **next** picture, or on
-the previous one if the last was deleted (never back to the start), and deleting the only picture enters an explicit
-empty-directory state. A failed recycle restores the entry in place so the listing cannot silently lose a file. The context
-menu's 移入回收站 item is the same action as the key. The real-shell test
+**remove from the listing → quiesce live handles → attempt the shell delete → schedule the new target**; inverting the first
+step would make any rescan mid-flight report "the current image was deleted externally", which is misleading. The quiesce
+step is not optional: a live animation session (GIF/WebP/APNG) and a running large-picture build hold handles to the source
+file, and WIC's own decoder handle grants no delete sharing — measured in `image::recycle_share_tests`, renaming a file over
+which an `OnDemand` WIC decoder is still alive fails with `ERROR_SHARING_VIOLATION`. The order itself is encoded in the
+injectable executor `window::recycle_with_quiesce` (quiesce → up to 20 attempts, 25 ms apart), so a call site cannot
+express "recycle without quiescing"; unit tests observe the ordering through the closures without touching the shell.
+The three silence steps themselves now live in one named function, `app::quiesce_delete_target` (generation
+invalidation → cancel pending preloads → cancel the animation session), and a pure default-suite test
+(`quiesce_delete_target_wires_all_three_silence_steps`) pins that a single call performs all three — the executor test
+pins the order, it cannot pin the closure contents. The oversized JPEG/TIFF band scan (`stream::scan_wic_bands`) sits
+inside the same boundary: while its `OnDemand` decoder lives, WIC's internal handle also lacks `DELETE`, so a Delete
+pressed mid-scan converges through generation invalidation ending the scan at band boundaries plus the 20 × 25 ms
+retry window; if one band's `CopyPixels` outlasts that ~500 ms budget, the delete fails safely — the entry is restored
+and rescheduled — and no state corrupts.
+Session file guards therefore open with `FILE_SHARE_READ | FILE_SHARE_DELETE` (constant `image::SOURCE_SHARE_MODE`), which
+still forbids content changes while a handle lives but lets the shell rename or remove the name. After a delete the viewer
+lands on the **next** picture, or on the previous one if the last was deleted (never back to the start), and deleting the
+only picture enters an explicit empty-directory state. A failed recycle restores the entry in place **and re-schedules the
+same picture** (the session was quiesced, so resuming playback is required) so the listing cannot silently lose a file.
+The context menu's 移入回收站 item is the same action as the key. The real-shell test
 `window::tests::release_recycle_removes_a_synthetic_file_without_abort` is marked `#[ignore]`: **the default `cargo test`
 never touches a real file and never writes to the host recycle bin**, and when run explicitly it only handles a synthetic
-file that the test itself created.
+file that the test itself created. The default suite instead pins the mechanism with same-volume renames of temp files it
+created — no recycle bin involved. `show_error` also echoes to stderr, so manual-acceptance console logs keep the code.
 A right click opens a context menu (`WM_CONTEXTMENU` through `CreatePopupMenu`/`AppendMenuW`/`TrackPopupMenu`). Its items come
 from one table, `menu_commands()`, where each row is a command id, a label and an **existing** `WindowAction`; both the
 `WM_COMMAND` route and `TrackPopupMenu`'s return value go through the same `action_for_command` function, so the menu cannot
@@ -236,16 +253,25 @@ bar state segment (the Chinese labels 双线性 and 最近邻) because the switc
 **not** reset when the image changes, so comparing pixels across several pictures is not interrupted. Pixel evidence: with a
 2×2 source magnified 4×, the two modes differ in 48 of 64 pixels, the bilinear side shows 48 grey levels that do not exist in
 the source, the nearest side has zero foreign levels, and at 1:1 the two readbacks are byte-identical across 144 bytes.
-`Ctrl+C` puts the currently displayed decoded image on the clipboard as a 32-bit `CF_DIB` (`WindowAction::CopyImage`).
-It copies the picture, not a screenshot: the checkerboard, the zoom and any display mirror are all excluded. The payload
-is a 40-byte BITMAPINFOHEADER followed by the pixels, with a negative `biHeight` meaning top-down rows, so the pixel bytes
-travel unchanged and no row flipping happens; at 32 bits a `width*4` row is already 4-byte aligned, so no padding is added.
-Alpha keeps the decoder's **premultiplied** semantics — Windows never defined how a 32-bit CF_DIB alpha should be read,
-un-premultiplying needs a lossy division, and it would disagree with what the viewer itself composites on screen; the price
-is that receivers expecting straight alpha see slightly dark translucent edges. When there is nothing to copy (no image up
-yet, a large picture still building, or the cache having dropped those pixels) or another program holds the clipboard, an
-actionable Chinese message appears instead of silently leaving the previous picture there. The test that really touches the
-clipboard is marked `#[ignore]`: **the default `cargo test` never writes to the host clipboard**.
+`Ctrl+C` puts the currently displayed decoded image on the clipboard as the format set mainstream viewers ship —
+`CF_BITMAP`, `CF_DIB` and the registered `"PNG"` format (`WindowAction::CopyImage`). It copies the picture, not a
+screenshot: the checkerboard, the zoom and any display mirror are all excluded. The earlier release shipped only a
+top-down `CF_DIB`; manual acceptance on 2026-12-09 measured exactly the predicted split — Paint pasted it, QQ refused.
+So the DIB now carries the canonical **bottom-up** layout — a 40-byte BITMAPINFOHEADER with positive `biHeight` and rows
+flipped on copy; the HBITMAP is a `CreateDIBSection` filled from those same bytes, so the two bitmap formats are
+pixel-identical by construction — and the
+PNG payload un-premultiplies back to straight alpha, which is what PNG's spec requires (`(c*255 + a/2)/a`, rounding;
+fully transparent pixels become `[0,0,0,0]`, opaque pixels pass through unchanged). The DIB itself keeps the decoder's
+premultiplied semantics — Windows never defined how a 32-bit CF_DIB alpha should be read, and receivers that actually
+want alpha read the PNG format instead. A PNG-encoding failure degrades to the two bitmap formats rather than failing
+the copy. When there is nothing to copy (no image up yet, a large picture still building, or the cache having dropped
+those pixels) or another program holds the clipboard, an actionable Chinese message appears instead of silently leaving
+the previous picture there. The test that really touches the clipboard is marked `#[ignore]`: it reads the `CF_DIB` and
+registered `"PNG"` payloads back byte-for-byte and verifies `CF_BITMAP` is present with a non-null handle (the two bitmap
+formats carry identical pixels by construction, not by read-back). Its section-building guards — header parse, positive
+geometry, payload length, and the `BITMAPINFO` handed to `CreateDIBSection` — are now a pure function
+(`window::clipboard_dib_section_info`) pinned by default-suite tests `clipboard_dib_section_info_pins_bottom_up_geometry`
+and `clipboard_dib_section_info_rejects_bad_inputs`: **the default `cargo test` never writes to the host clipboard**.
 `H` mirrors the current picture along the screen's vertical axis (`WindowAction::FlipHorizontal`), and `R`/`Shift+R`
 turn it 90° clockwise / counter-clockwise (`RotateClockwise` / `RotateCounterClockwise`); the context menu offers the
 same three actions, so a menu row and its key are one meaning, not two. All three are display-only transforms: nothing
