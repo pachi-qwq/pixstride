@@ -195,7 +195,7 @@ enum DoubleClick {
     Next,
     Disabled,
     #[default]
-    ToggleFullscreen,
+    ToggleMaximize,
 }
 
 impl DoubleClick {
@@ -204,7 +204,7 @@ impl DoubleClick {
         Self::Previous,
         Self::Next,
         Self::Disabled,
-        Self::ToggleFullscreen,
+        Self::ToggleMaximize,
     ];
 }
 
@@ -422,8 +422,8 @@ impl InputBindings {
         -(units / 120) as isize
     }
 
-    pub(super) fn double_click_fullscreen(&self) -> bool {
-        self.configuration.double_click == DoubleClick::ToggleFullscreen
+    pub(super) fn double_click_maximize(&self) -> bool {
+        self.configuration.double_click == DoubleClick::ToggleMaximize
     }
 
     pub(super) fn double_click(
@@ -436,7 +436,7 @@ impl InputBindings {
             DoubleClick::ToggleFit => Some(WindowAction::Fit),
             DoubleClick::Previous => Some(WindowAction::NavigateOnce(-1)),
             DoubleClick::Next => Some(WindowAction::NavigateOnce(1)),
-            DoubleClick::Disabled | DoubleClick::ToggleFullscreen => None,
+            DoubleClick::Disabled | DoubleClick::ToggleMaximize => None,
         }
     }
 

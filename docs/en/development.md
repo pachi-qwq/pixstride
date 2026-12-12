@@ -1,6 +1,6 @@
 [English](development.md) | [简体中文](../zh-CN/development.md)
 
-<!-- doc-id: development; revision: 48; status: fullscreen-review -->
+<!-- doc-id: development; revision: 49; status: fullscreen-review -->
 
 # Development status and checks
 
@@ -189,12 +189,12 @@ cargo doc --no-deps --locked
 cargo run --release
 ```
 
-With no argument, the program displays the Stage A generated test textures. Pass one image path to open
+With no argument, the program opens an empty canvas with a gray checkerboard. Pass one image path to open
 JPEG, PNG, BMP, GIF or animated WebP (multi-frame playback, Space to pause/resume, `.`/`,` single-frame stepping), static WebP, ICO or TIFF; `Ctrl+O` opens the native file dialog, Left/Right navigate the current directory,
 `F` selects Fit, and `1` selects 1:1 physical pixels. This branch adds F11 fullscreen toggle and Esc
 fullscreen exit, and the everyday navigation and zoom controls: `Home`/`End` jump to the first and last
 image, `PageUp`/`PageDown` move ten, `+`/`-` step the zoom by 1.25x around the viewport centre, `0`
-resets to Fit, double-click toggles Fit against 1:1, and dropping one image or a folder opens it through
+resets to Fit, double-click maximizes or restores the window by default, and dropping one image or a folder opens it through
 `WM_DROPFILES` (a folder takes the first image in browsing order). The title bar shows
 `file | width×height | zoom% | index/total`, omitting any part that is not known yet.
 While a GIF is playing, Space pauses it and then `.` steps one frame forward, `,` one frame back

@@ -48,14 +48,17 @@ fn release_empty_startup_gpu_pixels() -> Result<()> {
     renderer.draw_content(&shared.current_snapshot())?;
     let pixels = renderer.target_pixels()?;
     assert_eq!(pixels.len(), 128 * 96 * 4);
-    let expected = [38, 38, 38, 255];
-    let different = pixels
-        .chunks_exact(4)
-        .filter(|pixel| *pixel != expected)
-        .count();
-    assert_eq!(different, 0, "空画布包含 {different} 个非背景像素");
+    let mut light_pixels = 0;
+    for (index, pixel) in pixels.chunks_exact(4).enumerate() {
+        let x = index % 128;
+        let y = index / 128;
+        let gray = crate::checker::byte_at(x as f32 + 0.5, y as f32 + 0.5);
+        assert_eq!(pixel, [gray, gray, gray, 255], "空窗像素 ({x}, {y})");
+        light_pixels += usize::from(gray == crate::checker::CHECKER_LIGHT_BYTE);
+    }
+    assert!(light_pixels > 0 && light_pixels < pixels.len() / 4);
     println!(
-        "EMPTY_STARTUP field_pixels={} non_background_pixels={different}",
+        "EMPTY_STARTUP pixels={} light_pixels={light_pixels}",
         pixels.len() / 4
     );
     Ok(())

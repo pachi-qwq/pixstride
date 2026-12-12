@@ -45,7 +45,7 @@ fn quiet(context: &mut WindowContext, loader: &ImageLoader, hwnd: HWND) -> Resul
 }
 
 #[test]
-fn native_background_double_click_changes_fullscreen_and_restores_the_menu() -> Result<()> {
+fn native_canvas_double_click_maximizes_and_restores_with_menu_attached() -> Result<()> {
     let _dpi = window::fullscreen::tests::Dpi::new();
     let (shared, _wake) = tests::test_shared()?;
     let mut context = tests::window_context(shared);
@@ -56,10 +56,13 @@ fn native_background_double_click_changes_fullscreen_and_restores_the_menu() -> 
             assert_ne!(GetClassLongPtrW(hwnd, GCL_STYLE) & CS_DBLCLKS.0 as usize, 0);
             let menu = GetMenu(hwnd);
             assert!(!menu.is_invalid());
+            assert!(!IsZoomed(hwnd).as_bool());
             SendMessageW(hwnd, WM_LBUTTONDBLCLK, Some(WPARAM(1)), Some(LPARAM(0)));
-            assert!(context.fullscreen.is_fullscreen());
-            assert!(GetMenu(hwnd).is_invalid());
+            assert!(IsZoomed(hwnd).as_bool());
+            assert!(!context.fullscreen.is_fullscreen());
+            assert_eq!(GetMenu(hwnd), menu);
             SendMessageW(hwnd, WM_LBUTTONDBLCLK, Some(WPARAM(1)), Some(LPARAM(0)));
+            assert!(!IsZoomed(hwnd).as_bool());
             assert!(!context.fullscreen.is_fullscreen());
             assert_eq!(GetMenu(hwnd), menu);
         }

@@ -263,7 +263,7 @@ fn initialize(dialog: HWND, draft: &Draft) {
             "上一张",
             "下一张",
             "关闭",
-            "切换全屏",
+            "最大化 / 还原窗口",
         ],
     );
     populate(dialog, PAN, ["按住左键", "按住中键", "关闭"]);

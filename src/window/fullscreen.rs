@@ -71,6 +71,10 @@ impl State {
         }
     }
 
+    pub(super) fn is_windowed(self) -> bool {
+        matches!(self.mode, Mode::Windowed)
+    }
+
     #[cfg(test)]
     pub(crate) fn is_fullscreen(self) -> bool {
         matches!(self.mode, Mode::Fullscreen(_))
@@ -96,14 +100,8 @@ pub(super) unsafe fn handle_message(
     // SAFETY: 同一 UI 线程拥有状态，复制不产生跨回调的引用。
     let mode = unsafe { (*context).fullscreen.mode };
     let key = (message == WM_KEYDOWN).then_some(wparam.0 as u16);
-    // SAFETY: 只检查当前窗口的双击设置，借用在切换全屏之前结束。
-    let double_click =
-        message == WM_LBUTTONDBLCLK && unsafe { (*context).input.double_click_fullscreen() };
-    if double_click
-        || key == Some(VK_F11.0)
-        || (key == Some(VK_ESCAPE.0) && !matches!(mode, Mode::Windowed))
-    {
-        if double_click || lparam.0 & (1 << 30) == 0 {
+    if key == Some(VK_F11.0) || (key == Some(VK_ESCAPE.0) && !matches!(mode, Mode::Windowed)) {
+        if lparam.0 & (1 << 30) == 0 {
             // SAFETY: 拖动字段先清空再释放 Capture，不在回调期间保留上下文借用。
             let dragging = unsafe { (*context).drag_position.take().is_some() };
             if dragging {
@@ -111,9 +109,7 @@ pub(super) unsafe fn handle_message(
                 let _ = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture() };
             }
             // SAFETY: 同一窗口和 UI 线程，窗体状态改变时只短暂访问 context。
-            if let Err(error) =
-                unsafe { change(hwnd, context, double_click || key == Some(VK_F11.0)) }
-            {
+            if let Err(error) = unsafe { change(hwnd, context, key == Some(VK_F11.0)) } {
                 eprintln!("全屏切换失败：{error:#}");
             }
         }

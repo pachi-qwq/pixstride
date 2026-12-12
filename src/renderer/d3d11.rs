@@ -778,9 +778,6 @@ impl Renderer {
                 .ClearRenderTargetView(render_target, &CHECKER_CLEAR);
         }
         let tiles = self.tiles.as_ref().filter(|tiles| tiles.active());
-        if tiles.is_none() && self.current_image.is_none() {
-            return Ok(());
-        }
 
         let viewport = D3D11_VIEWPORT {
             TopLeftX: 0.0,
@@ -800,7 +797,7 @@ impl Renderer {
             self.context.OMSetBlendState(&self.blend, None, u32::MAX);
             self.context
                 .IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            // 棋盘与视图无关，图片或瓦片透明处显示屏幕空间棋盘。
+            // 客户区铺满屏幕空间棋盘，空窗和图片透明区都可见。
             self.context
                 .VSSetShader(&self.background_vertex_shader, None);
             self.context

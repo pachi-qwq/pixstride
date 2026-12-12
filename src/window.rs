@@ -46,14 +46,14 @@ use windows::{
             WindowsAndMessaging::{
                 CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW,
                 DefWindowProcW, GWLP_USERDATA, GetClientRect, GetCursorPos, GetWindowLongPtrW,
-                IDC_ARROW, LoadCursorW, PostMessageW, RegisterClassW, SIZE_MINIMIZED,
-                SWP_NOACTIVATE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-                WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
-                WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_INITMENUPOPUP, WM_KEYDOWN, WM_KEYUP,
-                WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK,
-                WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
-                WM_NCDESTROY, WM_PAINT, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW,
-                WS_OVERLAPPEDWINDOW,
+                IDC_ARROW, IsZoomed, LoadCursorW, PostMessageW, RegisterClassW, SC_MAXIMIZE,
+                SC_RESTORE, SIZE_MINIMIZED, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowLongPtrW,
+                SetWindowPos, ShowWindow, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND,
+                WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
+                WM_INITMENUPOPUP, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
+                WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP,
+                WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SIZE,
+                WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
             },
         },
     },
@@ -372,6 +372,25 @@ unsafe extern "system" fn window_proc(
         unsafe { fullscreen::handle_message(hwnd, message, wparam, lparam, context_pointer) }
     {
         return result;
+    }
+
+    // SAFETY: 只读取当前 HWND 的状态，借用在系统处理窗口命令前结束。
+    if message == WM_LBUTTONDBLCLK
+        && unsafe {
+            !(*context_pointer).close_started
+                && (*context_pointer).fullscreen.is_windowed()
+                && (*context_pointer).input.double_click_maximize()
+        }
+    {
+        // SAFETY: HWND 由本线程拥有。系统处理最大化或还原时会同步发出尺寸消息，此处没有持有窗口上下文引用。
+        return unsafe {
+            let command = if IsZoomed(hwnd).as_bool() {
+                SC_RESTORE
+            } else {
+                SC_MAXIMIZE
+            };
+            DefWindowProcW(hwnd, WM_SYSCOMMAND, WPARAM(command as usize), LPARAM(0))
+        };
     }
 
     // SAFETY: 该指针指向 WM_NCCREATE 安装的活动 Box；回调由窗口所属 UI 线程串行执行，不会并发修改它。
