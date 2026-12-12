@@ -1,0 +1,67 @@
+name: Windows package
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/windows-package.yml'
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Windows x64 portable ZIP
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      RUSTFLAGS: -C target-feature=+crt-static
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        run: rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
+      - name: Test Windows x64 release build
+        run: cargo +stable test --release --locked --target x86_64-pc-windows-msvc
+      - name: Build Windows x64 executable
+        run: cargo +stable build --release --locked --target x86_64-pc-windows-msvc
+      - name: Create and verify portable ZIP
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $outputDir = Join-Path $env:RUNNER_TEMP 'pixstride-windows-x64'
+          $zipPath = Join-Path $outputDir 'pixstride-windows-x64.zip'
+          $binary = 'target/x86_64-pc-windows-msvc/release/pixstride.exe'
+          $inputs = @($binary, 'LICENSE-APACHE', 'LICENSE-MIT', 'THIRD-PARTY-NOTICES.txt')
+          New-Item -ItemType Directory -Path $outputDir | Out-Null
+          Compress-Archive -LiteralPath $inputs -DestinationPath $zipPath
+
+          $extracted = Join-Path $env:RUNNER_TEMP 'pixstride-package-verification'
+          Expand-Archive -LiteralPath $zipPath -DestinationPath $extracted
+          $expected = $inputs | ForEach-Object { Split-Path -Leaf $_ }
+          $actual = Get-ChildItem -LiteralPath $extracted -Force | Select-Object -ExpandProperty Name
+          if (Compare-Object $expected $actual) {
+            throw 'Unexpected ZIP contents'
+          }
+          foreach ($file in $inputs) {
+            $copy = Join-Path $extracted (Split-Path -Leaf $file)
+            if ((Get-FileHash -LiteralPath $file).Hash -ne (Get-FileHash -LiteralPath $copy).Hash) {
+              throw "ZIP round-trip changed $file"
+            }
+          }
+
+          $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  pixstride-windows-x64.zip" | Set-Content -LiteralPath (Join-Path $outputDir 'SHA256SUMS') -Encoding ascii
+      - name: Upload ZIP and checksum
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: pixstride-windows-x64-${{ github.sha }}
+          path: ${{ runner.temp }}/pixstride-windows-x64/
+          if-no-files-found: error
+          compression-level: 0
