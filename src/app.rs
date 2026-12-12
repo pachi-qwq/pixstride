@@ -61,6 +61,7 @@ use windows::Win32::{
 use windows::core::w;
 
 const IMAGE_WORKER_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+const LOADING_TITLE_DELAY: Duration = Duration::from_millis(150);
 
 use crate::{
     diagnostics::{self, Counter, ImageTaskTrace, Metric, Metrics},
@@ -1257,6 +1258,7 @@ struct UiNavigation {
     archive_target: Option<usize>,
     directory_order: Option<SortOrder>,
     titled_generation: u64,
+    loading_title_due: Option<Instant>,
     direction: Option<isize>,
     progress_floor: Option<u64>,
 }
@@ -1555,8 +1557,15 @@ pub(crate) fn run() -> Result<()> {
         }
         let timeout = loader_shutdown_started
             .map(remaining_worker_shutdown_ms)
+            .or_else(|| {
+                context.navigation.loading_title_due.map(|due| {
+                    due.saturating_duration_since(Instant::now())
+                        .as_millis()
+                        .max(1) as u32
+                })
+            })
             .unwrap_or(INFINITE);
-        // SAFETY: 事件句柄在所属线程停止前保持有效；运行时等待事件，关闭期只等待剩余宽限时间。
+        // SAFETY: 事件句柄在所属线程停止前保持有效；超时仅用于刷新加载提示或结束关闭宽限期。
         let result =
             unsafe { MsgWaitForMultipleObjects(Some(&handles), false, timeout, QS_ALLINPUT) };
         let signaled_target = if result.0 < WAIT_OBJECT_0.0 + handles.len() as u32 {
@@ -1647,6 +1656,10 @@ pub(crate) fn run() -> Result<()> {
             _ => {}
         }
 
+        if !context.close_started {
+            refresh_loading_title(&mut context, hwnd, Instant::now());
+        }
+
         if context.close_started && !loader_stop_sent {
             loader.request_stop();
             loader_stop_sent = true;
@@ -1726,6 +1739,7 @@ fn request_open(
     context.navigation.directory_order = None;
     context.navigation.current_path = Some(path.clone());
     context.navigation.pending_steps = 0;
+    context.navigation.loading_title_due = None;
     context.navigation.requested_at = Some(Instant::now());
     context
         .shared
@@ -2001,6 +2015,7 @@ fn locate_image(context: &mut WindowContext, loader: &ImageLoader, request: Loca
     stop_navigation(context, loader);
     let navigation = &mut context.navigation;
     navigation.generation = navigation.generation.wrapping_add(1).max(1);
+    navigation.loading_title_due = None;
     navigation.pending_steps = 0;
     context.shared.set_image_generation(navigation.generation);
     context.shared.cancel_pending_preloads();
@@ -2254,19 +2269,47 @@ fn refresh_presented_title(context: &mut WindowContext, hwnd: windows::Win32::Fo
     if let Some(path) = context.navigation.current_path.as_ref() {
         refresh_image_title(context, hwnd, path);
         context.navigation.titled_generation = generation;
+        context.navigation.loading_title_due = None;
     }
 }
 
-/// 用当前视图与导航状态刷新标题；拿不到尺寸或目录时退回文件名，不做假数据。
-fn refresh_image_title(
-    context: &WindowContext,
+fn refresh_loading_title(
+    context: &mut WindowContext,
     hwnd: windows::Win32::Foundation::HWND,
-    path: &std::path::Path,
+    now: Instant,
 ) {
-    let (size, zoom) = context.shared.image_geometry(context.navigation.generation);
-    let zoom = zoom.unwrap_or(1.0);
-    let size = size.unwrap_or((0, 0));
-    let (file_name, position) = if let Some(archive) = context.navigation.archive.as_ref() {
+    if context
+        .navigation
+        .loading_title_due
+        .is_none_or(|due| now < due)
+    {
+        return;
+    }
+    context.navigation.loading_title_due = None;
+    let presented = context
+        .shared
+        .metrics
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .presented_generation();
+    if presented == context.navigation.generation {
+        return;
+    }
+    if let Some(path) = context.navigation.current_path.as_ref() {
+        let (file_name, position) = image_title_location(context, path);
+        let mut title = format!("正在加载：{file_name}");
+        if let Some((index, count)) = position {
+            title.push_str(&format!(" | {index}/{count}"));
+        }
+        set_window_title(hwnd, &title);
+    }
+}
+
+fn image_title_location(
+    context: &WindowContext,
+    path: &std::path::Path,
+) -> (String, Option<(usize, usize)>) {
+    if let Some(archive) = context.navigation.archive.as_ref() {
         let entry = &archive.reader.entries()[archive.index];
         let book = archive
             .reader
@@ -2289,7 +2332,19 @@ fn refresh_image_title(
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
         (name, position)
-    };
+    }
+}
+
+/// 用当前视图与导航状态刷新标题；拿不到尺寸或目录时退回文件名。
+fn refresh_image_title(
+    context: &WindowContext,
+    hwnd: windows::Win32::Foundation::HWND,
+    path: &std::path::Path,
+) {
+    let (size, zoom) = context.shared.image_geometry(context.navigation.generation);
+    let (file_name, position) = image_title_location(context, path);
+    let zoom = zoom.unwrap_or(1.0);
+    let size = size.unwrap_or((0, 0));
     let state = title_state(context);
     set_window_title(
         hwnd,
@@ -2398,6 +2453,7 @@ fn delete_current_image(
                     context.navigation.directory = None;
                     context.navigation.current_path = None;
                     context.navigation.requested_at = None;
+                    context.navigation.loading_title_due = None;
                     set_window_title(hwnd, "目录已空：最后一张图片已移入回收站");
                 }
             }
@@ -2534,7 +2590,13 @@ fn schedule_selection(context: &mut WindowContext, loader: &ImageLoader, path: P
     context.navigation.generation = context.navigation.generation.wrapping_add(1).max(1);
     context.shared.cancel_pending_preloads();
     context.navigation.current_path = Some(path.clone());
-    context.navigation.requested_at = Some(Instant::now());
+    let requested_at = Instant::now();
+    context.navigation.requested_at = Some(requested_at);
+    // 连按可以换掉目标，提示仍按第一次等待计时。
+    context
+        .navigation
+        .loading_title_due
+        .get_or_insert(requested_at + LOADING_TITLE_DELAY);
     context.shared.set_navigation_generation(
         context.navigation.generation,
         context.navigation.progress_floor,
@@ -2548,7 +2610,7 @@ fn schedule_selection(context: &mut WindowContext, loader: &ImageLoader, path: P
     loader.request_identity(
         context.navigation.generation,
         path,
-        context.navigation.requested_at.unwrap_or_else(Instant::now),
+        requested_at,
         preloads,
         context.navigation.progress_floor,
     );
@@ -2608,7 +2670,6 @@ fn process_gpu_probe_reply(
                 && context.navigation.current_path.as_deref() == Some(path.as_path())
             {
                 context.navigation.fallback = None;
-                refresh_image_title(context, hwnd, path.as_ref());
                 loader.request_preloads(
                     generation,
                     context
@@ -2711,21 +2772,6 @@ fn process_loader_messages(
                         context
                             .shared
                             .set_image(generation, image, requested_at, cpu_cache_hit);
-                        if target {
-                            refresh_image_title(context, hwnd, path.as_ref());
-                        } else if let Some(target_path) = context.navigation.current_path.as_ref() {
-                            set_window_title(
-                                hwnd,
-                                &format!(
-                                    "{} | 正在加载：{}",
-                                    path.display(),
-                                    target_path
-                                        .file_name()
-                                        .unwrap_or_default()
-                                        .to_string_lossy()
-                                ),
-                            );
-                        }
                     }
                     Err(error) => {
                         if !target {
@@ -2748,7 +2794,9 @@ fn process_loader_messages(
                 if context.shared.is_image_generation_current(generation) {
                     diagnostics::cold_start_mark("large_route");
                     context.navigation.fallback = None;
-                    set_window_title(hwnd, "正在检查大图缓存；可切换图片或关闭窗口");
+                    context.navigation.loading_title_due = None;
+                    let (file_name, _) = image_title_location(context, &path);
+                    set_window_title(hwnd, &format!("正在检查大图缓存：{file_name}"));
                     context.shared.request_large(crate::large::worker::Request {
                         generation,
                         path,
@@ -2798,7 +2846,9 @@ fn process_loader_messages(
                         }
                         if let Some(directory) = context.navigation.directory.as_ref() {
                             loader.request_preloads(generation, directory.neighbors());
-                            refresh_image_title(context, hwnd, directory.current());
+                            if context.navigation.titled_generation == generation {
+                                refresh_image_title(context, hwnd, directory.current());
+                            }
                         }
                     }
                     Err(error) => {
@@ -2865,6 +2915,7 @@ fn show_non_modal_error(hwnd: windows::Win32::Foundation::HWND, message: &str) {
 }
 
 fn restore_navigation(context: &mut WindowContext, hwnd: windows::Win32::Foundation::HWND) {
+    context.navigation.loading_title_due = None;
     if let Some(PreviousSelection {
         path,
         directory,
