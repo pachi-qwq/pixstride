@@ -322,7 +322,12 @@ fn start_read(dialog: HWND, session: &mut Session) {
 
 const WM_APP_EXIF: u32 = WM_USER + 0x62;
 
-/// 临时诊断输出（提交前删除）：`PIXSTRIDE_INFO_TRACE` 指到哪个文件就追加到哪。
+/// 诊断输出：`PIXSTRIDE_INFO_TRACE` 指到哪个文件就追加到哪，没设这个环境变量时零开销直接返回。
+///
+/// 保留它的理由不是"以后再删"：这个窗口的三类问题（翻页没生效、行高与列宽算错、后台结果
+/// 代际不匹配）在屏幕上全都表现为"看着像没画"，只有把 `WM_COMMAND` 的通知码、`LB_GETCOUNT`
+/// 与算出的几何打出来才能分清是被吞了还是没重画。今晚就是靠它把两条"缺陷"判成量具错误。
+/// 写日志的失败一律忽略——诊断通道坏掉不能影响窗口本身。
 fn trace(text: &str) {
     let Ok(path) = std::env::var("PIXSTRIDE_INFO_TRACE") else {
         return;
