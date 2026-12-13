@@ -65,7 +65,8 @@ use windows::{
                 WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
                 WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
                 WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOMMAND,
-                WM_SYSKEYDOWN, WM_THEMECHANGED, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+                WM_SYSKEYDOWN, WM_THEMECHANGED, WM_TIMER, WNDCLASSW, WS_CLIPCHILDREN,
+                WS_OVERLAPPEDWINDOW,
             },
         },
     },
@@ -235,6 +236,10 @@ pub(crate) fn create_main_window(context: &mut Box<WindowContext>) -> Result<HWN
     // SAFETY: None 表示加载 IDC_ARROW 标识的系统光标资源；该资源不依赖调用方缓冲区或短期句柄。
     let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.context("加载系统箭头光标失败")?;
     let window_class = WNDCLASSW {
+        // WS_CLIPCHILDREN 是画布反馈层能不能被看见的关键一位：主窗口客户区由 D3D11 交换链覆盖
+        // 整幅绘制，少了这一位，Present 与擦背景都会直接盖在反馈层的子窗口上——按钮作为窗口
+        // 存在、IsWindowVisible 为真、矩形也在客户区内，但画面上永远看不到（实测 style 里
+        // 这一位是 0，播放条三颗按钮 620/621/622 全部隐形）。
         style: CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW,
         lpfnWndProc: Some(window_proc),
         hInstance: instance,
@@ -274,7 +279,12 @@ pub(crate) fn create_main_window(context: &mut Box<WindowContext>) -> Result<HWN
             Default::default(),
             class_name,
             w!("Pixstride"),
-            WS_OVERLAPPEDWINDOW,
+            // WS_CLIPCHILDREN 必须挂在**窗口**样式上，不是窗口类样式：塞进 `WNDCLASSW.style`
+            // 会让 RegisterClassW 直接返回 ERROR_INVALID_PARAMETER(0x80070057)，应用起不来
+            // （我踩过，实测退出码 1 + "注册 Win32 窗口类失败"）。
+            // 少了这一位，画布的 D3D11 交换链整幅覆盖客户区时会盖掉反馈层子窗口：按钮作为窗口
+            // 存在、IsWindowVisible 为真、矩形在客户区内，但画面上永远看不到。
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             x,
             y,
             width,
