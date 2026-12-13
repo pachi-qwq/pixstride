@@ -1,62 +1,70 @@
-//! 设置窗口：外观和语言 / 浏览习惯 / 默认应用（定稿规格 §7、§8）。
+//! 设置窗口：外观和语言 / 浏览习惯 / 默认应用。
 //!
 //! 形态：全项目只有这一个设置窗口。三个入口（菜单条「设置」、Alt+S、画布入口）在 `src/app.rs`
 //! 汇聚成 `WindowAction::OpenSettings` 后调用 [`show`]，不存在第二种窗口或第二种形态。
 //!
-//! 生效时机：窗口里**没有「确定」按钮**。主题、语言与四个偏好项一改动就立刻写盘并自绘本窗口，
-//! 关掉窗口也不回滚。返回值只用于告知主控哪些「跨窗口影响」需要落地（主窗口菜单与标题、
-//! 画布渲染快照，以及要不要接着开键鼠对话框——两层模态嵌套会把看图本身挡住）。
+//! 生效时机：窗口里**没有「确定」按钮**。主题、语言、四个偏好勾选与「到目录首尾时」那三颗单选，
+//! 一改动就立刻写盘并自绘本窗口，关掉窗口也不回滚。首尾做法不进 [`SettingsOutcome`]：
+//! `src/window/boundary.rs` 每次弹窗前自己 `Preferences::load()`，没有第二个持有者要通知。
+//! 返回值只用于告知主控哪些「跨窗口影响」需要落地（主窗口菜单与标题、画布渲染快照，
+//! 以及要不要接着开键鼠对话框——两层模态嵌套会把看图本身挡住）。
 //!
 //! 线程归属：窗口过程、`Surface`、`ResolvedAppearance` 一律只在 UI 线程。默认应用页的归属查询
 //! 可能慢（注册表 + shell 解析），放到一次性后台线程执行，结果用 `PostMessageW` 送回对话框；
 //! 那条线程只持有窗口句柄的数值副本，不碰任何对话框状态，投递前先判活。
 //!
-//! 排版：模板只负责建控件——控件类、样式、以及按创建顺序排好的 Tab 环，坐标不当真。真实位置与
+//! 排版：照 Directory Opus 那类设置页的硬规矩排——同类项成组、组有半粗标题、一行一个决定、
+//! 说明缩进到它那一行的值列、页脚一条带放实测宽度的按钮，组间只留白不画线（细则见下面的排版段）。
+//! 模板只负责建控件——控件类、样式、以及按创建顺序排好的 Tab 环，坐标不当真。真实位置与
 //! 尺寸在 `WM_INITDIALOG`（字体应用之后）按三页各自的 DIP 几何表做一次 `SetWindowPos` 落位，
 //! 换算只走一次 `px = dip * dpi / 96`（`dpi` 取 `GetDpiForWindow`，取不到按 96），此后不再二次
-//! 缩放；窗口高度随页走。排版逻辑（三页导航、每页分组顺序、行节奏、说明位置、按钮落位）照稿子 §7，
-//! 尺寸与颜色跟原生走：字号交给系统消息字体，层级靠加粗与行距，行高用实测字高加原生留白。
+//! 缩放；窗口高度随页走，每页高度由正文最后一段的下边界推出，不是先定框再把内容吊进去。
+//! 字号交给系统消息字体，层级只靠加粗与间距（同 `src/window/info.rs`）。
 //!
-//! 颜色：本文件不出现任何硬编码色值，取色全部走 `Palette` 角色 + `Surface` 的六类着色消息。
-//! 高对比度下 `hint == text` 由 `src/theme.rs` 保证，次要说明因此不会靠变灰表达。
+//! 颜色：本文件不出现任何硬编码色值，取色全部走 `Palette` 角色 + `Surface` 的六类着色消息，
+//! 自绘的那条页脚分隔线也一样走 `palette.divider`。高对比度下 `hint == text` 由 `src/theme.rs`
+//! 保证，次要说明因此不会靠变灰表达。
 
 use std::ffi::c_void;
 
 use windows::Win32::{
     Foundation::{COLORREF, HWND, LPARAM, RECT, SIZE, WPARAM},
     Graphics::Gdi::{
-        CreateFontIndirectW, DeleteObject, GetDC, GetObjectW, GetTextExtentPoint32W, HDC, HFONT,
-        HGDIOBJ, InvalidateRect, LOGFONTW, ReleaseDC, SelectObject, SetTextColor,
+        BeginPaint, CreateFontIndirectW, CreateSolidBrush, DT_CALCRECT, DT_EDITCONTROL,
+        DT_NOPREFIX, DT_WORDBREAK, DeleteObject, DrawTextW, EndPaint, FillRect, GetDC, GetObjectW,
+        GetTextExtentPoint32W, HDC, HFONT, HGDIOBJ, InvalidateRect, LOGFONTW, PAINTSTRUCT,
+        ReleaseDC, SelectObject, SetTextColor,
     },
     UI::{
         Controls::{BST_CHECKED, BST_UNCHECKED},
         HiDpi::GetDpiForWindow,
         Input::KeyboardAndMouse::SetFocus,
         WindowsAndMessaging::{
-            BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, CB_ADDSTRING,
-            CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST,
-            EndDialog, GWLP_USERDATA, GetClientRect, GetDlgCtrlID, GetDlgItem, GetWindowLongPtrW,
-            GetWindowRect, IDCANCEL, IsWindow, LB_ADDSTRING, LB_GETCURSEL, LB_GETITEMHEIGHT,
-            LB_RESETCONTENT, LB_SETCURSEL, LBN_DBLCLK, LBN_SELCHANGE, LBS_NOINTEGRALHEIGHT,
-            LBS_NOTIFY, MSG, PM_REMOVE, PeekMessageW, PostMessageW, SW_HIDE, SW_SHOW,
-            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendDlgItemMessageW, SendMessageW,
-            SetDlgItemTextW, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
-            WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORDLG, WM_CTLCOLOREDIT,
-            WM_CTLCOLORLISTBOX, WM_CTLCOLORMSGBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_GETFONT,
-            WM_INITDIALOG, WM_SETFONT, WM_USER, WS_BORDER, WS_TABSTOP, WS_VSCROLL,
+            BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON,
+            BS_DEFPUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL,
+            CBN_SELCHANGE, CBS_DROPDOWNLIST, EndDialog, GWLP_USERDATA, GetClientRect, GetDlgCtrlID,
+            GetDlgItem, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+            IDCANCEL, IsWindow, LB_ADDSTRING, LB_GETCURSEL, LB_GETITEMHEIGHT, LB_RESETCONTENT,
+            LB_SETCURSEL, LBN_DBLCLK, LBN_SELCHANGE, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, MSG,
+            PM_REMOVE, PeekMessageW, PostMessageW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOZORDER, SendDlgItemMessageW, SendMessageW, SetDlgItemTextW, SetWindowLongPtrW,
+            SetWindowPos, SetWindowTextW, ShowWindow, WM_ACTIVATE, WM_CLOSE, WM_COMMAND,
+            WM_CTLCOLORBTN, WM_CTLCOLORDLG, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORMSGBOX,
+            WM_CTLCOLORSTATIC, WM_DESTROY, WM_GETFONT, WM_INITDIALOG, WM_PAINT, WM_SETFONT,
+            WM_USER, WS_BORDER, WS_GROUP, WS_TABSTOP, WS_VSCROLL,
         },
     },
 };
 
 use crate::{
     i18n::{self, TextKey, WideString, t},
-    page_text::{PageKey, p},
-    settings::{Preference, Preferences},
+    page_text::{PageKey, formatted, p},
+    settings::{BoundaryMode, Preference, Preferences},
     theme::{self, LanguageChoice, ResolvedAppearance, ThemeMode},
     window::{
         associations::{self, AssociationProbe},
         dialog_template::{BUTTON, COMBOBOX, DialogTemplate, LISTBOX, STATIC},
-        surface::Surface,
+        surface::{self, Surface},
     },
 };
 
@@ -107,7 +115,14 @@ pub(crate) fn show(owner: HWND, preferences: &mut Preferences) -> anyhow::Result
 }
 
 // ---------------------------------------------------------------------------
-// 排版（DESIGN-SPEC §7：外壳 630 宽、左导航 135、正文内边距 17×19、行两端对齐）
+// 排版：照 Directory Opus 那类设置页的硬规矩排，不靠装饰
+//
+// 五条规矩贯穿三页：
+// 1. 同类项成组，组有半粗标题；组间只靠「留白 + 组标题」分隔，不画线（画线与留白二选一）。
+// 2. 一行一个决定：标签列左对齐到正文左边界，控件左边界统一落在值列（`CONTROL_X_DIP`）。
+// 3. 说明文字缩进到它所解释那一行的值列起点、跟它贴着，不顶到最左变成孤立段落。
+// 4. 页脚是一条带：1px 分隔线加右侧按钮，按钮宽按 `GetTextExtentPoint32W` 实测，不做等宽大方块。
+// 5. 没有用途的面板和小字一律删掉；同一句提示只说一处。
 //
 // 口径：模板只负责「建出控件」——控件类、样式、以及按创建顺序排好的 Tab 环，坐标一律不当真。
 // 真实落位在 `WM_INITDIALOG`（字体应用之后）做一次 `SetWindowPos`：三页各有一张 DIP 几何表，
@@ -115,71 +130,85 @@ pub(crate) fn show(owner: HWND, preferences: &mut Preferences) -> anyhow::Result
 // 上一版把像素折成对话框单位（`dlu`）交给模板排版，而对话框单位取决于模板字体的真实基准，
 // 168 DPI 下基准与假设的 8 单位/像素不符，整套几何被统一拉伸。那条换算已删除，不留两套口径。
 //
-// 尺寸跟原生走、排版逻辑跟稿子走：三页的分组顺序、行节奏、说明文字位置、按钮落位照 §7，
-// 行高用实测字高 + 原生留白，字号一律交给系统消息字体，层级靠加粗与间距（同 `src/window/info.rs`）。
+// 尺寸跟原生走、排版逻辑跟规矩走：行高用实测字高 + 原生留白，字号一律交给系统消息字体，
+// 层级只靠加粗与间距（同 `src/window/info.rs`）；说明折几行、按钮多宽都从窗口真正在用的字体上量。
 // ---------------------------------------------------------------------------
 
-/// 稿子 §7 的外壳宽（DIP）。
+/// 外壳宽（DIP）。
 const SHEET_WIDTH_DIP: i32 = 630;
 /// 左导航宽（DIP）。稿子是 135，但那是 `Appearance & language` 的宽度；本页文案写成
 /// `Appearance and language`（实测 139 DIP），照 135 摆会把第一项截成「Appearance and languag」。
 /// 导航宽属于「尺寸跟原生走」那一档，这里让文案而不是画布说话，取 150。
 const NAV_WIDTH_DIP: i32 = 150;
-/// 正文左右内边距（稿子 `.pref-content` 的 19px）。
+/// 正文左右内边距。
 const CONTENT_PAD_DIP: i32 = 19;
 /// 正文上边距（稿子 17px；原生没有自绘标题栏那一行，收到 14）。
 const CONTENT_TOP_DIP: i32 = 14;
-/// 分组之间的空档（稿子 `h3 { margin-bottom: 12px }`，按原生观感收到 8）。
+/// 组与组之间的空档。组间**只**靠这一段留白加上下组的标题分隔，不再画线（画线和留白二选一）。
 const BLOCK_DIP: i32 = 8;
-/// 行内上下留白（稿子 `.pref-row { padding: 10px 0 }` 折到单侧 9）。
+/// 行内上下留白：行高 = 实测字高 + 这一档，三页共用同一个数，翻页时行节奏不跳。
 const ROW_GAP_DIP: i32 = 9;
-/// 页脚带高度：关闭按钮 + 上下留白。
+/// 标题（页标题与组标题）与它管的第一行之间的留白。比行距小，标题就贴着它那一组。
+const HEAD_GAP_DIP: i32 = 6;
+/// 说明行下缘与下一行之间的留白（等于行距，说明因此不算「多出来的一段」而是它那一行的延续）。
+const NOTE_TAIL_DIP: i32 = ROW_GAP_DIP;
+/// 动作按钮下缘与紧随说明之间的留白：说明要贴着它能行动的地方，这里 6 DIP。
+const BUTTON_TAIL_DIP: i32 = 6;
+/// 正文最后一段到页脚分隔线之间的留白（DIP）。加上说明自带的那档行内留白（9），
+/// 文字下缘到分隔线实测 21 DIP 一档——验收要求这段 ≤ 24 DIP，留白常数再大就会超。
+const FOOT_TOP_PAD_DIP: i32 = 8;
+/// 页脚带高度：分隔线以下放按钮，按钮垂直居中，上下各留一半。
 const FOOT_H_DIP: i32 = 46;
 /// 原生按钮高与下拉选择行高（DIP）。
 const CONTROL_H_DIP: i32 = 24;
-/// 控件列宽（稿子 `max-width:57%` × 正文 457 ≈ 260）。
-const CONTROL_W_DIP: i32 = 260;
-/// 标签列与控件列的间隙（稿子 `.pref-row { gap: 12px }`）。
+/// 值列宽（DIP）。标签列实测最长文案 90（`Display language`）留到 130，其余给值列：
+/// 下拉、勾选、说明行、归属表都以这条竖线为左边界，说明折行也就落在 300 DIP 里。
+const CONTROL_W_DIP: i32 = 300;
+/// 标签列与值列的间隙。
 const COL_GAP_DIP: i32 = 12;
 /// 同一行里两个控件之间的间隙（DIP）。
 const WIDE_GAP_DIP: i32 = 10;
-/// 页脚「关闭」宽度（DIP）。
-const CLOSE_W_DIP: i32 = 88;
-/// 普通动作按钮的宽度（DIP）。按最长文案取（「Confirm in Windows…」116、「Keyboard and mouse…」120
-/// 再加左右留白），而不是把按钮拉成控件列那么宽——260 宽的「关闭」式大按钮是网页腔，不是原生腔。
-const ACTION_W_DIP: i32 = 150;
-/// 短动作按钮（「重新查询 / Check again」64 DIP + 留白）。
-const SHORT_W_DIP: i32 = 110;
-/// 右键入口两个动词按钮的宽度（DIP）：「移除入口 / Remove entry」实测 73。
-const ENTRY_W_DIP: i32 = 96;
-const REMOVE_ENTRY_W_DIP: i32 = 116;
-/// 右键入口那一行左侧说明文字的宽度（DIP，实测 161）。
-const ENTRY_LABEL_W_DIP: i32 = 175;
+/// 按钮左右各留的内边距，与 Windows 原生按钮同量级（同 `src/window/boundary.rs`）。
+const BUTTON_PAD_DIP: i32 = 14;
+/// 按钮的最小宽度：文案再短也不缩成小方块（同 `src/window/boundary.rs` 的 64）。
+const BUTTON_MIN_DIP: i32 = 64;
+/// 勾选框 / 单选圆点连同它前面的留白占掉的宽度（DIP，同 `src/window/boundary.rs` 的 22 一档）。
+/// 用它把「自带文案」那一列的起点算准，行宽才不会把文案截掉。
+const BULLET_DIP: i32 = 22;
+/// 列表边框与行文字之间的内缩（DIP）：列头要跟列表里的行文字对齐，不是跟列表控件的左边对齐。
+const LIST_TEXT_INSET_DIP: i32 = 3;
+/// 列表行里后缀列的字符数（含补齐用的空格，见 [`row_text`]）。列头的「打开方式」要落在这段之后。
+const EXTENSION_COLUMN_CHARS: usize = 9;
 /// 列表/下拉边框占掉的那一档（DIP），给滚动条与描边留余量。
 const LIST_FRAME_DIP: i32 = 6;
 /// 量不到字体时的兜底制式（DIP）：96 DPI 下系统消息字体的常规字高与列表行高。
 const FALLBACK_LINE_DIP: i32 = 16;
 const FALLBACK_ITEM_DIP: i32 = 18;
 
-/// 正文左边界：导航列之后再加一份内边距。
+/// 正文左边界：导航列之后再加一份内边距。标题（页标题与组标题）贴这条线。
 const CONTENT_X_DIP: i32 = NAV_WIDTH_DIP + CONTENT_PAD_DIP;
 /// 正文宽度。
 const CONTENT_W_DIP: i32 = SHEET_WIDTH_DIP - CONTENT_X_DIP - CONTENT_PAD_DIP;
-/// 控件列左边界（右对齐）。
+/// 值列左边界：同页所有行的控件与说明都从这条竖线起（一行一个决定，两列各自成线）。
 const CONTROL_X_DIP: i32 = SHEET_WIDTH_DIP - CONTENT_PAD_DIP - CONTROL_W_DIP;
 /// 标签列宽度。
 const LABEL_W_DIP: i32 = CONTROL_X_DIP - COL_GAP_DIP - CONTENT_X_DIP;
 /// 正文右边界。
 const RIGHT_EDGE_DIP: i32 = SHEET_WIDTH_DIP - CONTENT_PAD_DIP;
 
-/// 稿子「默认应用」页的样稿高度。实现按实测字高排版，这个数只当模板的占位尺寸用。
-const DESIGN_DEFAULTS_DIP: i32 = 341;
-/// 稿子的两档样稿高度与允许偏差（百分比）。布局是量出来的、不是照抄稿子的，
-/// 所以它们只在单测里钉住「别把窗口做跑偏」（±12%）。
+/// 三页各自的高度锚点（DIP）与允许偏差（百分比）。版式按实测字高与实测文案折行推出来，
+/// 这三个数是「这一版排到什么」的记录，不是画布上的样稿；用例拿它钉住别把窗口做跑偏。
+/// 默认应用页那一档还被 [`template`] 当占位高度用，所以它不带 `cfg(test)`。
 #[cfg(test)]
-const DESIGN_APPEARANCE_DIP: i32 = 286;
+const DESIGN_APPEARANCE_DIP: i32 = 264;
+#[cfg(test)]
+const DESIGN_BROWSING_DIP: i32 = 462;
+const DESIGN_DEFAULTS_DIP: i32 = 565;
 #[cfg(test)]
 const DESIGN_TOLERANCE: i32 = 12;
+#[cfg(test)]
+/// 内容底部到页脚分隔线的空白上限（DIP）——验收判据同一条，写进用例免得靠肉眼复查。
+const MAX_BOTTOM_GAP_DIP: i32 = 24;
 
 /// 模板阶段的占位矩形：控件先建在左上角同一块小格子里，位置完全交给 [`relayout`]。
 /// 这里刻意不给每页真实坐标——模板里的 DLU 取决于模板字体的真实基准，拿它排版就是上一版的坑。
@@ -202,9 +231,42 @@ fn window_dpi(dialog: HWND) -> i32 {
     unsafe { GetDpiForWindow(dialog) }.max(96) as i32
 }
 
+/// 版式必须从窗口自己身上量的三样东西，量完立刻折成 DIP 交给纯排版函数。
+///
+/// 为什么不能写死：同一句说明，中文在值列里折一行、英文折两行；按钮按最长文案留宽就会把
+/// 「关闭」做成大方块；列头「打开方式」要落在列表里归属文字的起点，那一段又取决于后缀列的
+/// 字符宽。这三个数都跟当前语言、当前字体绑定，只有窗口知道。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Probe {
+    /// 每条说明在它那一列的宽度里实际折成几行（按控件号查，查不到按一行）。
+    notes: Vec<(u16, i32)>,
+    /// 每个控件自带文案的单行宽度（DIP，按控件号查，查不到按最小宽度处理）。
+    captions: Vec<(u16, i32)>,
+    /// 归属列表里「打开方式」那一列的起点，从列表行文字的左边界算起（DIP）。
+    owner_indent: i32,
+}
+
+impl Probe {
+    fn note_lines(&self, id: u16) -> i32 {
+        self.notes
+            .iter()
+            .find(|(probe_id, _)| *probe_id == id)
+            .map_or(1, |(_, lines)| *lines)
+            .max(1)
+    }
+
+    fn caption(&self, id: u16) -> i32 {
+        self.captions
+            .iter()
+            .find(|(probe_id, _)| *probe_id == id)
+            .map_or(0, |(_, width)| *width)
+            .max(0)
+    }
+}
+
 /// 一次实测推出的排版制式，全部以 DIP 记。像素只在这里出现一次（量完立刻折回 DIP），
 /// 落位时再由 [`sc`] 乘回 DPI，因此不存在第二次缩放。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Metrics {
     /// 正文行高（对话框字体的实测字高）。
     line: i32,
@@ -214,6 +276,8 @@ struct Metrics {
     item: i32,
     /// 归属列表装下全部后缀所需的高度。
     list: i32,
+    /// 折行数、文案宽与列位置这些只能现场量的东西。
+    probe: Probe,
 }
 
 impl Metrics {
@@ -222,6 +286,33 @@ impl Metrics {
     fn combo_drop(&self, items: usize) -> i32 {
         items.max(1) as i32 * self.item + LIST_FRAME_DIP
     }
+
+    /// 说明行的高度：实测折行数 × 字高。量不到就按一行给——宁可让下一行躲远一点，也不压字。
+    fn note_h(&self, id: u16) -> i32 {
+        self.probe.note_lines(id) * self.line
+    }
+
+    /// 动作按钮的宽度：实测文案 + 左右内边距，不小于最小宽度，也不超过值列（超了就该改文案）。
+    fn button_w(&self, id: u16) -> i32 {
+        // 上下限是常数关系（64 < 300），clamp 不会 panic。
+        (self.probe.caption(id) + 2 * BUTTON_PAD_DIP).clamp(BUTTON_MIN_DIP, CONTROL_W_DIP)
+    }
+
+    /// 勾选行的行宽：圆点/方框连同它前面的留白，再加实测文案，封顶在值列里。
+    /// 不给整列宽是为了让点击区贴着文案——值列右侧那一段空白不属于这一行。
+    fn option_w(&self, id: u16) -> i32 {
+        (BULLET_DIP + self.probe.caption(id) + 2).min(CONTROL_W_DIP)
+    }
+
+    /// 「打开方式」列头相对值列的位置。取「后缀列实测宽」与「格式列头宽 + 间隙」里更宽的
+    /// 那个，保证列头既不截字也不与第一个列头压格。
+    fn owner_x(&self) -> i32 {
+        LIST_TEXT_INSET_DIP
+            + self
+                .probe
+                .owner_indent
+                .max(self.probe.caption(COL_FORMAT) + 6)
+    }
 }
 
 /// 把实测到的像素制式折成 DIP 制式。像素只在这一步进布局，折回 DIP 之后只剩整数乘除，
@@ -229,7 +320,7 @@ impl Metrics {
 ///
 /// 向上取整（[`dip_up`]）用在这里：字高少让一像素，行文字就被裁；列表少让一像素，
 /// 第 11 行就退化成滚动条。
-fn metrics_from_px(dpi: i32, line_px: i32, item_px: i32) -> Metrics {
+fn metrics_from_px(dpi: i32, line_px: i32, item_px: i32, probe: Probe) -> Metrics {
     let line = if line_px > 0 {
         dip_up(line_px, dpi)
     } else {
@@ -247,33 +338,114 @@ fn metrics_from_px(dpi: i32, line_px: i32, item_px: i32) -> Metrics {
         item: dip_up(item_px, dpi),
         // 整段一次折算再补边框：逐行取整会把 11 行顶高出一截空白。
         list: dip_up(rows * item_px, dpi) + LIST_FRAME_DIP,
+        probe,
     }
 }
 
-/// 量一次排版制式。字高与列表行高都从窗口自己的字体和控件上读，不猜常量：
-/// 猜错就会在行数明明装得下时多挂一根滚动条，或者把第 11 行裁掉半行。
+/// 要实测折行的说明控件。它们全都落在值列（[`CONTROL_X_DIP`]）到正文右边界之间，
+/// 所以量高度用的宽度就是 [`CONTROL_W_DIP`]——落位与测量共用这一个数，不会两处各算一套。
+const NOTE_IDS: &[u16] = &[
+    LANGUAGE_NOTE,
+    ACCENT_NOTE,
+    NATIVE_NOTE,
+    NEAREST_NOTE,
+    FILTER_NOTE,
+    READONLY_NOTE,
+    ASSOC_STATUS,
+    EXPLORER_STATUS,
+];
+
+/// 要实测单行文案宽的控件：按钮用它定宽，勾选与单选用它定行宽。
+const CAPTION_IDS: &[u16] = &[
+    CLOSE_ID,
+    INPUT_BUTTON,
+    CONFIRM_WINDOWS,
+    REQUERY,
+    EXPLORER_ADD,
+    EXPLORER_REMOVE,
+    FILTER_OTHER,
+    PREF_REMEMBER,
+    PREF_NATIVE,
+    PREF_NEAREST,
+    PREF_RECYCLE,
+    BND_ASK,
+    BND_WRAP,
+    BND_STAY,
+    COL_FORMAT,
+];
+
+/// 后缀列的补齐结果。列头的「打开方式」要和列表里的归属文字对上一条竖线，
+/// 两处用的是这同一个函数，改补齐宽度不会让列头跑偏。
+fn extension_column(extension: &str) -> String {
+    format!(
+        "{:<w$}",
+        format!(".{extension}"),
+        w = EXTENSION_COLUMN_CHARS
+    )
+}
+
+/// 量一次排版制式。字高、列表行高、说明折行数、按钮文案宽都从窗口自己的字体和控件上读，
+/// 不猜常量：猜错就会在行数明明装得下时多挂一根滚动条，或者把第 11 行裁掉半行。
 fn measure_metrics(dialog: HWND) -> Metrics {
     let dpi = window_dpi(dialog);
     let mut line_px = 0;
     let mut item_px = 0;
+    let mut notes: Vec<(u16, i32)> = Vec::with_capacity(NOTE_IDS.len());
+    let mut captions: Vec<(u16, i32)> = Vec::with_capacity(CAPTION_IDS.len());
+    let mut owner_indent = 0;
     // SAFETY: 查询本线程刚创建的对话框的 DC，只读；下面与 `ReleaseDC` 严格配对。
     let dc = unsafe { GetDC(Some(dialog)) };
     if !dc.0.is_null() {
         // 对话框字体由模板的 DS_SETFONT 按本窗口 DPI 放好；这里只借句柄，绝不释放。
         // SAFETY: dialog 属于当前线程，WM_GETFONT 只读字体句柄。
         let font = HFONT(unsafe { SendMessageW(dialog, WM_GETFONT, None, None) }.0 as *mut c_void);
-        // SAFETY: font 可能是空句柄，SelectObject 此时只是原样返回、不改变 DC。
-        let previous = unsafe { SelectObject(dc, HGDIOBJ(font.0)) };
         let probe: Vec<u16> = "Ag".encode_utf16().collect();
         let mut size = SIZE::default();
-        // SAFETY: dc 有效，probe 活到调用结束，size 是本函数的可写局部量。
-        let measured = unsafe { GetTextExtentPoint32W(dc, &probe, &raw mut size) };
+        // SAFETY: dc 有效，probe 活到调用结束，size 是本函数的可写局部量；字体选入后同处还原。
+        let measured = unsafe {
+            let previous = SelectObject(dc, HGDIOBJ(font.0));
+            let measured = GetTextExtentPoint32W(dc, &probe, &raw mut size);
+            SelectObject(dc, previous);
+            measured
+        };
         // 量失败（返回 FALSE）时 size 是初值，不能当真，交给下面的兜底。
         if measured.as_bool() {
             line_px = size.cy;
         }
-        // SAFETY: 归还 DC 前把原字体选回去，别把借用留在系统 DC 上。
-        unsafe { SelectObject(dc, previous) };
+        // 字高兜底：折行数按字高除，字高取不到就整段折行判据失真，宁可退到 96 DPI 的常规一档。
+        let unit_px = line_px.max(sc(dpi, FALLBACK_LINE_DIP));
+        for id in NOTE_IDS {
+            let Some(child) = control(dialog, *id) else {
+                continue;
+            };
+            // SAFETY: child 是本对话框的子控件，读的是它自己的标题。
+            let text = control_text(child);
+            // SAFETY: dc 与 font 的借用只到本次测量结束，缓冲区都是本函数局部量。
+            let wrapped = unsafe { wrapped_px(dc, font, &text, sc(dpi, CONTROL_W_DIP)) };
+            // 四舍五入到整行：DT_CALCRECT 给的是各行行高之和，与单行字高差一两像素属正常。
+            notes.push((*id, ((wrapped + unit_px / 2) / unit_px).max(1)));
+        }
+        for id in CAPTION_IDS {
+            let Some(child) = control(dialog, *id) else {
+                continue;
+            };
+            // SAFETY: 同上，只读控件自己的标题与字宽。
+            let width = unsafe { text_px(dc, font, &control_text(child)) };
+            if width > 0 {
+                captions.push((*id, dip_up(width, dpi)));
+            }
+        }
+        // 后缀列取 11 个后缀里最宽的那个：列表按同一个补齐宽度排版，列头跟着最宽的一行走。
+        for extension in crate::image::ASSOCIATION_EXTENSIONS {
+            // SAFETY: 只读 DC 与本地字符串，字体选入后同处还原。
+            let width = unsafe { text_px(dc, font, &extension_column(extension)) };
+            owner_indent = owner_indent.max(width);
+        }
+        owner_indent = if owner_indent > 0 {
+            dip_up(owner_indent, dpi)
+        } else {
+            0
+        };
         // SAFETY: 列表控件由本对话框创建，LB_GETITEMHEIGHT 只读。
         item_px = control(dialog, ASSOC_LIST)
             .map(|list| unsafe { SendMessageW(list, LB_GETITEMHEIGHT, Some(WPARAM(0)), None) }.0)
@@ -281,7 +453,75 @@ fn measure_metrics(dialog: HWND) -> Metrics {
         // SAFETY: 与上面的 GetDC 配对，此后不再使用该 DC。
         unsafe { ReleaseDC(Some(dialog), dc) };
     }
-    metrics_from_px(dpi, line_px, item_px)
+    metrics_from_px(
+        dpi,
+        line_px,
+        item_px,
+        Probe {
+            notes,
+            captions,
+            owner_indent,
+        },
+    )
+}
+
+/// 读控件当前的文本。文案要么是建窗时按当前语言贴上去的，要么由 `refresh_texts` 与状态刷新
+/// 重贴，所以「控件上写着什么」就是版式该按什么量的东西——包括点完「添加右键入口」之后那句。
+fn control_text(child: HWND) -> String {
+    // SAFETY: 只读本线程控件自己的标题文本，缓冲区由本函数持有。
+    let length = unsafe { GetWindowTextLengthW(child) }.max(0) as usize;
+    if length == 0 {
+        return String::new();
+    }
+    let mut units = vec![0u16; length + 1];
+    // SAFETY: units 是本函数局部缓冲，多留一格放结尾 0；written 由返回值给出且再截一次上限。
+    let written = unsafe { GetWindowTextW(child, &mut units) }.max(0) as usize;
+    String::from_utf16_lossy(&units[..written.min(units.len())])
+}
+
+/// 一行文字的像素宽度。量不到（空串、字体句柄无效或调用失败）一律回 0，由调用侧走兜底。
+/// 调用方负责传入有效 DC，并保证它只在本次测量期间存在。
+unsafe fn text_px(dc: HDC, font: HFONT, text: &str) -> i32 {
+    if text.is_empty() {
+        return 0;
+    }
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let mut size = SIZE::default();
+    // SAFETY: dc 由调用方保证有效；units 是本地缓冲；字体选入后在同一作用域换回原对象，
+    // 字体句柄本身不属于这里，绝不释放。
+    unsafe {
+        let previous = SelectObject(dc, HGDIOBJ(font.0));
+        let measured = GetTextExtentPoint32W(dc, &units, &raw mut size).as_bool();
+        SelectObject(dc, previous);
+        if measured { size.cx.max(0) } else { 0 }
+    }
+}
+
+/// 一段文字按给定宽度折行后的像素高度（`DT_CALCRECT` 只算不画）。
+/// `DT_EDITCONTROL` 让换行规则与静态控件一致，量出来的高度才是控件真正会占的高度。
+unsafe fn wrapped_px(dc: HDC, font: HFONT, text: &str, width: i32) -> i32 {
+    if text.is_empty() {
+        return 0;
+    }
+    let mut units: Vec<u16> = text.encode_utf16().collect();
+    let mut bounds = RECT {
+        left: 0,
+        top: 0,
+        right: width.max(1),
+        bottom: 0,
+    };
+    // SAFETY: dc 由调用方保证有效；units 与 bounds 都是本函数局部量；字体选入后同处还原。
+    unsafe {
+        let previous = SelectObject(dc, HGDIOBJ(font.0));
+        DrawTextW(
+            dc,
+            &mut units,
+            &mut bounds,
+            DT_CALCRECT | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX,
+        );
+        SelectObject(dc, previous);
+    }
+    bounds.bottom.max(0)
 }
 
 /// 一页的落位结果：客户区尺寸 + 每个控件的 DIP 矩形（客户区坐标）。
@@ -298,271 +538,240 @@ fn center_in(y: i32, row_height: i32, control_height: i32) -> i32 {
     y + (row_height - control_height) / 2
 }
 
-/// 整页布局：先摆当前页的正文，再补上常驻的导航列与页脚按钮。
+/// 正文排版游标：从页顶往下走，每落一个控件就按行制前进一次。
+///
+/// 页高由游标最后停下的位置推出，不是先定一个数再把内容吊进去——「内容底部离页脚分隔线只剩
+/// 一档留白」这件事因此是结构保证，不靠事后调常数。
+struct Cursor<'m> {
+    m: &'m Metrics,
+    y: i32,
+    slots: Vec<(u16, [i32; 4])>,
+}
+
+impl<'m> Cursor<'m> {
+    fn new(m: &'m Metrics) -> Self {
+        Self {
+            m,
+            y: CONTENT_TOP_DIP,
+            slots: Vec::new(),
+        }
+    }
+
+    fn put(&mut self, id: u16, x: i32, y: i32, w: i32, h: i32) {
+        self.slots.push((id, [x, y, w, h]));
+    }
+
+    /// 页标题与组标题：贴正文左边界，半粗字重，占一行；标题与它管的第一行之间只留 `HEAD_GAP`，
+    /// 比行距还小，于是「这条标题管的是下面哪几行」不必画线也看得出来。
+    fn heading(&mut self, id: u16) {
+        self.put(id, CONTENT_X_DIP, self.y, CONTENT_W_DIP, self.m.line);
+        self.y += self.m.line + HEAD_GAP_DIP;
+    }
+
+    /// 标签 + 值列控件同一行。整行占一档行高：标签按字高、控件按闭合高度各自垂直居中，
+    /// 于是同一行的文字基线与控件中线对得上。`height` 可以大于 `closed`（下拉的展开高度），
+    /// 系统会把闭合状态收回到 `closed` 那一档，实测不会压到下一行。
+    fn field(&mut self, label: u16, control: u16, closed: i32, height: i32) {
+        let row = self.m.row;
+        self.put(
+            label,
+            CONTENT_X_DIP,
+            center_in(self.y, row, self.m.line),
+            LABEL_W_DIP,
+            self.m.line,
+        );
+        self.put(
+            control,
+            CONTROL_X_DIP,
+            center_in(self.y, row, closed),
+            CONTROL_W_DIP,
+            height,
+        );
+        self.y += row;
+    }
+
+    /// 勾选行与单选行：方框或圆点落在值列起点，自带文案紧随其后，整行占一档行高。
+    /// 行宽按实测文案给——值列右边那段空白不属于这一行，做成整行宽只是看着像个面板。
+    fn option(&mut self, id: u16, width: i32) {
+        self.put(id, CONTROL_X_DIP, self.y, width, self.m.row);
+        self.y += self.m.row;
+    }
+
+    /// 单独一行的动作按钮：左边界落在值列，宽度按实测文案给，下缘留一档紧贴说明的空白。
+    fn action(&mut self, id: u16, width: i32) {
+        self.put(id, CONTROL_X_DIP, self.y, width, CONTROL_H_DIP);
+        self.y += CONTROL_H_DIP + BUTTON_TAIL_DIP;
+    }
+
+    /// 说明行：缩进到它所解释那一行的值列起点，高度按实测折行数给。下缘留行内留白，
+    /// 读起来是那一行的延续，而不是顶到最左的孤立段落。
+    fn note(&mut self, id: u16) {
+        let height = self.m.note_h(id);
+        self.put(id, CONTROL_X_DIP, self.y, CONTROL_W_DIP, height);
+        self.y += height + NOTE_TAIL_DIP;
+    }
+
+    /// 组与组之间只靠这一档空白分隔，剩下交给下一组的标题。不画线——画线与留白二选一。
+    fn gap(&mut self) {
+        self.y += BLOCK_DIP;
+    }
+}
+
+/// 整页布局：先摆当前页的正文，再补常驻的导航列与页脚那条带。
 fn page_layout(page: Page, m: &Metrics) -> PageLayout {
-    let height = page_dip_height(page, m);
-    let mut slots = match page {
-        Page::Appearance => appearance_slots(m),
-        Page::Browsing => browsing_slots(m, height),
-        Page::Defaults => defaults_slots(m, &defaults_rows(m)),
+    let mut body = match page {
+        Page::Appearance => appearance_rows(m),
+        Page::Browsing => browsing_rows(m),
+        Page::Defaults => defaults_rows(m),
     };
-    // 导航列表吃满内容区（稿子 §7.2 的左栏），不是「三行文本配一屏空白」。
-    slots.push((NAV_ID, [0, 0, NAV_WIDTH_DIP, height - FOOT_H_DIP]));
-    slots.push((
-        CLOSE_ID,
-        [
-            RIGHT_EDGE_DIP - CLOSE_W_DIP,
-            center_in(height - FOOT_H_DIP, FOOT_H_DIP, CONTROL_H_DIP),
-            CLOSE_W_DIP,
-            CONTROL_H_DIP,
-        ],
-    ));
+    // 正文走完留一档再放页脚分隔线，分隔线以下整条是页脚带。
+    let divider = body.y + FOOT_TOP_PAD_DIP;
+    let height = divider + FOOT_H_DIP;
+    // 导航列表吃到分隔线为止，不是「三行文本配一屏空白」。
+    body.slots.push((NAV_ID, [0, 0, NAV_WIDTH_DIP, divider]));
+    // 页脚带右侧的按钮从右往左按实测宽度排，共用同一行、同一条基线。整条带能用的横向空间
+    // 就是值列到右边界那一格：挤不下时按比例收窄，但不许越过值列往左跑——那等于加第三条对齐线。
+    let button_y = center_in(divider, FOOT_H_DIP, CONTROL_H_DIP);
+    let buttons = footer_buttons(page);
+    let budget =
+        (CONTROL_W_DIP - WIDE_GAP_DIP * (buttons.len() as i32 - 1)) / buttons.len().max(1) as i32;
+    let mut right = RIGHT_EDGE_DIP;
+    for id in buttons {
+        let width = m
+            .button_w(*id)
+            .clamp(BUTTON_MIN_DIP, budget.max(BUTTON_MIN_DIP));
+        right -= width;
+        body.slots
+            .push((*id, [right, button_y, width, CONTROL_H_DIP]));
+        right -= WIDE_GAP_DIP;
+    }
     PageLayout {
         width: SHEET_WIDTH_DIP,
         height,
-        slots,
+        slots: body.slots,
     }
 }
 
-/// 外观页与浏览页同高（稿子两页一样），默认应用页更高——归属列表那 11 行必须整段装下。
-fn page_dip_height(page: Page, m: &Metrics) -> i32 {
+/// 页脚带上的按钮，**从右往左**排：默认动作「关闭」贴右边界。浏览习惯页在它左边再加
+/// 「键盘和鼠标…」入口——两者都是动作，不是这一页要做的决定，所以放进页脚而不混进正文的行里。
+fn footer_buttons(page: Page) -> &'static [u16] {
     match page {
-        Page::Appearance | Page::Browsing => appearance_height(m),
-        Page::Defaults => defaults_rows(m).height,
+        Page::Browsing => &[CLOSE_ID, INPUT_BUTTON],
+        Page::Appearance | Page::Defaults => &[CLOSE_ID],
     }
 }
 
-/// 外观页高度：标题、主题、界面语言、强调色标题、两条说明各占一行，强调色那段说明占两行正文，
-/// 另加两处分组空档与页脚带。与 [`appearance_slots`] 用的是同一套行位置——高度由行的下边界推出，
-/// 不是先定一个数再把内容吊进去。
-fn appearance_height(m: &Metrics) -> i32 {
-    CONTENT_TOP_DIP + m.row * 6 + hint_block(m) + BLOCK_DIP * 2 + FOOT_H_DIP
+/// 外观和语言页：页标题 →「应用主题」与「界面语言」并列为头两行（中间不插组标题）→
+/// 一条说明写清当前生效的是哪种语言 →「强调色」一组。
+/// 原来页尾那句「改动立即生效，不需要点确定」与语言说明讲的是同一件事，收进语言那一处；
+/// 强调色原来是「标题 + 两句小字」，现在并成一句：这一页没有能改强调色的控件，说清去向就够。
+fn appearance_rows(m: &Metrics) -> Cursor<'_> {
+    let mut c = Cursor::new(m);
+    c.heading(APPEARANCE_HEADING);
+    c.gap();
+    c.field(
+        THEME_LABEL,
+        THEME_COMBO,
+        CONTROL_H_DIP,
+        m.combo_drop(theme_options().len()),
+    );
+    c.field(
+        LANGUAGE_LABEL,
+        LANGUAGE_COMBO,
+        CONTROL_H_DIP,
+        m.combo_drop(LanguageChoice::VALUES.len()),
+    );
+    c.note(LANGUAGE_NOTE);
+    c.gap();
+    c.heading(ACCENT_LABEL);
+    c.note(ACCENT_NOTE);
+    c
 }
 
-/// 强调色说明那一整段：两行正文 + 一次行距。按正文行数而不是按「两个整行」给高度，
-/// 段落之后的空档才与其余行距相等，不会凭空多出一档。
-fn hint_block(m: &Metrics) -> i32 {
-    m.line * HINT_LINES + ROW_GAP_DIP
-}
-
-/// 强调色说明在正文宽度下要折的行数（实测英文 549 DIP / 正文 442 DIP）。
-const HINT_LINES: i32 = 2;
-
-/// 默认应用页的行位置。列表页天生比表单页密，行高按控件类型给，但顺序与分组照稿子 §7.3/§8。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct DefaultsRows {
-    heading: i32,
-    heading_h: i32,
-    note: i32,
-    note_h: i32,
-    actions: i32,
-    list: i32,
-    status: i32,
-    status_h: i32,
-    explorer: i32,
-    footer: i32,
-    height: i32,
-}
-
-fn defaults_rows(m: &Metrics) -> DefaultsRows {
-    let heading_h = m.line + 6;
-    let note_h = m.line + 4;
-    let action_h = CONTROL_H_DIP + 2;
-    let status_h = m.line + 4;
-    let heading = CONTENT_TOP_DIP - 6;
-    let note = heading + heading_h;
-    let actions = note + note_h;
-    let list = actions + action_h + 2;
-    let status = list + m.list + 2;
-    let explorer = status + status_h + 2;
-    let footer = explorer + action_h;
-    DefaultsRows {
-        heading,
-        heading_h,
-        note,
-        note_h,
-        actions,
-        list,
-        status,
-        status_h,
-        explorer,
-        footer,
-        height: footer + FOOT_H_DIP,
+/// 浏览习惯页：页标题 → 四个组。原来四颗复选框等距竖排，看不出哪几条是一回事，所以按语义分开：
+/// 「打开图片时」管两张取样策略，「窗口」管窗口记忆，「删除文件」管回收站确认，
+/// 「到目录首尾时」是三颗单选——选了「直接循环」或「停在这张」以后边界弹窗不再出现，
+/// 没有这一组的入口，用户就只能手工编辑 settings.ini 才改得回来。
+fn browsing_rows(m: &Metrics) -> Cursor<'_> {
+    let mut c = Cursor::new(m);
+    c.heading(BROWSING_HEADING);
+    c.gap();
+    c.heading(GROUP_VIEWING);
+    c.option(PREF_NATIVE, m.option_w(PREF_NATIVE));
+    c.note(NATIVE_NOTE);
+    c.option(PREF_NEAREST, m.option_w(PREF_NEAREST));
+    c.note(NEAREST_NOTE);
+    c.gap();
+    c.heading(GROUP_WINDOW);
+    c.option(PREF_REMEMBER, m.option_w(PREF_REMEMBER));
+    c.gap();
+    c.heading(GROUP_DELETING);
+    c.option(PREF_RECYCLE, m.option_w(PREF_RECYCLE));
+    c.gap();
+    c.heading(GROUP_BOUNDARY);
+    for (_, id, _) in BOUNDARY_RADIOS {
+        c.option(id, m.option_w(id));
     }
+    c
 }
 
-/// 外观和语言页（稿子 §7.1：标题 → 主题 → 界面语言 → 强调色一段 → 两条说明）。
-fn appearance_slots(m: &Metrics) -> Vec<(u16, [i32; 4])> {
-    let row = m.row;
-    let heading = CONTENT_TOP_DIP;
-    let theme = heading + row + BLOCK_DIP;
-    let language = theme + row;
-    let accent = language + row + BLOCK_DIP;
-    let hint = accent + row;
-    let note = hint + hint_block(m);
-    let apply = note + row;
-    let label = |y: i32, width: i32| [CONTENT_X_DIP, center_in(y, row, m.line), width, m.line];
-    vec![
-        (APPEARANCE_HEADING, label(heading, CONTENT_W_DIP)),
-        (THEME_LABEL, label(theme, LABEL_W_DIP)),
-        (
-            THEME_COMBO,
-            [
-                CONTROL_X_DIP,
-                center_in(theme, row, CONTROL_H_DIP),
-                CONTROL_W_DIP,
-                m.combo_drop(theme_options().len()),
-            ],
-        ),
-        (LANGUAGE_LABEL, label(language, LABEL_W_DIP)),
-        (
-            LANGUAGE_COMBO,
-            [
-                CONTROL_X_DIP,
-                center_in(language, row, CONTROL_H_DIP),
-                CONTROL_W_DIP,
-                m.combo_drop(LanguageChoice::VALUES.len()),
-            ],
-        ),
-        (ACCENT_LABEL, label(accent, CONTENT_W_DIP)),
-        // 强调色说明在英文下要折两行（实测 549 DIP / 正文 442 DIP），按两行正文给高度。
-        (
-            ACCENT_HINT,
-            [
-                CONTENT_X_DIP,
-                center_in(hint, row, m.line),
-                CONTENT_W_DIP,
-                m.line * HINT_LINES,
-            ],
-        ),
-        (ACCENT_NOTE, label(note, CONTENT_W_DIP)),
-        (APPLY_NOTE, label(apply, CONTENT_W_DIP)),
-    ]
-}
-
-/// 浏览习惯页（稿子 §7.2：标题 → 四个勾选 → 正文底部一个入口按钮）。
-fn browsing_slots(m: &Metrics, height: i32) -> Vec<(u16, [i32; 4])> {
-    let row = m.row;
-    let heading = CONTENT_TOP_DIP;
-    let first = heading + row + BLOCK_DIP;
-    let mut slots = vec![(
-        BROWSING_HEADING,
-        [
-            CONTENT_X_DIP,
-            center_in(heading, row, m.line),
-            CONTENT_W_DIP,
-            m.line,
-        ],
-    )];
-    for (index, (_, _, id)) in PREFERENCES.iter().copied().enumerate() {
-        // 勾选框自带方框，不需要另开标签列：整行宽度给它，长文案才不会截字。
-        slots.push((
-            id,
-            [
-                CONTENT_X_DIP,
-                first + index as i32 * row,
-                CONTENT_W_DIP,
-                row,
-            ],
-        ));
-    }
-    // 稿子把入口放在正文底部：贴住页脚带上沿，与「关闭」同一套左右留白、同一个右边界。
-    let foot_pad = (FOOT_H_DIP - CONTROL_H_DIP) / 2;
-    slots.push((
-        INPUT_BUTTON,
-        [
-            RIGHT_EDGE_DIP - ACTION_W_DIP,
-            height - FOOT_H_DIP - foot_pad - CONTROL_H_DIP,
-            ACTION_W_DIP,
-            CONTROL_H_DIP,
-        ],
-    ));
-    slots
-}
-
-/// 默认应用页（稿子 §7.3 / §8：标题 → 说明 → 操作行 → 11 行列表 → 状态行 → 右键入口 → 页脚）。
-fn defaults_slots(m: &Metrics, r: &DefaultsRows) -> Vec<(u16, [i32; 4])> {
-    let label = |y: i32, row_h: i32, width: i32| {
-        [CONTENT_X_DIP, center_in(y, row_h, m.line), width, m.line]
-    };
-    // 宽度都按实测文案取（见上面几个 `*_W_DIP`），不留「拉平控件列」那种网页式大按钮。
-    let confirm_w = ACTION_W_DIP;
-    let filter_w = ACTION_W_DIP;
-    let requery_w = SHORT_W_DIP;
-    let entry_label_w = ENTRY_LABEL_W_DIP;
-    let entry_w = ENTRY_W_DIP;
-    let remove_w = REMOVE_ENTRY_W_DIP;
-    let action_h = CONTROL_H_DIP + 2;
-    let action_y = center_in(r.actions, action_h, CONTROL_H_DIP);
-    let entry_y = center_in(r.explorer, action_h, CONTROL_H_DIP);
-    vec![
-        (
-            DEFAULTS_HEADING,
-            label(r.heading, r.heading_h, CONTENT_W_DIP),
-        ),
-        (DEFAULTS_NOTE, label(r.note, r.note_h, CONTENT_W_DIP)),
-        // 操作行：去 Windows 里确认（左）｜筛选（右二）｜重新查询（右）。
-        (
-            CONFIRM_WINDOWS,
-            [CONTENT_X_DIP, action_y, confirm_w, CONTROL_H_DIP],
-        ),
-        (
-            FILTER_OTHER,
-            [
-                RIGHT_EDGE_DIP - requery_w - WIDE_GAP_DIP - filter_w,
-                action_y,
-                filter_w,
-                CONTROL_H_DIP,
-            ],
-        ),
-        (
-            REQUERY,
-            [
-                RIGHT_EDGE_DIP - requery_w,
-                action_y,
-                requery_w,
-                CONTROL_H_DIP,
-            ],
-        ),
-        (ASSOC_LIST, [CONTENT_X_DIP, r.list, CONTENT_W_DIP, m.list]),
-        (
-            ASSOC_STATUS,
-            label(r.status, r.status_h, CONTENT_W_DIP - requery_w),
-        ),
-        // 右键入口自成一行：说明在左，登记/撤销两个动作在右（§8 把它与「谁是默认应用」分开讲）。
-        (
-            EXPLORER_HEADING,
-            [
-                CONTENT_X_DIP,
-                center_in(r.explorer, action_h, m.line),
-                entry_label_w,
-                m.line,
-            ],
-        ),
-        (
-            EXPLORER_ADD,
-            [
-                RIGHT_EDGE_DIP - remove_w - COL_GAP_DIP - entry_w,
-                entry_y,
-                entry_w,
-                CONTROL_H_DIP,
-            ],
-        ),
-        (
+/// 默认应用页。这一页只能看不能改：谁是默认程序由 Windows 决定，所以「这里只读」那句贴在
+/// 「在 Windows 中确认…」正下方——说明要挨着它能行动的地方，而不是顶在页标题下面说一句泛泛的话。
+/// 归属表与资源管理器右键入口是两件不同的事，各自成组；归属表加列头，两列不必让用户猜。
+fn defaults_rows(m: &Metrics) -> Cursor<'_> {
+    let mut c = Cursor::new(m);
+    c.heading(DEFAULTS_HEADING);
+    c.gap();
+    // 列头：「打开方式」落在列表里归属文字实际开始的那条竖线上（实测后缀列宽推出）。
+    let owner_x = m.owner_x();
+    c.put(
+        COL_FORMAT,
+        CONTROL_X_DIP + LIST_TEXT_INSET_DIP,
+        c.y,
+        (owner_x - LIST_TEXT_INSET_DIP - 6).max(m.line),
+        m.line,
+    );
+    c.put(
+        COL_APP,
+        CONTROL_X_DIP + owner_x,
+        c.y,
+        (CONTROL_W_DIP - owner_x).max(m.line),
+        m.line,
+    );
+    c.y += m.line + HEAD_GAP_DIP;
+    c.put(ASSOC_LIST, CONTROL_X_DIP, c.y, CONTROL_W_DIP, m.list);
+    c.y += m.list + 2;
+    c.note(ASSOC_STATUS);
+    // 「重新查询」单占一行、左边界落在值列：把按钮甩到行尾就等于给这一页加了第三条对齐线。
+    c.action(REQUERY, m.button_w(REQUERY));
+    c.option(FILTER_OTHER, m.option_w(FILTER_OTHER));
+    c.note(FILTER_NOTE);
+    c.gap();
+    c.heading(GROUP_CHANGE);
+    c.action(CONFIRM_WINDOWS, m.button_w(CONFIRM_WINDOWS));
+    c.note(READONLY_NOTE);
+    c.gap();
+    c.heading(EXPLORER_GROUP);
+    // 添加 / 移除是同一个入口的两面，并排放；实测宽度装不进值列那一格时各自换一行，
+    // 宁可高一点也不把按钮挤扁或让出值列。
+    let add_w = m.button_w(EXPLORER_ADD);
+    let remove_w = m.button_w(EXPLORER_REMOVE);
+    if add_w + remove_w + WIDE_GAP_DIP <= CONTROL_W_DIP {
+        c.put(EXPLORER_ADD, CONTROL_X_DIP, c.y, add_w, CONTROL_H_DIP);
+        c.put(
             EXPLORER_REMOVE,
-            [RIGHT_EDGE_DIP - remove_w, entry_y, remove_w, CONTROL_H_DIP],
-        ),
-        // 入口的操作结果与「关闭」共用页脚那一行：说明在左，动作在右。
-        (
-            EXPLORER_STATUS,
-            [
-                CONTENT_X_DIP,
-                center_in(r.footer, FOOT_H_DIP, m.line),
-                CONTENT_W_DIP - CLOSE_W_DIP - COL_GAP_DIP,
-                m.line,
-            ],
-        ),
-    ]
+            CONTROL_X_DIP + add_w + WIDE_GAP_DIP,
+            c.y,
+            remove_w,
+            CONTROL_H_DIP,
+        );
+        c.y += CONTROL_H_DIP + BUTTON_TAIL_DIP;
+    } else {
+        c.action(EXPLORER_ADD, add_w);
+        c.action(EXPLORER_REMOVE, remove_w);
+    }
+    c.note(EXPLORER_STATUS);
+    c
 }
 
 /// 尾部省略号（`SS_ENDELLIPSIS`）。windows 0.62 把它与其余 `SS_*` 放在
@@ -574,15 +783,19 @@ const SS_ENDELLIPSIS: u32 = 0x4000;
 const NAV_ID: u16 = 100;
 const CLOSE_ID: u16 = 101;
 
+// 控件号按页分段：外观 110 起、浏览 120 起、默认应用 140 起。120 那一段被浏览页新加的组标题、
+// 说明行与三颗单选填满，所以默认应用页整段挪到 140——132/133/134 这三号是「到目录首尾时」的
+// 三颗单选，取证脚本 tools/bnd-pref.ps1 也按这三个号读 `BM_GETCHECK`，别随手改。
 const APPEARANCE_HEADING: u16 = 110;
 const THEME_LABEL: u16 = 111;
 const THEME_COMBO: u16 = 112;
 const LANGUAGE_LABEL: u16 = 113;
 const LANGUAGE_COMBO: u16 = 114;
-const ACCENT_LABEL: u16 = 115;
-const ACCENT_HINT: u16 = 116;
+/// 「当前：简体中文。这里的改动立即生效，不用点确定。」——运行期按真正生效的语言填。
+const LANGUAGE_NOTE: u16 = 115;
+/// 「强调色」这一组的组标题（这一页没有改强调色的控件，说清它取自哪里就够）。
+const ACCENT_LABEL: u16 = 116;
 const ACCENT_NOTE: u16 = 117;
-const APPLY_NOTE: u16 = 118;
 
 const BROWSING_HEADING: u16 = 120;
 const PREF_REMEMBER: u16 = 121;
@@ -590,18 +803,31 @@ const PREF_NATIVE: u16 = 122;
 const PREF_NEAREST: u16 = 123;
 const PREF_RECYCLE: u16 = 124;
 const INPUT_BUTTON: u16 = 125;
+const GROUP_VIEWING: u16 = 126;
+const GROUP_WINDOW: u16 = 127;
+const GROUP_DELETING: u16 = 128;
+const GROUP_BOUNDARY: u16 = 129;
+const NATIVE_NOTE: u16 = 130;
+const NEAREST_NOTE: u16 = 131;
+const BND_ASK: u16 = 132;
+const BND_WRAP: u16 = 133;
+const BND_STAY: u16 = 134;
 
-const DEFAULTS_HEADING: u16 = 130;
-const DEFAULTS_NOTE: u16 = 131;
-const ASSOC_LIST: u16 = 132;
-const ASSOC_STATUS: u16 = 133;
-const FILTER_OTHER: u16 = 134;
-const CONFIRM_WINDOWS: u16 = 135;
-const REQUERY: u16 = 136;
-const EXPLORER_HEADING: u16 = 137;
-const EXPLORER_ADD: u16 = 138;
-const EXPLORER_REMOVE: u16 = 139;
-const EXPLORER_STATUS: u16 = 140;
+const DEFAULTS_HEADING: u16 = 140;
+const ASSOC_LIST: u16 = 141;
+const ASSOC_STATUS: u16 = 142;
+const FILTER_OTHER: u16 = 143;
+const FILTER_NOTE: u16 = 144;
+const CONFIRM_WINDOWS: u16 = 145;
+const READONLY_NOTE: u16 = 146;
+const REQUERY: u16 = 147;
+const GROUP_CHANGE: u16 = 148;
+const EXPLORER_GROUP: u16 = 149;
+const EXPLORER_ADD: u16 = 150;
+const EXPLORER_REMOVE: u16 = 151;
+const EXPLORER_STATUS: u16 = 152;
+const COL_FORMAT: u16 = 153;
+const COL_APP: u16 = 154;
 
 // `WM_COMMAND` 的通知码在 windows 0.62 里是 `u32` 常量，而这里匹配的是 `u16`，
 // 先落成同类型常量才能用在模式位上（模式位不接受表达式）。
@@ -670,55 +896,79 @@ fn nav_outcome(selected: Option<usize>, current: Page) -> NavOutcome {
 }
 
 /// 每页要显示/隐藏的控件。切页只改可见性：控件不销毁重建，切换语言时同一批控件改文本即可。
+/// 这里列的顺序就是版式从上到下的顺序（`every_page_control_is_placed_in_order` 钉住这一点），
+/// 加一颗控件却忘了排版，或者反过来排了版没列进来（翻页时藏不掉），都会当场红。
 const APPEARANCE_CONTROLS: &[u16] = &[
     APPEARANCE_HEADING,
     THEME_LABEL,
     THEME_COMBO,
     LANGUAGE_LABEL,
     LANGUAGE_COMBO,
+    LANGUAGE_NOTE,
     ACCENT_LABEL,
-    ACCENT_HINT,
     ACCENT_NOTE,
-    APPLY_NOTE,
 ];
 const BROWSING_CONTROLS: &[u16] = &[
     BROWSING_HEADING,
-    PREF_REMEMBER,
+    GROUP_VIEWING,
     PREF_NATIVE,
+    NATIVE_NOTE,
     PREF_NEAREST,
+    NEAREST_NOTE,
+    GROUP_WINDOW,
+    PREF_REMEMBER,
+    GROUP_DELETING,
     PREF_RECYCLE,
+    GROUP_BOUNDARY,
+    BND_ASK,
+    BND_WRAP,
+    BND_STAY,
     INPUT_BUTTON,
 ];
 const DEFAULTS_CONTROLS: &[u16] = &[
     DEFAULTS_HEADING,
-    DEFAULTS_NOTE,
+    COL_FORMAT,
+    COL_APP,
     ASSOC_LIST,
     ASSOC_STATUS,
-    FILTER_OTHER,
-    CONFIRM_WINDOWS,
     REQUERY,
-    EXPLORER_HEADING,
+    FILTER_OTHER,
+    FILTER_NOTE,
+    GROUP_CHANGE,
+    CONFIRM_WINDOWS,
+    READONLY_NOTE,
+    EXPLORER_GROUP,
     EXPLORER_ADD,
     EXPLORER_REMOVE,
     EXPLORER_STATUS,
 ];
 
-/// 次要说明：只换 `hint` 色，不换字号（§0.1）。高对比度下 `hint` 等于正文色，由 theme 保证，
-/// 所以次要信息永远不会靠「变灰」这一条腿说话。
+/// 次要说明：只换 `hint` 色，不换字号。高对比度下 `hint` 等于正文色，由 `src/theme.rs` 保证，
+/// 所以次要信息永远不会靠「变灰」这一条腿说话。列头也走这一档：它是标签，不是内容。
 const HINT_IDS: &[u16] = &[
-    ACCENT_HINT,
+    LANGUAGE_NOTE,
     ACCENT_NOTE,
-    APPLY_NOTE,
-    DEFAULTS_NOTE,
+    NATIVE_NOTE,
+    NEAREST_NOTE,
+    FILTER_NOTE,
+    READONLY_NOTE,
     ASSOC_STATUS,
     EXPLORER_STATUS,
+    COL_FORMAT,
+    COL_APP,
 ];
-/// 分区标题：与正文同族同字号，只把字重提到半粗（§0.1 的 `h3` = 600）。
+/// 标题：与正文同族同字号，只把字重提到半粗。层级靠加粗与间距，不靠第二套字号。
 const HEADING_IDS: &[u16] = &[
     APPEARANCE_HEADING,
     BROWSING_HEADING,
     DEFAULTS_HEADING,
-    EXPLORER_HEADING,
+    GROUP_VIEWING,
+    GROUP_WINDOW,
+    GROUP_DELETING,
+    GROUP_BOUNDARY,
+    GROUP_CHANGE,
+    EXPLORER_GROUP,
+    ACCENT_LABEL,
 ];
 
 /// 需要贴深浅子主题的通用控件（列表、下拉、按钮）；纯文本静态控件不吃主题。
@@ -729,11 +979,14 @@ const THEMED_CONTROL_IDS: &[u16] = &[
     LANGUAGE_COMBO,
     // 四颗浏览页复选框以前不在这里，深色档下它们的文字是 uxtheme 按浅色画的深灰，
     // 压在深色对话框底上几乎读不出来（用户实拍）。`SetWindowTheme` 管得住 BUTTON 的
-    // 字色；`WM_CTLCOLORBTN` 改不了主题画的字，加那条属于假修。
+    // 字色；`WM_CTLCOLORBTN` 改不了主题画的字，加那条属于假修。新加的三颗单选同理。
     PREF_REMEMBER,
     PREF_NATIVE,
     PREF_NEAREST,
     PREF_RECYCLE,
+    BND_ASK,
+    BND_WRAP,
+    BND_STAY,
     INPUT_BUTTON,
     ASSOC_LIST,
     FILTER_OTHER,
@@ -778,14 +1031,10 @@ fn language_label(choice: LanguageChoice) -> TextKey {
     }
 }
 
-/// 浏览习惯页的四行。顺序与设计稿一致：记住窗口 → 原始像素 → 最近邻 → 回收站确认。
-/// 第 3 列是对应的控件号，勾一下就直接走 `Preferences::toggle` 落盘。
+/// 浏览习惯页的四行，按组排：打开图片时（原始像素、最近邻）→ 窗口 → 删除文件。
+/// 第 3 列是对应的控件号，勾一下就直接走 `Preferences::toggle` 落盘；分组顺序由
+/// [`browsing_rows`] 落位，这两处的组序由 `preferences_groups_match_the_layout` 钉在一起。
 const PREFERENCES: [(Preference, TextKey, u16); 4] = [
-    (
-        Preference::RememberWindow,
-        TextKey::SettingsRememberWindow,
-        PREF_REMEMBER,
-    ),
     (
         Preference::NativePixels,
         TextKey::SettingsStartupNative,
@@ -797,11 +1046,44 @@ const PREFERENCES: [(Preference, TextKey, u16); 4] = [
         PREF_NEAREST,
     ),
     (
+        Preference::RememberWindow,
+        TextKey::SettingsRememberWindow,
+        PREF_REMEMBER,
+    ),
+    (
         Preference::ConfirmRecycle,
         TextKey::SettingsConfirmRecycle,
         PREF_RECYCLE,
     ),
 ];
+
+/// 「到目录首尾时」的三颗单选：落盘档 ↔ 控件号 ↔ 文案键。
+///
+/// 档序照 `BoundaryMode::VALUES`，也就是 `settings.ini` 里 `boundary` 的键序 `ask|wrap|stay`——
+/// 换序等于把用户存好的档读成另一档，由 `boundary_radios_match_the_persisted_modes` 钉住。
+/// 第三列**必须与 `src/window/boundary.rs` 里那三颗单选用的是同一批 `TextKey`**：同一个意图
+/// 在两处只留一份说法，改弹窗的措辞这里自动跟着走；另写一句就会让那条用例当场变红。
+const BOUNDARY_RADIOS: [(BoundaryMode, u16, TextKey); 3] = [
+    (BoundaryMode::Ask, BND_ASK, TextKey::BoundaryAskRadio),
+    (BoundaryMode::Wrap, BND_WRAP, TextKey::BoundaryWrapRadio),
+    (BoundaryMode::Stay, BND_STAY, TextKey::BoundaryStayRadio),
+];
+
+/// 一颗单选在当前偏好下该不该勾上。三颗共用这一条判据，所以「恒有且仅有一颗勾着」由
+/// [`BOUNDARY_RADIOS`] 与 `BoundaryMode` 的一一对应保证，不在三处各写一遍比较。
+fn radio_checked(mode: BoundaryMode, current: BoundaryMode) -> bool {
+    mode == current
+}
+
+/// 界面上正在生效的语言名。说明行要说的是「现在到底是哪套文案在跑」，所以取运行期真正生效的
+/// locale，而不是下拉里那个配置键——选「跟随系统」时键是 `system`，生效的却是简体中文。
+fn effective_language_name() -> &'static str {
+    let choice = match i18n::current_locale() {
+        i18n::Locale::ZhCn => LanguageChoice::ZhCn,
+        i18n::Locale::En => LanguageChoice::En,
+    };
+    t(language_label(choice))
+}
 
 /// 搭控件。**创建顺序就是 Z 序与 Tab 序**，因此这里的排列就是 §7.4 的 Tab 环：
 /// 关闭 → 导航 → 外观页 → 浏览页 → 默认应用页（隐藏的其他页控件不进环）。这段顺序不许动。
@@ -831,7 +1113,8 @@ fn template() -> DialogTemplate {
         WS_TABSTOP.0 | WS_BORDER.0 | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT) as u32,
     );
 
-    // 外观和语言
+    // 外观和语言：页标题 →「应用主题」「界面语言」并列为头两行 → 一条说明写清当前生效的语言
+    // →「强调色」一组。说明行都不加 `SS_ENDELLIPSIS`：值列装不下时让它折行，折几行由实测给出。
     sheet.add(
         STATIC,
         APPEARANCE_HEADING,
@@ -867,6 +1150,17 @@ fn template() -> DialogTemplate {
         PLACEHOLDER,
         WS_TABSTOP.0 | WS_VSCROLL.0 | CBS_DROPDOWNLIST as u32,
     );
+    // 这句里的语言名取运行期真正生效的那一套，不是配置键（选「跟随系统」时键是 `system`）。
+    sheet.add(
+        STATIC,
+        LANGUAGE_NOTE,
+        &formatted(
+            PageKey::SettingsLanguageCurrent,
+            &[effective_language_name()],
+        ),
+        PLACEHOLDER,
+        0,
+    );
     sheet.add(
         STATIC,
         ACCENT_LABEL,
@@ -876,27 +1170,13 @@ fn template() -> DialogTemplate {
     );
     sheet.add(
         STATIC,
-        ACCENT_HINT,
-        t(TextKey::SettingsAccentHint),
-        PLACEHOLDER,
-        0,
-    );
-    sheet.add(
-        STATIC,
         ACCENT_NOTE,
-        p(PageKey::SettingsAccentNote),
-        PLACEHOLDER,
-        0,
-    );
-    sheet.add(
-        STATIC,
-        APPLY_NOTE,
-        p(PageKey::SettingsApplyNote),
+        p(PageKey::SettingsAccentFromWindows),
         PLACEHOLDER,
         0,
     );
 
-    // 浏览习惯
+    // 浏览习惯：四个组，每组一个半粗标题，组内一行一个决定。
     sheet.add(
         STATIC,
         BROWSING_HEADING,
@@ -904,24 +1184,111 @@ fn template() -> DialogTemplate {
         PLACEHOLDER,
         0,
     );
-    for (_, key, id) in PREFERENCES.iter().copied() {
-        sheet.add(
-            BUTTON,
-            id,
-            t(key),
-            PLACEHOLDER,
-            WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
-        );
-    }
+    sheet.add(
+        STATIC,
+        GROUP_VIEWING,
+        p(PageKey::SettingsGroupViewing),
+        PLACEHOLDER,
+        0,
+    );
+    sheet.add(
+        BUTTON,
+        PREF_NATIVE,
+        t(TextKey::SettingsStartupNative),
+        PLACEHOLDER,
+        WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
+    );
+    sheet.add(
+        STATIC,
+        NATIVE_NOTE,
+        p(PageKey::SettingsNativeHint),
+        PLACEHOLDER,
+        0,
+    );
+    sheet.add(
+        BUTTON,
+        PREF_NEAREST,
+        t(TextKey::SettingsDefaultNearest),
+        PLACEHOLDER,
+        WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
+    );
+    sheet.add(
+        STATIC,
+        NEAREST_NOTE,
+        p(PageKey::SettingsNearestHint),
+        PLACEHOLDER,
+        0,
+    );
+    sheet.add(
+        STATIC,
+        GROUP_WINDOW,
+        p(PageKey::SettingsGroupWindow),
+        PLACEHOLDER,
+        0,
+    );
+    sheet.add(
+        BUTTON,
+        PREF_REMEMBER,
+        t(TextKey::SettingsRememberWindow),
+        PLACEHOLDER,
+        WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
+    );
+    sheet.add(
+        STATIC,
+        GROUP_DELETING,
+        p(PageKey::SettingsGroupDeleting),
+        PLACEHOLDER,
+        0,
+    );
+    sheet.add(
+        BUTTON,
+        PREF_RECYCLE,
+        t(TextKey::SettingsConfirmRecycle),
+        PLACEHOLDER,
+        WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
+    );
+    // 「到目录首尾时」自成一组：三颗 `BS_AUTORADIOBUTTON` 对应 `boundary` 的三档。
+    // 首颗开 `WS_GROUP` 起组，紧接其后创建的 `INPUT_BUTTON` 也开 `WS_GROUP` 收口
+    // （数组顺序 = 创建顺序 = Z 序），于是这一组不会与上下任何一组串成一个组。
+    sheet.add(
+        STATIC,
+        GROUP_BOUNDARY,
+        p(PageKey::SettingsGroupBoundary),
+        PLACEHOLDER,
+        0,
+    );
+    sheet.add(
+        BUTTON,
+        BND_ASK,
+        t(TextKey::BoundaryAskRadio),
+        PLACEHOLDER,
+        WS_TABSTOP.0 | BS_AUTORADIOBUTTON as u32 | WS_GROUP.0,
+    );
+    sheet.add(
+        BUTTON,
+        BND_WRAP,
+        t(TextKey::BoundaryWrapRadio),
+        PLACEHOLDER,
+        WS_TABSTOP.0 | BS_AUTORADIOBUTTON as u32,
+    );
+    sheet.add(
+        BUTTON,
+        BND_STAY,
+        t(TextKey::BoundaryStayRadio),
+        PLACEHOLDER,
+        WS_TABSTOP.0 | BS_AUTORADIOBUTTON as u32,
+    );
+    // `WS_GROUP` 在这里的作用是给上面那三颗单选收口，与它自己是不是分组控件无关。
     sheet.add(
         BUTTON,
         INPUT_BUTTON,
         t(TextKey::SettingsInputButton),
         PLACEHOLDER,
-        WS_TABSTOP.0,
+        WS_TABSTOP.0 | WS_GROUP.0,
     );
 
-    // 默认应用
+    // 默认应用：列头 + 归属表 + 筛选（各带一句说明）+ 两个组。标题下面那句泛泛说明删掉了，
+    // 「这里只读」改贴在「在 Windows 中确认…」正下方——说明要挨着它能行动的地方。
     sheet.add(
         STATIC,
         DEFAULTS_HEADING,
@@ -931,26 +1298,17 @@ fn template() -> DialogTemplate {
     );
     sheet.add(
         STATIC,
-        DEFAULTS_NOTE,
-        p(PageKey::SettingsDefaultsNote),
+        COL_FORMAT,
+        p(PageKey::SettingsColumnFormat),
         PLACEHOLDER,
         0,
     );
-    // 创建顺序就是 Tab 环（§7.4：在 Windows 中确认… → 仅看其他或未知 → 列表 → 重新查询 → 右键入口）。
-    // 位置全部交给 `relayout`，所以这里换序不影响版面——但换序会改环序，别顺手改。
     sheet.add(
-        BUTTON,
-        CONFIRM_WINDOWS,
-        p(PageKey::SettingsConfirmInWindows),
+        STATIC,
+        COL_APP,
+        p(PageKey::SettingsColumnApp),
         PLACEHOLDER,
-        WS_TABSTOP.0,
-    );
-    sheet.add(
-        BUTTON,
-        FILTER_OTHER,
-        p(PageKey::SettingsFilterOther),
-        PLACEHOLDER,
-        WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
+        0,
     );
     sheet.add(
         LISTBOX,
@@ -963,15 +1321,50 @@ fn template() -> DialogTemplate {
     sheet.add(STATIC, ASSOC_STATUS, "", PLACEHOLDER, SS_ENDELLIPSIS);
     sheet.add(
         BUTTON,
+        FILTER_OTHER,
+        p(PageKey::SettingsFilterOther),
+        PLACEHOLDER,
+        WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
+    );
+    sheet.add(
+        STATIC,
+        FILTER_NOTE,
+        p(PageKey::SettingsFilterHint),
+        PLACEHOLDER,
+        0,
+    );
+    sheet.add(
+        BUTTON,
         REQUERY,
         t(TextKey::SettingsAssociationRefresh),
         PLACEHOLDER,
         WS_TABSTOP.0,
     );
-    // 资源管理器右键入口单独成区（§8）：登记右键命令和「谁是默认应用」是两件事。
     sheet.add(
         STATIC,
-        EXPLORER_HEADING,
+        GROUP_CHANGE,
+        p(PageKey::SettingsGroupChangeDefault),
+        PLACEHOLDER,
+        0,
+    );
+    sheet.add(
+        BUTTON,
+        CONFIRM_WINDOWS,
+        p(PageKey::SettingsConfirmInWindows),
+        PLACEHOLDER,
+        WS_TABSTOP.0,
+    );
+    sheet.add(
+        STATIC,
+        READONLY_NOTE,
+        p(PageKey::SettingsReadOnlyHint),
+        PLACEHOLDER,
+        0,
+    );
+    // 资源管理器右键入口单独成组：登记右键命令和「谁是默认应用」是两件事。
+    sheet.add(
+        STATIC,
+        EXPLORER_GROUP,
         t(TextKey::SettingsExplorerEntry),
         PLACEHOLDER,
         0,
@@ -990,6 +1383,7 @@ fn template() -> DialogTemplate {
         PLACEHOLDER,
         WS_TABSTOP.0,
     );
+    // 建窗口时就把初值填上：这句说明「这个入口是干什么的」，空着会让整组读不通。
     sheet.add(
         STATIC,
         EXPLORER_STATUS,
@@ -1094,9 +1488,9 @@ fn row_text(row: &AssociationRow) -> String {
             .or_else(|| prog_id.clone())
             .unwrap_or_else(|| t(TextKey::SettingsAssociationOther).to_owned()),
     };
-    let label = format!(".{}", row.extension);
-    // 后缀列固定宽度，11 行的归属才成列；用于对齐的空格不属于文案内容。
-    format!("{label:<7}{owner}")
+    // 后缀列固定宽度，11 行的归属才成列；用于对齐的空格不属于文案内容。列头「打开方式」按
+    // 同一条补齐规则量出来（见 [`extension_column`]），改这里不会让列头跑偏。
+    format!("{}{owner}", extension_column(row.extension))
 }
 
 /// 真正交给 `LB_ADDSTRING` 的那批行文本，顺序就是列表行序。
@@ -1171,12 +1565,22 @@ struct Session<'a> {
     heading_font: HFONT,
     /// 是否已经落过一次位。首帧要按主窗口居中，之后翻页只改尺寸、保留用户拖过去的位置。
     placed: bool,
+    /// 页脚分隔线在客户区里的位置与粗细（像素），由 [`relayout`] 记下，`WM_PAINT` 照着画。
+    /// 没落位之前是 `None`——那一帧还没有版式可依据，宁可不画也不画在错的地方。
+    divider: Option<(i32, i32)>,
 }
 
 impl<'a> Session<'a> {
     fn new(owner: HWND, preferences: &'a mut Preferences) -> Self {
         // 外观要在 `preferences` 移进结构体之前读，否则结构体字面量里就出现「先借走再读」。
         let appearance = ResolvedAppearance::current(preferences.theme);
+        // `src/window/boundary.rs` 改这一档时用的是它自己 load 出来的副本，主控手里的
+        // `preferences` 可能还停在旧值。开窗时先按盘上的值对齐一次：否则用户在设置里点回
+        // 「还问我」会因为内存值已经等于目标档而跳过写盘，正好落在「改得出去、回不来」那个坑上。
+        let on_disk = Preferences::load().boundary;
+        if preferences.boundary != on_disk {
+            preferences.boundary = on_disk;
+        }
         Self {
             owner,
             preferences,
@@ -1190,6 +1594,7 @@ impl<'a> Session<'a> {
             open_input_dialog: false,
             heading_font: HFONT::default(),
             placed: false,
+            divider: None,
         }
     }
 }
@@ -1254,6 +1659,40 @@ unsafe extern "system" fn handle(
                 }
             }
             answer.0
+        }
+        WM_PAINT => {
+            // 页脚那条带只自绘一样东西：分隔线。1px（高对比度 2px），取 `palette.divider`，
+            // 落点由 `relayout` 记下。它正好在导航列与正文的下边界、又在页脚控件的上边界之外，
+            // 所以不压任何子窗口——不必为这条线改窗口样式。
+            // SAFETY: 槽位由本回调安装，Session 仍归 show 的栈帧所有；这里只读。
+            let session = unsafe { &*state };
+            let mut paint = PAINTSTRUCT::default();
+            // SAFETY: dialog 属于当前线程；paint 是本函数局部量；BeginPaint 与 EndPaint 成对。
+            let dc = unsafe { BeginPaint(dialog, &mut paint) };
+            if let Some((top, thickness)) = session.divider {
+                let mut bounds = RECT::default();
+                // SAFETY: bounds 是本函数可写局部量，只查询客户区尺寸。
+                if unsafe { GetClientRect(dialog, &mut bounds) }.is_ok() {
+                    let rule = RECT {
+                        left: 0,
+                        top,
+                        right: bounds.right,
+                        bottom: top + thickness,
+                    };
+                    // SAFETY: dc 只在本条绘制消息内使用；画刷由这一行创建、从未选入任何 DC，
+                    // 填完立刻删除，失败时是 NULL 句柄，`FillRect` 按「不填」处理。
+                    unsafe {
+                        let brush = CreateSolidBrush(COLORREF(
+                            session.appearance.palette.divider.to_colorref(),
+                        ));
+                        let _ = FillRect(dc, &rule, brush);
+                        let _ = DeleteObject(HGDIOBJ(brush.0));
+                    }
+                }
+            }
+            // SAFETY: 与上面的 BeginPaint 配对，此后不再使用该 DC。
+            let _ = unsafe { EndPaint(dialog, &paint) };
+            1
         }
         WM_ACTIVATE => {
             // 从 Windows 设置页（或任何别的程序）切回来时重查一次归属：用户在系统里改过默认程序，
@@ -1389,11 +1828,14 @@ fn command(dialog: HWND, session: &mut Session<'_>, wparam: WPARAM) -> isize {
         (EXPLORER_ADD, CLICKED) => {
             session.explorer = explorer_feedback(associations::add_explorer_verb(), true);
             set_text(dialog, EXPLORER_STATUS, &session.explorer.text());
+            // 这句状态文案比初值长，折几行也跟着变，不重排就会把下一段压住或者留出一大截空白。
+            relayout(dialog, session);
             1
         }
         (EXPLORER_REMOVE, CLICKED) => {
             session.explorer = explorer_feedback(associations::remove_explorer_verb(), false);
             set_text(dialog, EXPLORER_STATUS, &session.explorer.text());
+            relayout(dialog, session);
             1
         }
         (PREF_REMEMBER, CLICKED)
@@ -1409,6 +1851,18 @@ fn command(dialog: HWND, session: &mut Session<'_>, wparam: WPARAM) -> isize {
             };
             // `toggle` 既写盘也改内存；写盘失败时偏好值不动，下面的同步就把勾退回原样。
             let _ = session.preferences.toggle(preference);
+            sync_preferences(dialog, session);
+            1
+        }
+        // 「到目录首尾时」的三颗单选。`BS_AUTORADIOBUTTON` 自己会把点中的那颗勾上、同组其余取消，
+        // 通知码仍是 `BN_CLICKED`；这里接着落盘并按内存值回读，语义与上面四个勾选完全一致——
+        // 没有「确定」按钮，写盘失败时用户刚点的那颗会被退回去。
+        (BND_ASK, CLICKED) | (BND_WRAP, CLICKED) | (BND_STAY, CLICKED) => {
+            let Some(&(mode, _, _)) = BOUNDARY_RADIOS.iter().find(|(_, id, _)| *id == control)
+            else {
+                return 0;
+            };
+            let _ = session.preferences.set_boundary_mode(mode);
             sync_preferences(dialog, session);
             1
         }
@@ -1496,6 +1950,12 @@ fn relayout(dialog: HWND, session: &mut Session<'_>) {
     let (extra_w, extra_h) = non_client(dialog);
     let width = sc(dpi, layout.width) + extra_w;
     let height = sc(dpi, layout.height) + extra_h;
+    // 页脚分隔线：页脚带上沿那一条。粗细跟其他自绘描边同一档（高对比度加粗到 2px），
+    // 颜色走 `palette.divider`，本文件不出现硬编码色值。
+    session.divider = Some((
+        sc(dpi, layout.height - FOOT_H_DIP),
+        surface::border_width(session.appearance.high_contrast),
+    ));
     // SAFETY: 这些句柄都是本对话框自己与它自己的子控件（同一线程、模板刚创建），
     // 只改位置与尺寸：不激活、不改 Z 序，Tab 环与创建顺序因此不受影响。
     unsafe {
@@ -1667,10 +2127,9 @@ fn refresh_texts(dialog: HWND, session: &mut Session<'_>) {
     let keyed = [
         (APPEARANCE_HEADING, TextKey::SettingsPageAppearance),
         (BROWSING_HEADING, TextKey::SettingsPageBrowsing),
-        (EXPLORER_HEADING, TextKey::SettingsExplorerEntry),
+        (EXPLORER_GROUP, TextKey::SettingsExplorerEntry),
         (CLOSE_ID, TextKey::DialogClose),
         (ACCENT_LABEL, TextKey::SettingsAccent),
-        (ACCENT_HINT, TextKey::SettingsAccentHint),
         (INPUT_BUTTON, TextKey::SettingsInputButton),
         (REQUERY, TextKey::SettingsAssociationRefresh),
         (EXPLORER_ADD, TextKey::SettingsExplorerAdd),
@@ -1679,29 +2138,49 @@ fn refresh_texts(dialog: HWND, session: &mut Session<'_>) {
     for (id, key) in keyed {
         set_text(dialog, id, t(key));
     }
-    set_text(dialog, THEME_LABEL, p(PageKey::SettingsAppTheme));
-    set_text(dialog, LANGUAGE_LABEL, p(PageKey::SettingsDisplayLanguage));
-    set_text(dialog, ACCENT_NOTE, p(PageKey::SettingsAccentNote));
-    set_text(dialog, APPLY_NOTE, p(PageKey::SettingsApplyNote));
+    let pages = [
+        (GROUP_VIEWING, PageKey::SettingsGroupViewing),
+        (GROUP_WINDOW, PageKey::SettingsGroupWindow),
+        (GROUP_DELETING, PageKey::SettingsGroupDeleting),
+        (GROUP_BOUNDARY, PageKey::SettingsGroupBoundary),
+        (GROUP_CHANGE, PageKey::SettingsGroupChangeDefault),
+        (NATIVE_NOTE, PageKey::SettingsNativeHint),
+        (NEAREST_NOTE, PageKey::SettingsNearestHint),
+        (ACCENT_NOTE, PageKey::SettingsAccentFromWindows),
+        (FILTER_NOTE, PageKey::SettingsFilterHint),
+        (READONLY_NOTE, PageKey::SettingsReadOnlyHint),
+        (COL_FORMAT, PageKey::SettingsColumnFormat),
+        (COL_APP, PageKey::SettingsColumnApp),
+        (THEME_LABEL, PageKey::SettingsAppTheme),
+        (LANGUAGE_LABEL, PageKey::SettingsDisplayLanguage),
+        (DEFAULTS_HEADING, PageKey::SettingsDefaultsHeading),
+        (FILTER_OTHER, PageKey::SettingsFilterOther),
+        (CONFIRM_WINDOWS, PageKey::SettingsConfirmInWindows),
+    ];
+    for (id, key) in pages {
+        set_text(dialog, id, p(key));
+    }
+    // 语言说明里的语言名跟着运行期生效的那一套走，换语言时这一句自己也要换。
+    set_text(
+        dialog,
+        LANGUAGE_NOTE,
+        &formatted(
+            PageKey::SettingsLanguageCurrent,
+            &[effective_language_name()],
+        ),
+    );
     for &(_, key, id) in PREFERENCES.iter() {
         set_text(dialog, id, t(key));
     }
-    set_text(
-        dialog,
-        DEFAULTS_HEADING,
-        p(PageKey::SettingsDefaultsHeading),
-    );
-    set_text(dialog, DEFAULTS_NOTE, p(PageKey::SettingsDefaultsNote));
-    set_text(dialog, FILTER_OTHER, p(PageKey::SettingsFilterOther));
-    set_text(
-        dialog,
-        CONFIRM_WINDOWS,
-        p(PageKey::SettingsConfirmInWindows),
-    );
+    for &(_, id, key) in BOUNDARY_RADIOS.iter() {
+        set_text(dialog, id, t(key));
+    }
     set_text(dialog, EXPLORER_STATUS, &session.explorer.text());
     fill_navigation(dialog, session);
     fill_comboboxes(dialog, session);
     refresh_association_list(dialog, session);
+    // 文案换语言就换宽度：说明折几行、按钮多宽都跟着变，不重排就会截字或压格。
+    relayout(dialog, session);
     // 主窗口的菜单条由主控在窗口关闭后重建，见 `src/app.rs` 的 `apply_settings_outcome`。
 }
 
@@ -1726,9 +2205,21 @@ fn refresh_title_bar(dialog: HWND, session: &Session<'_>) {
     theme::apply_control_theme(dialog, dark);
 }
 
+/// 把偏好回读到窗口上的控件：四个勾选加「到目录首尾时」那三颗单选。
+///
+/// 三颗单选逐颗回读（而不是只勾当前那颗）：`set_boundary_mode` 写盘失败时内存值不变，
+/// 这里就把用户刚点的那颗退回原档，界面不会显示一个没存下来的选择。打开窗口时同样走这里，
+/// 所以初始态必定有一颗勾着，不会出现三颗全空。
 fn sync_preferences(dialog: HWND, session: &Session<'_>) {
     for (preference, _, id) in PREFERENCES.iter().copied() {
         set_check(dialog, id, session.preferences.enabled(preference));
+    }
+    for (mode, id, _) in BOUNDARY_RADIOS {
+        set_check(
+            dialog,
+            id,
+            radio_checked(mode, session.preferences.boundary),
+        );
     }
 }
 
@@ -1905,9 +2396,73 @@ mod tests {
     /// 用例因此钉的是「像素 → DIP → 像素」这条换算关系，而不是我手抄的数。
     /// `17 * dpi / 96` 是系统消息字体在各档 DPI 下的字高量级（本机 168 DPI 实测 30px）。
     fn metrics_at(dpi: i32) -> Metrics {
-        let px = 17 * dpi / 96;
-        metrics_from_px(dpi, px, px)
+        metrics_with(dpi, real_probe())
     }
+
+    /// 把任意一组实测替身喂给生产代码里同一条折算：像素 → DIP → 像素这条换算关系不分替身，
+    /// 几何关系（谁压谁、离分隔线多远）也不该分——所以几何用例两组替身都要跑。
+    fn metrics_with(dpi: i32, probe: Probe) -> Metrics {
+        let px = 17 * dpi / 96;
+        metrics_from_px(dpi, px, px, probe)
+    }
+
+    /// 下拉的两颗要排除在「不压格」与「内容底部」之外：实测它的窗口高度是**展开高度**，
+    /// 闭合时系统把窗口收到选择行那一档（请求 147px → 窗口 38px），压不到下面的控件。
+    const DROPDOWNS: [u16; 2] = [THEME_COMBO, LANGUAGE_COMBO];
+
+    /// 实测替身：折行数与文案宽都取**英文**那一档（同一句话英文更长，是坏的一侧），数值来自
+    /// 96 DPI Segoe UI 9pt 的一次实测（量具 `tools/measure-strings-96.ps1`，后缀列 44 DIP 是
+    /// `.webp` 补齐到 9 个字符的宽度）。现场真正用的数由 `measure_metrics` 在窗口上量，
+    /// 这里喂同量级的数，是为了让「折两行的说明会不会压到下一行」「按实测宽给的按钮会不会
+    /// 越出值列」这些几何关系在单测里就真的走到，而不是拿 1 行 0 宽绕过去。
+    fn real_probe() -> Probe {
+        Probe {
+            notes: vec![
+                (LANGUAGE_NOTE, 2),
+                (ACCENT_NOTE, 2),
+                (NATIVE_NOTE, 2),
+                (NEAREST_NOTE, 2),
+                (FILTER_NOTE, 1),
+                (READONLY_NOTE, 1),
+                (ASSOC_STATUS, 1),
+                (EXPLORER_STATUS, 2),
+            ],
+            captions: vec![
+                (CLOSE_ID, 29),
+                (INPUT_BUTTON, 121),
+                (CONFIRM_WINDOWS, 118),
+                (REQUERY, 65),
+                (EXPLORER_ADD, 52),
+                (EXPLORER_REMOVE, 73),
+                (FILTER_OTHER, 123),
+                (PREF_REMEMBER, 194),
+                (PREF_NATIVE, 122),
+                (PREF_NEAREST, 165),
+                (PREF_RECYCLE, 177),
+                (BND_ASK, 97),
+                (BND_WRAP, 143),
+                (BND_STAY, 97),
+                (COL_FORMAT, 38),
+            ],
+            owner_indent: 44,
+        }
+    }
+
+    /// 最坏一侧的替身：每条说明都折三行、每颗按钮都撑到值列那么宽。
+    /// 有它钉着，「页脚跟着内容走、内容不互相压格」就不能只在好看的那组数上成立。
+    fn roomy_probe() -> Probe {
+        Probe {
+            notes: NOTE_IDS.iter().map(|id| (*id, 3)).collect(),
+            captions: CAPTION_IDS
+                .iter()
+                .map(|id| (*id, CONTROL_W_DIP - 2 * BUTTON_PAD_DIP))
+                .collect(),
+            owner_indent: CONTROL_W_DIP / 2,
+        }
+    }
+
+    /// 三页 × 两组实测替身 × 四档 DPI，用例都跑一遍。
+    const PROBES: [fn() -> Probe; 2] = [real_probe, roomy_probe];
 
     /// 尺寸换算：窗口客户区 = `DIP × dpi / 96`，且只换算这一次。
     /// 判据不止一条式子对得上——几何表本身必须还是 DIP 口径：任何一条矩形越出稿子的
@@ -1944,29 +2499,198 @@ mod tests {
         }
     }
 
-    /// 三页高度：外观与浏览同高、默认应用页更高，且都落在稿子样稿的 ±12% 之内（每档 DPI 都查）。
+    /// 三页高度各按自己的内容排：外观 < 浏览 < 默认应用，且都落在本版排版的锚点 ±12% 之内
+    /// （每档 DPI 都查）。锚点不是画布样稿，而是「这一版排到什么」的记录——版式改了要一起改，
+    /// 但日常改动把页高推离锚点一成以上，这条就拦下来让人核对是不是多排或漏排了一段。
     #[test]
     fn page_heights_follow_the_page_and_stay_near_the_sheet() {
         for dpi in [96, 144, 168, 192] {
             let m = metrics_at(dpi);
-            let appearance = page_dip_height(Page::Appearance, &m);
-            let browsing = page_dip_height(Page::Browsing, &m);
-            let defaults = page_dip_height(Page::Defaults, &m);
-            assert_eq!(appearance, browsing, "外观页与浏览页共用一个高度");
+            let appearance = page_layout(Page::Appearance, &m).height;
+            let browsing = page_layout(Page::Browsing, &m).height;
+            let defaults = page_layout(Page::Defaults, &m).height;
             assert!(
-                defaults > appearance,
-                "默认应用页要更高才装得下归属列表：{defaults} vs {appearance}"
+                browsing > appearance,
+                "浏览页有四个组、外观页只有两组，应该更高：{browsing} vs {appearance}"
+            );
+            assert!(
+                defaults > browsing,
+                "默认应用页要整段装下 11 行归属表：{defaults} vs {browsing}"
             );
             for (label, got, target) in [
                 ("外观", appearance, DESIGN_APPEARANCE_DIP),
+                ("浏览", browsing, DESIGN_BROWSING_DIP),
                 ("默认应用", defaults, DESIGN_DEFAULTS_DIP),
             ] {
                 let slack = target * DESIGN_TOLERANCE / 100;
                 assert!(
                     (got - target).abs() <= slack,
-                    "dpi={dpi} 时{label}页 {got} DIP 超出稿子 {target} ±{DESIGN_TOLERANCE}%"
+                    "dpi={dpi} 时{label}页 {got} DIP 超出本版排版锚点 {target} ±{DESIGN_TOLERANCE}%"
                 );
             }
+        }
+    }
+
+    /// 内容底部到页脚分隔线只剩一档留白：这就是验收那条「≤ 24 DIP」的判据，写进用例而不是
+    /// 事后靠肉眼复查。页高由游标最后停下的位置推出，跑偏只有两种来路——漏排一段，
+    /// 或者留白常数被改大。两组实测替身都要过，坏的一侧不算数。
+    #[test]
+    fn content_ends_close_above_the_footer_rule() {
+        for build in PROBES {
+            let m = metrics_with(168, build());
+            for page in [Page::Appearance, Page::Browsing, Page::Defaults] {
+                let layout = page_layout(page, &m);
+                let rule = layout.height - FOOT_H_DIP;
+                let foot = footer_buttons(page);
+                let bottom = layout
+                    .slots
+                    .iter()
+                    .filter(|(id, _)| {
+                        *id != NAV_ID && !DROPDOWNS.contains(id) && !foot.contains(id)
+                    })
+                    .map(|(_, rect)| rect[1] + rect[3])
+                    .max()
+                    .expect("这一页一个控件都没排");
+                assert!(
+                    rule > bottom,
+                    "{page:?}：正文底部 {bottom} 压到分隔线 {rule} 上或以下了"
+                );
+                assert!(
+                    rule - bottom <= MAX_BOTTOM_GAP_DIP,
+                    "{page:?}：内容底部离分隔线 {} DIP，超过 {MAX_BOTTOM_GAP_DIP} DIP——\
+                     要么多留了一段空白，要么得写清这一页为什么留白",
+                    rule - bottom
+                );
+            }
+        }
+    }
+
+    /// 两条竖线撑起整页：标题与标签贴正文左边界，控件与说明一律贴值列，同页所有行的值列 x 相同。
+    /// 有意的例外只有列头的第二列与「移除入口」——它们接在同一行的后头，不许自开第三条对齐线。
+    #[test]
+    fn decisions_and_notes_share_one_value_column() {
+        let left_edges = [
+            APPEARANCE_HEADING,
+            BROWSING_HEADING,
+            DEFAULTS_HEADING,
+            THEME_LABEL,
+            LANGUAGE_LABEL,
+        ];
+        for build in PROBES {
+            let m = metrics_with(168, build());
+            for page in [Page::Appearance, Page::Browsing, Page::Defaults] {
+                let layout = page_layout(page, &m);
+                for id in page_controls(page) {
+                    let (slot, [x, rect_y, rect_w, _]) = slot_of(&layout, *id);
+                    if footer_buttons(page).contains(id) {
+                        // 页脚那颗是动作、从右边界往左排，不属于正文那两条竖线。
+                        assert!(
+                            x >= CONTROL_X_DIP && x + rect_w <= RIGHT_EDGE_DIP,
+                            "{page:?}：页脚按钮 {slot} 没落在值列与右边界之间（{x}..{}）",
+                            x + rect_w
+                        );
+                        if *id == CLOSE_ID {
+                            assert_eq!(
+                                x + rect_w,
+                                RIGHT_EDGE_DIP,
+                                "{page:?}：「关闭」没贴正文右边界"
+                            );
+                        }
+                    } else if left_edges.contains(id) || HEADING_IDS.contains(id) {
+                        assert_eq!(
+                            x, CONTENT_X_DIP,
+                            "{page:?}：标题/标签 {slot} 没贴正文左边界"
+                        );
+                    } else if *id == COL_FORMAT {
+                        assert_eq!(
+                            x,
+                            CONTROL_X_DIP + LIST_TEXT_INSET_DIP,
+                            "{page:?}：列头「格式」没跟列表里的行文字同一条竖线"
+                        );
+                    } else if matches!(*id, COL_APP | EXPLORER_REMOVE) {
+                        // 这两颗是「接在同一行的后头」的：列头要对齐列表里的实际文字列，
+                        // 「移除入口」跟着「添加右键入口」。值列装不下时它换行，换行后必须回值列。
+                        let leader = if *id == COL_APP {
+                            COL_FORMAT
+                        } else {
+                            EXPLORER_ADD
+                        };
+                        let (_, [leader_x, leader_y, leader_w, _]) = slot_of(&layout, leader);
+                        if rect_y == leader_y {
+                            assert!(
+                                x >= leader_x + leader_w,
+                                "{page:?}：{slot} 与 {leader} 同行却没让出它占的宽度"
+                            );
+                        } else {
+                            assert!(rect_y > leader_y, "{page:?}：{slot} 排到了 {leader} 上面");
+                            assert_eq!(
+                                x, CONTROL_X_DIP,
+                                "{page:?}：{slot} 换行之後没回到值列（x={x}）"
+                            );
+                        }
+                    } else {
+                        assert_eq!(
+                            x, CONTROL_X_DIP,
+                            "{page:?}：控件 {slot} 的值列左边界不齐（x={x}，应为 {CONTROL_X_DIP}）"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// 页面控件表里列了就必须真的排上，而且表序 = 版面从上到下的顺序。漏排一颗，它会留在模板
+    /// 的占位格里跟别的控件叠在一起；版式挪了顺序而表里没跟着挪，「哪几颗是一组」就两处各说各话。
+    #[test]
+    fn every_page_control_is_placed_top_to_bottom() {
+        for build in PROBES {
+            let m = metrics_with(168, build());
+            for page in [Page::Appearance, Page::Browsing, Page::Defaults] {
+                let layout = page_layout(page, &m);
+                let mut previous = 0;
+                for id in page_controls(page) {
+                    let (slot, rect) = slot_of(&layout, *id);
+                    // 同一行里的标签与控件各自垂直居中，起点最多差半档（(24-17)/2 = 3 DIP）；
+                    // 真排错一行会差出整个行距（26 DIP 起），这一档容差把两者分得开。
+                    let jitter = (CONTROL_H_DIP - m.line) / 2 + 1;
+                    assert!(
+                        rect[1] + jitter >= previous,
+                        "{page:?}：控件 {slot} 的 y={} 比上一颗（y={previous}）早了一整段，\
+                         页面控件表的顺序与版式不一致",
+                        rect[1]
+                    );
+                    previous = rect[1].max(previous);
+                }
+            }
+        }
+    }
+
+    /// 浏览页的分组归属：对照表的行序必须与版面的行序一致，组标题必须排在它管的那一颗之前。
+    #[test]
+    fn preferences_groups_match_the_layout() {
+        let m = metrics_at(168);
+        let layout = page_layout(Page::Browsing, &m);
+        let top_of = |id: u16| slot_of(&layout, id).1[1];
+        for pair in PREFERENCES.iter().zip(PREFERENCES.iter().skip(1)) {
+            assert!(
+                top_of(pair.0.2) <= top_of(pair.1.2),
+                "对照表里 {:?} 排在 {:?} 前面，版面上却靠下",
+                pair.0.0,
+                pair.1.0
+            );
+        }
+        for (group, first) in [
+            (GROUP_VIEWING, PREF_NATIVE),
+            (GROUP_WINDOW, PREF_REMEMBER),
+            (GROUP_DELETING, PREF_RECYCLE),
+            (GROUP_BOUNDARY, BND_ASK),
+        ] {
+            assert!(
+                top_of(group) < top_of(first),
+                "组标题 {group} 没排在它管的 {first} 之前（{} vs {}）",
+                top_of(group),
+                top_of(first)
+            );
         }
     }
 
@@ -1990,29 +2714,31 @@ mod tests {
         }
     }
 
-    /// 同一页的控件不许互相压格。组合框除外：实测它的窗口高度是「下拉展开高度」，
-    /// 闭合时系统把窗口收到选择行那一档（请求 147px → 窗口 38px），压不到下面的控件。
+    /// 同一页的控件不许互相压格：分组之后每组各有标题、勾选与说明，纵向容易挤在一起。
+    /// 下拉的两颗除外——见 [`DROPDOWNS`] 的说明。两组实测替身都要过：说明全折三行、
+    /// 按钮全撑到最宽时也不许压格，不然「按实测给高」就只是在好看的那组数上成立。
     #[test]
     fn controls_on_a_page_do_not_overlap() {
-        let m = metrics_at(168);
-        let dropdowns = [THEME_COMBO, LANGUAGE_COMBO];
-        for page in [Page::Appearance, Page::Browsing, Page::Defaults] {
-            let layout = page_layout(page, &m);
-            let boxes: Vec<_> = layout
-                .slots
-                .iter()
-                .filter(|(id, _)| !dropdowns.contains(id))
-                .collect();
-            for (index, (left_id, left)) in boxes.iter().enumerate() {
-                for (right_id, right) in &boxes[index + 1..] {
-                    let apart = left[0] + left[2] <= right[0]
-                        || right[0] + right[2] <= left[0]
-                        || left[1] + left[3] <= right[1]
-                        || right[1] + right[3] <= left[1];
-                    assert!(
-                        apart,
-                        "{page:?}：控件 {left_id} {left:?} 与 {right_id} {right:?} 压格"
-                    );
+        for build in PROBES {
+            let m = metrics_with(168, build());
+            for page in [Page::Appearance, Page::Browsing, Page::Defaults] {
+                let layout = page_layout(page, &m);
+                let boxes: Vec<_> = layout
+                    .slots
+                    .iter()
+                    .filter(|(id, _)| !DROPDOWNS.contains(id))
+                    .collect();
+                for (index, (left_id, left)) in boxes.iter().enumerate() {
+                    for (right_id, right) in &boxes[index + 1..] {
+                        let apart = left[0] + left[2] <= right[0]
+                            || right[0] + right[2] <= left[0]
+                            || left[1] + left[3] <= right[1]
+                            || right[1] + right[3] <= left[1];
+                        assert!(
+                            apart,
+                            "{page:?}：控件 {left_id} {left:?} 与 {right_id} {right:?} 压格"
+                        );
+                    }
                 }
             }
         }
@@ -2086,7 +2812,8 @@ mod tests {
     ///
     /// 这条是被真实事故逼出来的：浏览页四颗复选框以前不在清单里，深色档下它们的文字由
     /// uxtheme 按浅色画成深灰，压在深色对话框底上几乎读不出来——用户实拍才发现。
-    /// 清单完整性写成断言，是为了以后**新增控件时漏加**会当场红，而不是等下一轮截图。
+    /// 本轮新加的三颗单选与页脚那颗按钮同样会自画字，一张表管住。清单完整性写成断言，
+    /// 是为了以后**新增控件时漏加**会当场红，而不是等下一轮截图。
     #[test]
     fn every_self_themed_control_is_in_the_themed_list() {
         // 会自画字或自画底的控件。纯文本 STATIC 不吃主题（字色走 HINT_IDS / WM_CTLCOLORSTATIC），
@@ -2100,6 +2827,9 @@ mod tests {
             PREF_NATIVE,
             PREF_NEAREST,
             PREF_RECYCLE,
+            BND_ASK,
+            BND_WRAP,
+            BND_STAY,
             INPUT_BUTTON,
             ASSOC_LIST,
             FILTER_OTHER,
@@ -2212,14 +2942,15 @@ mod tests {
         assert_ne!(PAGE_TITLES[0], PAGE_TITLES[2]);
     }
 
-    /// 三页控件互不相交，且不含常驻控件。撞号会让 `GetDlgItem` 只回第一个匹配窗口，
-    /// 另一页的控件既显示不出来也隐藏不掉——「翻页后界面不变」的一类真实成因，在常量层先判住。
+    /// 三页控件互不相交、不含常驻控件，而且**版式排到的每一颗都列进了它那一页**——
+    /// 撞号会让 `GetDlgItem` 只回第一个匹配窗口（「翻页后界面不变」的一类真实成因）；
+    /// 排了版却没列进来，`apply_page` 就藏不掉它，它会穿过三页一直露着。
     #[test]
     fn page_control_sets_are_disjoint_and_complete() {
         let sets = [APPEARANCE_CONTROLS, BROWSING_CONTROLS, DEFAULTS_CONTROLS];
-        assert_eq!(sets[0].len(), 9);
-        assert_eq!(sets[1].len(), 6);
-        assert_eq!(sets[2].len(), 11);
+        assert_eq!(sets[0].len(), 8);
+        assert_eq!(sets[1].len(), 15);
+        assert_eq!(sets[2].len(), 15);
         for (left, right) in [(0, 1), (0, 2), (1, 2)] {
             for id in sets[left] {
                 assert!(!sets[right].contains(id), "控件号 {id} 同时属于两页");
@@ -2230,6 +2961,15 @@ mod tests {
                 page_controls(page).len(),
                 sets[selection_for_page(page)].len()
             );
+            let layout = page_layout(page, &metrics_at(168));
+            for (id, _) in &layout.slots {
+                assert!(
+                    *id == NAV_ID
+                        || page_controls(page).contains(id)
+                        || footer_buttons(page).contains(id),
+                    "{page:?} 排了控件 {id}，但它不在这一页的清单里，翻页时不会被藏掉"
+                );
+            }
         }
         for set in sets {
             assert!(!set.contains(&NAV_ID) && !set.contains(&CLOSE_ID));
@@ -2342,6 +3082,115 @@ mod tests {
             .as_slice(),
             ["Use system language", "简体中文", "English"]
         );
+    }
+
+    /// 「到目录首尾时」的三档 ↔ 三颗单选：一一对应、文案与边界弹窗同源、任何一档下
+    /// **有且仅有一颗**处于选中态，并且默认档就落在第一颗上。
+    ///
+    /// 反向也是判据：把某颗的 `TextKey` 换成另写的一句、把某颗的号对到另一档、或者让这一组
+    /// 之外再多出一颗单选，这条都会当场变红——而不是等用户看出「设置里说的和弹窗里说的
+    /// 不是一回事」，或者三颗全空点不动。
+    #[test]
+    fn boundary_radios_match_the_persisted_modes() {
+        // 档序 = `settings.ini` 里 `BoundaryMode::VALUES` 的键序 `ask|wrap|stay`。
+        assert_eq!(BOUNDARY_RADIOS.len(), BoundaryMode::VALUES.len());
+        for (index, (mode, _, key)) in BOUNDARY_RADIOS.iter().copied().enumerate() {
+            assert_eq!(
+                mode,
+                BoundaryMode::VALUES[index].0,
+                "第 {index} 颗单选对应的档与落盘键序不一致"
+            );
+            // 同源证明：这一颗显示的就是 `src/window/boundary.rs` 那三颗在用的同一个 `TextKey`。
+            let expected = match mode {
+                BoundaryMode::Ask => TextKey::BoundaryAskRadio,
+                BoundaryMode::Wrap => TextKey::BoundaryWrapRadio,
+                BoundaryMode::Stay => TextKey::BoundaryStayRadio,
+            };
+            assert_eq!(
+                key, expected,
+                "{mode:?} 那颗单选的文案与边界弹窗不同源，同一意图出现了两套说法"
+            );
+        }
+        for (index, left) in BOUNDARY_RADIOS.iter().enumerate() {
+            for right in &BOUNDARY_RADIOS[index + 1..] {
+                assert_ne!(left.0, right.0, "两颗单选对应同一档，会互相抢选中态");
+                assert_ne!(
+                    left.1, right.1,
+                    "两颗单选共用控件号，`GetDlgItem` 只回第一个"
+                );
+            }
+        }
+        for &(_, id, _) in BOUNDARY_RADIOS.iter() {
+            assert!(
+                BROWSING_CONTROLS.contains(&id),
+                "单选 {id} 没列进浏览习惯页，翻页时藏不掉"
+            );
+            assert!(
+                THEMED_CONTROL_IDS.contains(&id),
+                "单选 {id} 没贴控件子主题，深色下会是深灰字压深底"
+            );
+            assert!(
+                !HINT_IDS.contains(&id),
+                "单选 {id} 是可点的控件，不该被当成次要说明换色"
+            );
+        }
+        // 取证脚本 tools/bnd-pref.ps1 按 132–134 读 `BM_GETCHECK`：改号必须同时改量具，
+        // 这里先钉住，别让两边悄悄分叉。
+        assert_eq!(
+            BOUNDARY_RADIOS
+                .iter()
+                .map(|(_, id, _)| *id)
+                .collect::<Vec<_>>(),
+            vec![132, 133, 134],
+            "三颗单选的控件号变了，取证脚本要跟着改"
+        );
+
+        // 任何一档下都恰好一颗选中——`sync_preferences` 就是把这张判据逐颗发给 `BM_SETCHECK`，
+        // 所以开窗时的初始态也一定有一颗勾着。
+        for (current, _) in BoundaryMode::VALUES {
+            let checked: Vec<u16> = BOUNDARY_RADIOS
+                .iter()
+                .filter(|(mode, _, _)| radio_checked(*mode, current))
+                .map(|(_, id, _)| *id)
+                .collect();
+            assert_eq!(checked.len(), 1, "{current:?} 档下有 {checked:?} 颗选中");
+        }
+        let default = Preferences::default().boundary;
+        assert_eq!(default, BoundaryMode::Ask);
+        assert_eq!(
+            BOUNDARY_RADIOS
+                .iter()
+                .filter(|(mode, _, _)| radio_checked(*mode, default))
+                .map(|(_, id, _)| *id)
+                .collect::<Vec<_>>(),
+            vec![BND_ASK],
+            "默认档必须一打开窗口就落在第一颗上"
+        );
+    }
+
+    /// 语言说明要说的是「现在到底哪套文案在跑」：取运行期生效的 locale，不是下拉里那个配置键。
+    /// 选「跟随系统」时键是 `system`，这句里出现的必须是简体中文 / English 本身。
+    #[test]
+    fn language_note_names_the_effective_language_not_the_key() {
+        let zh = i18n::with_locale(i18n::Locale::ZhCn, effective_language_name);
+        let en = i18n::with_locale(i18n::Locale::En, effective_language_name);
+        assert_eq!(zh, "简体中文");
+        assert_eq!(en, "English");
+        // 这两串都不是落盘键，也不许把占位符原样留在界面上。
+        assert!(!zh.contains("system") && !en.contains("system"));
+        for locale in [i18n::Locale::ZhCn, i18n::Locale::En] {
+            let sentence = i18n::with_locale(locale, || {
+                formatted(
+                    PageKey::SettingsLanguageCurrent,
+                    &[effective_language_name()],
+                )
+            });
+            assert!(!sentence.contains('{'), "占位符没填上：{sentence}");
+            assert!(
+                sentence.contains(if locale == i18n::Locale::ZhCn { zh } else { en }),
+                "这句没点明生效的语言：{sentence}"
+            );
+        }
     }
 
     #[test]
