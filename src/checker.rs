@@ -33,9 +33,10 @@ pub(crate) const CHECKER_CLEAR: [f32; 4] = [
 
 /// 两档灰回读后的 8-bit 值：CPU 参考与断言共用同一份量化结果，`hlsl_constants_match_rust`
 /// 负责证明它们确实是对应 f32 常量落到 UNORM 的结果。
-#[cfg(test)]
+///
+/// 这两个值不再只在测试里可见：设置窗口「界面 → 透明背景」那一组的预览块要用同一组灰阶画棋盘，
+/// 免得界面自己再抄一份 `0x26/0x2e`（那会变成第二个真相源，改一档就漏一档）。
 pub(crate) const CHECKER_DARK_BYTE: u8 = 0x26;
-#[cfg(test)]
 pub(crate) const CHECKER_LIGHT_BYTE: u8 = 0x2e;
 
 /// 屏幕像素中心（客户区物理像素，中心为 `x + 0.5`）是否落在亮格上。
@@ -43,7 +44,9 @@ pub(crate) const CHECKER_LIGHT_BYTE: u8 = 0x2e;
 /// 表达式顺序与 HLSL 完全一致：先除以格宽、再 `floor`、两轴格号相加后取模 2。除数是 2 的幂，
 /// f32 除法不产生舍入，因此 CPU 与 GPU 逐位一致；`SV_Position` 恒为非负，写成 `floor` 只是为了让
 /// 公式对任何入参都完备（截断取整在负坐标上会差一格，见 `negative_coordinates_keep_floor_semantics`）。
-#[cfg(test)]
+///
+/// 设置窗口的棋盘预览也调它（`src/window/settings.rs` 的 `checker_preview_is_light`）：预览块要把
+/// 「哪一格亮」判得和画布一模一样，另写一份取模公式就是第二个真相源。
 pub(crate) fn is_light_at(px: f32, py: f32) -> bool {
     let cell = CHECKER_CELL_SCREEN_PX as f32;
     ((px / cell).floor() + (py / cell).floor()) % 2.0 != 0.0

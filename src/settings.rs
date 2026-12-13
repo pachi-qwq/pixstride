@@ -78,6 +78,152 @@ pub(crate) enum Preference {
     ConfirmRecycle,
 }
 
+/// `Preferences` 的一个字段。设置窗口页脚那颗「恢复默认」按这一张表决定自己动哪些值。
+///
+/// 变体与结构体字段**一一对应**，`name()` 给的就是源码里那个字段名——用例
+/// [`every_preference_field_belongs_to_exactly_one_restore_scope`] 拿源码里的
+/// `struct Preferences` 定义当唯一真值比对这一列（写法照 `src/i18n.rs` 的
+/// `every_variant_is_registered_in_all_keys`）。以后谁加了新字段而忘了登记进恢复范围，
+/// 那条用例当场红，不会像「静默漏一项」那样等到用户发现恢复完还剩个改不掉的值。
+///
+/// 这里记的是**字段名**，不是 `settings.ini` 的键名：`nearest` 落盘成 `nearest_sampling`、
+/// `startup_view` 落盘成 `startup_native_pixels`。键名一个字不改（见本文件顶部注释：
+/// 键名会写进用户的 settings.ini，改名等于丢配置）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PrefField {
+    Language,
+    RememberWindow,
+    Theme,
+    Nearest,
+    StartupView,
+    ConfirmRecycle,
+    Boundary,
+    /// 没有恢复范围的字段：`sort` 不在任何一页上（改它走菜单与键位），恢复它等于趁用户不看
+    /// 时改掉他正在用的浏览顺序。这一支只在用例与 `copy`/`same_as` 的穷尽匹配里出现，
+    /// 生产路径永不构造它——留着它的唯一作用是让「字段表」与「范围表」的差集变成可断言的东西。
+    /// 与 `page_text::PageKey` 同一处理：这类「记录型」成员放过 dead_code，不要删掉判据。
+    /// （它出现在 `copy` / `same_as` / 界面侧「这一项没有页面文案」的匹配里，只是从不被构造。）
+    #[allow(dead_code)]
+    Sort,
+}
+
+impl PrefField {
+    /// 源码里的字段名。顺序与 `struct Preferences` 的声明顺序一致（`ALL` 也按它排）。
+    /// 只有「拿源码当唯一真值比对」的那条用例读它，生产路径不拼字段名。
+    #[cfg(test)]
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            PrefField::RememberWindow => "remember_window",
+            PrefField::StartupView => "startup_view",
+            PrefField::Nearest => "nearest",
+            PrefField::ConfirmRecycle => "confirm_recycle",
+            PrefField::Sort => "sort",
+            PrefField::Theme => "theme",
+            PrefField::Language => "language",
+            PrefField::Boundary => "boundary",
+        }
+    }
+
+    /// 把 `from` 里的这一个字段抄进 `target`。恢复动作**只有这一处**落地：范围表里列了它，
+    /// 恢复就真的会改到它，两边不可能走偏（分成「一张名单」+「三处赋值」是漏项的温床）。
+    fn copy(self, target: &mut Preferences, from: &Preferences) {
+        match self {
+            PrefField::RememberWindow => target.remember_window = from.remember_window,
+            PrefField::StartupView => target.startup_view = from.startup_view,
+            PrefField::Nearest => target.nearest = from.nearest,
+            PrefField::ConfirmRecycle => target.confirm_recycle = from.confirm_recycle,
+            PrefField::Sort => target.sort = from.sort,
+            PrefField::Theme => target.theme = from.theme,
+            PrefField::Language => target.language = from.language,
+            PrefField::Boundary => target.boundary = from.boundary,
+        }
+    }
+
+    /// 这一个字段在两份偏好里是否同值。用例按字段逐条断言，不写八份 `match`。
+    #[cfg(test)]
+    fn same_as(self, left: &Preferences, right: &Preferences) -> bool {
+        match self {
+            PrefField::RememberWindow => left.remember_window == right.remember_window,
+            PrefField::StartupView => left.startup_view == right.startup_view,
+            PrefField::Nearest => left.nearest == right.nearest,
+            PrefField::ConfirmRecycle => left.confirm_recycle == right.confirm_recycle,
+            PrefField::Sort => left.sort == right.sort,
+            PrefField::Theme => left.theme == right.theme,
+            PrefField::Language => left.language == right.language,
+            PrefField::Boundary => left.boundary == right.boundary,
+        }
+    }
+
+    /// 全部字段。加了变体没加到这里，源码比对那条用例立刻红。
+    #[cfg(test)]
+    pub(crate) const ALL: [PrefField; 8] = [
+        PrefField::RememberWindow,
+        PrefField::StartupView,
+        PrefField::Nearest,
+        PrefField::ConfirmRecycle,
+        PrefField::Sort,
+        PrefField::Theme,
+        PrefField::Language,
+        PrefField::Boundary,
+    ];
+}
+
+/// 页脚那颗「恢复默认」的恢复范围，与设置窗口的三个标签一一对应。
+///
+/// **只有这三档**：「默认应用」页改的是注册表里的归属、不是 `Preferences` 的任何键，
+/// 「关于」页全是编译期事实，两页都没有可恢复的持久键，所以不给它们造一颗恢复按钮
+/// （宁缺不假——一颗点了什么都不恢复的按钮比没有更坏）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RestoreScope {
+    General,
+    Interface,
+    Browsing,
+}
+
+/// 每个范围负责的字段名单。名单即行为：[`RestoreScope::apply`] 遍历它，
+/// 界面上的确认框也遍历它（逐项列出「只恢复这几项」），没有第二份需要同步的清单。
+const GENERAL_FIELDS: [PrefField; 2] = [PrefField::Language, PrefField::RememberWindow];
+const INTERFACE_FIELDS: [PrefField; 2] = [PrefField::Theme, PrefField::Nearest];
+const BROWSING_FIELDS: [PrefField; 3] = [
+    PrefField::StartupView,
+    PrefField::ConfirmRecycle,
+    PrefField::Boundary,
+];
+
+impl RestoreScope {
+    pub(crate) fn fields(self) -> &'static [PrefField] {
+        match self {
+            RestoreScope::General => &GENERAL_FIELDS,
+            RestoreScope::Interface => &INTERFACE_FIELDS,
+            RestoreScope::Browsing => &BROWSING_FIELDS,
+        }
+    }
+
+    /// 把这一个范围负责的字段全部换成 `from` 里的值（调用侧一律传 `Preferences::default()`）。
+    /// 范围**外**的字段一个都不碰——这正是「恢复这一页」与「重置整个程序」的差别。
+    fn apply(self, target: &mut Preferences, from: &Preferences) {
+        for field in self.fields() {
+            field.copy(target, from);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) const ALL: [RestoreScope; 3] = [
+        RestoreScope::General,
+        RestoreScope::Interface,
+        RestoreScope::Browsing,
+    ];
+}
+
+/// 不属于任何恢复范围的字段。**加字段时要往这里或某个范围里登记一条**，
+/// 否则 `every_preference_field_belongs_to_exactly_one_restore_scope` 红。
+///
+/// `sort` 是唯一的例外：它是文件列表的排序状态，不在设置窗口的任何一页上（改它走菜单与键位），
+/// 恢复它等于趁用户不看的时候改掉他正在用的浏览顺序，而且 `SettingsOutcome` 也没有通知
+/// 列表重排的那条通路。落盘键仍在，只是不由「恢复默认」这颗按钮负责。
+#[cfg(test)]
+const NOT_RESTORED: [PrefField; 1] = [PrefField::Sort];
+
 impl Default for Preferences {
     fn default() -> Self {
         Self {
@@ -98,6 +244,12 @@ pub(crate) fn user_state_dir() -> Option<PathBuf> {
         return None;
     }
     std::env::var_os("LOCALAPPDATA").map(|root| PathBuf::from(root).join("Pixstride"))
+}
+
+/// `settings.ini` 的完整路径，字符串形式。设置窗口「常规 → 配置文件存储位置」那一格显示它，
+/// 并按「打开所在文件夹」跳到它的父目录。取不到目录就回 `None`——界面上宁可空着也不编一个路径。
+pub(crate) fn settings_path() -> Option<String> {
+    user_state_dir().map(|dir| dir.join("settings.ini").display().to_string())
 }
 
 impl Preferences {
@@ -160,6 +312,23 @@ impl Preferences {
             }
             self.boundary = mode;
         }
+        Ok(())
+    }
+
+    /// 恢复某一页负责的几项到默认值：走既有的 `save_change` 读—改—写，**一次落盘**
+    /// （不是逐字段各写一遍——三次写之间任何一次失败都会留下半套值），落盘成功后才改内存。
+    /// 写盘失败时内存值保持不变并把错误交回调用侧：界面按内存值回读，用户看到的仍是旧值，
+    /// 不会出现「看着已经恢复了、盘上还是老配置」。
+    ///
+    /// 改的只有本范围名单里那些字段的**值**：`encode`/`decode` 的键名一个字不动
+    /// （键名会写进用户的 settings.ini，改名等于丢配置）。范围外的键由读—改—写里的
+    /// 「读」原样带回，因此恢复这一页不会把另一页冲掉。
+    pub(crate) fn restore(&mut self, scope: RestoreScope) -> Result<()> {
+        let defaults = Self::default();
+        if let Some(dir) = user_state_dir() {
+            Self::save_change(&dir, |stored| scope.apply(stored, &defaults))?;
+        }
+        scope.apply(self, &defaults);
         Ok(())
     }
 
@@ -249,7 +418,10 @@ impl Preferences {
         preferences
     }
 
-    fn encode(self) -> String {
+    /// 键名与顺序都是用户的既有配置格式，**不许改名**（见本文件顶部注释）。
+    /// `pub(crate)` 只为一件事：让设置窗口的用例能直接比对「将要写进 settings.ini 的那份字节」，
+    /// 从而断言「答否时一份都没变」。生产调用点仍然只有 `save_change`。
+    pub(crate) fn encode(self) -> String {
         let sort = match self.sort.key {
             SortKey::Name => "name",
             SortKey::Modified => "modified",
@@ -420,6 +592,169 @@ mod tests {
         assert_eq!(preferences.theme, ThemeMode::Dark);
         assert_eq!(preferences.language, LanguageChoice::En);
         assert!(preferences.nearest);
+    }
+
+    /// 取一段 `{` 之后到第一个独占一行的 `}` 之前的文本（同 `src/i18n.rs` 的那条助手）。
+    fn source_section<'a>(source: &'a str, marker: &str) -> Option<&'a str> {
+        let (_, rest) = source.split_once(marker)?;
+        let (body, _) = rest.split_once("\n}")?;
+        Some(body)
+    }
+
+    /// 从源码里读出 `struct Preferences` 的字段名——恢复范围表的唯一真值。
+    /// 标记串用 `concat!` 拆开写：否则这段字面量会出现在本文件里，`include_str!` 读回来的
+    /// 第一处匹配就成了测试自己，比对到的是测试代码而不是定义（同 `i18n.rs` 的处理）。
+    fn preference_fields_from_source() -> Vec<String> {
+        let source = include_str!("settings.rs");
+        let body = source_section(source, concat!("pub(crate) struct Preference", "s {"))
+            .expect("找不到 struct Preferences 的定义，改动声明写法后请同步这里");
+        body.lines()
+            .map(str::trim)
+            .filter(|line| !line.starts_with("//"))
+            .filter_map(|line| line.split_once(':'))
+            .filter(|(_, tail)| tail.ends_with(','))
+            .map(|(head, _)| {
+                head.trim()
+                    .rsplit(char::is_whitespace)
+                    .next()
+                    .unwrap_or("")
+                    .to_owned()
+            })
+            .filter(|name| !name.is_empty())
+            .collect()
+    }
+
+    /// 闸：`Preferences` 的每一个字段要么被恰好一个恢复范围认领，要么写进 `NOT_RESTORED`
+    /// 并说明理由。字段清单不是手抄的——它从 `src/settings.rs` 源码里读出来比对
+    /// （照 `i18n.rs::every_variant_is_registered_in_all_keys` 的写法），所以
+    /// 「以后加了新字段忘了登记进恢复范围」这条路会直接红，而不是悄悄恢复不干净。
+    #[test]
+    fn every_preference_field_belongs_to_exactly_one_restore_scope() {
+        let from_source = preference_fields_from_source();
+        let catalogued: Vec<&str> = PrefField::ALL.iter().map(|field| field.name()).collect();
+        let mut declared: Vec<&str> = from_source.iter().map(String::as_str).collect();
+        declared.sort_unstable();
+        let mut listed = catalogued;
+        listed.sort_unstable();
+        assert_eq!(
+            listed, declared,
+            "恢复范围登记的字段清单与源码里的 `struct Preferences` 不一致：\
+             源码 {from_source:?}，名单 {listed:?}——加了字段就同步加 PrefField 变体与 name()"
+        );
+
+        // 三个范围两两不重叠，且并集 == 名单 − 不恢复清单（正好覆盖）。
+        let mut covered: Vec<&str> = Vec::new();
+        for scope in RestoreScope::ALL {
+            for field in scope.fields() {
+                assert!(
+                    !covered.contains(&field.name()),
+                    "{} 同时被登记进两个恢复范围：一颗按钮不该和另一页抢同一个字段",
+                    field.name()
+                );
+                assert!(
+                    !NOT_RESTORED.contains(field),
+                    "{} 既在不恢复清单里，又被 {:?} 认领",
+                    field.name(),
+                    scope
+                );
+                covered.push(field.name());
+            }
+            assert!(
+                !scope.fields().is_empty(),
+                "{scope:?} 一个字段都不负责，那一页的恢复按钮就是颗假按钮"
+            );
+        }
+        let expected: Vec<&str> = PrefField::ALL
+            .iter()
+            .map(|field| (field, field.name()))
+            .filter(|(field, _)| !NOT_RESTORED.contains(field))
+            .map(|(_, name)| name)
+            .collect();
+        let mut got = covered;
+        let mut want = expected;
+        got.sort_unstable();
+        want.sort_unstable();
+        assert_eq!(
+            got, want,
+            "三个恢复范围的并集不等于「可恢复字段表」——漏掉的字段恢复不到，多出来的字段没人负责"
+        );
+    }
+
+    /// 三个范围各自先改脏再恢复：落盘再读回来等于默认值，**且别的范围的键没被冲掉**。
+    /// 后半句是这条用例的主要牙齿——`save_change` 的读—改—写只要漏了「读」（有人图省事
+    /// 写成一整份 `Preferences::default()` 盖回去），另一页的配置就没了，而只看本范围的
+    /// 断言完全发现不了。
+    ///
+    /// 「落盘」走 `encode`/`decode` 这一对：单测里 `user_state_dir()` 恒为 `None`
+    /// （`settings.rs` 里那条刻意如此，免得用例写进真用户的 settings.ini），
+    /// 所以这里喂给 `scope.apply` 的是 `save_change` 在「改」这一步手上拿着的那同一份东西——
+    /// 从盘上文本 decode 出来的 `Preferences`——而不是另算一遍。
+    #[test]
+    fn restore_scope_round_trips_through_the_file() {
+        let defaults = Preferences::default();
+        let dirtied = Preferences {
+            remember_window: false,
+            startup_view: ViewMode::NativePixels,
+            nearest: true,
+            confirm_recycle: true,
+            sort: SortOrder {
+                key: SortKey::Modified,
+                reverse: true,
+            },
+            theme: ThemeMode::Dark,
+            language: LanguageChoice::ZhCn,
+            boundary: BoundaryMode::Wrap,
+        };
+        // 替身值必须每一项都真的与默认不同，否则下面的断言是空过。
+        for field in PrefField::ALL {
+            assert!(
+                !field.same_as(&dirtied, &defaults),
+                "{} 的「脏值」等于默认值，这条用例在它身上没有牙",
+                field.name()
+            );
+        }
+        for scope in RestoreScope::ALL {
+            let mut stored = Preferences::decode(&dirtied.encode());
+            scope.apply(&mut stored, &defaults);
+            let on_disk = Preferences::decode(&stored.encode());
+            for field in scope.fields() {
+                assert!(
+                    field.same_as(&on_disk, &defaults),
+                    "{scope:?} 恢复之后 {} 没回到默认值",
+                    field.name()
+                );
+            }
+            for field in PrefField::ALL {
+                if scope.fields().contains(&field) {
+                    continue;
+                }
+                assert!(
+                    field.same_as(&on_disk, &dirtied),
+                    "{scope:?} 的恢复把不归它管的 {} 一起冲掉了（读—改—写漏了「读」）",
+                    field.name()
+                );
+            }
+
+            // 生产入口 `restore()`：没有可写目录时只动内存，动的也只有本范围。
+            let mut live = dirtied;
+            live.restore(scope).expect("恢复默认不该失败");
+            for field in scope.fields() {
+                assert!(
+                    field.same_as(&live, &defaults),
+                    "{scope:?}：restore() 之后内存里的 {} 没回到默认值",
+                    field.name()
+                );
+            }
+            for field in PrefField::ALL {
+                if !scope.fields().contains(&field) {
+                    assert!(
+                        field.same_as(&live, &dirtied),
+                        "{scope:?}：restore() 把不归它管的 {} 一起改了",
+                        field.name()
+                    );
+                }
+            }
+        }
     }
 
     #[test]

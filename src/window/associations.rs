@@ -300,7 +300,9 @@ fn write_value(key: HKEY, name: &str, value: Option<&[u16]>) -> Result<()> {
     .with_context(|| format!("无法写入注册表值 {name}"))
 }
 
-fn windows_build() -> Option<u32> {
+/// 当前系统的内部版本号（`CurrentBuildNumber`）。读不到回 `None`——调用方不许拿猜的号做判断。
+/// 设置窗口「关于」页那一行也用同一个出处，免得两处各读一次注册表、各写一份兜底。
+pub(super) fn windows_build() -> Option<u32> {
     let mut buffer = [0u16; 16];
     let mut bytes = size_of_val(&buffer) as u32;
     // SAFETY: RegGetValueW 仅同步向 buffer/bytes 写值；bytes 初值为缓冲区长度，单位是字节。

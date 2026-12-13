@@ -50,8 +50,8 @@ use windows::Win32::{
     Graphics::Gdi::{
         BeginPaint, CreateFontIndirectW, CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX,
         DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawFocusRect, DrawTextW, EndPaint, FillRect,
-        FrameRect, HBRUSH, HDC, HFONT, HGDIOBJ, LOGFONTW, PAINTSTRUCT, SetBkColor, SetBkMode,
-        SetTextColor, TRANSPARENT,
+        FrameRect, HBRUSH, HDC, HFONT, HGDIOBJ, PAINTSTRUCT, SetBkColor, SetBkMode, SetTextColor,
+        TRANSPARENT,
     },
     System::LibraryLoader::GetModuleHandleW,
     UI::{
@@ -63,14 +63,14 @@ use windows::Win32::{
         },
         HiDpi::GetDpiForWindow,
         WindowsAndMessaging::{
-            BS_OWNERDRAW, BS_PUSHBUTTON, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW,
-            DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect, GetDlgCtrlID, GetParent,
-            GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, HMENU, IDC_ARROW, LoadCursorW,
-            PostMessageW, RegisterClassW, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
-            SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WINDOW_STYLE, WM_COMMAND,
-            WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLORDLG, WM_CTLCOLORSTATIC, WM_DRAWITEM,
-            WM_ERASEBKGND, WM_GETFONT, WM_NCDESTROY, WM_PAINT, WM_SETFONT, WNDCLASSW, WS_CHILD,
-            WS_CLIPCHILDREN, WS_GROUP, WS_TABSTOP, WS_VISIBLE,
+            BS_DEFPUSHBUTTON, BS_OWNERDRAW, BS_PUSHBUTTON, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW,
+            CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect,
+            GetDlgCtrlID, GetParent, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
+            HMENU, IDC_ARROW, LoadCursorW, PostMessageW, RegisterClassW, SW_SHOWNA, SWP_NOACTIVATE,
+            SWP_NOZORDER, SendMessageW, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+            ShowWindow, WINDOW_STYLE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLORDLG,
+            WM_CTLCOLORSTATIC, WM_DRAWITEM, WM_ERASEBKGND, WM_GETFONT, WM_NCDESTROY, WM_PAINT,
+            WM_SETFONT, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_GROUP, WS_TABSTOP, WS_VISIBLE,
         },
     },
 };
@@ -80,7 +80,10 @@ use crate::{
     i18n::{TextKey, WideString, t},
     page_text::{PageKey, formatted, p},
     theme::{Palette, ResolvedAppearance, Rgb, apply_control_theme, readable_text_on},
-    window::surface,
+    window::{
+        font::{self, FontSet, WEIGHT_SEMIBOLD},
+        surface,
+    },
 };
 
 // ---------------------------------------------------------------------------
@@ -380,8 +383,11 @@ impl Sheet {
         }
     }
 
-    /// 空态：大标题 + 一句说明 + 两颗按钮。`folder` 同时换掉标题与主按钮文案（定稿要求两条资源
-    /// 不共用），两颗按钮都落在已有的浏览动作上。
+    /// 空态：标题 + 一句说明 + 两颗按钮（设计稿 2026-12-13 §5 的 Snipaste 读法）。
+    ///
+    /// 文案本身不带任何对齐与字号信息：`center = false` 只说明「这两行左对齐」，标题与正文同字号、
+    /// 靠字重分层级，以及按钮排在右下，都由 `layout_empty` 决定。
+    /// `folder` 同时换掉标题与主按钮文案（定稿要求两条资源不共用），两颗按钮都落在已有的浏览动作上。
     fn empty(folder: bool) -> Self {
         let heading = if folder {
             PageKey::EmptyFolderHeading
@@ -397,12 +403,12 @@ impl Sheet {
             heading: Label {
                 id: ID_TEXT_HEADING,
                 text: p(heading).to_owned(),
-                center: true,
+                center: false,
             },
             lines: vec![Label {
                 id: ID_TEXT_HINT,
                 text: p(PageKey::EmptyArchiveHint).to_owned(),
-                center: true,
+                center: false,
             }],
             bar: false,
             indeterminate: false,
@@ -606,7 +612,7 @@ fn group_thousands(value: u32) -> String {
 /// 控件角色：决定窗口类、样式、字体与着色角色。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Role {
-    /// 空态大标题（居中 `STATIC`）。
+    /// 空态卡标题：与正文同字号、字重 600 的左对齐 `STATIC`（§5「层级靠字重，不靠放大」）。
     Display,
     /// 卡片标题（`STATIC`）。
     Heading,
@@ -616,10 +622,15 @@ enum Role {
     Readout,
     /// 进度条（`msctls_progress32`）。
     Bar,
-    /// 跟随主题的标准按钮（`BUTTON`）。
+    /// 跟随主题的标准按钮（`BUTTON` + `BS_PUSHBUTTON`）。
     Button,
     /// 播放条上的按钮：深底白字不随主题反转，只能自绘（`BUTTON` + `BS_OWNERDRAW`）。
     Glyph,
+    /// 一张卡上的**主按钮**（`BUTTON` + `BS_DEFPUSHBUTTON`）。空态卡用它把「该点哪个」标在右下，
+    /// 一张卡最多一颗——`empty_card_has_one_primary_action_right_aligned` 钉住这条。
+    /// 重边框由系统画，不新增任何配色；Enter 真正触发要靠主消息泵的 `IsDialogMessageW`
+    /// （见文件头「已知边界」），本层不为此抢焦点。
+    Primary,
 }
 
 /// 一个已排好版的控件。`rect` 是**相对卡片客户区左上角**的物理像素。
@@ -651,6 +662,7 @@ fn role_code(role: Role) -> u8 {
         Role::Bar => 4,
         Role::Button => 5,
         Role::Glyph => 6,
+        Role::Primary => 7,
     }
 }
 
@@ -668,7 +680,12 @@ struct Plan {
 /// 矩形 `(x, y, width, height)`。用元组而不是 RECT，方便纯函数比较与断言。
 type Rect = (i32, i32, i32, i32);
 
-/// 设计稿量出来的常数，单位一律 DIP（`DESIGN-SPEC.md` §0.3 / §5 / §14 / §15）。
+/// 设计稿量出来的常数，单位一律 DIP（`DESIGN-SPEC.md` §0.3 / §5 / §14 / §15，
+/// 空态一档见 `DESIGN-snipaste-ui-20261213.md` §5）。
+///
+/// **行高不在这里**：`HEADING_ROW / BODY_ROW / DISPLAY_ROW / DETAIL_ROW` 一组常数已删，
+/// 一行多高改由 `font::line_height` 现量（§6.6）——写死的 16/20/23 与系统消息字体的真实
+/// 行盒对不上，要么切字要么留出空洞。
 const CARD_LEFT: i32 = 18;
 const CARD_BOTTOM: i32 = 17;
 const CARD_MIN_WIDTH: i32 = 260;
@@ -677,16 +694,34 @@ const CARD_MAX_WIDTH: i32 = 390;
 const CARD_RIGHT_MARGIN: i32 = 8;
 const CARD_PAD_X: i32 = 13;
 const CARD_PAD_Y: i32 = 12;
-/// 行高：正文 12px/1.65、标题 14px/630、空态大标题 24px/570。
-const HEADING_ROW: i32 = 23;
-const BODY_ROW: i32 = 20;
-const DETAIL_ROW: i32 = 42;
+/// 按钮自身的行高（进度卡、失败卡、播放条）。控制高度不是文字行高，仍按定稿写死。
 const BUTTON_ROW: i32 = 26;
-const EMPTY_BUTTON_ROW: i32 = 34;
-const DISPLAY_ROW: i32 = 40;
+/// 错误原文块按几行算（原 `DETAIL_ROW = 42` ＝ 两行正文 + 一次行距，这里换成行数×实测行高）。
+const DETAIL_ROWS: i32 = 2;
 const BAR_ROW: i32 = 4;
 const ROW_GAP: i32 = 6;
 const BUTTON_GAP: i32 = 9;
+/// 正文行之间的间距（DIP）：原版面每行后 `+2`，本轮版式不动，只把行高换成实测值。
+const LINE_GAP: i32 = 2;
+
+// --- 空态卡（§5 的 Snipaste 读法）---
+/// 四周内边距（DIP）。原 `pad_x 20 / pad_y 18` 两档收成一处。
+const EMPTY_PAD: i32 = 16;
+/// 标题→说明的间距。
+const EMPTY_HEAD_GAP: i32 = 6;
+/// 说明→页脚带的间距。
+const EMPTY_FOOT_GAP: i32 = 12;
+/// 页脚带高度（单排按钮时）；按钮叠成两排时按实测行高长出去。
+const EMPTY_FOOT_BAND: i32 = 32;
+/// 页脚带里一颗按钮的高度。
+const EMPTY_BUTTON_H: i32 = 24;
+/// 一颗按钮的最小宽度（DIP）；实测文案再加 `2 * BUTTON_TEXT_PAD` 得到自然宽。
+const BUTTON_TEXT_PAD: i32 = 12;
+/// 卡片宽度上下限：内容自然宽夹在这两档之间，再让位给客户区可用宽。
+const EMPTY_MIN_WIDTH: i32 = 240;
+const EMPTY_MAX_WIDTH: i32 = 420;
+/// 说明最多给几行。高度上限本来就会压它，这里是防病态文案把卡撑成一堵墙。
+const EMPTY_HINT_MAX_LINES: i32 = 4;
 /// 播放条：距底 17 DIP 居中，padding `5px 9px`，`max-width: 100% - 20px`。
 const BAR_HEIGHT: i32 = 39;
 const BAR_PAD_X: i32 = 9;
@@ -706,13 +741,84 @@ fn dip(value: i32, dpi: u32) -> i32 {
 }
 
 /// 物理像素 → DIP（向下取整），用来把客户区宽度换算成排版单位。
+/// 客户区要往下取整：宁可少用一 DIP，也不能算出画到界外的版面。
 fn unpip(px: i32, dpi: u32) -> i32 {
     px * 96 / dpi.max(96) as i32
 }
 
-/// 一段文字大概占多宽（DIP）。没有设备上下文不能真测字，这里按「表意字一格、其余约半格」粗估，
-/// 只用来定控件宽度。**截断不依赖它**：控件矩形一律先钳进卡片，超出部分交给 `SS_ENDELLIPSIS`
-/// 与 `DT_END_ELLIPSIS`，所以估宽偏大偏小都不会画到客户区外。
+/// 物理像素 → DIP（向上取整）。实测字宽与实测行高用它：往下取整会把「刚好放得下」变成
+/// 差一个像素，字就被切掉一笔——与 89e2b08 修的「筛选标签切字」同一类错。
+fn unpip_up(px: i32, dpi: u32) -> i32 {
+    let scale = dpi.max(96) as i32;
+    (px * 96 + scale - 1) / scale
+}
+
+/// 排版要用的字号档。每档在 `Fonts` 里对应一个真实字体句柄，字宽与行高都从该字体实测。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tier {
+    /// 进度 / 失败卡的阶段标题：系统消息字体按 14/12 放大，字重 600。
+    Heading,
+    /// 空态卡标题：与正文同字号、字重 600（§5）。
+    Display,
+    /// 正文、说明、读数、按钮文字：系统消息字体常规档。
+    Body,
+}
+
+impl Tier {
+    /// 拿不到设备上下文时估算用的名义字号（DIP）。与 `Fonts` 的三档一一对应，
+    /// 只喂给 `EstimateMeasurer`，不参与生产排版。
+    fn nominal_dip(self) -> i32 {
+        match self {
+            Tier::Heading => 14,
+            Tier::Display | Tier::Body => 12,
+        }
+    }
+}
+
+/// 排版期间的量字口径。
+///
+/// * 生产路径 = [`Fonts`]：字体来自 `window::font`（系统消息字体），宽度走 `font::text_width`、
+///   行高走 `font::line_height`，都是 GDI 实测值（§6.5 / §6.6）。
+/// * 单元测试 = `EstimateMeasurer`（只在 `cfg(test)` 里存在）：`text_dip` 粗估 + 名义行高。
+///   版面用例因此不碰设备上下文，在任何机器（包括量不到字的环境）上都可重复。
+trait Measure {
+    /// 单行文字宽度（DIP）。
+    fn width_dip(&self, text: &str, tier: Tier) -> i32;
+    /// 一行的高度（DIP）。
+    fn line_dip(&self, tier: Tier) -> i32;
+}
+
+/// 字号 → 估算行高（约 1.65 倍，与改动前 CSS 的 `line-height` 同一档）。
+/// 只在 GDI 量不到行高时兜底，正常排版用 `font::line_height` 的实测值。
+fn estimated_line_dip(size_dip: i32) -> i32 {
+    (size_dip * 165 / 100).max(size_dip)
+}
+
+/// [`Measure`] 的估算实现，只给单元测试用。生产路径不许用它——
+/// `empty_card_width_is_measured_not_estimated` 用一把故意失真的量尺钉住
+/// 「版面跟的是传进来的实测值，不是这组估算」。
+#[cfg(test)]
+struct EstimateMeasurer;
+
+#[cfg(test)]
+impl Measure for EstimateMeasurer {
+    fn width_dip(&self, text: &str, tier: Tier) -> i32 {
+        text_dip(text, tier.nominal_dip())
+    }
+
+    fn line_dip(&self, tier: Tier) -> i32 {
+        estimated_line_dip(tier.nominal_dip())
+    }
+}
+
+/// 一段文字大概占多宽（DIP）。按「表意字一格、其余约半格」粗估，**不参与生产排版**：
+/// 排版一律走 [`Measure`]（生产实现是 `font::text_width` 的 GDI 实测，§6.5）。
+///
+/// 留着它只为两件事：单元测试没有设备上下文，需要一个确定的字数函数把版面算式复现出来；
+/// 以及 GDI 真的量不到宽时（`Measure for Fonts` 的兜底分支）版面不至于退化成 0 宽。
+/// 估宽偏大偏小都不会画到客户区外——控件矩形先钳进卡片，超出部分交给 `SS_ENDELLIPSIS`
+/// 与 `DT_END_ELLIPSIS`。生产量尺真的走 GDI 由 `production_measure_reads_the_real_font` 钉住，
+/// 「版面用的是传进来的量尺、不是这组估算」由 `empty_card_width_is_measured_not_estimated` 钉住。
 fn text_dip(text: &str, size_dip: i32) -> i32 {
     let mut units = 0i32;
     for ch in text.chars() {
@@ -721,38 +827,34 @@ fn text_dip(text: &str, size_dip: i32) -> i32 {
     (units * size_dip + 99) / 100
 }
 
-/// 每块反馈的排版参数。
+/// 每块反馈的排版参数。**只有间距与宽幅是常数**，行高一律现量（见 `Measure::line_dip`）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Metrics {
-    heading_row: i32,
-    heading_size: i32,
-    body_row: i32,
+    /// 标题用哪一档字体：标题行高与标题字宽都跟着它实测。
+    heading: Tier,
     button_row: i32,
     pad_x: i32,
     pad_y: i32,
     min_width: i32,
     max_width: i32,
-    /// 收起按钮挂在标题右侧（进度卡），还是与其它动作同排（失败卡、空态）。
+    /// 收起按钮挂在标题右侧（进度卡），还是与其它动作同排（失败卡）。
     dismiss_inline: bool,
 }
 
 fn metrics(kind: Kind) -> Metrics {
     match kind {
         Kind::Empty => Metrics {
-            heading_row: DISPLAY_ROW,
-            heading_size: 24,
-            body_row: BODY_ROW + 2,
-            button_row: EMPTY_BUTTON_ROW,
-            pad_x: 20,
-            pad_y: 18,
-            min_width: 260,
-            max_width: 430,
+            // §5：标题与正文同字号（层级靠字重 600），四边内缩 16，宽度夹 [240, 420]。
+            heading: Tier::Display,
+            button_row: EMPTY_FOOT_BAND,
+            pad_x: EMPTY_PAD,
+            pad_y: EMPTY_PAD,
+            min_width: EMPTY_MIN_WIDTH,
+            max_width: EMPTY_MAX_WIDTH,
             dismiss_inline: false,
         },
         Kind::Progress => Metrics {
-            heading_row: HEADING_ROW,
-            heading_size: 14,
-            body_row: BODY_ROW,
+            heading: Tier::Heading,
             button_row: BUTTON_ROW,
             pad_x: CARD_PAD_X,
             pad_y: CARD_PAD_Y,
@@ -761,9 +863,7 @@ fn metrics(kind: Kind) -> Metrics {
             dismiss_inline: true,
         },
         Kind::Alert => Metrics {
-            heading_row: HEADING_ROW,
-            heading_size: 14,
-            body_row: BODY_ROW,
+            heading: Tier::Heading,
             button_row: BUTTON_ROW,
             pad_x: CARD_PAD_X,
             pad_y: CARD_PAD_Y,
@@ -773,9 +873,7 @@ fn metrics(kind: Kind) -> Metrics {
         },
         // 播放条走独立的一横排布局，这里只取按钮行高。
         Kind::Playback => Metrics {
-            heading_row: HEADING_ROW,
-            heading_size: 12,
-            body_row: BODY_ROW,
+            heading: Tier::Body,
             button_row: BUTTON_ROW,
             pad_x: BAR_PAD_X,
             pad_y: 0,
@@ -786,32 +884,97 @@ fn metrics(kind: Kind) -> Metrics {
     }
 }
 
+/// 表意字（含中日韩标点）起点：与 `text_dip` 的「表意字一格」同一档判据。
+fn is_wide_char(ch: char) -> bool {
+    (ch as u32) >= 0x2E80
+}
+
+/// 按「允许断行的位置」切句：表意字后面能断（一格一字），空格后面能断（空格归前一单元），
+/// 拉丁词整体不拆。折行数因此与 `STATIC` 自己的折行结果一致。
+fn break_units(text: &str) -> Vec<&str> {
+    let mut units = Vec::new();
+    let mut start = 0usize;
+    for (offset, ch) in text.char_indices() {
+        if ch == ' ' || is_wide_char(ch) {
+            let end = offset + ch.len_utf8();
+            units.push(&text[start..end]);
+            start = end;
+        }
+    }
+    if start < text.len() {
+        units.push(&text[start..]);
+    }
+    units
+}
+
+/// 一句文案按 `inner` 宽折行需要几行（量不到宽度时按一行算）。
+fn wrapped_lines(measure: &dyn Measure, tier: Tier, text: &str, inner: i32) -> i32 {
+    if inner <= 0 {
+        return 0;
+    }
+    let mut lines = 1;
+    let mut used = 0;
+    for unit in break_units(text) {
+        let width = measure.width_dip(unit, tier);
+        if width <= 0 {
+            continue;
+        }
+        if used > 0 && used + width > inner {
+            lines += 1;
+            used = width;
+        } else {
+            used += width;
+        }
+    }
+    lines
+}
+
 /// 把内容排版进客户区。`client` 是宿主客户区的物理像素宽高（`(0, 0, w, h)`）。
 /// 返回 `None` 表示这块地方连降级卡都放不下——那就什么都不画。
-fn layout(kind: Kind, sheet: &Sheet, client: Rect, dpi: u32) -> Option<Plan> {
+///
+/// `measure` 是量字口径：生产走 `Fonts`（实测），单测走 `EstimateMeasurer`（估算）。
+fn layout(
+    kind: Kind,
+    sheet: &Sheet,
+    client: Rect,
+    dpi: u32,
+    measure: &dyn Measure,
+) -> Option<Plan> {
     let width = client.2.max(0);
     let height = client.3.max(0);
     if width <= 0 || height <= 0 {
         return None;
     }
-    if kind == Kind::Playback {
-        layout_bar(sheet, (width, height), dpi)
-    } else {
-        layout_card(kind, sheet, (width, height), dpi)
+    match kind {
+        Kind::Playback => layout_bar(sheet, (width, height), dpi, measure),
+        Kind::Empty => layout_empty(sheet, (width, height), dpi, measure),
+        _ => layout_card(kind, sheet, (width, height), dpi, measure),
     }
 }
 
-/// 进度卡 / 失败卡 / 空态。宽度按内容估，再用 `min/max` 与客户区宽度收口；
-/// 位置：前两种贴画布左下（距左 18、距底 17），空态在客户区居中。
-fn layout_card(kind: Kind, sheet: &Sheet, client: (i32, i32), dpi: u32) -> Option<Plan> {
+/// 进度卡 / 失败卡。宽度按**实测**内容宽，再用 `min/max` 与客户区宽度收口；
+/// 位置：贴画布左下（距左 18、距底 17）。空态卡不走这里（见 `layout_empty`）。
+///
+/// 本轮这张卡的版式不动，换的只有取数来源：行高与字宽来自实测（§6.5 / §6.6），
+/// 于是 `HEADING_ROW / BODY_ROW / DETAIL_ROW` 三个常数从通式里消失了。
+fn layout_card(
+    kind: Kind,
+    sheet: &Sheet,
+    client: (i32, i32),
+    dpi: u32,
+    m: &dyn Measure,
+) -> Option<Plan> {
     let (client_width, client_height) = client;
     let metrics = metrics(kind);
+    let heading_row = m.line_dip(metrics.heading);
+    let body_row = m.line_dip(Tier::Body);
+    let detail_row = body_row * DETAIL_ROWS + LINE_GAP * (DETAIL_ROWS - 1);
     let room = unpip(client_width, dpi) - CARD_LEFT - CARD_RIGHT_MARGIN;
     if room - 2 * metrics.pad_x < MIN_DEGRADED_INNER {
         // 连「一行截断标题 + 一颗按钮」都摆不下：不画。
         return None;
     }
-    let desired = desired_width(sheet, &metrics);
+    let desired = desired_width(sheet, &metrics, m);
     let mut width_dip = desired
         .clamp(metrics.min_width, metrics.max_width)
         .min(room);
@@ -829,17 +992,12 @@ fn layout_card(kind: Kind, sheet: &Sheet, client: (i32, i32), dpi: u32) -> Optio
     let inline_dismiss = metrics.dismiss_inline && !degraded;
     let mut cursor = metrics.pad_y;
     let mut placed: Vec<Placed> = Vec::new();
-    let dismiss_width = (text_dip(p(PageKey::StatusDismiss), 12) + 18)
+    let dismiss_width = (m.width_dip(p(PageKey::StatusDismiss), Tier::Body) + 18)
         .min(inner / 2)
         .max(28);
-    let heading_role = if kind == Kind::Empty {
-        Role::Display
-    } else {
-        Role::Heading
-    };
     placed.push(Placed {
         id: sheet.heading.id,
-        role: heading_role,
+        role: Role::Heading,
         rect: (
             metrics.pad_x,
             cursor,
@@ -850,7 +1008,7 @@ fn layout_card(kind: Kind, sheet: &Sheet, client: (i32, i32), dpi: u32) -> Optio
                     0
                 })
             .max(16),
-            metrics.heading_row,
+            heading_row,
         ),
         center: sheet.heading.center,
         text: sheet.heading.text.clone(),
@@ -874,14 +1032,14 @@ fn layout_card(kind: Kind, sheet: &Sheet, client: (i32, i32), dpi: u32) -> Optio
             indeterminate: false,
         });
     }
-    cursor += metrics.heading_row + 2;
+    cursor += heading_row + LINE_GAP;
 
     if !degraded {
         for line in &sheet.lines {
             let row = if line.id == ID_TEXT_DETAIL {
-                DETAIL_ROW
+                detail_row
             } else {
-                metrics.body_row
+                body_row
             };
             placed.push(Placed {
                 id: line.id,
@@ -892,7 +1050,7 @@ fn layout_card(kind: Kind, sheet: &Sheet, client: (i32, i32), dpi: u32) -> Optio
                 counts: (0, 0),
                 indeterminate: false,
             });
-            cursor += row + 2;
+            cursor += row + LINE_GAP;
         }
     }
     // 进度条在降级卡里也保留：用户靠它判断「还在动」。
@@ -913,13 +1071,13 @@ fn layout_card(kind: Kind, sheet: &Sheet, client: (i32, i32), dpi: u32) -> Optio
             placed.push(Placed {
                 id: readout.id,
                 role: Role::Readout,
-                rect: (metrics.pad_x, cursor, inner, metrics.body_row),
+                rect: (metrics.pad_x, cursor, inner, body_row),
                 center: false,
                 text: readout.text.clone(),
                 counts: (0, 0),
                 indeterminate: false,
             });
-            cursor += metrics.body_row + 2;
+            cursor += body_row + LINE_GAP;
         }
     }
 
@@ -933,11 +1091,11 @@ fn layout_card(kind: Kind, sheet: &Sheet, client: (i32, i32), dpi: u32) -> Optio
         buttons.retain(|button| button.id == ID_DISMISS);
     }
     if !buttons.is_empty() {
-        cursor += 2;
+        cursor += LINE_GAP;
         let mut x = metrics.pad_x;
         let mut row_top = cursor;
         for button in &buttons {
-            let take = (text_dip(&button.text, 12) + 22)
+            let take = (m.width_dip(&button.text, Tier::Body) + 22)
                 .min(inner)
                 .max(MIN_BUTTON.min(inner));
             if x > metrics.pad_x && x + take > metrics.pad_x + inner {
@@ -946,11 +1104,7 @@ fn layout_card(kind: Kind, sheet: &Sheet, client: (i32, i32), dpi: u32) -> Optio
             }
             placed.push(Placed {
                 id: button.id,
-                role: if kind == Kind::Playback {
-                    Role::Glyph
-                } else {
-                    Role::Button
-                },
+                role: Role::Button,
                 rect: (x, row_top, take, metrics.button_row),
                 center: true,
                 text: button.text.clone(),
@@ -965,21 +1119,196 @@ fn layout_card(kind: Kind, sheet: &Sheet, client: (i32, i32), dpi: u32) -> Optio
     let height_dip = cursor + metrics.pad_y;
     let frame_width = dip(width_dip, dpi);
     let frame_height = dip(height_dip, dpi);
-    let origin = match kind {
-        Kind::Empty => (
-            (client_width - frame_width) / 2,
-            (client_height - frame_height) / 2,
-        ),
-        _ => (
+    let frame = clamp_frame(
+        (
             dip(CARD_LEFT, dpi),
             client_height - dip(CARD_BOTTOM, dpi) - frame_height,
+            frame_width,
+            frame_height,
         ),
-    };
-    let frame = clamp_frame(
-        (origin.0, origin.1, frame_width, frame_height),
         (client_width, client_height),
     )?;
+    project(kind, Role::Heading, placed, frame, dpi, degraded)
+}
 
+/// 空态卡（§5 的 Snipaste 读法）。与另两类卡的三处不同：
+///
+/// * **对齐**：标题、说明全部左对齐（`Sheet::empty` 里 `center = false`），不再居中排成一块大字；
+/// * **动作**：两颗按钮按实测文案宽排在**右下角**，主按钮（`ID_EMPTY_OPEN`）用 `BS_DEFPUSHBUTTON`，
+///   一行放不下就往上叠一排——按钮永远保留，宁可卡变高；
+/// * **尺寸**：宽度 = 实测内容自然宽夹 `[240, 420]`；高度内容驱动，上限取**主窗口客户区高度**
+///   （不是监视器工作区：卡片贴在画布内，画布之外没有它的位置），超上限时只压说明块
+///   ——少给一行折行，一行都放不下就把说明撤掉——标题与按钮不压。
+fn layout_empty(sheet: &Sheet, client: (i32, i32), dpi: u32, m: &dyn Measure) -> Option<Plan> {
+    let (client_width, client_height) = client;
+    let metrics = metrics(Kind::Empty);
+    let pad = metrics.pad_x;
+    let heading_line = m.line_dip(Tier::Display);
+    let body_line = m.line_dip(Tier::Body);
+    // 居中卡的可用宽高：左右各留 CARD_LEFT，上下各留 CARD_BOTTOM，不贴死窗口边缘。
+    let room_w = unpip(client_width, dpi) - 2 * CARD_LEFT;
+    let room_h = unpip(client_height, dpi) - 2 * CARD_BOTTOM;
+    if heading_line <= 0 || body_line <= 0 || room_w - 2 * pad < MIN_BUTTON {
+        return None;
+    }
+
+    // 视觉顺序：次选在左、主按钮在最右（Windows 惯例）。Tab 序随之从次选开始。
+    let mut ordered: Vec<&Button> = sheet
+        .buttons
+        .iter()
+        .filter(|button| button.id != ID_EMPTY_OPEN)
+        .collect();
+    if let Some(primary) = sheet
+        .buttons
+        .iter()
+        .find(|button| button.id == ID_EMPTY_OPEN)
+    {
+        ordered.push(primary);
+    }
+    let inner_room = (room_w - 2 * pad).max(1);
+    // 按钮宽 = 实测文案宽 + 左右内边距，不再用等宽大方块；再窄也不低于 `MIN_BUTTON`。
+    let widths: Vec<i32> = ordered
+        .iter()
+        .map(|button| {
+            (m.width_dip(&button.text, Tier::Body) + 2 * BUTTON_TEXT_PAD)
+                .clamp(MIN_BUTTON, inner_room)
+        })
+        .collect();
+    let one_row = widths.iter().sum::<i32>() + BUTTON_GAP * widths.len().saturating_sub(1) as i32;
+
+    // 自然宽：标题、说明整句、按钮行三条里最宽的，再加左右内边距——全部按实测。
+    let mut natural = 2 * pad + one_row;
+    natural = natural.max(2 * pad + m.width_dip(&sheet.heading.text, Tier::Display));
+    for line in &sheet.lines {
+        natural = natural.max(2 * pad + m.width_dip(&line.text, Tier::Body));
+    }
+    let width_dip = natural
+        .clamp(metrics.min_width, metrics.max_width)
+        .min(room_w);
+    let inner = width_dip - 2 * pad;
+    if inner < MIN_BUTTON {
+        return None;
+    }
+    // 页脚排法：单排放得下就一排；放不下让每颗各占一排（主按钮仍在最下排右端），不裁按钮。
+    let rows: Vec<Vec<usize>> = if widths.len() <= 1 || one_row <= inner {
+        vec![(0..widths.len()).collect()]
+    } else {
+        (0..widths.len()).map(|index| vec![index]).collect()
+    };
+    let block_h = EMPTY_BUTTON_H * rows.len() as i32 + ROW_GAP * (rows.len() as i32 - 1).max(0);
+    let foot_band = block_h.max(EMPTY_FOOT_BAND);
+
+    // 说明块行数：先按 inner 折行算需要几行，再由高度上限往下压（只压说明）。
+    let mut hints: Vec<(usize, i32)> = sheet
+        .lines
+        .iter()
+        .enumerate()
+        .map(|(index, line)| {
+            (
+                index,
+                wrapped_lines(m, Tier::Body, &line.text, inner).clamp(1, EMPTY_HINT_MAX_LINES),
+            )
+        })
+        .collect();
+    let fixed = 2 * pad + heading_line + EMPTY_HEAD_GAP + EMPTY_FOOT_GAP + foot_band;
+    let hint_block =
+        |hints: &[(usize, i32)]| -> i32 { hints.iter().map(|(_, lines)| lines * body_line).sum() };
+    let mut total = fixed + hint_block(&hints);
+    if total > room_h {
+        // 超上限：按整行退回，先从后面那条说明退起；一行都不剩就把那一块撤掉。
+        for entry in hints.iter_mut().rev() {
+            if total <= room_h {
+                break;
+            }
+            let drop = ((total - room_h) + body_line - 1)
+                .div_euclid(body_line)
+                .min(entry.1);
+            entry.1 -= drop;
+            total -= drop * body_line;
+        }
+        hints.retain(|(_, lines)| *lines > 0);
+        total = fixed + hint_block(&hints);
+    }
+    if total > room_h {
+        // 连「标题 + 按钮」都塞不进客户区：画一张点不到按钮的卡比不画更糟。
+        return None;
+    }
+    let degraded = hints.len() < sheet.lines.len();
+
+    let mut cursor = pad;
+    let mut placed: Vec<Placed> = Vec::new();
+    placed.push(Placed {
+        id: sheet.heading.id,
+        role: Role::Display,
+        rect: (pad, cursor, inner, heading_line),
+        center: sheet.heading.center,
+        text: sheet.heading.text.clone(),
+        counts: (0, 0),
+        indeterminate: false,
+    });
+    cursor += heading_line + EMPTY_HEAD_GAP;
+    for (index, lines) in &hints {
+        let line = &sheet.lines[*index];
+        placed.push(Placed {
+            id: line.id,
+            role: Role::Line,
+            rect: (pad, cursor, inner, lines * body_line),
+            center: line.center,
+            text: line.text.clone(),
+            counts: (0, 0),
+            indeterminate: false,
+        });
+        cursor += lines * body_line;
+    }
+    cursor += EMPTY_FOOT_GAP;
+    // 页脚带：每排内部都从右往左贴，主按钮因此落在右下角；带内多余高度上下均分，不留空边。
+    let band_top = cursor + (foot_band - block_h) / 2;
+    for (row_index, row) in rows.iter().enumerate() {
+        let top = band_top + row_index as i32 * (EMPTY_BUTTON_H + ROW_GAP);
+        let mut right = pad + inner;
+        for index in row.iter().rev() {
+            let button = ordered[*index];
+            let width = widths[*index].min(inner);
+            placed.push(Placed {
+                id: button.id,
+                role: if button.id == ID_EMPTY_OPEN {
+                    Role::Primary
+                } else {
+                    Role::Button
+                },
+                rect: (right - width, top, width, EMPTY_BUTTON_H),
+                center: true,
+                text: button.text.clone(),
+                counts: (0, 0),
+                indeterminate: false,
+            });
+            right -= width + BUTTON_GAP;
+        }
+    }
+    let frame_width = dip(width_dip, dpi);
+    let frame_height = dip(total, dpi);
+    let frame = clamp_frame(
+        (
+            (client_width - frame_width) / 2,
+            (client_height - frame_height) / 2,
+            frame_width,
+            frame_height,
+        ),
+        (client_width, client_height),
+    )?;
+    project(Kind::Empty, Role::Display, placed, frame, dpi, degraded)
+}
+
+/// 把 DIP 版面投成物理像素：逐格 `dip` 后钳进卡片矩形，越界的整格撤掉。
+/// `heading_role` 是这张卡的「最小集合」——标题都放不下，卡就没有存在的意义。
+fn project(
+    kind: Kind,
+    heading_role: Role,
+    placed: Vec<Placed>,
+    frame: Rect,
+    dpi: u32,
+    degraded: bool,
+) -> Option<Plan> {
     // 卡片被钳过（客户区太矮）时，超出卡片行界的控件整排撤掉：宁可不画，也不画出界。
     let controls: Vec<Placed> = placed
         .into_iter()
@@ -1004,7 +1333,6 @@ fn layout_card(kind: Kind, sheet: &Sheet, client: (i32, i32), dpi: u32) -> Optio
             })
         })
         .collect();
-    // 标题是最小集合：它都放不下，这张卡就没有存在的意义。
     if !controls.iter().any(|item| item.role == heading_role) {
         return None;
     }
@@ -1016,10 +1344,12 @@ fn layout_card(kind: Kind, sheet: &Sheet, client: (i32, i32), dpi: u32) -> Optio
     })
 }
 
-/// 卡片宽度的**期望**值（DIP）。定稿是 `width:max-content`，原生没有内容尺寸可问，只能按文字
-/// 粗估：标题行、最长正文、读数、按钮行取最大，再由 260/390 与客户区宽度收口。
-fn desired_width(sheet: &Sheet, metrics: &Metrics) -> i32 {
-    let mut widest = text_dip(&sheet.heading.text, metrics.heading_size) + 2 * metrics.pad_x + 24;
+/// 卡片宽度的**期望**值（DIP）。定稿是 `width:max-content`，原生没有内容尺寸可问，
+/// 只能自己量：标题行、最长正文、读数、按钮行取最大，再由 260/390 与客户区宽度收口。
+///
+/// 宽度全部走 `Measure`（生产 = GDI 实测，§6.5），不再吃 `text_dip` 的粗估。
+fn desired_width(sheet: &Sheet, metrics: &Metrics, m: &dyn Measure) -> i32 {
+    let mut widest = m.width_dip(&sheet.heading.text, metrics.heading) + 2 * metrics.pad_x + 24;
     for line in &sheet.lines {
         // 错误原文最多占三行、摘要最多两行：都按可用宽度封顶，剩下的交给截断。
         let cap = if line.id == ID_TEXT_DETAIL {
@@ -1027,10 +1357,10 @@ fn desired_width(sheet: &Sheet, metrics: &Metrics) -> i32 {
         } else {
             metrics.max_width - 2 * metrics.pad_x
         };
-        widest = widest.max(text_dip(&line.text, 12).min(cap) + 2 * metrics.pad_x);
+        widest = widest.max(m.width_dip(&line.text, Tier::Body).min(cap) + 2 * metrics.pad_x);
     }
     if let Some(readout) = &sheet.readout {
-        widest = widest.max(text_dip(&readout.text, 12) + 2 * metrics.pad_x);
+        widest = widest.max(m.width_dip(&readout.text, Tier::Body) + 2 * metrics.pad_x);
     }
     if sheet.bar {
         widest = widest.max(metrics.min_width);
@@ -1038,7 +1368,7 @@ fn desired_width(sheet: &Sheet, metrics: &Metrics) -> i32 {
     let row: i32 = sheet
         .buttons
         .iter()
-        .map(|button| text_dip(&button.text, 12) + 22 + BUTTON_GAP)
+        .map(|button| m.width_dip(&button.text, Tier::Body) + 22 + BUTTON_GAP)
         .sum();
     if row > 0 {
         // 动作多于两颗时不让它把卡撑到上限之外：读数与标题比按钮更值得占宽。
@@ -1049,12 +1379,13 @@ fn desired_width(sheet: &Sheet, metrics: &Metrics) -> i32 {
 
 /// 播放条：画布底部居中、深底白字的一整条。超宽先丢读数，再等比压窄按钮；文字超出由
 /// `DT_END_ELLIPSIS` 截断，绝不画到客户区外。
-fn layout_bar(sheet: &Sheet, client: (i32, i32), dpi: u32) -> Option<Plan> {
+fn layout_bar(sheet: &Sheet, client: (i32, i32), dpi: u32, m: &dyn Measure) -> Option<Plan> {
     let (client_width, client_height) = client;
     let max_dip = unpip(client_width, dpi) - 2 * BAR_SIDE_KEEP;
     if max_dip <= 2 * BAR_PAD_X + 2 * MIN_BUTTON {
         return None;
     }
+    // 这一条本轮只换取数来源（实测字宽），版式常数一律不动。
     let mut rows: Vec<(Role, u32, String, i32)> = sheet
         .buttons
         .iter()
@@ -1063,7 +1394,7 @@ fn layout_bar(sheet: &Sheet, client: (i32, i32), dpi: u32) -> Option<Plan> {
                 Role::Glyph,
                 button.id,
                 button.text.clone(),
-                text_dip(&button.text, 12) + 20,
+                m.width_dip(&button.text, Tier::Body) + 20,
             )
         })
         .collect();
@@ -1072,7 +1403,7 @@ fn layout_bar(sheet: &Sheet, client: (i32, i32), dpi: u32) -> Option<Plan> {
             Role::Readout,
             readout.id,
             readout.text.clone(),
-            text_dip(&readout.text, 12) + 8,
+            m.width_dip(&readout.text, Tier::Body) + 8,
         ));
     }
     let gaps = |count: usize| BAR_GAP * count.saturating_sub(1) as i32;
@@ -1634,9 +1965,19 @@ impl Notices {
             self.dismissed.as_ref(),
         );
         self.kind = kind;
+        // 字体换了 DPI 要重建句柄（控件上挂的是 HFONT），而 `ensure` 之后这个信息就没了，先记下来。
+        let fonts_stale = self.fonts.dpi != dpi.max(96);
         let plan = match (kind, want.as_ref()) {
             (Some(kind), Some(notice)) => {
-                layout(kind, &Sheet::build(notice, self.details_open), client, dpi)
+                // 排版要实测字宽与实测行高，字体必须先于版面就位。
+                self.fonts.ensure(dpi);
+                layout(
+                    kind,
+                    &Sheet::build(notice, self.details_open),
+                    client,
+                    dpi,
+                    &self.fonts,
+                )
             }
             _ => None,
         };
@@ -1647,7 +1988,7 @@ impl Notices {
         let fingerprint = self.appearance_fingerprint();
         let rebuilt_needed = self.card.is_invalid()
             || self.painted != Some(fingerprint)
-            || self.fonts.dpi != dpi
+            || fonts_stale
             || self.plan.as_ref().map(|old| old.kind) != Some(plan.kind)
             || self.plan.as_ref().map(old_geometry) != Some(new_geometry(&plan));
         if rebuilt_needed {
@@ -1837,17 +2178,17 @@ fn create_card(owner: HWND, plan: &Plan, seed: &CardSeed, instance: HINSTANCE) -
     Ok(card)
 }
 
-/// 建一个子控件：选类、给样式、挂到卡片上、设字体、贴子主题。
-fn create_child(
-    card: HWND,
-    placed: &Placed,
-    fonts: &Fonts,
-    instance: HINSTANCE,
-    appearance: &ResolvedAppearance,
-) -> Result<HWND> {
-    let (class, style) = match placed.role {
+/// `winuser.h` 的按钮类型位（`BS_TYPEMASK`）：按钮「是哪一类」全在这 4 位里。
+/// 只给用例读——生产侧直接把样式交给 `CreateWindowExW`，不需要自己掩位。
+#[cfg(test)]
+const BS_TYPEMASK: u32 = 0x000F;
+
+/// 角色 → 窗口类与样式。抽成纯函数的目的只有一个：让「主按钮必须带 `BS_DEFPUSHBUTTON`、
+/// 且一张卡只有一颗」这条判据可以在不建窗口的单测里读到（`notice` 的版面用例约定不建窗口）。
+fn control_style(role: Role, center: bool) -> (PCWSTR, WINDOW_STYLE) {
+    match role {
         Role::Display | Role::Heading | Role::Line | Role::Readout => {
-            let align = if placed.center { SS_CENTER } else { 0 };
+            let align = if center { SS_CENTER } else { 0 };
             (
                 w!("STATIC"),
                 WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_GROUP.0 | align | SS_ENDELLIPSIS),
@@ -1863,11 +2204,28 @@ fn create_child(
             w!("BUTTON"),
             WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | BS_PUSHBUTTON as u32),
         ),
+        // 主按钮：`BS_DEFPUSHBUTTON` 让系统自己画默认按钮的重边框——颜色与主题都由 uxtheme 负责，
+        // 本层不加任何自造色，也不因此调 `SetFocus`（不抢前台的约束见文件头）。
+        Role::Primary => (
+            w!("BUTTON"),
+            WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | BS_DEFPUSHBUTTON as u32),
+        ),
         Role::Glyph => (
             w!("BUTTON"),
             WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | BS_OWNERDRAW as u32),
         ),
-    };
+    }
+}
+
+/// 建一个子控件：选类、给样式、挂到卡片上、设字体、贴子主题。
+fn create_child(
+    card: HWND,
+    placed: &Placed,
+    fonts: &Fonts,
+    instance: HINSTANCE,
+    appearance: &ResolvedAppearance,
+) -> Result<HWND> {
+    let (class, style) = control_style(placed.role, placed.center);
     let label = WideString::new(&placed.text);
     let (x, y, width, height) = placed.rect;
     // SAFETY: class 是静态字面量、label 缓冲活到本次调用结束；ID 落在本层自己的号段里，
@@ -1963,50 +2321,106 @@ fn apply_counts(hwnd: HWND, placed: &Placed) {
     }
 }
 
-/// 本层创建的三套字体，按窗口 DPI 建一次。DPI 变了先删旧再建新。
+/// 本层创建的三档字体，按窗口 DPI 建一次。DPI 变了先删旧再建新。
+///
+/// 面名一律来自 `window::font`（`SPI_GETNONCLIENTMETRICS.lfMessageFont`）——以前这里硬编码
+/// `"Segoe UI"`，而卡片上的按钮、进度条是原生控件、吃系统消息字体，Windows 11 上两者**同屏不同形**，
+/// 这就是「卡片上的字看着不像原生控件」的主因（§6.1）。
+///
+/// 顺带存好**实测行高**（DIP）：排版用它，不再用 16/20/23 那组常数相加（§6.6）。
 #[derive(Default)]
 struct Fonts {
     dpi: u32,
-    /// 空态大标题（设计稿 24px/570）。
-    display: HFONT,
-    /// 卡片标题（14px/630）。
+    /// 正文 + 空态标题两档（同一字号，常规 / 半粗）：直接用公共件，句柄成对创建与删除。
+    message: Option<FontSet>,
+    /// 进度 / 失败卡的阶段标题（14/12 倍字高，半粗）——见 [`heading_font`]。
     heading: HFONT,
-    /// 正文、文件名、读数、按钮文字（12px）。
-    body: HFONT,
+    body_line: i32,
+    display_line: i32,
+    heading_line: i32,
 }
 
 impl Fonts {
     fn ensure(&mut self, dpi: u32) {
-        if self.dpi == dpi && !self.body.is_invalid() {
+        let dpi = dpi.max(96);
+        if self.dpi == dpi && self.message.is_some() && !self.heading.is_invalid() {
             return;
         }
         self.clear();
-        self.display = create_font(dip(24, dpi), 600);
-        self.heading = create_font(dip(14, dpi), 600);
-        self.body = create_font(dip(12, dpi), 400);
+        self.message = Some(FontSet::new(dpi));
+        self.heading = heading_font(dpi);
+        let set = self.message.as_ref().expect("刚建好");
+        self.body_line = measured_line_dip(set.regular(), Tier::Body, dpi);
+        self.display_line = measured_line_dip(set.semibold(), Tier::Display, dpi);
+        self.heading_line = measured_line_dip(self.heading, Tier::Heading, dpi);
         self.dpi = dpi;
     }
 
     fn font_for(&self, role: Role) -> HFONT {
+        let Some(set) = self.message.as_ref() else {
+            return HFONT::default();
+        };
         match role {
-            Role::Display => self.display,
+            // 空态标题：与正文同一字号、字重 600（§5 的层级来源）。
+            Role::Display => set.semibold(),
             Role::Heading => self.heading,
-            _ => self.body,
+            _ => set.regular(),
+        }
+    }
+
+    /// 该档字体的单行像素宽。句柄还没建好时回 0，由 `Measure` 实现走估算兜底。
+    fn handle(&self, tier: Tier) -> HFONT {
+        match tier {
+            Tier::Heading => self.heading,
+            Tier::Display => self
+                .message
+                .as_ref()
+                .map_or(HFONT::default(), FontSet::semibold),
+            Tier::Body => self
+                .message
+                .as_ref()
+                .map_or(HFONT::default(), FontSet::regular),
         }
     }
 
     fn clear(&mut self) {
-        for font in [self.display, self.heading, self.body] {
-            if !font.is_invalid() {
-                // SAFETY: 三个句柄都由本结构 `CreateFontIndirectW` 创建。调用方必须已经销毁
-                // 用到它们的子窗口，否则控件手里还选着这个字体对象。
-                let _ = unsafe { DeleteObject(HGDIOBJ(font.0)) };
-            }
+        if !self.heading.is_invalid() {
+            // SAFETY: 句柄由本结构 `CreateFontIndirectW` 创建；`FontSet` 里那两档由它自己成对删除。
+            // 调用方必须已经销毁用到它们的子窗口，否则控件手里还选着这个字体对象。
+            let _ = unsafe { DeleteObject(HGDIOBJ(self.heading.0)) };
         }
-        self.display = HFONT::default();
+        self.message = None;
         self.heading = HFONT::default();
-        self.body = HFONT::default();
+        self.body_line = 0;
+        self.display_line = 0;
+        self.heading_line = 0;
         self.dpi = 0;
+    }
+}
+
+/// 排版期间的**生产**量字口径：三档字体都由 `window::font` 按系统消息字体建出，
+/// 宽度与行高一律 GDI 实测（§6.5 / §6.6）。
+impl Measure for Fonts {
+    fn width_dip(&self, text: &str, tier: Tier) -> i32 {
+        let handle = self.handle(tier);
+        if handle.is_invalid() {
+            // 字体还没备好（宿主窗口无效、或本层刚清完）：退回估算，别把版面对数 0 宽。
+            return text_dip(text, tier.nominal_dip());
+        }
+        let pixels = font::text_width(handle, text);
+        if pixels <= 0 {
+            return text_dip(text, tier.nominal_dip());
+        }
+        unpip_up(pixels, self.dpi)
+    }
+
+    fn line_dip(&self, tier: Tier) -> i32 {
+        let measured = match tier {
+            Tier::Heading => self.heading_line,
+            Tier::Display => self.display_line,
+            Tier::Body => self.body_line,
+        };
+        measured.max(1)
     }
 }
 
@@ -2016,20 +2430,25 @@ impl Drop for Fonts {
     }
 }
 
-/// 「Segoe UI」按 em 高度建一套字体。负值让 GDI 匹配 em，中文才不会挑到衬线体，
-/// 与 `settings.rs` / `choice.rs` 的取法一致。
-fn create_font(height_px: i32, weight: i32) -> HFONT {
-    let mut face = [0u16; 32];
-    for (slot, unit) in face.iter_mut().zip("Segoe UI".encode_utf16()) {
-        *slot = unit;
+/// 该档字体的实测行高（DIP，向上取整）。量不到时退回名义估算——行高变 0 会把那一行压没。
+fn measured_line_dip(handle: HFONT, tier: Tier, dpi: u32) -> i32 {
+    let pixels = font::line_height(handle);
+    if pixels <= 0 {
+        return estimated_line_dip(tier.nominal_dip());
     }
-    let descriptor = LOGFONTW {
-        lfHeight: -height_px.max(9),
-        lfWeight: weight,
-        lfCharSet: windows::Win32::Graphics::Gdi::DEFAULT_CHARSET,
-        lfFaceName: face,
-        ..Default::default()
-    };
+    unpip_up(pixels, dpi)
+}
+
+/// 进度 / 失败卡的阶段标题档：面名、字符集、字高基准全取系统消息字体，
+/// 只把字高按 **14/12** 放大——改动前是 14 DIP 对 12 DIP，比例原样保留（§5 只动空态卡的层级）。
+///
+/// 这里**只有一次缩放**：`message_font(dpi)` 交回的 `lfHeight` 已经是该 DPI 下的像素值，
+/// 本函数只做一次整数比例换算，绝不再乘 `dip()`（§6.2）。
+fn heading_font(dpi: u32) -> HFONT {
+    let mut descriptor = font::message_font(dpi);
+    descriptor.lfWeight = WEIGHT_SEMIBOLD;
+    let em = descriptor.lfHeight.abs().max(9);
+    descriptor.lfHeight = -(em * 14 / 12).max(10);
     // SAFETY: descriptor 是本次调用期间有效的栈结构，CreateFontIndirectW 会把定义复制进新建的
     // 字体对象；返回的句柄由 `Fonts` 负责删除。
     unsafe { CreateFontIndirectW(&raw const descriptor) }
@@ -2049,6 +2468,11 @@ impl Drop for Notices {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 版面用例统一的量尺：估算档，不碰设备上下文，所以在任何机器上结果都一样。
+    /// 生产路径用的是 `Fonts`（GDI 实测），由 `empty_card_width_is_measured_not_estimated`
+    /// 与 `production_measure_reads_the_real_font` 分开钉住。
+    const ESTIMATE: EstimateMeasurer = EstimateMeasurer;
 
     fn client(width: i32, height: i32) -> Rect {
         (0, 0, width, height)
@@ -2144,7 +2568,7 @@ mod tests {
                     let kind = notice.kind();
                     let sheet = Sheet::build(&notice, true);
                     let area = client(width, height);
-                    let plan = layout(kind, &sheet, area, dpi);
+                    let plan = layout(kind, &sheet, area, dpi, &ESTIMATE);
                     if let Some(plan) = plan {
                         assert_contained(&plan, area);
                     }
@@ -2157,6 +2581,7 @@ mod tests {
             &Sheet::build(&progress("山脊全景.tif", PageKey::StatusScanning), false),
             client(360, 240),
             192,
+            &ESTIMATE,
         );
         let plan = narrow.expect("360px 宽 + 200% DPI 下应给出降级进度卡");
         assert!(plan.degraded, "窄客户区必须降级：{:?}", plan.frame);
@@ -2291,7 +2716,8 @@ mod tests {
         for notice in every_notice() {
             for details in [false, true] {
                 let sheet = Sheet::build(&notice, details);
-                let Some(plan) = layout(notice.kind(), &sheet, client(1280, 720), 96) else {
+                let Some(plan) = layout(notice.kind(), &sheet, client(1280, 720), 96, &ESTIMATE)
+                else {
                     continue;
                 };
                 let mut seen: Vec<u32> = Vec::with_capacity(plan.controls.len());
@@ -2333,7 +2759,8 @@ mod tests {
             "frames == 0 却还是造出了读数：{:?}",
             sheet.readout
         );
-        let plan = layout(Kind::Playback, &sheet, client(1280, 720), 96).expect("播放条要画");
+        let plan =
+            layout(Kind::Playback, &sheet, client(1280, 720), 96, &ESTIMATE).expect("播放条要画");
         assert!(
             !plan
                 .controls
@@ -2355,7 +2782,7 @@ mod tests {
             readout.text
         );
         assert!(
-            layout(Kind::Playback, &counted, client(1280, 720), 96)
+            layout(Kind::Playback, &counted, client(1280, 720), 96, &ESTIMATE)
                 .expect("播放条要画")
                 .controls
                 .iter()
@@ -2371,15 +2798,327 @@ mod tests {
         let notice = progress("山脊全景.tif", PageKey::StatusScanning);
         let sheet = Sheet::build(&notice, false);
         let area = client(1280, 720);
-        let first = layout(Kind::Progress, &sheet, area, 144).expect("正常宽度下要出卡");
-        let second = layout(Kind::Progress, &sheet, area, 144).expect("正常宽度下要出卡");
+        let first = layout(Kind::Progress, &sheet, area, 144, &ESTIMATE).expect("正常宽度下要出卡");
+        let second =
+            layout(Kind::Progress, &sheet, area, 144, &ESTIMATE).expect("正常宽度下要出卡");
         assert_eq!(first, second, "同一份内容算出了两种版面");
         assert_eq!(new_geometry(&first), old_geometry(&second));
         // 计数变了会改读数文本，但不改结构：这是 `sync` 走原地更新的前提。
         let moved = progress("山脊全景.tif", PageKey::StatusScanning);
         let moved_sheet = Sheet::build(&moved, false);
-        let third = layout(Kind::Progress, &moved_sheet, area, 144).expect("正常宽度下要出卡");
+        let third =
+            layout(Kind::Progress, &moved_sheet, area, 144, &ESTIMATE).expect("正常宽度下要出卡");
         assert_eq!(old_geometry(&first), new_geometry(&third));
+    }
+
+    /// 故意失真的量尺：字宽按估算值的 `width_factor` 倍报，行高钉成 `line` DIP。
+    /// 用它排出来的卡片尺寸只可能来自 `Measure`——版面一旦退回 `text_dip` 自算，宽度就不跟着
+    /// `width_factor` 走；行高一旦退回常数，`line` 就白给。
+    struct DistortedMeasurer {
+        width_factor: i32,
+        line: i32,
+    }
+
+    impl Measure for DistortedMeasurer {
+        fn width_dip(&self, text: &str, tier: Tier) -> i32 {
+            text_dip(text, tier.nominal_dip()) * self.width_factor
+        }
+
+        fn line_dip(&self, _tier: Tier) -> i32 {
+            self.line
+        }
+    }
+
+    /// §5 / §6.5：空态卡的宽度与行高来自**实测**，不是「表意字一格、其余半格」的粗估。
+    #[test]
+    fn empty_card_width_is_measured_not_estimated() {
+        let area = client(1280, 720);
+        let heading_line = |plan: &Plan| -> i32 {
+            plan.controls
+                .iter()
+                .find(|item| item.role == Role::Display)
+                .expect("标题要在")
+                .rect
+                .3
+        };
+        for folder in [false, true] {
+            let sheet = Sheet::build(&Notice::Empty { folder }, false);
+            let estimated = layout(Kind::Empty, &sheet, area, 96, &ESTIMATE).expect("空态卡要画");
+            // 字宽 ×3、行高 ×2：内容自然宽必然顶到 420 DIP 上限，标题行必然变高。
+            let big = layout(
+                Kind::Empty,
+                &sheet,
+                area,
+                96,
+                &DistortedMeasurer {
+                    width_factor: 3,
+                    line: ESTIMATE.line_dip(Tier::Body) * 2,
+                },
+            )
+            .expect("空态卡要画");
+            // 字宽 ≈0：自然宽落到下限 240 DIP，卡片仍然画得出来。
+            let tiny = layout(
+                Kind::Empty,
+                &sheet,
+                area,
+                96,
+                &DistortedMeasurer {
+                    width_factor: 0,
+                    line: ESTIMATE.line_dip(Tier::Body),
+                },
+            )
+            .expect("空态卡要画");
+            let width = |plan: &Plan| unpip(plan.frame.2, 96);
+            assert_eq!(
+                width(&big),
+                EMPTY_MAX_WIDTH,
+                "folder={folder}：字宽放大三倍后应顶到上限 {EMPTY_MAX_WIDTH}，实得 {}",
+                width(&big)
+            );
+            assert_eq!(
+                width(&tiny),
+                EMPTY_MIN_WIDTH,
+                "folder={folder}：内容再窄也不该低于下限 {EMPTY_MIN_WIDTH}，实得 {}",
+                width(&tiny)
+            );
+            assert!(
+                width(&tiny) < width(&estimated) && width(&estimated) < width(&big),
+                "folder={folder}：卡片宽度不随量尺变化（{} / {} / {}），说明宽度是估的、不是量的",
+                width(&tiny),
+                width(&estimated),
+                width(&big)
+            );
+            assert!(
+                heading_line(&big) > heading_line(&estimated),
+                "标题行高不随实测行高变：{} vs {}",
+                heading_line(&estimated),
+                heading_line(&big)
+            );
+        }
+    }
+
+    /// §5：空态卡的动作排在**右下**，主按钮（`ID_EMPTY_OPEN`）有且只有一颗，且带
+    /// `BS_DEFPUSHBUTTON`；次选在它左边。
+    #[test]
+    fn empty_card_has_one_primary_action_right_aligned() {
+        for dpi in [96u32, 144, 192] {
+            for folder in [false, true] {
+                let sheet = Sheet::build(&Notice::Empty { folder }, false);
+                let plan = layout(Kind::Empty, &sheet, client(1280, 720), dpi, &ESTIMATE)
+                    .expect("空态卡要画");
+                let primaries: Vec<&Placed> = plan
+                    .controls
+                    .iter()
+                    .filter(|item| item.role == Role::Primary)
+                    .collect();
+                assert_eq!(
+                    primaries.len(),
+                    1,
+                    "dpi={dpi} folder={folder}：主按钮应当正好一颗，实得 {:?}",
+                    primaries.iter().map(|item| item.id).collect::<Vec<_>>()
+                );
+                let primary = primaries[0];
+                assert_eq!(
+                    primary.id, ID_EMPTY_OPEN,
+                    "主按钮只能挂在已有的「打开/选择文件」动作上"
+                );
+                // 样式表：只有 Primary 这一档拿到默认按钮位，普通按钮仍是 BS_PUSHBUTTON。
+                let kind_bits = |role: Role| (control_style(role, true).1).0 & BS_TYPEMASK;
+                assert_eq!(
+                    kind_bits(Role::Primary),
+                    BS_DEFPUSHBUTTON as u32,
+                    "主按钮没带 BS_DEFPUSHBUTTON"
+                );
+                assert_eq!(kind_bits(Role::Button), BS_PUSHBUTTON as u32);
+                assert_eq!(kind_bits(Role::Glyph), BS_OWNERDRAW as u32);
+                // 右下：主按钮的底边是全场最低，右缘贴内容右边界（±1px），且在次选按钮右边。
+                let right = |item: &Placed| item.rect.0 + item.rect.2;
+                let bottom = |item: &Placed| item.rect.1 + item.rect.3;
+                let lowest = plan.controls.iter().map(bottom).max().expect("有控件");
+                let rightmost = plan.controls.iter().map(right).max().expect("有控件");
+                assert_eq!(
+                    bottom(primary),
+                    lowest,
+                    "dpi={dpi} folder={folder}：主按钮不在最低一排：{:?}，最低 {lowest}",
+                    primary.rect
+                );
+                assert!(
+                    (rightmost - right(primary)).abs() <= 1,
+                    "dpi={dpi} folder={folder}：主按钮右缘没贴内容右边界：{:?}，最右 {rightmost}",
+                    primary.rect
+                );
+                let secondary = plan
+                    .controls
+                    .iter()
+                    .find(|item| item.id == ID_RECENT_FOLDERS)
+                    .expect("次选按钮要在卡上");
+                assert!(
+                    primary.rect.0 >= right(secondary),
+                    "dpi={dpi} folder={folder}：主按钮应当排在次选右边，实得 primary={:?} secondary={:?}",
+                    primary.rect,
+                    secondary.rect
+                );
+                assert_eq!(
+                    plan.controls
+                        .iter()
+                        .filter(|item| item.role == Role::Button || item.role == Role::Primary)
+                        .count(),
+                    sheet.buttons.len(),
+                    "dpi={dpi} folder={folder}：空态卡的动作少画了"
+                );
+            }
+        }
+    }
+
+    /// §5：高度上限来自**主窗口客户区**，超限时只压说明块——一颗按钮、一行标题都不许被裁。
+    #[test]
+    fn empty_card_shrinks_only_the_hint_when_the_canvas_is_short() {
+        let body_line = ESTIMATE.line_dip(Tier::Body);
+        let hint_lines = |plan: &Plan| -> i32 {
+            plan.controls
+                .iter()
+                .find(|item| item.id == ID_TEXT_HINT)
+                .map_or(0, |item| item.rect.3 / body_line)
+        };
+        let action_count = |plan: &Plan| -> usize {
+            plan.controls
+                .iter()
+                .filter(|item| item.role == Role::Button || item.role == Role::Primary)
+                .count()
+        };
+        let heading_height = |plan: &Plan| -> i32 {
+            plan.controls
+                .iter()
+                .find(|item| item.role == Role::Display)
+                .expect("标题要在")
+                .rect
+                .3
+        };
+        let mut sheet = Sheet::build(&Notice::Empty { folder: false }, false);
+        sheet.lines[0].text = "也可以打开 ZIP 或 CBZ 漫画压缩包。".repeat(12);
+
+        let tall = layout(Kind::Empty, &sheet, client(1280, 720), 96, &ESTIMATE)
+            .expect("高客户区要画出空态卡");
+        assert_eq!(
+            hint_lines(&tall),
+            EMPTY_HINT_MAX_LINES,
+            "长说明先按行数上限给满，才有东西可压"
+        );
+        let short = layout(Kind::Empty, &sheet, client(1280, 190), 96, &ESTIMATE)
+            .expect("矮客户区也要画出空态卡");
+        assert!(
+            hint_lines(&short) < hint_lines(&tall),
+            "超上限时没压说明行：{} → {}",
+            hint_lines(&tall),
+            hint_lines(&short)
+        );
+        let room_h = unpip(190, 96) - 2 * CARD_BOTTOM;
+        assert!(
+            unpip(short.frame.3, 96) <= room_h,
+            "卡片仍高出客户区可用高：{} DIP > {room_h} DIP",
+            unpip(short.frame.3, 96)
+        );
+        assert_eq!(action_count(&short), 2, "压高度的时候把按钮压掉了");
+        assert_eq!(action_count(&tall), 2);
+        assert_eq!(
+            heading_height(&short),
+            heading_height(&tall),
+            "标题行被压矮了"
+        );
+        assert_contained(&short, client(1280, 190));
+        // 矮到连「标题 + 页脚」都塞不下：宁可不画，也不画一张点不到按钮的卡。
+        assert!(
+            layout(Kind::Empty, &sheet, client(1280, 70), 96, &ESTIMATE).is_none(),
+            "客户区只有 70px 高时还硬画一张按钮被裁掉的卡"
+        );
+    }
+
+    /// §6.1 / §6.5 / §6.6：生产量尺必须真的用 `window::font` 的字体与 GDI 实测。
+    #[test]
+    fn production_measure_reads_the_real_font() {
+        let probe = "You can also open ZIP or CBZ comic archives.";
+        let mut fonts = Fonts::default();
+        fonts.ensure(96);
+        assert_eq!(fonts.dpi, 96);
+        let real = fonts.width_dip(probe, Tier::Body);
+        let guess = text_dip(probe, Tier::Body.nominal_dip());
+        assert!(real > 0, "生产量尺量不到字宽");
+        assert!(
+            (real - guess).abs() > 8,
+            "这台机器上实测 {real} 与粗估 {guess} 差不到 8 DIP，这条判据失去意义"
+        );
+        assert_eq!(
+            real,
+            unpip_up(font::text_width(fonts.handle(Tier::Body), probe), 96),
+            "生产量尺量的不是 window::font 那套字体"
+        );
+        // 三档字体的面名都必须是系统消息字体（§6.1：同屏不同形就是原来的病根）。
+        let want = font::face_name(&font::message_font(96));
+        for tier in [Tier::Body, Tier::Display, Tier::Heading] {
+            let descriptor = font::font_descriptor(fonts.handle(tier)).expect("读到字体定义");
+            assert_eq!(
+                font::face_name(&descriptor),
+                want,
+                "{tier:?} 档的面名不是系统消息字体"
+            );
+        }
+        // 空态标题与正文同字号、只差字重（§5 层级靠字重）；进度/失败标题仍是放大的一档。
+        let body = font::font_descriptor(fonts.handle(Tier::Body)).expect("常规定义");
+        let display = font::font_descriptor(fonts.handle(Tier::Display)).expect("半粗定义");
+        let heading = font::font_descriptor(fonts.handle(Tier::Heading)).expect("标题定义");
+        assert_eq!(body.lfHeight, display.lfHeight, "空态标题不该靠放大做层级");
+        assert_eq!(display.lfWeight, WEIGHT_SEMIBOLD);
+        assert_eq!(body.lfWeight, font::WEIGHT_REGULAR);
+        assert!(
+            heading.lfHeight.abs() > display.lfHeight.abs(),
+            "进度/失败卡的标题档应当比正文大"
+        );
+        // 实测行高进了版面：卡片标题那一行 = Display 档的实测行高。
+        let sheet = Sheet::build(&Notice::Empty { folder: false }, false);
+        let plan = layout(Kind::Empty, &sheet, client(1280, 720), 96, &fonts).expect("空态卡要画");
+        let heading_rect = plan
+            .controls
+            .iter()
+            .find(|item| item.role == Role::Display)
+            .expect("标题要在");
+        assert_eq!(
+            heading_rect.rect.3,
+            dip(fonts.line_dip(Tier::Display), 96),
+            "标题行高不是实测值"
+        );
+        // 换 DPI 要重建行高（字体档跟着窗口 DPI 走）。
+        let mut hi = Fonts::default();
+        hi.ensure(144);
+        assert_eq!(hi.dpi, 144);
+        assert!(hi.line_dip(Tier::Body) >= fonts.line_dip(Tier::Body));
+    }
+
+    /// 折行计数用的断行单位：表意字逐字可断，拉丁整词不拆——与 `STATIC` 的折行一致。
+    #[test]
+    fn break_units_keeps_latin_words_whole() {
+        assert_eq!(break_units("打开图片"), vec!["打", "开", "图", "片"]);
+        assert_eq!(break_units("open file"), vec!["open ", "file"]);
+        assert_eq!(break_units("打开 ZIP"), vec!["打", "开", " ", "ZIP"]);
+        assert_eq!(break_units(""), Vec::<&str>::new());
+        assert_eq!(wrapped_lines(&ESTIMATE, Tier::Body, "open", 1), 1);
+        assert_eq!(
+            wrapped_lines(
+                &ESTIMATE,
+                Tier::Body,
+                "open file",
+                text_dip("open file", 12)
+            ),
+            1
+        );
+        assert_eq!(
+            wrapped_lines(&ESTIMATE, Tier::Body, "open file", text_dip("open", 12)),
+            2
+        );
+        assert_eq!(
+            wrapped_lines(&ESTIMATE, Tier::Body, "打开图片", text_dip("打开", 12)),
+            2
+        );
+        assert_eq!(wrapped_lines(&ESTIMATE, Tier::Body, "打开图片", 0), 0);
     }
 
     #[test]

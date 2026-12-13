@@ -165,6 +165,41 @@ pub(crate) enum PageKey {
     SettingsGroupBoundary,
     // 跳转列表（表尾追加）：筛选框上面那行小标签，说明这里按什么筛。
     JumpFilterLabel,
+    // 设置窗口向 Snipaste 看齐（2026-12-13 重做）：标签条、组框标题、ⓘ 提示与「关于」页。
+    // 三处刻意不新建键，而是复用既有文案——同一个意图在两处只留一份说法：
+    // 「浏览」「默认应用」两个标签复用 `TextKey::SettingsPageBrowsing` / `SettingsPageDefaults`，
+    // 「删除文件 / 窗口 / 打开图片时 / 到目录首尾时 / 想换默认程序」五组组标题复用上一轮的
+    // `SettingsGroup*`，「资源管理器右键『打开』」复用 `TextKey::SettingsExplorerEntry`。
+    SettingsTabGeneral,
+    SettingsTabInterface,
+    SettingsTabAbout,
+    SettingsGroupLanguage,
+    SettingsGroupConfig,
+    SettingsGroupLook,
+    SettingsGroupSampling,
+    SettingsGroupTransparent,
+    SettingsGroupOwnership,
+    SettingsGroupSupport,
+    SettingsConfigPath,
+    SettingsConfigHint,
+    SettingsConfigOpenFolder,
+    SettingsCheckerNote,
+    SettingsAboutVersion,
+    SettingsAboutBuild,
+    SettingsAboutRepository,
+    SettingsAboutLicense,
+    SettingsAboutOpenRepo,
+    SettingsAboutOpenLicense,
+    // 设置窗口 · 页脚「恢复默认」（表尾追加）。三项标签的页脚右槽各一颗，默认应用与关于两页没有。
+    // 按钮不复用键鼠设置那条 `TextKey::BindingsReset`：那句说的是「恢复默认键位」，
+    // 这一句恢复的是这一页的偏好，两处字面一样而所指不同，共用一条键会互相绑住措辞。
+    // 确认框里逐项列出的名字不在这里——它们取这一页上正在显示的那句话（既有键复用），
+    // 见 `src/window/settings.rs` 的 `restore_item_label`。
+    SettingsRestoreDefaults,
+    SettingsRestoreConfirmHeading,
+    SettingsRestoreConfirmNote,
+    SettingsRestoreNoDialog,
+    SettingsRestoreSaveFailed,
 }
 
 /// 页面键的全部成员，供文案自检遍历。
@@ -304,6 +339,31 @@ pub(crate) const ALL: &[PageKey] = &[
     PageKey::SettingsReadOnlyHint,
     PageKey::SettingsGroupBoundary,
     PageKey::JumpFilterLabel,
+    PageKey::SettingsTabGeneral,
+    PageKey::SettingsTabInterface,
+    PageKey::SettingsTabAbout,
+    PageKey::SettingsGroupLanguage,
+    PageKey::SettingsGroupConfig,
+    PageKey::SettingsGroupLook,
+    PageKey::SettingsGroupSampling,
+    PageKey::SettingsGroupTransparent,
+    PageKey::SettingsGroupOwnership,
+    PageKey::SettingsGroupSupport,
+    PageKey::SettingsConfigPath,
+    PageKey::SettingsConfigHint,
+    PageKey::SettingsConfigOpenFolder,
+    PageKey::SettingsCheckerNote,
+    PageKey::SettingsAboutVersion,
+    PageKey::SettingsAboutBuild,
+    PageKey::SettingsAboutRepository,
+    PageKey::SettingsAboutLicense,
+    PageKey::SettingsAboutOpenRepo,
+    PageKey::SettingsAboutOpenLicense,
+    PageKey::SettingsRestoreDefaults,
+    PageKey::SettingsRestoreConfirmHeading,
+    PageKey::SettingsRestoreConfirmNote,
+    PageKey::SettingsRestoreNoDialog,
+    PageKey::SettingsRestoreSaveFailed,
 ];
 
 impl PageKey {
@@ -562,6 +622,56 @@ impl PageKey {
             P::SettingsGroupBoundary => ("到目录首尾时", "At folder edges"),
             // 框里的占位文案一输入就没了，这一行一直说清楚筛的是文件名、不是完整路径。
             P::JumpFilterLabel => ("按文件名筛选", "Filter by file name"),
+            // 设置窗口 · Snipaste 式重做（设计稿 `DESIGN-snipaste-ui-20261213.md` §2）。
+            P::SettingsTabGeneral => ("常规", "General"),
+            P::SettingsTabInterface => ("界面", "Interface"),
+            P::SettingsTabAbout => ("关于", "About"),
+            P::SettingsGroupLanguage => ("语言", "Language"),
+            P::SettingsGroupConfig => ("配置文件存储位置", "Settings file location"),
+            P::SettingsGroupLook => ("外观", "Appearance"),
+            P::SettingsGroupSampling => ("放大取样", "Zoom sampling"),
+            P::SettingsGroupTransparent => ("透明背景", "Transparent background"),
+            P::SettingsGroupOwnership => ("文件类型归属", "File type ownership"),
+            P::SettingsGroupSupport => ("支持", "Support"),
+            P::SettingsConfigPath => ("路径", "Path"),
+            // 12-12 踩过的真坑：`settings.ini` 的布尔值区分大小写，写成 `True` 会被读成默认值。
+            P::SettingsConfigHint => (
+                "手工编辑这个文件时，布尔值要写成小写的 true 和 false。",
+                "If you edit this file by hand, write boolean values as lowercase true and false.",
+            ),
+            P::SettingsConfigOpenFolder => ("打开所在文件夹", "Open containing folder"),
+            P::SettingsCheckerNote => (
+                "棋盘只在透明处出现，与主题和强调色无关。",
+                "The checkerboard only shows through transparent areas, unrelated to theme or accent.",
+            ),
+            P::SettingsAboutVersion => ("版本 {0}", "Version {0}"),
+            P::SettingsAboutBuild => (
+                "编译目标 {0} · Windows 内部版本 {1}",
+                "Build target {0} · Windows build {1}",
+            ),
+            P::SettingsAboutRepository => ("项目仓库", "Repository"),
+            P::SettingsAboutLicense => ("许可", "License"),
+            P::SettingsAboutOpenRepo => ("打开仓库", "Open repository"),
+            P::SettingsAboutOpenLicense => ("开源许可", "Open-source license"),
+            // 页脚「恢复默认」与它的确认框。确认文案刻意说「这一页的这几项」并配一份逐项清单，
+            // 不写「所有设置」——这颗按钮抹的是本页几项偏好，另两页的东西它碰不到。
+            P::SettingsRestoreDefaults => ("恢复默认", "Restore defaults"),
+            P::SettingsRestoreConfirmHeading => (
+                "要把「{0}」这一页的这几项恢复成默认值吗？",
+                "Restore these items on the “{0}” tab?",
+            ),
+            P::SettingsRestoreConfirmNote => (
+                "只恢复这一页的这几项，其他设置不动：",
+                "Only these items on this tab. Nothing else changes:",
+            ),
+            P::SettingsRestoreNoDialog => (
+                "确认框没能弹出来，所以什么都没改：{0}",
+                "The confirmation dialog did not open, so nothing was changed: {0}",
+            ),
+            P::SettingsRestoreSaveFailed => (
+                "恢复默认没能写进配置文件，界面上的值保持原样：{0}",
+                "The restored defaults were not saved, so nothing changed: {0}",
+            ),
         }
     }
 }

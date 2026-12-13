@@ -482,7 +482,7 @@
       "id": "viewer-ui",
       "en": "docs/en/viewer-ui.md",
       "zh-CN": "docs/zh-CN/viewer-ui.md",
-      "revision": 1,
+      "revision": 2,
       "shared_literals": [
         "6c4a1e61",
         "app.manifest",
@@ -539,6 +539,24 @@
         "settings.ini",
         "anyhow::Context",
         "Pixstride-界面设计.html"
+      ]
+    },
+    {
+      "id": "settings",
+      "en": "docs/en/settings.md",
+      "zh-CN": "docs/zh-CN/settings.md",
+      "revision": 1,
+      "shared_literals": [
+        "%LOCALAPPDATA%\\Pixstride\\settings.ini",
+        "MonitorFromWindow",
+        "GetMonitorInfoW",
+        "MAX_SHEET_H_DIP",
+        "BS_OWNERDRAW",
+        "ROLE_SYSTEM_PAGETAB",
+        "SetPreferredAppMode",
+        "TTM_POPUP",
+        "SW_SHOWNA",
+        "empty_state_never_shows_with_image"
       ]
     }
   ],

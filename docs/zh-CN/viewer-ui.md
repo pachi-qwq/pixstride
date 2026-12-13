@@ -1,12 +1,13 @@
 [English](../en/viewer-ui.md) | [简体中文](viewer-ui.md)
 
-<!-- doc-id: viewer-ui; revision: 1; status: active -->
+<!-- doc-id: viewer-ui; revision: 2; status: active -->
 
 # 原生查看器界面
 
 这一页说明 Windows 11 原生界面层：程序自己负责哪些表面、已确认的设计稿
 （`Pixstride-界面设计.html`，SHA-256 前缀 `6c4a1e61`）如何落到 Win32，以及哪些结论是实测得到的、
-哪些还只是假设。只讲界面外壳。解码、缓存与渲染契约仍在
+哪些还只是假设。只讲界面外壳：设置窗口的五个标签、生效契约与尺寸伸缩见
+[设置窗口与画布提示卡](settings.md)。解码、缓存与渲染契约仍在
 [架构](architecture.md) 与各阶段文档里。
 
 ## 应用清单
@@ -31,7 +32,7 @@
 | 菜单条 | `SetMenu` 挂真实 `HMENU` | 顶层五项：文件、设置、浏览、查看、阅读 |
 | 画布 | D3D11 交换链，`FLIP_DISCARD` | 不做任何文字绘制；棋盘与照片保持原色 |
 | 画布反馈层 | 子窗口（`STATIC`、`BUTTON`、`msctls_progress32`） | 由 DWM 合成在交换链之上 |
-| 设置、图片信息、跳转、最近文件夹、边界选项、回收站确认 | 内存对话框模板（`DialogBoxIndirectParamW`、`CreateDialogIndirectParamW`） | 模板辅助见 `docs/development.md` |
+| 设置、图片信息、跳转、最近文件夹、边界选项、回收站确认 | 内存对话框模板（`DialogBoxIndirectParamW`、`CreateDialogIndirectParamW`） | 设置窗口按五个标签排，标签条自绘；模板辅助见 `docs/development.md`，形态见 [设置窗口与画布提示卡](settings.md) |
 
 画布不会新增文字绘制通路。进度与状态因此只能经标题栏加上子窗口反馈层到达用户，
 `src/checker.rs` 的两档灰保持常量。
@@ -82,14 +83,14 @@
 
 ## 默认应用
 
-设置页列出 `crate::image::ASSOCIATION_EXTENSIONS` 的全部 11 个扩展名，逐个显示**当前实际**由谁打开：
-本应用、Windows 给出的其他应用名，或查询失败时的 `未知`。查询链路只读（先看
-`HKCU\...\{ext}\UserChoice`，再 `IQueryAssociations`，再 `AssocQueryString`），这一页不写任何默认应用
-键。要改动就交给 Windows：`ms-settings:defaultapps?registeredAppUser=Pixstride`；对话框重新被激活时
-列表会再查一次，所以用户在 Windows 里取消后，屏幕上留下的仍是真实归属。
+设置窗口的「默认应用」标签列出 `crate::image::ASSOCIATION_EXTENSIONS` 的全部 11 个扩展名，
+逐个显示**当前实际**由谁打开：本应用、Windows 给出的其他应用名，或查询失败时的 `未知`。查询链路
+只读（先看 `HKCU\...\{ext}\UserChoice`，再 `IQueryAssociations`，再 `AssocQueryString`），这个标签
+不写任何默认应用键。要改动就交给 Windows：`ms-settings:defaultapps?registeredAppUser=Pixstride`；
+对话框重新被激活时列表会再查一次，所以用户在 Windows 里取消后，屏幕上留下的仍是真实归属。
 
-资源管理器右键入口（`shell\Pixstride.OpenImage`）在同一页单独管理，可撤销，且只删除带我们自己归属
-标记的键。
+资源管理器右键入口（`shell\Pixstride.OpenImage`）在同一个标签里单独管理，可撤销，且只删除带我们
+自己归属标记的键。
 
 ## 图片信息
 
@@ -129,4 +130,7 @@ Windows 回收站还原）。只有破坏性那颗按钮能触发删除。
 
 * 强调色对 Windows 自己绘制的那部分控件（组合框下拉、滚动条滑块）的影响只有观察结论，没有断言。
 * `DwmGetColorizationColor` 在某些主题下返回的是桌面色调而非设置里的强调色；兜底路径被走过，分歧情形没有。
-* `settings.ini` 的值区分大小写：`True` 不等于 `true`，会被静默当作默认值。
+* 深色档下组合框的收起显示区与主窗口菜单条仍是浅色，设置窗口的标签条在读屏里是五颗按钮而不是标签页。
+  这三条的原因、实测记录与取舍见 [设置窗口与画布提示卡](settings.md)。
+* `settings.ini` 的值区分大小写：`True` 不等于 `true`，会被静默当作默认值。键、取值与默认值见
+  [设置窗口与画布提示卡](settings.md)。

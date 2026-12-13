@@ -10,6 +10,14 @@ fn main() {
     println!("cargo:rerun-if-changed=shaders/test_pattern.hlsl");
     println!("cargo:rerun-if-changed=app.manifest");
     println!("cargo:rerun-if-env-changed=PIXSTRIDE_FXC");
+    // 设置窗口「关于」那一行要显示目标三元组。`env!("CARGO_CFG_TARGET_*")` 在业务代码里取不到，
+    // 只有 build script 的环境里有 `TARGET`（Cargo 保证提供），所以在这里转交一次编译期常量。
+    // 取不到就写 `unknown`——界面侧宁可显示 unknown，也不许自己拼一个看起来像真的三元组。
+    println!(
+        "cargo:rustc-env=PIXSTRIDE_TARGET_TRIPLE={}",
+        env::var("TARGET").unwrap_or_else(|_| "unknown".to_owned())
+    );
+    println!("cargo:rerun-if-env-changed=TARGET");
 
     embed_application_manifest();
 

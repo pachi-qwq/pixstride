@@ -1,13 +1,15 @@
 [English](viewer-ui.md) | [简体中文](../zh-CN/viewer-ui.md)
 
-<!-- doc-id: viewer-ui; revision: 1; status: active -->
+<!-- doc-id: viewer-ui; revision: 2; status: active -->
 
 # Native viewer interface
 
 This page describes the Windows 11 native interface layer: which surfaces the program owns, how the
 approved design (`Pixstride-界面设计.html`, SHA-256 prefix `6c4a1e61`) maps onto Win32, and what has
-been measured rather than assumed. It covers the viewer shell only. Decode, cache and rendering
-contracts stay in [architecture](architecture.md) and the stage documents.
+been measured rather than assumed. It covers the viewer shell only. The settings window — its five
+tabs, apply contract and content-driven sizing — is in [the settings window and canvas notice
+card](settings.md). Decode, cache and rendering contracts stay in [architecture](architecture.md)
+and the stage documents.
 
 ## Application manifest
 
@@ -34,7 +36,7 @@ startup error; a manifest that set awareness first would make that call fail.
 | Menu bar | `SetMenu` with real `HMENU` | Five top-level items: 文件, 设置, 浏览, 查看, 阅读 |
 | Canvas | D3D11 swap chain, `FLIP_DISCARD` | No text drawing. The checkerboard and the photo keep their own colours |
 | Canvas feedback layer | Child windows (`STATIC`, `BUTTON`, `msctls_progress32`) | Composited by DWM above the swap chain |
-| Settings, image info, jump, recent, boundary, recycle | Memory dialog templates (`DialogBoxIndirectParamW`, `CreateDialogIndirectParamW`) | See `docs/development.md` for the template helper |
+| Settings, image info, jump, recent, boundary, recycle | Memory dialog templates (`DialogBoxIndirectParamW`, `CreateDialogIndirectParamW`) | The settings window lays five tabs on an owner-drawn strip; template helper in `docs/development.md`, shape in [the settings window and canvas notice card](settings.md) |
 
 The canvas never gains a text path. Progress and status therefore reach the user through the title
 bar plus the child-window feedback layer, and the checkerboard (`src/checker.rs`) stays a constant.
@@ -96,15 +98,15 @@ describe system-wide ownership and must not change with the UI language. Diagnos
 
 ## Default applications
 
-The settings page lists all eleven supported extensions from
+The Default apps tab of the settings window lists all eleven supported extensions from
 `crate::image::ASSOCIATION_EXTENSIONS` and shows, per extension, who actually opens it today: this
 application, another app named by Windows, or `未知` when the query fails. The lookup chain is
 read-only (`HKCU\...\{ext}\UserChoice`, then `IQueryAssociations`, then `AssocQueryString`); the
-program never writes a default-app key from this page. Confirming a change hands control to Windows
+program never writes a default-app key from this tab. Confirming a change hands control to Windows
 through `ms-settings:defaultapps?registeredAppUser=Pixstride`, and the list is re-queried when the
 dialog is re-activated, so a cancelled dialog leaves the real ownership on screen.
 
-The Explorer right-click entry (`shell\Pixstride.OpenImage`) is managed separately on the same page.
+The Explorer right-click entry (`shell\Pixstride.OpenImage`) is managed separately on the same tab.
 It is reversible and only removes keys that carry our own ownership marker.
 
 ## Image information
@@ -117,7 +119,7 @@ Four states are distinct on screen — reading, no record, unreadable record, pa
 every one of them keeps the basic block visible. `0 EV` is a valid value and is displayed; GPS appears
 only when latitude and longitude are both finite, collapsed by default.
 
-## Navigation lists
+## Jump and recent lists
 
 Jump-to-image filters as you type. The input is an `EDIT` and the list is virtualized
 (`LBS_NODATA` plus owner draw with `LB_SETCOUNT`), so a 20,000-entry folder or archive does not push
@@ -159,3 +161,9 @@ recycle-bin restore from the shell UI.
 * `DwmGetColorizationColor` can return the desktop tint rather than the exact Settings accent on some
   themes; the fallback path is exercised, but the divergent case is not.
 * `settings.ini` values are case-sensitive: `True` is not `true` and silently yields the default.
+  The keys, accepted values and defaults are listed in
+  [the settings window and canvas notice card](settings.md).
+* In the dark theme a combo box's closed display area and the main window's menu bar stay light, and
+  the settings tab strip reads to a screen reader as five buttons rather than tabs. Cause, measured
+  records and the tradeoff for all three are in
+  [the settings window and canvas notice card](settings.md).
