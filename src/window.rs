@@ -295,6 +295,9 @@ pub(crate) fn create_main_window(context: &mut Box<WindowContext>) -> Result<HWN
     // 标题栏深浅要在窗口可见前贴好，否则会先闪一帧与设置不符的亮色标题栏。
     // 画布本身不上色：棋盘两档灰与照片像素按设计稿保持原色，换肤只影响窗口外壳。
     theme::apply_title_bar(hwnd, context.appearance.dark);
+    // 菜单条要在装填之前先定档：AppMode 是进程级开关，装填之后再改，已经画出来的菜单条
+    // 不一定会重画，用户会看到"正文深色、菜单白底"的半吊子状态。
+    theme::apply_menu_dark(context.appearance.dark);
 
     if let Err(error) = menu_bar::install(hwnd, menu_bar::MenuState::from(&**context)) {
         // SAFETY: hwnd 属于当前 UI 线程。先解除上下文绑定，再销毁创建失败的窗口。

@@ -1399,7 +1399,9 @@ pub(crate) fn refresh_appearance(
     }
     context.appearance = next;
     theme::apply_title_bar(hwnd, next.dark);
-    // 菜单条不需要在这里重画：弹层每次打开时都会在 `WM_INITMENUPOPUP` 里取当时的外观。
+    // 菜单条与弹出菜单必须在这里重设：它们既不吃标题栏的 DWM 属性，也不随子窗口主题名走，
+    // 只认进程级的 AppMode 开关。少了这一句，换肤后正文变深而菜单仍是白底（用户实测到）。
+    theme::apply_menu_dark(next.dark);
     // 非模态的图片信息窗口自己处理 `WM_SETTINGCHANGE`，见 `src/window/info.rs`。
     // 标题栏深浅变了也要重发一次标题：无障碍叙述与 Win32 缓存不该停在旧值上。
     // 没有当前图片时不重发——那时标题由 `restore_navigation` 一类路径管，硬发会写出空字段。
@@ -1589,6 +1591,14 @@ pub(crate) fn run() -> Result<()> {
         std::env::var_os(diagnostics::COLD_START_ENV).map(PathBuf::from),
     );
     diagnostics::cold_start_mark("process_start");
+    // 菜单深浅要在本进程第一次碰到 uxtheme 之前定档：这个开关在建窗口时被缓存，晚一步就只能管住
+    // 弹出菜单而管不住菜单条，甚至整体无效。偏好读取不建窗口，可以安全地提到最前面。
+    let preferences = Preferences::load();
+    theme::apply_menu_dark(
+        theme::SystemAppearance::query()
+            .resolve(preferences.theme)
+            .dark,
+    );
     // SAFETY: 本进程在创建任何 HWND 前设置 Per-Monitor DPI Awareness，后续不会再次更改进程级 DPI 模式。
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
@@ -1601,7 +1611,6 @@ pub(crate) fn run() -> Result<()> {
     let wake_event = WakeEvent(wake_handle);
     let completion_event = CompletionEvent::new()?;
 
-    let preferences = Preferences::load();
     let initial_snapshot = RenderSnapshot {
         sequence: 0,
         width: 0,

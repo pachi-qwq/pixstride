@@ -30,6 +30,44 @@ pub(crate) struct Preferences {
     pub(crate) theme: ThemeMode,
     /// 界面语言。默认跟随系统首选语言。
     pub(crate) language: LanguageChoice,
+    /// 翻到目录首尾时怎么做。默认每次都问，见 `src/window/boundary.rs`。
+    pub(crate) boundary: BoundaryMode,
+}
+
+/// 到目录首尾时的做法，落盘键 `boundary`。三档都是"以后怎么办"，不改变这一次的按键契约：
+/// 弹窗出现时 `F` 仍是回绕、`D` 仍是换夹、`Esc` 仍是留下。
+///
+/// 键名会写进用户的 settings.ini，改名等于丢配置，只能新增不能重命名。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BoundaryMode {
+    /// 每次都弹对话框问（默认）。
+    Ask,
+    /// 不再问，直接循环到另一端。
+    Wrap,
+    /// 不再问，停在首尾这张不动。
+    Stay,
+}
+
+impl BoundaryMode {
+    pub(crate) const VALUES: [(BoundaryMode, &'static str); 3] = [
+        (BoundaryMode::Ask, "ask"),
+        (BoundaryMode::Wrap, "wrap"),
+        (BoundaryMode::Stay, "stay"),
+    ];
+
+    pub(crate) fn key(self) -> &'static str {
+        Self::VALUES
+            .iter()
+            .find(|(mode, _)| *mode == self)
+            .map_or("ask", |(_, key)| *key)
+    }
+
+    pub(crate) fn from_key(key: &str) -> Option<Self> {
+        Self::VALUES
+            .iter()
+            .find(|(_, value)| *value == key)
+            .map(|(mode, _)| *mode)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +88,7 @@ impl Default for Preferences {
             sort: SortOrder::default(),
             theme: ThemeMode::System,
             language: LanguageChoice::System,
+            boundary: BoundaryMode::Ask,
         }
     }
 }
@@ -108,6 +147,18 @@ impl Preferences {
                 Self::save_change(&dir, |next| next.language = language)?;
             }
             self.language = language;
+        }
+        Ok(())
+    }
+
+    /// 首尾做法在边界对话框里改单选组就立即落盘，不等对话框关闭：用户在弹窗上点完就关掉程序，
+    /// 这一档也该留下。写盘走 `save_change` 的读—改—写，不会把别的代理刚写的键冲掉。
+    pub(crate) fn set_boundary_mode(&mut self, mode: BoundaryMode) -> Result<()> {
+        if mode != self.boundary {
+            if let Some(dir) = user_state_dir() {
+                Self::save_change(&dir, |next| next.boundary = mode)?;
+            }
+            self.boundary = mode;
         }
         Ok(())
     }
@@ -179,6 +230,11 @@ impl Preferences {
                     preferences.language =
                         LanguageChoice::from_key(value).unwrap_or(LanguageChoice::System);
                 }
+                // 与 theme/language 同一口径：值不认识就回默认，不保留手工写坏的字面量。
+                ("boundary", value) => {
+                    preferences.boundary =
+                        BoundaryMode::from_key(value).unwrap_or(BoundaryMode::Ask);
+                }
                 _ => {}
             }
             let Some((preference, _)) = KEYS.iter().find(|(_, name)| *name == key.trim()) else {
@@ -201,10 +257,11 @@ impl Preferences {
             SortKey::Extension => "extension",
         };
         let mut output = format!(
-            "sort={sort}\nsort_reverse={}\ntheme={}\nlanguage={}\n",
+            "sort={sort}\nsort_reverse={}\ntheme={}\nlanguage={}\nboundary={}\n",
             self.sort.reverse,
             self.theme.key(),
-            self.language.key()
+            self.language.key(),
+            self.boundary.key()
         );
         for (preference, key) in KEYS {
             use std::fmt::Write;
@@ -327,6 +384,42 @@ mod tests {
         assert!(preferences.confirm_recycle);
         assert_eq!(preferences.theme, ThemeMode::System);
         assert_eq!(preferences.language, LanguageChoice::System);
+    }
+
+    /// 首尾做法三档都要能落盘再读回来，且默认是「每次都问」。
+    #[test]
+    fn boundary_modes_round_trip_and_default_to_asking() {
+        assert_eq!(Preferences::default().boundary, BoundaryMode::Ask);
+        for (mode, key) in BoundaryMode::VALUES {
+            let preferences = Preferences {
+                boundary: mode,
+                ..Preferences::default()
+            };
+            assert_eq!(
+                Preferences::decode(&preferences.encode()).boundary,
+                mode,
+                "{mode:?} 落盘后再读回来变了，键名可能不一致"
+            );
+            assert_eq!(BoundaryMode::from_key(key), Some(mode));
+        }
+        // 写坏的值与手工改过的大小写都不算有效值：写入端只发小写规范形式。
+        let broken = Preferences::decode("boundary=loop\n");
+        assert_eq!(broken.boundary, BoundaryMode::Ask);
+        assert_eq!(Preferences::decode("boundary=").boundary, BoundaryMode::Ask);
+        assert_eq!(BoundaryMode::from_key("WRAP"), None);
+    }
+
+    /// 老文件没有 boundary 这一行，必须照原样读出来并回落到「每次都问」。
+    #[test]
+    fn settings_written_before_boundary_key_existed_still_load() {
+        let legacy = "sort=name\nsort_reverse=false\ntheme=dark\nlanguage=en\n\
+                      remember_window=true\nstartup_native_pixels=false\n\
+                      nearest_sampling=true\nconfirm_recycle=false\n";
+        let preferences = Preferences::decode(legacy);
+        assert_eq!(preferences.boundary, BoundaryMode::Ask);
+        assert_eq!(preferences.theme, ThemeMode::Dark);
+        assert_eq!(preferences.language, LanguageChoice::En);
+        assert!(preferences.nearest);
     }
 
     #[test]

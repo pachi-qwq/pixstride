@@ -277,6 +277,13 @@ pub(crate) enum TextKey {
     BindingsDoubleClickMaximize,
     BindingsPanLeft,
     BindingsPanMiddle,
+    // 边界弹窗重做后新增的键（表尾追加，已有键的字面量与语义都不动）
+    BoundaryBodyForward,
+    BoundaryBodyBackward,
+    BoundaryPolicyLabel,
+    BoundaryAskRadio,
+    BoundaryWrapRadio,
+    BoundaryStayRadio,
 }
 
 /// 全部键。用于文案自检与审计脚本遍历；是否漏登记由单测
@@ -478,6 +485,12 @@ pub(crate) const ALL_KEYS: &[TextKey] = &[
     TextKey::BindingsDoubleClickMaximize,
     TextKey::BindingsPanLeft,
     TextKey::BindingsPanMiddle,
+    TextKey::BoundaryBodyForward,
+    TextKey::BoundaryBodyBackward,
+    TextKey::BoundaryPolicyLabel,
+    TextKey::BoundaryAskRadio,
+    TextKey::BoundaryWrapRadio,
+    TextKey::BoundaryStayRadio,
 ];
 
 /// 逐键返回中英两份文案。缺任何一支都是编译错误，这是「切换语言不会漏界面」的结构保证。
@@ -737,6 +750,19 @@ fn text(key: TextKey) -> (&'static str, &'static str) {
         K::BindingsDoubleClickMaximize => ("最大化 / 还原窗口", "Maximize or restore"),
         K::BindingsPanLeft => ("按住左键", "Hold left button"),
         K::BindingsPanMiddle => ("按住中键", "Hold middle button"),
+        // 边界弹窗：标题说清到了哪一头，正文说清后果，单选组说清以后怎么办，按钮说清这次怎么走。
+        K::BoundaryBodyForward => (
+            "这个文件夹的最后一张已经打开，后面没有下一张了。",
+            "You are on the last image in this folder. Nothing comes after it.",
+        ),
+        K::BoundaryBodyBackward => (
+            "这个文件夹的第一张已经打开，前面没有上一张了。",
+            "You are on the first image in this folder. Nothing comes before it.",
+        ),
+        K::BoundaryPolicyLabel => ("下次到这里", "Next time you get here"),
+        K::BoundaryAskRadio => ("还问我", "Ask me every time"),
+        K::BoundaryWrapRadio => ("直接循环到另一端", "Loop back to the other end"),
+        K::BoundaryStayRadio => ("停在这张不动", "Stay on this image"),
     }
 }
 

@@ -141,6 +141,30 @@ pub(crate) enum PageKey {
     // 原生按钮要随展开态改字，照 `i18n` 里 GPS 开关那一对的写法补齐两态）
     InfoBasicExpand,
     InfoBasicCollapse,
+    // 图片信息 · 单选列表与完整路径（表尾追加：列表改成有当前行之后要能复制，
+    // 文件段也要给出当前图片的全路径，两者都不在 §12 原稿里）
+    InfoFullPath,
+    InfoCopyHint,
+    // 设置窗口重排（表尾追加）：组标题、行下说明、列表列头，以及「当前生效的是哪一种」那句。
+    // 设计稿 §7 只给了行标签，没有分组与说明的措辞，这几条按产品语义新写。
+    SettingsGroupViewing,
+    SettingsGroupWindow,
+    SettingsGroupDeleting,
+    SettingsNativeHint,
+    SettingsNearestHint,
+    SettingsLanguageCurrent,
+    SettingsAccentFromWindows,
+    SettingsColumnFormat,
+    SettingsColumnApp,
+    SettingsFilterHint,
+    SettingsGroupChangeDefault,
+    SettingsReadOnlyHint,
+    // 设置窗口 · 浏览习惯（表尾追加）：首尾做法那一组的组标题。三颗单选的文案不在这里——
+    // 它们直接复用边界弹窗在用的 `i18n` 三条 `TextKey`，同一个意图两处只有一份说法。
+    // 标题不复用弹窗的「下次到这里」：那句里的「这里」指的是弹窗本身，搬到设置页就没了着落。
+    SettingsGroupBoundary,
+    // 跳转列表（表尾追加）：筛选框上面那行小标签，说明这里按什么筛。
+    JumpFilterLabel,
 }
 
 /// 页面键的全部成员，供文案自检遍历。
@@ -264,6 +288,22 @@ pub(crate) const ALL: &[PageKey] = &[
     PageKey::RecycleArchiveBody,
     PageKey::InfoBasicExpand,
     PageKey::InfoBasicCollapse,
+    PageKey::InfoFullPath,
+    PageKey::InfoCopyHint,
+    PageKey::SettingsGroupViewing,
+    PageKey::SettingsGroupWindow,
+    PageKey::SettingsGroupDeleting,
+    PageKey::SettingsNativeHint,
+    PageKey::SettingsNearestHint,
+    PageKey::SettingsLanguageCurrent,
+    PageKey::SettingsAccentFromWindows,
+    PageKey::SettingsColumnFormat,
+    PageKey::SettingsColumnApp,
+    PageKey::SettingsFilterHint,
+    PageKey::SettingsGroupChangeDefault,
+    PageKey::SettingsReadOnlyHint,
+    PageKey::SettingsGroupBoundary,
+    PageKey::JumpFilterLabel,
 ];
 
 impl PageKey {
@@ -480,6 +520,48 @@ impl PageKey {
             ),
             P::InfoBasicExpand => ("展开文件信息", "Show file info"),
             P::InfoBasicCollapse => ("收起文件信息", "Hide file info"),
+            // 与跳转列表的 `JumpFullPath` 分键：那张表头写的是列名（Title Case），这里写的是
+            // 表单里的字段标签，与「文件大小 / File size」同一词形，共用一条迟早漂移。
+            P::InfoFullPath => ("完整路径", "Full path"),
+            // 快捷键不写进界面就等于没有：这行放在数据表与「文件只在本机读取」之间。
+            P::InfoCopyHint => (
+                "Ctrl+C 复制当前行 · Ctrl+Shift+C 复制全部",
+                "Ctrl+C copies the selected row · Ctrl+Shift+C copies all",
+            ),
+            // 设置窗口重排（表尾追加）。组标题只说「这一组在管什么」，说明只补标签讲不清的那半句。
+            P::SettingsGroupViewing => ("打开图片时", "When opening images"),
+            P::SettingsGroupWindow => ("窗口", "Window"),
+            P::SettingsGroupDeleting => ("删除文件", "Deleting files"),
+            P::SettingsNativeHint => (
+                "新打开的图片按原始像素显示，不按窗口大小缩放。",
+                "New images open at their own pixel size, not fitted to the window.",
+            ),
+            P::SettingsNearestHint => (
+                "放大时保留硬边缘：看像素画更清楚，照片会显得粗糙。",
+                "Zooming keeps hard edges: crisper for pixel art, coarser for photos.",
+            ),
+            P::SettingsLanguageCurrent => (
+                "当前：{0}。这里的改动立即生效，不用点确定。",
+                "Now: {0}. Changes here apply at once, with no OK button.",
+            ),
+            P::SettingsAccentFromWindows => (
+                "强调色取自 Windows，这里改不了；棋盘和照片不受影响。",
+                "The accent color comes from Windows and can't be set here. Checkerboards and photos stay untouched.",
+            ),
+            P::SettingsColumnFormat => ("格式", "Format"),
+            P::SettingsColumnApp => ("打开方式", "Opens with"),
+            P::SettingsFilterHint => (
+                "勾上后隐藏 Pixstride 已经接管的那些格式。",
+                "Hides the formats Pixstride already opens.",
+            ),
+            P::SettingsGroupChangeDefault => ("想换默认程序", "Change the default app"),
+            P::SettingsReadOnlyHint => (
+                "这里只读，改要去 Windows 设置。",
+                "Read-only here. Change it in Windows Settings.",
+            ),
+            P::SettingsGroupBoundary => ("到目录首尾时", "At folder edges"),
+            // 框里的占位文案一输入就没了，这一行一直说清楚筛的是文件名、不是完整路径。
+            P::JumpFilterLabel => ("按文件名筛选", "Filter by file name"),
         }
     }
 }

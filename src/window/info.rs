@@ -19,6 +19,11 @@
 //! 行高 + 页脚 + 留白，钳到工作区 80%），布局一律用像素：模板里的 DLU 只是占位，
 //! `WM_INITDIALOG` 里按 `GetDpiForWindow` 换算一次后用 `SetWindowPos` 落到真实尺寸。
 //!
+//! 列表是**单选**（不给 `LBS_EXTENDEDSEL`，也不给 `LBS_NOSEL`）：这里没有"多项操作"，但必须有
+//! 一个"当前行"。当前行由系统光标承担——方向键、`LB_GETCURSEL` 与绘制端的 `ODS_SELECTED`
+//! 都跟着它走，所以这张表能用键盘一行一行读，也能用 `Ctrl+C` 把当前行、`Ctrl+Shift+C` 把整张表
+//! 复制成纯文本（见 [`copy_rows`]）。未选中行不铺任何自绘底色，只有当前行画系统高亮。
+//!
 //! 所有权：`Session` 由 `GWLP_USERDATA` 持有。`show` 用 `Box::into_raw` 把所有权交给窗口，
 //! `WM_DESTROY` 用 `Box::from_raw` 取回并释放（`Surface` 的画刷随 `Drop` 删除）。后台线程
 //! 只拿 `Arc` 结果槽和 HWND 的**整数值**，从不持有裸指针：窗口已销毁时 `PostMessageW` 失败，
@@ -30,25 +35,33 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::{
-    Foundation::{COLORREF, HWND, LPARAM, RECT, SIZE, WPARAM},
+    Foundation::{COLORREF, GlobalFree, HANDLE, HWND, LPARAM, RECT, SIZE, WPARAM},
     Graphics::Gdi::{
         CreateFontIndirectW, CreateSolidBrush, DEFAULT_CHARSET, DRAW_TEXT_FORMAT, DT_CALCRECT,
         DT_EDITCONTROL, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_RIGHT,
-        DT_SINGLELINE, DT_TOP, DT_WORDBREAK, DeleteObject, DrawFocusRect, DrawTextW, FillRect,
-        GetDC, GetObjectW, GetTextExtentPoint32W, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect,
-        LOGFONTW, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+        DT_SINGLELINE, DT_TOP, DT_WORDBREAK, DeleteObject, DrawTextW, ETO_OPAQUE, ExtTextOutW,
+        FillRect, GetDC, GetMonitorInfoW, GetObjectW, GetTextExtentPoint32W, HBRUSH, HDC, HFONT,
+        HGDIOBJ, InvalidateRect, LOGFONTW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+        MonitorFromWindow, ReleaseDC, SelectObject, SetBkColor, SetBkMode, SetTextColor,
+        TRANSPARENT,
+    },
+    System::{
+        DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
+        Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
     },
     UI::{
         // `DRAWITEMSTRUCT` / `MEASUREITEMSTRUCT` / `ODS_*` 在 windows 0.62 归 Controls 模块。
-        Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_FOCUS, ODS_SELECTED},
+        Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_SELECTED},
         HiDpi::{GetDpiForWindow, SystemParametersInfoForDpi},
-        Input::KeyboardAndMouse::{SetFocus, VK_ESCAPE},
+        Input::KeyboardAndMouse::{
+            GetKeyState, SetFocus, VIRTUAL_KEY, VK_C, VK_CONTROL, VK_ESCAPE, VK_SHIFT,
+        },
         WindowsAndMessaging::{
             BN_CLICKED, DestroyWindow, GWLP_USERDATA, GetClientRect, GetDlgCtrlID, GetDlgItem,
-            GetWindowLongPtrW, GetWindowRect, IDCANCEL, IsWindow, LB_ADDSTRING, LB_GETITEMHEIGHT,
-            LB_RESETCONTENT, LBS_HASSTRINGS, LBS_NOINTEGRALHEIGHT, LBS_NOSEL, LBS_NOTIFY,
-            LBS_OWNERDRAWFIXED, NONCLIENTMETRICSW, PostMessageW, SPI_GETNONCLIENTMETRICS,
-            SPI_GETWORKAREA, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+            GetWindowLongPtrW, GetWindowRect, IDCANCEL, IsWindow, LB_ADDSTRING, LB_GETCURSEL,
+            LB_GETITEMHEIGHT, LB_RESETCONTENT, LB_SETCURSEL, LBS_HASSTRINGS, LBS_NOINTEGRALHEIGHT,
+            LBS_NOTIFY, LBS_OWNERDRAWFIXED, NONCLIENTMETRICSW, PostMessageW,
+            SPI_GETNONCLIENTMETRICS, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
             SendDlgItemMessageW, SendMessageW, SetDlgItemTextW, SetWindowLongPtrW, SetWindowPos,
             SetWindowTextW, ShowWindow, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORDLG,
             WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORMSGBOX, WM_CTLCOLORSTATIC, WM_DESTROY,
@@ -57,6 +70,7 @@ use windows::Win32::{
         },
     },
 };
+use windows::core::PCWSTR;
 
 use crate::{
     i18n::{self, Locale, TextKey, WideString, t},
@@ -333,6 +347,9 @@ const BASIC_TOGGLE: u16 = 103;
 const ROWS_LIST: u16 = 104;
 const GPS_TOGGLE: u16 = 105;
 const FOOTER_TEXT: u16 = 106;
+/// 页脚里那句「Ctrl+C 复制当前行」的提示。与 `FOOTER_TEXT` 分两个控件而不是拼成一句长文案：
+/// 两句说的是不同的事（数据去向 vs 键盘操作），挤在一行会先被截掉后一句。
+const COPY_HINT_TEXT: u16 = 107;
 /// 页脚的「关闭」按钮直接占用 `IDCANCEL`：点它、按 Esc、按 Alt+F4 三条路径都汇到同一条命令，
 /// 不需要在 [`command`] 里再开一个分支，也不会出现「按钮能点但 Esc 不管用」的两套真相。
 const CLOSE_BUTTON: u16 = IDCANCEL.0 as u16;
@@ -353,6 +370,8 @@ const SHEET_DIP: i32 = 490;
 const MARGIN_DIP: i32 = 18;
 /// 表头 / 列表 / 页脚三段之间的距离。
 const BLOCK_DIP: i32 = 10;
+/// 页脚里「复制提示」与「文件只在本机读取 + 关闭按钮」两行之间的行距。
+const HINT_GAP_DIP: i32 = 6;
 /// 表头里文件名与摘要之间的小间距。
 const NAME_GAP_DIP: i32 = 4;
 /// 两个开关按钮之间的间距。
@@ -428,7 +447,11 @@ fn template(title: &str) -> DialogTemplate {
         dlu_rect(sheet.gps_toggle),
         WS_TABSTOP.0,
     );
-    // `LBS_NOSEL`：信息面板不是选择器，选中反白只会让人误以为能拿走什么。
+    // 单选，且**必须留一个当前行**：早先这里挂的是 `LBS_NOSEL`（"信息面板不是选择器，反白只会
+    // 让人误以为能拿走什么"），但那个样式连行光标一起取消了——方向键没有落点（读不了表），
+    // 而且每行都画同一种底色，整列看着像被 Ctrl 多选。去掉之后系统代劳键盘导航，
+    // "能拿走什么"由页脚那行复制提示说清楚，选中态由 [`draw_row`] 画成原生单行高亮。
+    // 不给 `LBS_EXTENDEDSEL`：这张表没有任何"多项操作"，多选只会让 Ctrl+C 的语义变成猜测。
     // `LBS_OWNERDRAWFIXED` + `LBS_HASSTRINGS`：自己画行，但文本仍存进控件——无障碍要的正是
     // `LB_GETTEXT` 能取到 `标签 \t 值`，见 `src/window/choice.rs` 对虚拟化的取舍说明。
     // （owner-draw 列表默认**不**存字符串，`LBS_HASSTRINGS` 必须显式给，否则读屏拿到空串。）
@@ -440,10 +463,11 @@ fn template(title: &str) -> DialogTemplate {
         WS_TABSTOP.0
             | WS_BORDER.0
             | WS_VSCROLL.0
-            | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_NOSEL | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS)
-                as u32,
+            | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS) as u32,
     );
     template.add(STATIC, FOOTER_TEXT, "", dlu_rect(sheet.note), 0);
+    // 复制提示单独一行，放在数据表与「文件只在本机读取」之间：键盘快捷键不写进界面就等于没有。
+    template.add(STATIC, COPY_HINT_TEXT, "", dlu_rect(sheet.hint), 0);
     template.add(
         BUTTON,
         CLOSE_BUTTON,
@@ -570,6 +594,7 @@ struct Geometry {
     basic_toggle: [i32; 4],
     gps_toggle: [i32; 4],
     list: [i32; 4],
+    hint: [i32; 4],
     note: [i32; 4],
     close: [i32; 4],
 }
@@ -592,7 +617,10 @@ fn arrange(dpi: i32, rows: usize, metrics: &Metrics, row_height: i32, limit: i32
                 0
             },
     );
-    let footer = button_h;
+    // 页脚现在是「复制提示」一行 + 「隐私说明与关闭按钮」一行，两行都要为总高让出位置，
+    // 否则提示行会被挤到窗口外面——`content_height` 的 `footer` 参数就是为这种分段准备的。
+    let hint_gap = sc(dpi, HINT_GAP_DIP);
+    let footer = metrics.line + hint_gap + button_h;
     let gaps = margin * 2 + block * 2;
     let height = content_height(rows, header, row_height, footer, gaps, limit);
     // `content_height` 算的是列表**客户区**能装几行；控件窗口还要再加上边框那一档，
@@ -602,6 +630,9 @@ fn arrange(dpi: i32, rows: usize, metrics: &Metrics, row_height: i32, limit: i32
     let list_frame = metrics.chrome[1].max(0);
     let list_top = margin + header + block;
     let list_bottom = list_top + list_height;
+    // 页脚两行的起点：提示行紧贴列表，按钮行（连同隐私说明）再往下走一行加一个行距。
+    let hint_top = list_bottom + block;
+    let footer_top = hint_top + metrics.line + hint_gap;
     let right = width - margin;
     let text_room = metrics.text_room.min(inner).max(1);
     let note_room = (inner - metrics.close_width - block).max(sc(dpi, 100));
@@ -634,15 +665,16 @@ fn arrange(dpi: i32, rows: usize, metrics: &Metrics, row_height: i32, limit: i32
             button_h,
         ],
         list: [margin, list_top, inner, list_height + list_frame],
+        hint: [margin, hint_top, note_room, metrics.line],
         note: [
             margin,
-            list_bottom + block + (button_h - metrics.line) / 2,
+            footer_top + (button_h - metrics.line) / 2,
             note_room,
             metrics.line,
         ],
         close: [
             right - metrics.close_width,
-            list_bottom + block,
+            footer_top,
             metrics.close_width,
             button_h,
         ],
@@ -682,6 +714,8 @@ struct Labels {
     gps: &'static str,
     close: &'static str,
     note: &'static str,
+    /// 页脚那句复制快捷键提示。
+    hint: &'static str,
 }
 
 /// 窗口位置怎么落。首帧按主窗口居中，之后只改高度、保留用户拖过去的位置。
@@ -810,7 +844,7 @@ unsafe extern "system" fn handle(
             let child_is_hint = (lparam.0 != 0)
                 && matches!(
                     unsafe { GetDlgCtrlID(HWND(lparam.0 as *mut c_void)) } as u16,
-                    SUMMARY_TEXT | FOOTER_TEXT
+                    SUMMARY_TEXT | FOOTER_TEXT | COPY_HINT_TEXT
                 );
             if child_is_hint {
                 unsafe {
@@ -828,10 +862,7 @@ unsafe extern "system" fn handle(
             .paint_message(message, wparam, &session.appearance.palette)
             .map_or(0, |answer| answer.0),
         WM_COMMAND => command(dialog, session, wparam),
-        WM_KEYDOWN if (wparam.0 as u32) == VK_ESCAPE.0 as u32 => {
-            close(dialog);
-            1
-        }
+        WM_KEYDOWN => key_down(dialog, session, wparam),
         WM_CLOSE => {
             close(dialog);
             1
@@ -872,6 +903,123 @@ fn command(dialog: HWND, session: &mut Session, wparam: WPARAM) -> isize {
         }
         _ => 0,
     }
+}
+
+/// 对话框层收到的按键。
+///
+/// 方向键、`Home` / `End`、`PageUp` / `PageDown` 都不在这里：列表是单选样式，行光标由控件
+/// 自己移动（对话框管理器先把按键交给有焦点的控件，控件处理完就不会再往上走），实测见本轮回执。
+/// 这里只接控件不管的两类键，并且**先判 Esc**：Esc 关窗口是既有约定，任何修饰键都不改它，
+/// 也绝不能因为新加了复制分支而被截走。
+fn key_down(dialog: HWND, session: &mut Session, wparam: WPARAM) -> isize {
+    let key = wparam.0 as u32;
+    if key == VK_ESCAPE.0 as u32 {
+        close(dialog);
+        return 1;
+    }
+    // 只在按住 Ctrl 时截下 `C`：裸按 C 继续放行，别把输入框/别处的按键语义改掉了。
+    // `Shift` 只区分「当前行」与「整张表」，不参与是否响应这条键。
+    if key == VK_C.0 as u32 && pressed(VK_CONTROL) {
+        copy_rows(dialog, session, pressed(VK_SHIFT));
+        return 1;
+    }
+    0
+}
+
+/// 修饰键此刻是否按下。`GetKeyState` 返回值的符号位表示"按下"（与 `src/window.rs` 同一判法）。
+fn pressed(key: VIRTUAL_KEY) -> bool {
+    // SAFETY: 只读当前 UI 线程的键盘状态表，不接收指针，也不改任何系统状态。
+    // 先落成局部量再比较：`unsafe { … } < 0` 在语句位置会被解析成"块语句 + 一条比较"。
+    let state = unsafe { GetKeyState(key.0 as i32) };
+    state < 0
+}
+
+/// 复制快捷键的落点：`all = false` 复制当前行，`all = true` 复制整张表。
+///
+/// 文本一律由 [`clipboard_line`] / [`clipboard_table`] 这两个纯函数算好——剪贴板是整机共享
+/// 资源，默认用例不碰它，所以排版规则必须能在没有窗口的情况下钉住。这里只剩「取当前行」
+/// 与「调用剪贴板 API」。
+fn copy_rows(dialog: HWND, session: &Session, all: bool) {
+    let payload = if all {
+        clipboard_table(&session.rows)
+    } else {
+        let current = dialog_message(dialog, ROWS_LIST, LB_GETCURSEL, 0, 0);
+        // 没有当前行（-1）或行集被换短：复制空串等于什么都没做，直接返回。
+        session
+            .rows
+            .get(current.max(0) as usize)
+            .map_or_else(String::new, clipboard_line)
+    };
+    if payload.is_empty() {
+        return;
+    }
+    // 失败不提示、不 panic：剪贴板被别的程序占着属于正常竞争，而这几行字本来就摊在屏幕上，
+    // 一次没复制成功不该打断正在读参数的人。
+    let _ = write_text_to_clipboard(dialog, &payload);
+}
+
+/// `CF_UNICODETEXT` 的标准格式编号（winuser.h 定义为 13）。windows 0.62 把这个常量放在
+/// `Win32_System_Ole` 里，为一个文档固定的编号开整个 OLE 特性面不划算——与 `src/window.rs`
+/// 的 `CF_DIB` / `CF_BITMAP` 同一取舍：按头文件的原值就地定义。
+const CLIPBOARD_FORMAT_UNICODE_TEXT: u32 = 13;
+
+/// 把一段纯文本放进剪贴板，返回是否成功。
+///
+/// 所有权与 `src/window.rs` 的图像复制同一条口径：`SetClipboardData` **成功之后 HGLOBAL 归系统**，
+/// 再 `GlobalFree` 就是双重释放，所以只有移交失败才由本函数回收；`CloseClipboard` 无论成败都
+/// 要执行，否则会把整机的剪贴板锁死。
+fn write_text_to_clipboard(dialog: HWND, text: &str) -> bool {
+    // `CF_UNICODETEXT` 的负载是 UTF-16 且以 NUL 结尾，块大小按字节算。
+    let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = units.len() * size_of::<u16>();
+    // SAFETY: GMEM_MOVEABLE 是交给 SetClipboardData 的唯一合法形态；长度就是本次负载长度。
+    let Ok(handle) = (unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes) }) else {
+        return false;
+    };
+    if handle.is_invalid() {
+        return false;
+    }
+    // SAFETY: 句柄有效；返回指针的可用容量就是上面分配的字节数。
+    let pointer = unsafe { GlobalLock(handle) } as *mut u16;
+    if pointer.is_null() {
+        // SAFETY: 还没有交给任何人，所有权仍在本函数，必须由这里回收。
+        unsafe {
+            let _ = GlobalFree(Some(handle));
+        }
+        return false;
+    }
+    // SAFETY: 源是本函数刚收集的 `units`，目标容量就是上面分配的 `bytes`，两段内存不重叠。
+    unsafe { std::ptr::copy_nonoverlapping(units.as_ptr(), pointer, units.len()) };
+    // SAFETY: 与上面的 GlobalLock 配对，只做解锁。返回 FALSE 也可能只是"块还有别的锁"，
+    // 不能当失败判据（与 `src/window.rs` 同一口径），所以这里不判返回值。
+    unsafe {
+        let _ = GlobalUnlock(handle);
+    }
+    // 开不了剪贴板 = 别的程序正占着它。这是竞争，不是本窗口的缺陷，放弃这一次即可。
+    if unsafe { OpenClipboard(Some(dialog)) }.is_err() {
+        // SAFETY: 移交还没开始，块仍归本函数。
+        unsafe {
+            let _ = GlobalFree(Some(handle));
+        }
+        return false;
+    }
+    // SAFETY: 已持有剪贴板所有权；格式编号是标准格式；句柄由本线程分配且尚未移交。
+    // HGLOBAL 与 HANDLE 在 windows-rs 里是同一个指针宽度的不透明句柄，这里只做类型转写。
+    let cleared = unsafe { EmptyClipboard() }.is_ok();
+    let handed_over = cleared
+        && unsafe { SetClipboardData(CLIPBOARD_FORMAT_UNICODE_TEXT, Some(HANDLE(handle.0))) }
+            .is_ok();
+    // SAFETY: 与 OpenClipboard 配对，无论上面成败都必须释放整机的剪贴板锁。
+    unsafe {
+        let _ = CloseClipboard();
+    }
+    if !handed_over {
+        // SAFETY: 移交失败，所有权还在本函数手上；成功时已归系统，绝不能再释放。
+        unsafe {
+            let _ = GlobalFree(Some(handle));
+        }
+    }
+    handed_over
 }
 
 /// 非模态窗口不能用 `EndDialog`，只能销毁；清理集中在 `WM_DESTROY`。
@@ -996,6 +1144,7 @@ fn render(dialog: HWND, session: &mut Session) {
         },
         close: t(TextKey::DialogClose),
         note: p(PageKey::InfoPrivacyNote),
+        hint: p(PageKey::InfoCopyHint),
     };
     set_text(dialog, NAME_TEXT, &labels.name);
     set_text(dialog, SUMMARY_TEXT, &labels.summary);
@@ -1003,6 +1152,7 @@ fn render(dialog: HWND, session: &mut Session) {
     set_text(dialog, GPS_TOGGLE, labels.gps);
     set_text(dialog, CLOSE_BUTTON, labels.close);
     set_text(dialog, FOOTER_TEXT, labels.note);
+    set_text(dialog, COPY_HINT_TEXT, labels.hint);
     set_visible(dialog, GPS_TOGGLE, has_location);
     if relabeled {
         set_title(dialog, t(TextKey::InfoTitle));
@@ -1017,7 +1167,14 @@ fn render(dialog: HWND, session: &mut Session) {
         std::mem::discriminant(&session.state)
     ));
     session.brushes.ensure(&session.appearance.palette);
+    // `LB_RESETCONTENT` 会把当前行一起清掉：先记下重填前的行光标，填完再放回去。
+    // 换语言、改缩放、展开收起分段都不该让用户正在读的那一行跳没；行集变短就把光标钳回
+    // 第一个字段行，本来没有当前行（刚建窗口）也同样落在那里，方向键与 Ctrl+C 于是总有落点。
+    let previous = dialog_message(dialog, ROWS_LIST, LB_GETCURSEL, 0, 0);
     fill_list(dialog, &session.rows);
+    // 下标由 [`caret_after_refill`] 保证落在行集之内（空表时是 0，控件自己会拒绝这次选中）。
+    let caret = caret_after_refill(previous, &session.rows);
+    dialog_message(dialog, ROWS_LIST, LB_SETCURSEL, caret, 0);
     trace(&format!(
         "  lb count={}",
         dialog_message(dialog, ROWS_LIST, 0x018B, 0, 0)
@@ -1073,7 +1230,7 @@ fn relayout(dialog: HWND, session: &mut Session, labels: &Labels, has_location: 
     } else {
         row_height_of(&metrics, dpi)
     };
-    let limit = height_limit(dpi, session.owner);
+    let limit = height_limit(dialog, session.owner);
     let placement = if session.geometry.is_some() {
         Placement::Keep
     } else {
@@ -1179,6 +1336,7 @@ fn apply_geometry(dialog: HWND, owner: HWND, geometry: &Geometry, placement: Pla
         (BASIC_TOGGLE, geometry.basic_toggle),
         (GPS_TOGGLE, geometry.gps_toggle),
         (ROWS_LIST, geometry.list),
+        (COPY_HINT_TEXT, geometry.hint),
         (FOOTER_TEXT, geometry.note),
         (CLOSE_BUTTON, geometry.close),
     ];
@@ -1257,35 +1415,57 @@ fn non_client(dialog: HWND) -> (i32, i32) {
     )
 }
 
-/// 高度上限：工作区高度的 80%。问不到工作区就退回主窗口高度——信息窗口不该比看图窗口还高。
-fn height_limit(dpi: i32, owner: HWND) -> i32 {
-    let mut area = RECT::default();
-    // SAFETY: `SPI_GETWORKAREA` 的 pvParam 就是一个可写 RECT，uiParam 按文档传 0。
-    let asked = unsafe {
-        SystemParametersInfoForDpi(
-            SPI_GETWORKAREA.0,
-            0,
-            Some(&mut area as *mut RECT as *mut c_void),
-            0,
-            dpi as u32,
-        )
+/// 高度上限：所在显示器**工作区**高度的 80%。
+///
+/// 工作区一律从 `MonitorFromWindow` + `GetMonitorInfoW` 拿（与 `src/window/fullscreen.rs`
+/// 同一条通路）。原先这里问的是 `SystemParametersInfoForDpi(SPI_GETWORKAREA, …, dpi)`，
+/// 本机实测这条调用**直接失败**（返回 FALSE，`GetLastError` = 87 `ERROR_INVALID_PARAMETER`：
+/// `SPI_GETWORKAREA` 不在它支持的参数表里），于是每次都掉进兜底分支，把上限算成主窗口高度的
+/// 80%。主窗口 760 px 高 → 上限 608 px → 展开「文件信息」多出的那几行根本撑不开窗口，
+/// 只能在列表内部滚动。这就是「窗口不长高」那条缺陷的根因：高度公式生效了，上限取错了。
+fn height_limit(dialog: HWND, owner: HWND) -> i32 {
+    // 先按正在改尺寸的窗口找显示器，再退到主窗口；两条都问不到才用主窗口自身高度兜底
+    // （信息窗口不该比看图窗口还高，但那是退路，不该是常态）。
+    let base = work_height(dialog)
+        .or_else(|| work_height(owner))
+        .or_else(|| window_height(owner));
+    height_cap(base.unwrap_or(0))
+}
+
+/// 把可用高度换算成窗口上限：取它的 `HEIGHT_CAP`%；问不到（0 或负）按 600 px 的保守工作区算。
+fn height_cap(base: i32) -> i32 {
+    (if base <= 0 { 600 } else { base }) * HEIGHT_CAP / 100
+}
+
+/// 窗口所在显示器的工作区高度（物理像素）。多显示器时按"窗口所在的那块"算，不按主屏猜。
+fn work_height(window: HWND) -> Option<i32> {
+    // SAFETY: `MONITOR_DEFAULTTONEAREST` 保证窗口完全屏外时也会返回一块显示器；
+    // 句柄只在本函数内用于下一次查询，不被持有。
+    let monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) };
+    if monitor.0.is_null() {
+        return None;
     }
-    .is_ok();
-    let mut base = if asked {
-        area.bottom - area.top
-    } else {
-        let mut rect = RECT::default();
-        // SAFETY: rect 是本函数的可写局部量。
-        if unsafe { GetWindowRect(owner, &mut rect) }.is_ok() {
-            rect.bottom - rect.top
-        } else {
-            0
-        }
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
     };
-    if base <= 0 {
-        base = 600;
+    // SAFETY: `cbSize` 已按结构大小填好（这是 `GetMonitorInfoW` 唯一的入参校验），
+    // monitor 来自上一行，系统只在本次调用期间写入这块栈内存。
+    if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        return None;
     }
-    base * HEIGHT_CAP / 100
+    let height = info.rcWork.bottom - info.rcWork.top;
+    (height > 0).then_some(height)
+}
+
+/// 窗口自身的高度（物理像素），含标题栏与边框。
+fn window_height(window: HWND) -> Option<i32> {
+    let mut rect = RECT::default();
+    // SAFETY: rect 是本函数的可写局部量，大小与接口约定一致。
+    unsafe { GetWindowRect(window, &mut rect) }
+        .ok()
+        .map(|()| rect.bottom - rect.top)
+        .filter(|height| *height > 0)
 }
 
 /// 回答 `WM_MEASUREITEM`：定下这张表的固定行高。
@@ -1342,8 +1522,25 @@ fn draw_row(session: &Session, item: &DRAWITEMSTRUCT) {
     }
     let palette = &session.appearance.palette;
     let rect = item.rcItem;
-    // 选中态在 `LBS_NOSEL` 下不该出现，真出现时也必须看得见：底色与文字都换成成对的一档。
+    // 单选语义：整张表只有一行是「当前行」，也只有它铺底色。未选中行**不铺任何自绘底色**——
+    // 每行都填一遍 `palette.control` 正是「整列看着像被 Ctrl 多选」的来源。
     let selected = item.itemState.0 & ODS_SELECTED.0 != 0;
+    if selected {
+        // 原生单行选中：系统高亮底 + 成对的选中文字色（对比度不够时按底色重挑，见 `readable_ink`）。
+        if !session.brushes.selected.is_invalid() {
+            // SAFETY: dc 与 rect 只在本条 `WM_DRAWITEM` 内有效；画刷由 `RowBrushes` 按当前调色板创建。
+            unsafe { FillRect(dc, &rect, session.brushes.selected) };
+        }
+    } else {
+        // 不铺底色不等于不擦：列表滚动时系统只把新暴露的行交给我们画，行内残留的上一行文字与
+        // 分隔线会留在原位。这里用 `ExtTextOut` 的 `ETO_OPAQUE` 把本行擦回列表自己的背景色
+        // （就是 `WM_CTLCOLORLISTBOX` 交回去的那把画刷的颜色），既不引入第二种底色，也不留影。
+        // SAFETY: dc 只在本条绘制消息内有效；rect 是系统给的行矩形；空串加 ETO_OPAQUE 只擦不画字。
+        unsafe {
+            SetBkColor(dc, COLORREF(palette.control.to_colorref()));
+            let _ = ExtTextOutW(dc, 0, 0, ETO_OPAQUE, Some(&rect), PCWSTR::null(), 0, None);
+        }
+    }
     let back = if selected {
         palette.selection
     } else {
@@ -1358,15 +1555,6 @@ fn draw_row(session: &Session, item: &DRAWITEMSTRUCT) {
         back,
     );
     let secondary = readable_ink(palette.hint, back);
-    let brush = if selected {
-        session.brushes.selected
-    } else {
-        session.brushes.back
-    };
-    if !brush.is_invalid() {
-        // SAFETY: dc 只在本条 `WM_DRAWITEM` 内有效；rect 与画刷都由系统与本模块保证有效。
-        unsafe { FillRect(dc, &rect, brush) };
-    }
     let (label, value, style) = row.parts();
     let row_height = (rect.bottom - rect.top).max(1);
     let Some(geometry) = session.geometry else {
@@ -1447,11 +1635,12 @@ fn draw_row(session: &Session, item: &DRAWITEMSTRUCT) {
     }
     // 每行底部一条 1px 分隔线；标题行自己不画，它上面那条也不画——固定行高下这就是
     // 「分区上下留白更大」的实现方式，读起来才像分段而不是一堵线墙。
+    // 当前行也不画：高亮条本身就是一条边界，再压一条深色线上去会让选中行像被切掉一截。
     let next_is_heading = session
         .rows
         .get(item.itemID as usize + 1)
         .is_some_and(Row::is_heading);
-    if !heading && !next_is_heading && !session.brushes.divider.is_invalid() {
+    if !heading && !next_is_heading && !selected && !session.brushes.divider.is_invalid() {
         let rule = RECT {
             left: rect.left,
             top: rect.bottom - 1,
@@ -1461,17 +1650,9 @@ fn draw_row(session: &Session, item: &DRAWITEMSTRUCT) {
         // SAFETY: 同上一次 `FillRect`；画刷由 `RowBrushes` 按当前调色板创建。
         unsafe { FillRect(dc, &rule, session.brushes.divider) };
     }
-    // 键盘用户要看得见落点：焦点框避开底部那条线，免得两套虚线叠在一起。
-    if item.itemState.0 & ODS_FOCUS.0 != 0 {
-        let frame = RECT {
-            left: rect.left + 2,
-            top: rect.top + 1,
-            right: rect.right - 3,
-            bottom: rect.bottom - 2,
-        };
-        // SAFETY: dc 与 frame 都在本条 `WM_DRAWITEM` 内有效。
-        let _ = unsafe { DrawFocusRect(dc, &frame) };
-    }
+    // 焦点框不在这里画：单选列表里带焦点的那一行就是被高亮的那一行，再叠一圈虚线只会让
+    // 高亮条看起来脏。原生列表框（以及本项目的跳转列表 `src/window/choice.rs`）同样只靠
+    // 高亮表示落点，键盘用户要看的「当前行」由上面那一档选中底色给足。
 }
 
 /// 文字色兜底：对比度不够 4.5 就按底色重挑（高对比度下系统给的成对颜色实测只有 3.19:1）。
@@ -1501,11 +1682,14 @@ fn draw_text(
     };
     // SAFETY: dc 由调用方保证只在本条绘制消息内使用；units 与 rect 都是本函数的局部量；
     // 字体选入后在同一作用域还原成 DC 原来的对象，句柄本身不由这里释放。
+    // `DT_NOPREFIX` 一律加上：分区标题与值里都可能出现 `&`（「Camera & lens」、文件名 `Tom & Jerry.jpg`），
+    // 不加就会被当成助记符前缀吃掉一个字符并给下一个字加下划线——实测「Camera & lens」画成了
+    // 「Camera _lens」。这里的文字是数据，不是菜单项，没有助记符可言。
     unsafe {
         let previous = SelectObject(dc, HGDIOBJ(font.0));
         SetTextColor(dc, COLORREF(ink.to_colorref()));
         SetBkMode(dc, TRANSPARENT);
-        DrawTextW(dc, &mut units, &mut rect, DT_TOP | format);
+        DrawTextW(dc, &mut units, &mut rect, DT_TOP | DT_NOPREFIX | format);
         SelectObject(dc, previous);
     }
 }
@@ -1638,14 +1822,16 @@ fn value_is_path(value: &str) -> bool {
     value.contains(['\\', '/'])
 }
 
-/// 行绘制要用的三把画刷：行底色、选中底色、分隔线。
+/// 行绘制要用的两把画刷：当前行的选中底色、分隔线。
+///
+/// 没有「行底色」那一把：未选中行不铺自绘底色，要擦干净时用的是 DC 自带的背景色
+/// （`ExtTextOut` 的 `ETO_OPAQUE`），再建一把与列表背景同色的画刷只会让每行看起来都一样。
 ///
 /// 按调色板取值复用，换主题（`WM_SETTINGCHANGE`）才重建。每条 `WM_DRAWITEM` 都
 /// `CreateSolidBrush` 是 GDI 对象泄漏最常见的一种写法；`Surface` 虽然也缓存画刷，
 /// 但它不对外借句柄，`FillRect` 需要真句柄，所以这里自己持有一份。
 struct RowBrushes {
-    colors: Option<[Rgb; 3]>,
-    back: HBRUSH,
+    colors: Option<[Rgb; 2]>,
     selected: HBRUSH,
     divider: HBRUSH,
 }
@@ -1654,23 +1840,21 @@ impl RowBrushes {
     fn new() -> Self {
         Self {
             colors: None,
-            back: HBRUSH::default(),
             selected: HBRUSH::default(),
             divider: HBRUSH::default(),
         }
     }
 
-    /// 让三把画刷对上当前调色板。颜色没变就一个 GDI 对象也不建。
+    /// 让两把画刷对上当前调色板。颜色没变就一个 GDI 对象也不建。
     fn ensure(&mut self, palette: &Palette) {
-        let wanted = [palette.control, palette.selection, palette.divider];
+        let wanted = [palette.selection, palette.divider];
         if self.colors == Some(wanted) {
             return;
         }
         self.release();
         for (slot, color) in [
-            (&mut self.back, wanted[0]),
-            (&mut self.selected, wanted[1]),
-            (&mut self.divider, wanted[2]),
+            (&mut self.selected, wanted[0]),
+            (&mut self.divider, wanted[1]),
         ] {
             // SAFETY: COLORREF 由本项目的 `Rgb` 打包，失败只会得到空句柄，
             // 调用方按「不画这一层」处理，不会越界写。
@@ -1680,7 +1864,7 @@ impl RowBrushes {
     }
 
     fn release(&mut self) {
-        for brush in [&mut self.back, &mut self.selected, &mut self.divider] {
+        for brush in [&mut self.selected, &mut self.divider] {
             if !brush.is_invalid() {
                 // SAFETY: 这三把画刷全部由本结构 `CreateSolidBrush` 产生，且已不再选入任何 DC。
                 let _ = unsafe { DeleteObject(HGDIOBJ(brush.0)) };
@@ -1689,6 +1873,21 @@ impl RowBrushes {
         }
         self.colors = None;
     }
+}
+
+/// 重填列表之后，行光标应当落在哪一行。纯函数，可脱离窗口单测。
+///
+/// `previous` 是重填前 `LB_GETCURSEL` 的返回值：`-1` 表示当时没有当前行（刚建好窗口）。
+/// 规则只有一条：**重填之后当前行不许停在分区标题上**。标题没有值可复制，把它高亮成
+/// 「当前行」等于给用户一条看着能选、选了就什么都没有的行。于是原地保留的条件是
+/// 「还在行集内、且那一行不是标题」，否则就落到第一个字段行（整张表都没有字段行时才回 0）。
+fn caret_after_refill(previous: isize, rows: &[Row]) -> usize {
+    let in_place = usize::try_from(previous)
+        .ok()
+        .filter(|index| rows.get(*index).is_some_and(|row| !row.is_heading()));
+    in_place
+        .or_else(|| rows.iter().position(|row| matches!(row, Row::Field(..))))
+        .unwrap_or(0)
 }
 
 /// 行文本一次性替换：先清空再逐条 `LB_ADDSTRING`。
@@ -1827,6 +2026,33 @@ impl Row {
     }
 }
 
+/// 当前行 → 剪贴板载荷：字段行是 `标签: 值` 一行纯文本，标题 / 提示 / 详情行就是它自己那一串。
+///
+/// 这里用冒号而不是控件里那个制表符：单行复制的用途是粘进聊天、文档或工单里给人读，
+/// `File size\t38.6 KiB` 粘出去会被表格软件拆成两格，`File size: 38.6 KiB` 才是一句话。
+/// 值里本来就带制表符（文件名可以有）时原样保留——那是数据，不是这个窗口造的排版。
+fn clipboard_line(row: &Row) -> String {
+    match row {
+        Row::Field(label, value) => format!("{label}: {value}"),
+        Row::Heading(text) | Row::Note(text) | Row::Detail(text) => text.clone(),
+    }
+}
+
+/// 整张表 → 剪贴板载荷：每行一条，字段行用制表符分成「标签 / 值」两列，其余行只有一列。
+///
+/// 与 [`clipboard_line`] 的差别是刻意的：整表复制的用途是粘进表格或另存成清单，
+/// 那时「一列一项」比一句可读的话更有用。行分隔用 `\r\n`——剪贴板上的纯文本按 Windows
+/// 口径给，粘到记事本里才不会挤成一行。行数恒等于面板里的可见行数，不做任何折叠或去重。
+fn clipboard_table(rows: &[Row]) -> String {
+    rows.iter()
+        .map(|row| match row {
+            Row::Field(label, value) => format!("{label}\t{value}"),
+            Row::Heading(text) | Row::Note(text) | Row::Detail(text) => text.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join("\r\n")
+}
+
 /// EXIF 分组。渲染顺序即此处声明顺序：相机与镜头 → 拍摄参数 → 图像属性。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Group {
@@ -1914,6 +2140,15 @@ fn basic_section(target: &InfoTarget, expanded: bool) -> Vec<Row> {
             target.location.clone(),
         )),
     }
+    // 「完整路径」放最后：上一条是「在哪」，这一条是「这个文件的全路径」，读的顺序就是由短到长。
+    // 值取 `source_path` 的**全串**，一个字都不裁——显示放不下时由 `DT_PATH_ELLIPSIS` 折中间、
+    // 保住末段文件名（见 [`draw_row`]），复制走 [`clipboard_line`]，给的仍是这条完整串。
+    // 压缩包成员这里显示的是解盘后的临时文件路径：那确实是当前正在解码、正在被 EXIF 读取的
+    // 那个文件的全路径，而真正的出处已经由上面「压缩包」与「包内路径」两条说清了。
+    rows.push(Row::Field(
+        p(PageKey::InfoFullPath).to_owned(),
+        target.source_path.display().to_string(),
+    ));
     rows
 }
 
@@ -2777,10 +3012,23 @@ mod tests {
             assert_eq!(
                 geometry.list[1] + geometry.list[3] - sc(dpi, LIST_FRAME_DIP)
                     + sc(dpi, BLOCK_DIP)
+                    + geometry.hint[3]
+                    + sc(dpi, HINT_GAP_DIP)
                     + geometry.close[3]
                     + sc(dpi, MARGIN_DIP),
                 geometry.height,
                 "列表底部到窗口底之间有空档或重叠"
+            );
+            // 快捷键提示紧贴列表下方，且整行落在客户区里——放不下就等于没写。
+            assert_eq!(
+                geometry.hint[1],
+                geometry.list[1] + geometry.list[3] - sc(dpi, LIST_FRAME_DIP) + sc(dpi, BLOCK_DIP),
+                "提示行没有紧贴列表下方：{dpi}"
+            );
+            assert!(
+                geometry.hint[1] + geometry.hint[3] <= geometry.height
+                    && geometry.hint[2] >= sc(dpi, 120),
+                "提示行伸出客户区或窄到写不下一个字：{dpi}"
             );
             for button in [geometry.basic_toggle, geometry.gps_toggle, geometry.close] {
                 assert!(
@@ -2837,6 +3085,236 @@ mod tests {
                         "{locale:?} 下两态同字"
                     );
                 }
+            });
+        }
+    }
+
+    /// 当前行 → 剪贴板载荷：字段行是 `标签: 值` 一行；标题 / 提示 / 详情行原样带出自己那串，
+    /// 不许编出「File: 」这种只有冒号没有值的半截句子。这条只算文本，不碰剪贴板。
+    #[test]
+    fn clipboard_line_is_label_colon_value() {
+        with_locale(Locale::En, || {
+            let field = Row::Field("File size".to_owned(), "38.6 KiB".to_owned());
+            assert_eq!(clipboard_line(&field), "File size: 38.6 KiB");
+            // 值里带制表符也照原样给：那是数据，不是这里造的排版。
+            let tabbed = Row::Field("Folder".to_owned(), "a\tb".to_owned());
+            assert_eq!(clipboard_line(&tabbed), "Folder: a\tb");
+            for row in [
+                Row::Heading("EXIF".to_owned()),
+                Row::Note("Reading…".to_owned()),
+                Row::Detail("bad tiff".to_owned()),
+            ] {
+                let text = clipboard_line(&row);
+                assert_eq!(text, row.line(), "{row:?} 的载荷应当就是它自己那串");
+                assert!(!text.ends_with(": "), "{row:?} 复制出了半截句子");
+            }
+            // 真实面板：把当前行复制出去，得到的必须是「标签: 值」，不是列表里那个制表符串。
+            let rows = panel_rows(
+                &target(),
+                &ReadState::Loaded(ExifRead::Present(full_exif())),
+                true,
+                false,
+            );
+            let field = rows
+                .iter()
+                .find(|row| matches!(row, Row::Field(..)))
+                .expect("面板里就该有字段行");
+            let (label, value, _) = field.parts();
+            assert_eq!(
+                clipboard_line(field),
+                format!("{}: {}", label.expect("字段行有标签"), value)
+            );
+            assert!(
+                !clipboard_line(field).contains('\t'),
+                "单行复制不该把列表内部的制表符带给用户"
+            );
+        });
+    }
+
+    /// 整表复制：行数恒等于可见行数、字段行按制表符分两列、行分隔是 `\r\n`。
+    #[test]
+    fn clipboard_table_keeps_one_line_per_visible_row() {
+        with_locale(Locale::En, || {
+            for (state, gps) in [
+                (ReadState::Reading, false),
+                (ReadState::Loaded(ExifRead::Present(full_exif())), true),
+            ] {
+                let rows = panel_rows(&target(), &state, true, gps);
+                let text = clipboard_table(&rows);
+                let lines: Vec<&str> = text.split("\r\n").collect();
+                assert_eq!(
+                    lines.len(),
+                    rows.len(),
+                    "整表复制的行数 {:#?} 不等于可见行数 {}",
+                    lines.len(),
+                    rows.len()
+                );
+                for (line, row) in lines.iter().zip(&rows) {
+                    match row {
+                        Row::Field(label, value) => assert_eq!(
+                            *line,
+                            format!("{label}\t{value}"),
+                            "字段行没有按制表符分成两列"
+                        ),
+                        other => assert_eq!(*line, other.line(), "非字段行应当原样带出"),
+                    }
+                }
+                // 字段行确实带制表符——粘进表格才拆得开两列。
+                assert!(
+                    lines.iter().any(|line| line.contains('\t')),
+                    "整张表没有一个制表符分列，说明列丢了"
+                );
+            }
+        });
+    }
+
+    /// 「完整路径」这一行：值是当前图片的全串（不裁不缩），且必须被 `value_is_path` 认成路径行
+    /// ——这是它走 `DT_PATH_ELLIPSIS`、显示放不下时保住末段文件名的唯一判据。
+    #[test]
+    fn full_path_row_carries_the_whole_path_and_reads_as_a_path() {
+        with_locale(Locale::En, || {
+            let rows = panel_rows(
+                &target(),
+                &ReadState::Loaded(ExifRead::Present(full_exif())),
+                true,
+                false,
+            );
+            let label = p(PageKey::InfoFullPath);
+            let row = rows
+                .iter()
+                .find(|row| row.label() == Some(label))
+                .unwrap_or_else(|| panic!("展开的文件段里没有「{label}」这一行"));
+            let (row_label, value, style) = row.parts();
+            assert_eq!(
+                style,
+                Style::Field,
+                "完整路径得是「标签 → 值」行，才有右对齐那列"
+            );
+            assert_eq!(row_label.expect("字段行有标签"), label);
+            // 全串：与 `InfoTarget::source_path` 一字不差，末尾的文件名也在。
+            assert_eq!(
+                value, "照片\\2026 春\\IMG_0281.jpg",
+                "值被裁了，复制出去就是假路径"
+            );
+            assert!(
+                value_is_path(value),
+                "完整路径行没被认成路径行，显示时走不到 DT_PATH_ELLIPSIS"
+            );
+            // 复制给出去的也是这一整串。
+            assert_eq!(clipboard_line(row), format!("{label}: {value}"));
+            // 它属于文件段：收起时不该出现，展开时必须有。
+            let folded = panel_rows(&target(), &ReadState::Reading, false, false);
+            assert!(
+                !folded.iter().any(|row| row.label() == Some(label)),
+                "收起态不该有完整路径行"
+            );
+            // 压缩包成员同样出行（值是正在解码的那个文件的全路径）。
+            let archived = InfoTarget {
+                archive_member: Some("内层/第 3 张.jpg".to_owned()),
+                ..target()
+            };
+            let rows = panel_rows(&archived, &ReadState::Reading, true, false);
+            assert!(
+                rows.iter()
+                    .any(|row| row.label() == Some(label) && value_is_path(row.parts().1)),
+                "压缩包成员缺了完整路径行"
+            );
+        });
+    }
+
+    /// 展开「文件信息」必须真的让窗口长高：高度差 = 多出来的行数 × 行高。
+    ///
+    /// 上一版两态同高（本机实测都是 608 px）不是公式没生效，而是上限取错——
+    /// `SystemParametersInfoForDpi(SPI_GETWORKAREA)` 实测失败后掉进「按主窗口高度算」的兜底分支。
+    /// 这里按工作区给 `limit`（1200 DIP，本机 4K/175% 实测 2076 px ≈ 1185 DIP），
+    /// 钉住「公式生效 + 上限不该钳住两态」这一半；另一半（上限的来源）只能实测，见回执。
+    #[test]
+    fn expanding_the_file_section_grows_the_window() {
+        let state = ReadState::Loaded(ExifRead::Present(full_exif()));
+        let collapsed = panel_rows(&target(), &state, false, false).len();
+        let expanded = panel_rows(&target(), &state, true, false).len();
+        assert!(
+            expanded > collapsed,
+            "展开后行数没变多：{collapsed} → {expanded}"
+        );
+        for dpi in [96, 144, 168, 192] {
+            let metrics = estimated_metrics(dpi);
+            let row_height = row_height_of(&metrics, dpi);
+            let limit = height_cap(sc(dpi, 1200));
+            let folded = arrange(dpi, collapsed, &metrics, row_height, limit);
+            let spread = arrange(dpi, expanded, &metrics, row_height, limit);
+            assert!(
+                spread.height > folded.height,
+                "dpi={dpi} 下展开没有让窗口长高：{} vs {}",
+                folded.height,
+                spread.height
+            );
+            assert_eq!(
+                spread.height - folded.height,
+                ((expanded - collapsed) * row_height as usize) as i32,
+                "dpi={dpi} 下高度差不等于多出来的行数 × 行高"
+            );
+            assert!(
+                spread.height < limit,
+                "dpi={dpi} 下展开态仍被上限钳住（{}/{}），列表只会内部滚动",
+                spread.height,
+                limit
+            );
+        }
+        // 上限本身：工作区问不到才退回 600 px 那一档，问得到就严格按 80% 算。
+        assert_eq!(height_cap(2076), 1660);
+        assert_eq!(height_cap(0), 480);
+        assert!(height_cap(2076) > 608, "上限不该再是主窗口高度那一档");
+    }
+
+    /// 行光标在重填列表前后的落点。单选以后这是"当前行"唯一的真相：重填不能把它弄丢，
+    /// 也不能一上来就停在标题行上（那样看着像选中了一行没有值的东西）。
+    #[test]
+    fn current_row_survives_a_refill() {
+        let rows = vec![
+            Row::Heading("File".to_owned()),
+            Row::Field("a".to_owned(), "1".to_owned()),
+            Row::Field("b".to_owned(), "2".to_owned()),
+        ];
+        assert_eq!(
+            caret_after_refill(-1, &rows),
+            1,
+            "首次要落在第一个字段行，不是标题行"
+        );
+        assert_eq!(caret_after_refill(2, &rows), 2, "重填不该弄丢当前行");
+        assert_eq!(
+            caret_after_refill(0, &rows),
+            1,
+            "重填之后当前行不许停在分区标题上——标题没有值可复制"
+        );
+        // 提示行不是标题，用户停在那里就留在那里（复制出去是那句提示本身，仍然有意义）。
+        let with_note = vec![
+            Row::Heading("File".to_owned()),
+            Row::Note("Reading…".to_owned()),
+        ];
+        assert_eq!(
+            caret_after_refill(1, &with_note),
+            1,
+            "停在提示行是用户自己的落点，不该被挪走"
+        );
+        assert_eq!(caret_after_refill(9, &rows), 1, "行集变短要钳回合法范围");
+        assert_eq!(caret_after_refill(-1, &[]), 0, "空表不能算出越界下标");
+    }
+
+    /// 页脚那句快捷键提示：两种语言都得有字、都得两个键一起说，且能塞进那一行的宽度。
+    #[test]
+    fn copy_hint_names_both_shortcuts() {
+        for locale in [Locale::ZhCn, Locale::En] {
+            with_locale(locale, || {
+                let hint = p(PageKey::InfoCopyHint);
+                assert!(!hint.trim().is_empty(), "{locale:?} 下没有复制提示");
+                assert!(
+                    hint.contains("Ctrl+C") && hint.contains("Ctrl+Shift+C"),
+                    "{locale:?} 下提示漏了一个键：{hint:?}"
+                );
+                assert!(!hint.contains('{'), "{locale:?} 下提示留着占位符：{hint:?}");
+                // 提示与隐私说明得是两句话，否则页脚那行会被拼到截断。
+                assert_ne!(hint, p(PageKey::InfoPrivacyNote));
             });
         }
     }

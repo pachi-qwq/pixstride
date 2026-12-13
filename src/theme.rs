@@ -18,6 +18,7 @@ use windows::Win32::{
             COLOR_MENUTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT, GetSysColor, SYS_COLOR_INDEX,
         },
     },
+    System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
     UI::{
         Accessibility::HIGHCONTRASTW,
         Controls::SetWindowTheme,
@@ -645,6 +646,54 @@ pub(crate) fn apply_title_bar(hwnd: HWND, dark: bool) {
             size_of::<windows::core::BOOL>() as u32,
         )
     };
+}
+
+/// 让**菜单条与弹出菜单**跟随深浅色。
+///
+/// 为什么单独写一条：这两处既不归 DWM 管（`DWMWA_USE_IMMERSIVE_DARK_MODE` 只管标题栏），
+/// 也不跟 `SetWindowTheme("DarkMode_Explorer")` 走——菜单由 uxtheme 的 Menu 类绘制，
+/// 那个类没有公开的深色变体。系统里唯一能同时管住菜单条和弹出菜单的开关是 uxtheme 的
+/// 私有导出 `SetPreferredAppMode`（按序号 135 取，没有公开名字）。这是原生程序（含微软
+/// 自己的若干组件）通行的做法，不是自造样式。
+///
+/// 它是**进程级**开关，只影响本进程的菜单绘制；取不到函数（老版本系统或 uxtheme 结构变化）
+/// 时安静退回系统默认，不假装成功——返回值会写进日志，便于换肤后核对到底生效没有。
+pub(crate) fn apply_menu_dark(dark: bool) {
+    // AppMode: 0=跟随系统, 2=强制深色, 3=强制浅色。我们已经有自己的深浅判定，
+    // 所以这里用强制档，避免"系统应用模式=浅色但用户给我们选了深色"时菜单跟正文脱节。
+    const ORDINAL_SET_PREFERRED_APP_MODE: usize = 135;
+    type SetPreferredAppMode = unsafe extern "system" fn(i32) -> i32;
+
+    let mode = if dark { 2 } else { 3 };
+    // SAFETY: 只加载已存在的系统模块，且限定从 System32 搜（防止当前目录劫持）。
+    // 句柄进程生命周期内持有不释放：菜单绘制要一直用它，卸载会让已画的菜单失效。
+    let Ok(module) = (unsafe {
+        LoadLibraryExW(
+            windows::core::w!("uxtheme.dll"),
+            None,
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+    }) else {
+        return;
+    };
+    // 私有导出没有公开名字，只能按序号取。MAKEINTRESOURCE(135) 的含义就是把 135 这个数
+    // 当指针传进去（值小于页面大小的指针按序号解释，不按字符串解释）。
+    // SAFETY: GetProcAddress 可能返回空指针，下面判空后才转成函数指针调用。
+    let ordinal = ORDINAL_SET_PREFERRED_APP_MODE;
+    let proc = unsafe { GetProcAddress(module, windows::core::PCSTR(ordinal as *const u8)) };
+    let Some(proc) = proc else {
+        return;
+    };
+    // windows 0.62 把 GetProcAddress 的返回类型给成了无参函数指针；这里按序号 135 的真实签名转。
+    let entry: unsafe extern "system" fn() -> isize = proc;
+    // SAFETY: 序号 135 在受支持的系统版本上签名固定为 fn(i32) -> i32；参数是枚举常量。
+    let set_mode = unsafe {
+        std::mem::transmute::<unsafe extern "system" fn() -> isize, SetPreferredAppMode>(entry)
+    };
+    let previous = unsafe { set_mode(mode) };
+    if std::env::var("PIXSTRIDE_UI_TRACE").is_ok() {
+        eprintln!("菜单深色：SetPreferredAppMode({mode}) 上一档 = {previous}");
+    }
 }
 
 /// 让通用控件（列表、组合框、编辑框、滚动条）跟随深浅。这是 uxtheme 提供的子应用主题名，

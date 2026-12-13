@@ -26,17 +26,25 @@ use std::mem::size_of;
 use anyhow::{Context, Result, bail};
 use windows::{
     Win32::{
-        Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM},
+        Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
         Globalization::{NORM_FORM, NormalizeString},
         // DrawTextW / 字体与画刷一类 GDI 调用只在这里出现；DT_* 与 LOGFONTW 同属 Gdi 命名空间。
         Graphics::Gdi::{
-            CreateFontIndirectW, CreateSolidBrush, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE,
-            DeleteObject, DrawTextW, GetObjectW, GetTextExtentPoint32W, HBRUSH, HDC, HFONT,
-            HGDIOBJ, InvalidateRect, LOGFONTW, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+            CreateCompatibleDC, CreateFontIndirectW, CreateSolidBrush, DEFAULT_CHARSET, DT_LEFT,
+            DT_NOPREFIX, DT_SINGLELINE, DT_TOP, DeleteDC, DeleteObject, DrawTextW, GetDC,
+            GetObjectW, GetTextExtentPoint32W, GetTextMetricsW, HBRUSH, HDC, HFONT, HGDIOBJ,
+            InvalidateRect, LOGFONTW, ReleaseDC, ScreenToClient, SelectObject, SetBkMode,
+            SetTextColor, TEXTMETRICW, TRANSPARENT, UpdateWindow,
+        },
+        System::Memory::{
+            MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY,
+            PAGE_READWRITE, PAGE_WRITECOPY, VirtualQuery,
         },
         UI::{
             // EM_SETCUEBANNER、ODS_SELECTED 与控件结构体在 0.62 归 Controls，不在 WindowsAndMessaging。
-            Controls::{DRAWITEMSTRUCT, EM_SETCUEBANNER, MEASUREITEMSTRUCT, ODS_SELECTED},
+            Controls::{
+                DRAWITEMSTRUCT, EM_GETCUEBANNER, EM_SETCUEBANNER, MEASUREITEMSTRUCT, ODS_SELECTED,
+            },
             HiDpi::{GetDpiForWindow, SystemParametersInfoForDpi},
             Input::KeyboardAndMouse::{
                 EnableWindow, GetKeyState, SetFocus, VK_CONTROL, VK_DOWN, VK_END, VK_HOME, VK_NEXT,
@@ -45,14 +53,17 @@ use windows::{
             Shell::{DefSubclassProc, SetWindowSubclass},
             WindowsAndMessaging::{
                 BS_DEFPUSHBUTTON, EN_CHANGE, ES_AUTOHSCROLL, ES_MULTILINE, ES_READONLY, EndDialog,
-                GWLP_USERDATA, GetClientRect, GetDlgItem, GetParent, GetWindowLongPtrW, IDCANCEL,
-                IDOK, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCOUNT, LB_SETCURSEL,
-                LBN_DBLCLK, LBN_SELCHANGE, LBS_HASSTRINGS, LBS_NODATA, LBS_NOINTEGRALHEIGHT,
-                LBS_NOTIFY, LBS_OWNERDRAWFIXED, NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS,
-                SW_HIDE, SW_SHOW, SendMessageW, SetDlgItemTextW, SetWindowLongPtrW, SetWindowTextW,
-                ShowWindow, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DRAWITEM, WM_GETFONT,
-                WM_GETTEXT, WM_GETTEXTLENGTH, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION,
-                WM_INITDIALOG, WM_KEYDOWN, WM_MEASUREITEM, WS_BORDER, WS_TABSTOP, WS_VSCROLL,
+                GWL_STYLE, GWLP_USERDATA, GetClientRect, GetDlgItem, GetParent, GetWindowLongPtrW,
+                GetWindowRect, IDCANCEL, IDOK, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT,
+                LB_SETCOUNT, LB_SETCURSEL, LB_SETITEMHEIGHT, LBN_DBLCLK, LBN_SELCHANGE,
+                LBS_HASSTRINGS, LBS_NODATA, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, LBS_OWNERDRAWFIXED,
+                MoveWindow, NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, SW_HIDE, SW_SHOW,
+                SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetDlgItemTextW, SetWindowLongPtrW,
+                SetWindowPos, SetWindowTextW, ShowWindow, WM_CHAR, WM_CLOSE, WM_COMMAND,
+                WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_GETFONT, WM_GETTEXT,
+                WM_GETTEXTLENGTH, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_INITDIALOG,
+                WM_KEYDOWN, WM_MEASUREITEM, WM_SETFONT, WS_BORDER, WS_CLIPCHILDREN, WS_TABSTOP,
+                WS_VSCROLL,
             },
         },
     },
@@ -74,6 +85,7 @@ const DETAIL_LABEL: u16 = 104;
 const DETAIL_VALUE: u16 = 105;
 const NOTICE_TITLE: u16 = 106;
 const NOTICE_HINT: u16 = 107;
+const FILTER_LABEL: u16 = 108;
 
 /// 静态文本居中（`SS_CENTER`）。windows 0.62 把它和其余 `SS_*` 放在
 /// `Win32::System::SystemServices::STATIC_STYLES` 里，而该 feature 没在本项目开启，Cargo.toml
@@ -95,8 +107,38 @@ const ELLIPSIS: char = '…';
 /// 同名目录靠上级区分时的分隔符：U+203A 两侧空格（设计稿 §11.2）。
 pub(crate) const FOLDER_SEPARATOR: &str = " › ";
 
-/// 行内左右留白（像素）。
+/// 行内左右留白（DIP，按窗口 DPI 放大后使用）。
 const PAD_X: i32 = 8;
+
+/// 行内上下留白（DIP）。行高判据是「字体高度 + 上下各 6~8 DIP」，取中档 7：
+/// 单行文件名按 36 DIP 一档排下来，三行底下就空出整整一屏的白。
+const ROW_PAD_Y: i32 = 7;
+
+/// 主行与次要行之间的行距（DIP）。
+const HINT_GAP: i32 = 2;
+
+/// 列表框在行集之外留的内边距（DIP，上下各一份）。
+const LIST_PAD_Y: i32 = 4;
+
+/// 列表行区的上限高度（DIP）：行数超过上限就把列表钉在这里，多出来的交给滚动条。
+const LIST_MAX_BODY: i32 = 240;
+
+/// 列表行区的下限高度（DIP）。空态那一组（大标题 + 说明 + 清除按钮）要落在行区里，
+/// 而带筛选框的列表随时可能筛到 0 条，所以下限对这种列表一直生效。
+const NOTICE_MIN_BODY: i32 = 100;
+
+/// 空态那一组从上到下的总高度（DIP）：标题 20 + 6 + 说明 36 + 12 + 按钮 24。
+const NOTICE_BLOCK: i32 = 20 + 6 + 36 + 12 + 24;
+
+/// 「当前」标记与主行文字之间的水平间距（DIP）。
+const MARKER_GAP: i32 = 8;
+
+/// 次要行字号 = 正文字号 × 6/7（从系统字体派生的一档，不自造字号）。
+const HINT_SIZE_NUM: i32 = 6;
+const HINT_SIZE_DEN: i32 = 7;
+
+/// 次要行字体的最小字符高（像素），再小的 DPI 也保证可读。
+const HINT_MIN_PX: i32 = 9;
 
 /// normaliz.h 里 `NORM_NFC` 的判别值（`NORM_OTHER=0, NORM_NFC=1, NORM_NFD=2, NORM_NFKC=3,
 /// NORM_NFKD=4`）。windows 0.62 只生成了 `NORM_FORM` 类型，没生成这些枚举成员。
@@ -138,8 +180,14 @@ pub(crate) fn choose(owner: HWND, request: &ChoiceList<'_>) -> Result<Option<usi
     // 外观本该由调用方传进来，但对外签名里没有，只能自己读一次已落盘的主题档位。
     // `Preferences::load()` 读的是几百字节的小文件，只在对话框打开时发生一次。
     let appearance = SystemAppearance::query().resolve(Preferences::load().theme);
-    let mut state = State::new(owner, request, appearance.palette);
-    let template = build_template(request, state.strings_mode);
+    let detail = needs_detail(request.entries);
+    let two_line = has_hint_line(request.entries);
+    let ruler = Ruler::new();
+    // 模板那一版行高按 96 DPI 现量（与模板字体同源）；真实 DPI 下的行高由 `initialize`
+    // 用列表控件实际在用的字体再量一次，并把行区落位到实测像素。
+    let design = ruler.design_rows(two_line);
+    let mut state = State::new(owner, request, appearance.palette, detail, two_line);
+    let template = build_template(request, state.strings_mode, detail, design.height, &ruler);
     // SAFETY: owner 由当前消息循环持有。模态调用返回之前，state 与它借用的 request 都活在
     // 本栈帧上；指针只交给本线程的对话框过程读取，不外传、不留到 run 之后。
     let value = unsafe {
@@ -161,6 +209,8 @@ pub(crate) fn choose(owner: HWND, request: &ChoiceList<'_>) -> Result<Option<usi
 /// 对话框的绘制与筛选状态，生命周期跟着一次模态调用。
 struct State<'a> {
     owner: HWND,
+    /// 本对话框自身。`WM_INITDIALOG` 里装上，销毁阶段还要靠它找子控件归还 GDI 对象。
+    dialog: HWND,
     request: &'a ChoiceList<'a>,
     /// 与 entries 同序的检索键（NFC + 小写 + `\`→`/`），打开时算一次。
     keys: Vec<String>,
@@ -171,6 +221,8 @@ struct State<'a> {
     ime: ImeGate,
     /// 是否用 `LBS_HASSTRINGS`（行数在 `ACCESSIBLE_ROW_LIMIT` 以内）。
     strings_mode: bool,
+    /// 这一批条目是否需要「完整名称 / 完整路径」那一行；模板里没有这两块控件时为 false。
+    detail_band: bool,
     surface: Surface,
     palette: Palette,
     dark: bool,
@@ -178,16 +230,25 @@ struct State<'a> {
     hint_font: HFONT,
     row_back: HBRUSH,
     row_select: HBRUSH,
-    name_line: i32,
-    hint_line: i32,
-    row_height: i32,
+    /// 这一批条目要不要给次要行留高度：最近文件夹与压缩包成员是双行，普通跳转列表是单行。
+    two_line: bool,
+    /// 列表控件所在显示器的 DPI；行内留白与行距都由它换算，不写死物理像素。
+    dpi: i32,
+    /// 行排版尺寸（物理像素，`initialize` 里按控件真实字体实测）。
+    metrics: RowMetrics,
     /// 实测用：本对话框收到多少次 WM_MEASUREITEM。两万行时这个数字决定选固定行高还是可变行高。
     measure_requests: usize,
     error: Option<anyhow::Error>,
 }
 
 impl<'a> State<'a> {
-    fn new(owner: HWND, request: &'a ChoiceList<'a>, palette: Palette) -> Self {
+    fn new(
+        owner: HWND,
+        request: &'a ChoiceList<'a>,
+        palette: Palette,
+        detail_band: bool,
+        two_line: bool,
+    ) -> Self {
         let keys = request
             .entries
             .iter()
@@ -196,12 +257,14 @@ impl<'a> State<'a> {
         let rows = (0..request.entries.len().min(u32::MAX as usize) as u32).collect();
         Self {
             owner,
+            dialog: HWND::default(),
             request,
             keys,
             rows,
             query: String::new(),
             ime: ImeGate::default(),
             strings_mode: request.entries.len() <= ACCESSIBLE_ROW_LIMIT,
+            detail_band,
             surface: Surface::new(),
             palette,
             dark: palette_is_dark(palette),
@@ -209,9 +272,10 @@ impl<'a> State<'a> {
             hint_font: HFONT::default(),
             row_back: HBRUSH::default(),
             row_select: HBRUSH::default(),
-            name_line: 0,
-            hint_line: 0,
-            row_height: row_geometry(owner).2,
+            two_line,
+            dpi: window_dpi(owner),
+            // 先按所有者 DPI 估一版，`initialize` 拿到列表控件的真实字体后换成实测值。
+            metrics: row_metrics_at(owner, two_line),
             measure_requests: 0,
             error: None,
         }
@@ -237,6 +301,53 @@ fn palette_is_dark(palette: Palette) -> bool {
 }
 
 // --------------------------------------------------------------------------------------
+// 首帧
+// --------------------------------------------------------------------------------------
+
+/// 对话框与它的每个子控件都同步画一遍。
+///
+/// 新建的窗口各自带一条待画请求，系统是按队列一条条派发的，窗口在这之前就已经可见；
+/// 于是在刚打开的那一瞬取图会拿到半张画（先建的控件有内容、后建的只剩底色）。这里把父窗
+/// 和模板里所有控件按覆盖顺序补画一次，让第一帧就是完整的一帧。
+fn paint_first_frame(dialog: HWND) {
+    let controls = [
+        LIST,
+        NOTICE_TITLE,
+        NOTICE_HINT,
+        CLEAR,
+        DETAIL_LABEL,
+        DETAIL_VALUE,
+        COUNT,
+        FILTER_LABEL,
+        FILTER,
+        IDCANCEL.0 as u16,
+        IDOK.0 as u16,
+    ];
+    let mut targets = vec![dialog];
+    for id in controls {
+        if let Ok(control) = unsafe { GetDlgItem(Some(dialog), i32::from(id)) } {
+            targets.push(control);
+        }
+    }
+    for target in targets {
+        // SAFETY: 这些句柄都是本对话框自己刚创建的窗口，InvalidateRect/UpdateWindow
+        // 只提出并重放绘制请求，不读写调用方内存。
+        let _ = unsafe { InvalidateRect(Some(target), None, true) };
+        let _ = unsafe { UpdateWindow(target) };
+    }
+}
+
+/// 这一批条目里有没有需要「完整名称 / 完整路径」那一行的。整批算一次，不按选中行开关：
+/// 按选中行开关会让对话框底部在长短名之间来回跳，也会在全是短名时留出一段没用的空白。
+fn needs_detail(entries: &[ChoiceEntry]) -> bool {
+    entries.iter().any(|entry| {
+        entry.full.chars().count() > DETAIL_TRIGGER
+            || entry.main != entry.full
+            || entry.hint.as_deref().is_some_and(|hint| !hint.is_empty())
+    })
+}
+
+// --------------------------------------------------------------------------------------
 // 布局
 // --------------------------------------------------------------------------------------
 
@@ -245,6 +356,7 @@ fn palette_is_dark(palette: Palette) -> bool {
 struct Geometry {
     width: i32,
     height: i32,
+    filter_label: [i32; 4],
     edit: [i32; 4],
     list: [i32; 4],
     notice_title: [i32; 4],
@@ -257,28 +369,75 @@ struct Geometry {
     open: [i32; 4],
 }
 
-fn geometry(search: bool) -> Geometry {
+/// DIP（96 DPI 设计像素）→ 目标 DPI 的物理像素。留白、行距这类设计尺寸一律走这里换算，
+/// 这样同一份布局在 96/144/192 下算出来的都是各自空间里的同一个数。
+fn dip(value: i32, dpi: i32) -> i32 {
+    (value * dpi.max(96) + 48) / 96
+}
+
+/// 可见行上限：行高越大，钉得住的行数越少（双行批次因此比单行少几行）。
+fn visible_row_cap(row_height: i32, dpi: i32) -> i32 {
+    (dip(LIST_MAX_BODY, dpi) / row_height.max(1)).max(1)
+}
+
+/// 列表高度 = `min(行数, 可见上限) × 行高 + 上下内边距`。
+///
+/// 行数少的时候列表就短，窗口跟着短；超过上限才钉在上限高度、由 `WS_VSCROLL` 出滚动条。
+/// 早先这里是写死的 190/214：三行文件底下压着一百多 DIP 的死白，就是这么来的。
+///
+/// `filterable` = 有筛选框。这种列表随时能筛到 0 条，空态那一组要落在行区里，
+/// 所以行区有个下限；下限对不能筛的列表只在「本来就是空列表」时生效。
+fn list_height(rows: usize, row_height: i32, filterable: bool, dpi: i32) -> i32 {
+    let visible = (rows as i32).min(visible_row_cap(row_height, dpi)).max(0);
+    let body = visible * row_height;
+    let floor = if filterable || rows == 0 {
+        dip(NOTICE_MIN_BODY, dpi)
+    } else {
+        0
+    };
+    body.max(floor) + dip(LIST_PAD_Y, dpi) * 2
+}
+
+/// 对话框布局。`detail` = 这一批条目里有没有需要「完整名称 / 完整路径」那一行；
+/// `rows` / `row_height` 决定列表行区，窗口高度由它推出来，不再写死。
+fn geometry(search: bool, detail: bool, rows: usize, row_height: i32) -> Geometry {
     let width = 436;
     let margin = 16;
     let inner = width - margin * 2;
     let top = 14;
+    let label_height = 15;
     let edit_height = 26;
-    let list_height = if search { 190 } else { 214 };
-    let list_top = top + if search { edit_height + 6 } else { 0 };
-    let detail_top = list_top + list_height + 8;
+    let list_box_height = list_height(rows, row_height, search, 96);
+    let list_top = top
+        + if search {
+            label_height + 4 + edit_height + 6
+        } else {
+            0
+        };
+    let list_bottom = list_top + list_box_height;
+    let detail_top = list_bottom + 8;
     let detail_height = 34;
-    let foot_top = detail_top + detail_height + 8;
-    let button_height = 26;
+    // 没有长名条目就不预留那一行：用户拍的跳转列表里，列表下面那一大段空白正是
+    // 「详情带被隐藏、位置还占着」留下来的。
+    let foot_top = if detail {
+        detail_top + detail_height + 8
+    } else {
+        list_bottom + 14
+    };
+    let button_height = 24;
     let button_width = 78;
-    let height = foot_top + button_height + 12;
+    let height = foot_top + button_height + 14;
+    // 空态那一组在行区里垂直居中：行区收到多短，它就跟着挪多高，不会顶到列表外。
+    let notice_top = list_top + ((list_box_height - NOTICE_BLOCK) / 2).max(0);
     Geometry {
         width,
         height,
-        edit: [margin, top, inner, edit_height],
-        list: [margin, list_top, inner, list_height],
-        notice_title: [margin, list_top + 44, inner, 20],
-        notice_hint: [margin, list_top + 70, inner, 36],
-        clear: [(width - 110) / 2, list_top + 118, 110, button_height],
+        filter_label: [margin, top, inner, label_height],
+        edit: [margin, top + label_height + 4, inner, edit_height],
+        list: [margin, list_top, inner, list_box_height],
+        notice_title: [margin, notice_top, inner, 20],
+        notice_hint: [margin, notice_top + 26, inner, 36],
+        clear: [(width - 110) / 2, notice_top + 74, 110, button_height],
         detail_label: [margin, detail_top + 8, 84, 18],
         detail_value: [margin + 92, detail_top, inner - 92, detail_height],
         count: [margin, foot_top + 4, 200, 18],
@@ -297,24 +456,195 @@ fn geometry(search: bool) -> Geometry {
     }
 }
 
-/// 像素 → DLU。模板字体是 9pt 系统消息字体，横竖都约 1.5 像素一档；缩放交给系统按 DPI 处理。
-fn dlu(px: i32) -> u16 {
-    u16::try_from((px * 2 / 3).max(1)).unwrap_or(u16::MAX)
+/// 对话框模板字体的排版尺：把「96 DPI 设计像素」换成模板要的 DLU，顺带量文本宽度。
+///
+/// User32 把 DLU 换成像素时用的是模板字体在目标 DPI 下的平均字宽与字高
+/// （横 1 DLU = baseUnitX/4，竖 1 DLU = baseUnitY/8）。原先这里写死「横竖都约 1.5 像素一档」，
+/// 而本机 96 DPI 基准实测是横 1.75、竖 2.14，纵向因此被拉伸约 1.4 倍：跳转列表底部那块大空白、
+/// 以及按钮被拉成砖头，都是这一处来的。所以横竖分开、按现量的基准换算。
+///
+/// 这把尺子本该和字体一起住在 `dialog_template.rs`（DS_SETFONT 的磅值就是它写进模板的），
+/// 本轮不许改那个文件，先由跳转列表与边界弹窗两个模块共用这里的实现。
+pub(super) struct Ruler {
+    screen: HDC,
+    memory: HDC,
+    font: HFONT,
+    /// 模板字体的定义（96 DPI）。行高要由它派生出次要行那一款，字号不能两处各编一个。
+    log: LOGFONTW,
+    /// 模板字体在 96 DPI 下的平均字宽（= 4 × 横向 DLU 的像素数）。
+    base_x: i32,
+    /// 模板字体在 96 DPI 下的字高（= 8 × 纵向 DLU 的像素数）。
+    base_y: i32,
 }
 
-fn dlu_rect(rect: [i32; 4]) -> [u16; 4] {
-    [dlu(rect[0]), dlu(rect[1]), dlu(rect[2]), dlu(rect[3])]
+impl Ruler {
+    /// 取系统消息字体（96 DPI 基准，与 `DialogTemplate` 写进模板的那份同源）并量出排版基准单位。
+    pub(super) fn new() -> Self {
+        let mut metrics = NONCLIENTMETRICSW {
+            cbSize: size_of::<NONCLIENTMETRICSW>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: metrics 是本函数的可写局部量，cbSize 与其大小一致；只问 96 DPI 的基准字体，
+        // 目标 DPI 的放大交给系统，避免同一份字号在两个地方各算一遍。
+        let available = unsafe {
+            SystemParametersInfoForDpi(
+                SPI_GETNONCLIENTMETRICS.0,
+                metrics.cbSize,
+                Some(&mut metrics as *mut NONCLIENTMETRICSW as *mut core::ffi::c_void),
+                0,
+                96,
+            )
+        };
+        let mut log = available
+            .map(|()| metrics.lfMessageFont)
+            .unwrap_or_default();
+        if log.lfHeight == 0 || log.lfFaceName[0] == 0 {
+            // 取不到系统消息字体时的兜底：与 `dialog_template.rs` 的兜底同一档。
+            log = LOGFONTW {
+                lfHeight: -12,
+                lfWeight: 400,
+                lfCharSet: DEFAULT_CHARSET,
+                ..Default::default()
+            };
+            for (slot, unit) in log.lfFaceName.iter_mut().zip("Segoe UI".encode_utf16()) {
+                *slot = unit;
+            }
+        }
+        // SAFETY: 屏幕 DC 只用来造内存 DC，下面 Drop 里成对归还。
+        let screen = unsafe { GetDC(None) };
+        // SAFETY: screen 是刚取到的显示 DC（为 NULL 时按显示设备创建，同样合法）。
+        let memory = unsafe { CreateCompatibleDC(Some(screen)) };
+        // SAFETY: log 是本函数局部量，CreateFontIndirectW 会把定义复制进新字体对象。
+        let font = unsafe { CreateFontIndirectW(&raw const log) };
+        let mut base_x = 6;
+        let mut base_y = 15;
+        if !memory.0.is_null() && !font.is_invalid() {
+            // SAFETY: memory 有效；previous 是选入前 DC 里的对象，同处还原。
+            let previous = unsafe { SelectObject(memory, HGDIOBJ(font.0)) };
+            let mut text = TEXTMETRICW::default();
+            // SAFETY: text 是本函数的可写局部量，size_of 由签名保证；memory 已选入目标字体。
+            if unsafe { GetTextMetricsW(memory, &mut text as *mut TEXTMETRICW) }.as_bool() {
+                base_x = text.tmAveCharWidth.max(1);
+                base_y = text.tmHeight.max(1);
+            }
+            // SAFETY: previous 是上面 SelectObject 返回的原对象，只还原不释放。
+            unsafe { SelectObject(memory, previous) };
+        }
+        Self {
+            screen,
+            memory,
+            font,
+            log,
+            base_x,
+            base_y,
+        }
+    }
+
+    /// 列表行的排版尺寸（96 DPI 设计像素）：主行就是模板字体，次要行由它缩一档。
+    /// 真实 DPI 下的那一版由 `initialize` 用控件实际字体另量，这里只喂模板。
+    pub(super) fn design_rows(&self, two_line: bool) -> RowMetrics {
+        let hint_log = hint_logfont(&self.log);
+        // SAFETY: hint_log 是本函数的局部量，CreateFontIndirectW 复制走定义。
+        let hint = unsafe { CreateFontIndirectW(&raw const hint_log) };
+        let metrics = row_metrics(self.memory, self.font, hint, two_line, 96);
+        if !hint.is_invalid() {
+            // SAFETY: 刚创建的字体只在这一次测量里选入过 DC，且已还原。
+            let _ = unsafe { DeleteObject(HGDIOBJ(hint.0)) };
+        }
+        metrics
+    }
+
+    /// 用模板字体量一段文本的像素宽（96 DPI 基准）。量不到时按「一字符一档」估，
+    /// 宁可按钮宽一点，也不能把文案截掉。
+    pub(super) fn width(&self, text: &str) -> i32 {
+        let units: Vec<u16> = text.encode_utf16().collect();
+        if self.memory.0.is_null() || self.font.is_invalid() {
+            return (units.len() as i32).max(1) * 8;
+        }
+        // SAFETY: memory 由本结构持有且活着；units 在调用期间不变；size 是栈上可写结构。
+        let previous = unsafe { SelectObject(self.memory, HGDIOBJ(self.font.0)) };
+        let mut size = SIZE::default();
+        // SAFETY: 同上，GetTextExtentPoint32W 只写 size。
+        let measured = unsafe { GetTextExtentPoint32W(self.memory, &units, &raw mut size) };
+        // SAFETY: previous 是选入前的对象。
+        unsafe { SelectObject(self.memory, previous) };
+        if measured.as_bool() && size.cx > 0 {
+            size.cx
+        } else {
+            (units.len() as i32).max(1) * 8
+        }
+    }
+
+    /// 设计像素 → 模板 DLU。横竖各按自己的基准单位，纵向一档比横向高，写死同一个数就会拉长。
+    fn dlu(&self, px: i32, base: i32, per: i32) -> u16 {
+        // per = 4（横）或 8（竖）：1 DLU = base/per 像素。
+        u16::try_from((px * per).div_euclid(base).max(1)).unwrap_or(u16::MAX)
+    }
+
+    pub(super) fn dlu_x(&self, px: i32) -> u16 {
+        self.dlu(px, self.base_x, 4)
+    }
+
+    pub(super) fn dlu_y(&self, px: i32) -> u16 {
+        self.dlu(px, self.base_y, 8)
+    }
+
+    /// 设计像素矩形 → 模板 DLU 矩形。
+    pub(super) fn rect(&self, rect: [i32; 4]) -> [u16; 4] {
+        [
+            self.dlu_x(rect[0]),
+            self.dlu_y(rect[1]),
+            self.dlu_x(rect[2]),
+            self.dlu_y(rect[3]),
+        ]
+    }
 }
 
-fn build_template(request: &ChoiceList<'_>, strings_mode: bool) -> DialogTemplate {
-    let space = geometry(request.search);
-    let mut template = DialogTemplate::new(request.title, dlu(space.width), dlu(space.height));
+impl Drop for Ruler {
+    fn drop(&mut self) {
+        if !self.font.is_invalid() {
+            // SAFETY: 字体由本结构 CreateFontIndirectW 创建，此刻没有任何 DC 还选着它。
+            let _ = unsafe { DeleteObject(HGDIOBJ(self.font.0)) };
+        }
+        if !self.memory.0.is_null() {
+            // SAFETY: 内存 DC 由本结构 CreateCompatibleDC 创建，字体已还原。
+            let _ = unsafe { DeleteDC(self.memory) };
+        }
+        if !self.screen.0.is_null() {
+            // SAFETY: 与 `new` 里的 GetDC(None) 配对，归还后不再使用该 DC。
+            let _ = unsafe { ReleaseDC(None, self.screen) };
+        }
+    }
+}
+
+fn build_template(
+    request: &ChoiceList<'_>,
+    strings_mode: bool,
+    detail: bool,
+    row_height: i32,
+    ruler: &Ruler,
+) -> DialogTemplate {
+    let space = geometry(request.search, detail, request.entries.len(), row_height);
+    let mut template = DialogTemplate::new(
+        request.title,
+        ruler.dlu_x(space.width),
+        ruler.dlu_y(space.height),
+    );
     if request.search {
+        // 筛选框上面先给一行小标签说明按什么筛：框里的占位文案会在输入后消失，
+        // 只有这一行一直讲得清「这里筛的是文件名」。
+        template.add(
+            STATIC,
+            FILTER_LABEL,
+            p(PageKey::JumpFilterLabel),
+            ruler.rect(space.filter_label),
+            0,
+        );
         template.add(
             EDIT,
             FILTER,
             "",
-            dlu_rect(space.edit),
+            ruler.rect(space.edit),
             WS_TABSTOP.0 | ES_AUTOHSCROLL as u32,
         );
     }
@@ -328,50 +658,52 @@ fn build_template(request: &ChoiceList<'_>, strings_mode: bool) -> DialogTemplat
         } else {
             LBS_NODATA as u32
         };
-    template.add(LISTBOX, LIST, "", dlu_rect(space.list), list_style);
+    template.add(LISTBOX, LIST, "", ruler.rect(space.list), list_style);
     // 覆盖层排在列表之后创建，压得住下面的静态文本不会被列表擦掉。
     template.add(
         STATIC,
         NOTICE_TITLE,
         "",
-        dlu_rect(space.notice_title),
+        ruler.rect(space.notice_title),
         SS_CENTER,
     );
     template.add(
         STATIC,
         NOTICE_HINT,
         "",
-        dlu_rect(space.notice_hint),
+        ruler.rect(space.notice_hint),
         SS_CENTER,
     );
     template.add(
         BUTTON,
         CLEAR,
         p(PageKey::JumpClearFilter),
-        dlu_rect(space.clear),
+        ruler.rect(space.clear),
         WS_TABSTOP.0,
     );
-    template.add(STATIC, DETAIL_LABEL, "", dlu_rect(space.detail_label), 0);
-    template.add(
-        EDIT,
-        DETAIL_VALUE,
-        "",
-        dlu_rect(space.detail_value),
-        ES_MULTILINE as u32 | ES_READONLY as u32 | ES_AUTOHSCROLL as u32 | WS_BORDER.0,
-    );
-    template.add(STATIC, COUNT, "", dlu_rect(space.count), 0);
+    if detail {
+        template.add(STATIC, DETAIL_LABEL, "", ruler.rect(space.detail_label), 0);
+        template.add(
+            EDIT,
+            DETAIL_VALUE,
+            "",
+            ruler.rect(space.detail_value),
+            ES_MULTILINE as u32 | ES_READONLY as u32 | ES_AUTOHSCROLL as u32 | WS_BORDER.0,
+        );
+    }
+    template.add(STATIC, COUNT, "", ruler.rect(space.count), 0);
     template.add(
         BUTTON,
         IDCANCEL.0 as u16,
         t(TextKey::DialogCancel),
-        dlu_rect(space.cancel),
+        ruler.rect(space.cancel),
         WS_TABSTOP.0,
     );
     template.add(
         BUTTON,
         IDOK.0 as u16,
         t(TextKey::DialogOpen),
-        dlu_rect(space.open),
+        ruler.rect(space.open),
         WS_TABSTOP.0 | BS_DEFPUSHBUTTON as u32,
     );
     template
@@ -407,6 +739,7 @@ unsafe extern "system" fn dialog_proc(
             let Some(state) = (unsafe { state_of(dialog) }) else {
                 return 1;
             };
+            state.dialog = dialog;
             if let Err(error) = initialize(dialog, state) {
                 state.error = Some(error);
                 // SAFETY: 对话框还在本线程的模态调用里。
@@ -423,12 +756,13 @@ unsafe extern "system" fn dialog_proc(
                 return 0;
             }
             // 行高只依赖窗口 DPI 与系统消息字体，创建期第一条 WM_MEASUREITEM 时状态还没装上，
-            // 所以这里用同一个函数现算，保证测量与绘制永远同一口径。
+            // 所以这里用同一个函数现算，保证测量与绘制永远同一口径。状态装上之后 `initialize`
+            // 会用控件真实字体再量一次并 `LB_SETITEMHEIGHT` 落回控件，兜底值不会留下。
             let height = unsafe { state_of(dialog) }.map_or_else(
-                || row_geometry(dialog).2,
+                || row_metrics_at(dialog, false).height,
                 |state| {
                     state.measure_requests += 1;
-                    state.row_height
+                    state.metrics.height
                 },
             );
             // SAFETY: 系统随消息交来可写的 MEASUREITEMSTRUCT，本条消息内有效。
@@ -516,7 +850,24 @@ unsafe extern "system" fn dialog_proc(
             // 静态文本、编辑框、按钮、对话框底色一律走 Surface，三套外观同一条分发。
             let answer = unsafe { state_of(dialog) }
                 .and_then(|state| state.surface.paint_message(message, wparam, &state.palette));
-            answer.map_or(0, |answer| answer.0)
+            if let (Some(answer), Some(state)) = (answer, unsafe { state_of(dialog) }) {
+                // 筛选框上面那行小标签要读得比正文轻一档：Surface 把静态文字一律配成正文色，
+                // 这里在同一个 DC 上把颜色降到 hint（对比度仍由 `hint_color` 兜底）。
+                // 本轮不许动 `surface.rs`，所以是「先按通用路径答，再补一次颜色」。
+                if message == WM_CTLCOLORSTATIC
+                    && HWND(lparam.0 as *mut core::ffi::c_void)
+                        == unsafe { GetDlgItem(Some(dialog), i32::from(FILTER_LABEL)) }
+                            .unwrap_or_default()
+                {
+                    let color = hint_color(state.palette, state.palette.window, false);
+                    // SAFETY: wparam 是系统随本条消息交来的 DC，只在本条消息内使用。
+                    let _ = unsafe {
+                        SetTextColor(HDC(wparam.0 as *mut _), COLORREF(color.to_colorref()))
+                    };
+                }
+                return answer.0;
+            }
+            0
         }
     }
 }
@@ -539,19 +890,34 @@ fn close(dialog: HWND, state: &mut State<'_>, value: usize) {
 }
 
 fn initialize(dialog: HWND, state: &mut State<'_>) -> Result<()> {
+    // 父窗擦背景不许盖住子控件：模板建出来的对话框没有 WS_CLIPCHILDREN，一次整窗擦除就会把
+    // 已经画好的按钮还原成底色，取图时看到的是「控件在、画面空」。
+    // SAFETY: dialog 属于当前线程，只读写它自己的样式位。
+    let style = unsafe { GetWindowLongPtrW(dialog, GWL_STYLE) };
+    unsafe { SetWindowLongPtrW(dialog, GWL_STYLE, style | WS_CLIPCHILDREN.0 as isize) };
     let list = unsafe { GetDlgItem(Some(dialog), i32::from(LIST)) }.context("无法打开选择列表")?;
     // 三个主题调用是安全封装（内部自判无效句柄），只改标题栏与控件外观，不碰消息队列。
     crate::theme::apply_title_bar(dialog, state.dark);
     crate::theme::apply_control_theme(dialog, state.dark);
     crate::theme::apply_control_theme(list, state.dark);
-    let (name_line, hint_line, row_height) = row_geometry(dialog);
-    state.name_line = name_line;
-    state.hint_line = hint_line;
-    state.row_height = row_height;
     // SAFETY: WM_GETFONT 返回控件正在使用的字体句柄，由控件持有，这里只取不释放。
     let handle = unsafe { SendMessageW(list, WM_GETFONT, None, None).0 };
     state.name_font = HFONT(handle as *mut core::ffi::c_void);
-    state.hint_font = create_hint_font(state.name_font, hint_line)?;
+    state.dpi = window_dpi(list);
+    state.hint_font = create_hint_font(state.name_font, state.dpi)?;
+    state.metrics = measured_rows(state.name_font, state.hint_font, state.two_line, state.dpi);
+    // 行高落回控件：模板创建列表那一次 WM_MEASUREITEM 早于状态安装，拿到的是按单行估的兜底值。
+    // 双行批次（最近文件夹、压缩包成员）不补这一下就会被压成单行高度，次要行整行看不见。
+    // SAFETY: list 属于本线程的对话框，LB_SETITEMHEIGHT 只写一个高度值。
+    let _ = unsafe {
+        SendMessageW(
+            list,
+            LB_SETITEMHEIGHT,
+            Some(WPARAM(0)),
+            Some(LPARAM(state.metrics.height as isize)),
+        )
+    };
+    fit_list_band(dialog, state);
     // SAFETY: 两个颜色来自本模块自己的调色板；创建失败返回空句柄并被下面的检查抓住。
     unsafe {
         state.row_back = CreateSolidBrush(COLORREF(state.palette.control.to_colorref()));
@@ -590,13 +956,31 @@ fn initialize(dialog: HWND, state: &mut State<'_>) -> Result<()> {
         // SAFETY: 目标是自己对话框的子控件，与当前线程一致。
         let _ = unsafe { SetFocus(Some(target)) };
     }
+    // 首帧必须在窗口可见之前画完整。对话框是 WM_INITDIALOG 返回后才显示，子控件的首次
+    // WM_PAINT 排在后面的队列里一条条走；取图（或人眼）落在这一串中间，就会拿到「先建的控件
+    // 有内容、后建的打开/取消只是一块底色」的半张画——台账里 found=True / inkShare=0 即此。
+    // 这里逐个控件同步补画：先父窗底色，再列表、编辑框与三个按钮，顺序即覆盖顺序。
+    paint_first_frame(dialog);
     Ok(())
 }
 
-/// 装筛选框的占位文案与子类过程。子类是为了拿到只发给焦点控件的 IME 消息。
+/// 装筛选框的小标签、占位文案与子类过程。子类是为了拿到只发给焦点控件的 IME 消息。
 fn install_filter_box(dialog: HWND, state: &mut State<'_>) -> Result<()> {
     let filter =
         unsafe { GetDlgItem(Some(dialog), i32::from(FILTER)) }.context("无法打开筛选框")?;
+    if let Ok(label) = unsafe { GetDlgItem(Some(dialog), i32::from(FILTER_LABEL)) } {
+        // 标签用次要行那一款字体，比正文小一档；颜色在 `WM_CTLCOLORSTATIC` 里降到 hint。
+        // SAFETY: label 是本对话框的静态文本，hint_font 由本状态持有且活到 WM_DESTROY，
+        // 那里会先把字体摘回系统默认再删对象，不会留下选入已删字体的控件。
+        let _ = unsafe {
+            SendMessageW(
+                label,
+                WM_SETFONT,
+                Some(WPARAM(state.hint_font.0 as usize)),
+                Some(LPARAM(1)),
+            )
+        };
+    }
     let placeholder = wide(p(PageKey::JumpFilter));
     // SAFETY: placeholder 在本调用期间存活，EM_SETCUEBANNER 自己复制一份；wparam=1 让占位符
     // 在获得焦点后仍然留着，与设计稿的 placeholder 行为一致。
@@ -615,54 +999,289 @@ fn install_filter_box(dialog: HWND, state: &mut State<'_>) -> Result<()> {
     Ok(())
 }
 
-/// 主行/副行的行高（像素）。磅值取系统消息字体，与 `DialogTemplate` 同一份字体；
-/// 像素按窗口 DPI 放大，避免和设计稿的 CSS 像素各算一遍。
-fn row_geometry(window: HWND) -> (i32, i32, i32) {
-    // SAFETY: 查询本窗口 DPI，不读写窗口内容。
-    let dpi = unsafe { GetDpiForWindow(window) }.max(96) as i32;
-    let name = (message_font_points() * dpi + 36) / 72;
-    let hint = (name * 6 + 4).div_euclid(7);
-    let name_line = (name * 135) / 100;
-    let hint_line = (hint * 140) / 100;
-    let pad = 6;
-    (name_line, hint_line, pad * 2 + name_line + 2 + hint_line)
+/// 控件在父窗客户区里的位置（物理像素）。`MoveWindow` 要的就是这套坐标，
+/// 而 `GetWindowRect` 给的是屏幕坐标，中间隔一次 `ScreenToClient`。
+fn child_bounds(control: HWND) -> Option<[i32; 4]> {
+    // GetParent 在 windows 0.62 里返回 Result：无父窗（错误码 0）会被算成 Err，
+    // 这里当作"量不了"直接放弃，不拿默认句柄去算坐标。
+    let Ok(parent) = (unsafe { GetParent(control) }) else {
+        return None;
+    };
+    if parent.is_invalid() {
+        return None;
+    }
+    let mut outer = RECT::default();
+    // SAFETY: 两个结构都是本函数的可写局部量，句柄由调用方保证有效。
+    unsafe { GetWindowRect(control, &mut outer as *mut RECT) }.ok()?;
+    let mut point = POINT {
+        x: outer.left,
+        y: outer.top,
+    };
+    // SAFETY: parent 由上面的有效性检查保证；point 是本函数栈上的 POINT。
+    let _ = unsafe { ScreenToClient(parent, &mut point as *mut POINT) };
+    Some([
+        point.x,
+        point.y,
+        outer.right - outer.left,
+        outer.bottom - outer.top,
+    ])
 }
 
-/// 系统消息字体的磅值（96 DPI 基准），与 `dialog_template` 装进模板的是同一份字体。
-fn message_font_points() -> i32 {
+/// 把列表行区收到「实测行数 × 实测行高」，并把它下方的控件与窗口整体平移。
+///
+/// 为什么模板之外还要再落这一遍位：模板走 DLU，User32 换算成像素用的是对话框字体在目标 DPI
+/// 下的字模高度；行高用的是列表控件自己那款字体的 tmHeight。两处各自取整，谁也不知道对方
+/// 最后落在哪个像素上，而「列表下边界 − 最后一行下边界 ≤ 1.5 行高」这条判据是逐像素的。
+/// 所以模板只当近似，这里以控件的真实高度为准收口。窗口此刻还没显示，挪动不会被看见。
+fn fit_list_band(dialog: HWND, state: &State<'_>) {
+    let Ok(list) = (unsafe { GetDlgItem(Some(dialog), i32::from(LIST)) }) else {
+        return;
+    };
+    let Some([x, y, width, have]) = child_bounds(list) else {
+        return;
+    };
+    let want = list_height(
+        state.request.entries.len(),
+        state.metrics.height,
+        state.request.search,
+        state.dpi,
+    );
+    let delta = want - have;
+    if delta == 0 {
+        return;
+    }
+    // SAFETY: list 是本对话框刚创建、当前线程持有的子控件。
+    let _ = unsafe { MoveWindow(list, x, y, width, want, false) };
+    for id in [
+        NOTICE_TITLE,
+        NOTICE_HINT,
+        CLEAR,
+        DETAIL_LABEL,
+        DETAIL_VALUE,
+        COUNT,
+        IDCANCEL.0 as u16,
+        IDOK.0 as u16,
+    ] {
+        let Ok(control) = (unsafe { GetDlgItem(Some(dialog), i32::from(id)) }) else {
+            continue;
+        };
+        if let Some([cx, cy, cw, ch]) = child_bounds(control) {
+            // SAFETY: 同一对话框的子控件；bRepaint=false，首帧由 `paint_first_frame` 统一补。
+            let _ = unsafe { MoveWindow(control, cx, cy + delta, cw, ch, false) };
+        }
+    }
+    let mut outer = RECT::default();
+    // SAFETY: dialog 属于当前线程，outer 是本函数的可写局部量。
+    if unsafe { GetWindowRect(dialog, &mut outer as *mut RECT) }.is_ok() {
+        // 顶边往下让半档，窗口的中心保持在 DS_CENTER 原本给的位置上。
+        let _ = unsafe {
+            SetWindowPos(
+                dialog,
+                None,
+                outer.left,
+                outer.top - delta / 2,
+                outer.right - outer.left,
+                outer.bottom - outer.top + delta,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        };
+    }
+}
+
+/// 一行的排版尺寸。单位跟调用方：模板那一版是 96 DPI 设计像素，绘制那一版是目标 DPI 的
+/// 物理像素。四个高度全部由 `GetTextMetricsW` 现量，不留写死的数字。
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RowMetrics {
+    /// 主行字体高度（tmHeight）。
+    name_line: i32,
+    /// 次要行字体高度（tmHeight）。
+    hint_line: i32,
+    /// 主行基线到文字框顶部的距离（tmAscent）——「当前」标记就是靠它跟文件名对齐基线的。
+    name_ascent: i32,
+    /// 次要行基线到文字框顶部的距离（tmAscent）。
+    hint_ascent: i32,
+    /// 主行与次要行之间的行距。
+    gap: i32,
+    /// 整行高 = 文字块 + 上下留白。
+    height: i32,
+}
+
+impl RowMetrics {
+    /// 量不到任何字体时的兜底，等于 Segoe UI 9pt 在 96 DPI 下的实测值放大到目标 DPI。
+    fn fallback(dpi: i32) -> Self {
+        let name_line = dip(15, dpi);
+        let hint_line = dip(13, dpi);
+        let gap = dip(HINT_GAP, dpi);
+        Self {
+            name_line,
+            hint_line,
+            name_ascent: dip(12, dpi),
+            hint_ascent: dip(10, dpi),
+            gap,
+            height: name_line + gap + hint_line + dip(ROW_PAD_Y, dpi) * 2,
+        }
+    }
+}
+
+/// 窗口所在显示器的 DPI，取不到时按 96 算（`GetDpiForWindow` 对空句柄返回 0）。
+fn window_dpi(window: HWND) -> i32 {
+    // SAFETY: 只查询窗口自己的 DPI，不读写窗口内容。
+    unsafe { GetDpiForWindow(window) }.max(96) as i32
+}
+
+/// 这一批条目里有没有带次要行的（最近文件夹每行都带完整路径，压缩包成员带包内目录）。
+/// 行高是整张列表共用的一个数，所以按「有没有」而不是「选中那行」来定。
+fn has_hint_line(entries: &[ChoiceEntry]) -> bool {
+    entries
+        .iter()
+        .any(|entry| entry.hint.as_deref().is_some_and(|hint| !hint.is_empty()))
+}
+
+/// 系统消息字体（= `DialogTemplate` 写进模板的那一份）在目标 DPI 下的定义。
+fn message_logfont(dpi: u32) -> LOGFONTW {
     let mut metrics = NONCLIENTMETRICSW {
         cbSize: size_of::<NONCLIENTMETRICSW>() as u32,
         ..Default::default()
     };
-    // SAFETY: metrics 是本函数的可写局部量，cbSize 与其大小一致。固定问 96 DPI 的基准字号，
-    // 真正的像素高度再由窗口 DPI 放大，避免和设计稿的 CSS 像素两处各算一次。
-    let available = unsafe {
+    // SAFETY: metrics 是本函数的可写局部量，cbSize 与其大小一致。
+    unsafe {
         SystemParametersInfoForDpi(
             SPI_GETNONCLIENTMETRICS.0,
             metrics.cbSize,
             Some(&mut metrics as *mut NONCLIENTMETRICSW as *mut core::ffi::c_void),
             0,
-            96,
+            dpi,
         )
-    };
-    let height = available
-        .map(|()| metrics.lfMessageFont.lfHeight)
-        .unwrap_or(-12);
-    // lfHeight 是 i32（负值=字符高度），取绝对值仍按 i32 走，别让返回值退成 u32。
-    let height = if height == 0 { 12 } else { height.abs() };
-    ((height * 72) + 48) / 96
+    }
+    .map(|()| metrics.lfMessageFont)
+    .unwrap_or_default()
 }
 
-/// 次要行字体：与主行同一字体族，高度按次要行字号缩一档。
-fn create_hint_font(name_font: HFONT, height: i32) -> Result<HFONT> {
-    let mut log = LOGFONTW {
-        lfHeight: -height.max(9),
-        lfCharSet: windows::Win32::Graphics::Gdi::DEFAULT_CHARSET,
-        ..Default::default()
+/// 次要行/「当前」标记那一款字体：主行字体缩一档（6/7），族名、字符集、字距一概不动。
+/// 早先这里把「次要行的行高」当成了字号，结果次要行比正文还大一号——标记看着比文件名粗重
+/// 就是从这来的。
+fn hint_logfont(name: &LOGFONTW) -> LOGFONTW {
+    let mut hint = *name;
+    let scaled = (name.lfHeight * HINT_SIZE_NUM) / HINT_SIZE_DEN;
+    // lfHeight 为负表示按字符高取，为正表示按单元高取，缩档时保持原符号。
+    hint.lfHeight = if name.lfHeight <= 0 {
+        (-HINT_MIN_PX).max(scaled)
+    } else {
+        HINT_MIN_PX.min(scaled)
     };
-    for (slot, unit) in log.lfFaceName.iter_mut().zip("Segoe UI".encode_utf16()) {
-        *slot = unit;
+    hint.lfWeight = 400;
+    hint
+}
+
+/// 量一款字体的 (tmHeight, tmAscent)。量不到时退回按 lfHeight 估，宁可略高也不能压字。
+fn font_box(dc: HDC, font: HFONT) -> (i32, i32) {
+    let mut log = LOGFONTW::default();
+    if dc.0.is_null() || font.is_invalid() {
+        return (0, 0);
     }
+    // SAFETY: font 是调用方持有的有效句柄；log 是本函数的可写局部量，大小参数与类型一致。
+    let read = unsafe {
+        GetObjectW(
+            HGDIOBJ(font.0),
+            size_of::<LOGFONTW>() as i32,
+            Some(&mut log as *mut LOGFONTW as *mut core::ffi::c_void),
+        )
+    };
+    let estimated = if read == size_of::<LOGFONTW>() as i32 && log.lfHeight != 0 {
+        // 字符高 12 的 Segoe UI 实测 tmHeight 15 / tmAscent 12，按同比例兜底。
+        let cell = log.lfHeight.abs();
+        (cell + cell / 4, cell)
+    } else {
+        (0, 0)
+    };
+    // SAFETY: dc 由调用方保证有效；previous 是选入前的对象，同处还原。
+    let previous = unsafe { SelectObject(dc, HGDIOBJ(font.0)) };
+    let mut text = TEXTMETRICW::default();
+    // SAFETY: text 是本函数的可写局部量，size_of 由签名保证。
+    let measured = unsafe { GetTextMetricsW(dc, &mut text as *mut TEXTMETRICW) }.as_bool();
+    // SAFETY: previous 是上面 SelectObject 返回的原对象，只还原不释放。
+    unsafe { SelectObject(dc, previous) };
+    if measured && text.tmHeight > 0 && text.tmAscent > 0 {
+        (text.tmHeight, text.tmAscent)
+    } else {
+        estimated
+    }
+}
+
+/// 两款字体一起量完，合成整行高。`two_line` = 这一批要不要给次要行留高度。
+fn row_metrics(dc: HDC, name: HFONT, hint: HFONT, two_line: bool, dpi: i32) -> RowMetrics {
+    let (name_line, name_ascent) = font_box(dc, name);
+    let (hint_line, hint_ascent) = font_box(dc, hint);
+    if name_line == 0 || hint_line == 0 {
+        return RowMetrics::fallback(dpi);
+    }
+    let gap = dip(HINT_GAP, dpi);
+    let block = name_line + if two_line { gap + hint_line } else { 0 };
+    RowMetrics {
+        name_line,
+        hint_line,
+        name_ascent,
+        hint_ascent,
+        gap,
+        height: block + dip(ROW_PAD_Y, dpi) * 2,
+    }
+}
+
+/// 按窗口 DPI 现造两款字体并量一次。状态还没装上的那趟 `WM_MEASUREITEM` 走这里，
+/// 保证测量与绘制同一口径；`initialize` 用的是控件真实字体（`measured_rows`）。
+fn row_metrics_at(window: HWND, two_line: bool) -> RowMetrics {
+    let dpi = window_dpi(window);
+    let name_log = message_logfont(dpi as u32);
+    let hint_log = hint_logfont(&name_log);
+    // SAFETY: 屏幕 DC 只用来造内存 DC，下面成对归还。
+    let screen = unsafe { GetDC(None) };
+    // SAFETY: screen 是刚取到的显示 DC（为 NULL 时按显示设备创建，同样合法）。
+    let memory = unsafe { CreateCompatibleDC(Some(screen)) };
+    // SAFETY: 两份定义都是本函数的局部量，CreateFontIndirectW 复制走内容。
+    let (name, hint) = unsafe {
+        (
+            CreateFontIndirectW(&raw const name_log),
+            CreateFontIndirectW(&raw const hint_log),
+        )
+    };
+    let metrics = row_metrics(memory, name, hint, two_line, dpi);
+    for font in [name, hint] {
+        if !font.is_invalid() {
+            // SAFETY: 这两款字体由本函数创建，且已在 `row_metrics` 里还原出 DC。
+            let _ = unsafe { DeleteObject(HGDIOBJ(font.0)) };
+        }
+    }
+    if !memory.0.is_null() {
+        // SAFETY: 内存 DC 由本结构 CreateCompatibleDC 创建，字体已还原。
+        let _ = unsafe { DeleteDC(memory) };
+    }
+    if !screen.0.is_null() {
+        // SAFETY: 与上面的 GetDC(None) 配对，归还后不再使用该 DC。
+        let _ = unsafe { ReleaseDC(None, screen) };
+    }
+    metrics
+}
+
+/// 用列表控件真实在用的两款字体量行排版——绘制、测量、行区高度三处必须同一份数字。
+fn measured_rows(name: HFONT, hint: HFONT, two_line: bool, dpi: i32) -> RowMetrics {
+    // SAFETY: 屏幕 DC 只用来造内存 DC，下面成对归还。
+    let screen = unsafe { GetDC(None) };
+    // SAFETY: screen 是刚取到的显示 DC。
+    let memory = unsafe { CreateCompatibleDC(Some(screen)) };
+    let metrics = row_metrics(memory, name, hint, two_line, dpi);
+    if !memory.0.is_null() {
+        // SAFETY: 与 CreateCompatibleDC 配对，此刻没有字体还选在里面。
+        let _ = unsafe { DeleteDC(memory) };
+    }
+    if !screen.0.is_null() {
+        // SAFETY: 与 GetDC(None) 配对。
+        let _ = unsafe { ReleaseDC(None, screen) };
+    }
+    metrics
+}
+
+/// 次要行字体：直接拿列表在用的那款字体缩一档造出来。取不到控件字体时退回系统消息字体。
+fn create_hint_font(name_font: HFONT, dpi: i32) -> Result<HFONT> {
     let mut probe = LOGFONTW::default();
     // SAFETY: name_font 是控件正在使用的字体句柄（可能为空句柄，此时 GetObjectW 直接返回 0）；
     // probe 是本函数的可写局部量，大小与 cbSize 参数一致。
@@ -673,15 +1292,14 @@ fn create_hint_font(name_font: HFONT, height: i32) -> Result<HFONT> {
             Some(&mut probe as *mut LOGFONTW as *mut core::ffi::c_void),
         )
     };
-    if read == size_of::<LOGFONTW>() as i32 {
-        // 只换高度与字重，字体族和字符集跟着主行，两种语言的行宽才对得上。
-        log.lfFaceName = probe.lfFaceName;
-        log.lfCharSet = probe.lfCharSet;
-    }
-    log.lfHeight = -height.max(9);
-    log.lfWeight = 400;
-    // SAFETY: log 是本函数局部量，CreateFontIndirectW 会把定义复制进新字体对象。
-    let font = unsafe { CreateFontIndirectW(&raw const log) };
+    let log = if read == size_of::<LOGFONTW>() as i32 && probe.lfHeight != 0 {
+        probe
+    } else {
+        message_logfont(dpi as u32)
+    };
+    let hint = hint_logfont(&log);
+    // SAFETY: hint 是本函数局部量，CreateFontIndirectW 会把定义复制进新字体对象。
+    let font = unsafe { CreateFontIndirectW(&raw const hint) };
     if font.is_invalid() {
         bail!("无法创建次要行字体");
     }
@@ -690,6 +1308,13 @@ fn create_hint_font(name_font: HFONT, height: i32) -> Result<HFONT> {
 
 fn release_gdi(state: &mut State<'_>) {
     if !state.hint_font.is_invalid() {
+        // 小标签把这款字体选进了自己（WM_SETFONT）。父窗的 WM_DESTROY 早于子控件销毁，
+        // 此刻直接 DeleteObject 会因「仍被选入」失败并漏掉一个 GDI 对象，所以先把标签换回
+        // 系统默认字体。句柄失效也没关系：GetDlgItem 取不到就是跳过。
+        if let Ok(label) = unsafe { GetDlgItem(Some(state.dialog), i32::from(FILTER_LABEL)) } {
+            // SAFETY: label 是本对话框的静态文本；传 NULL 让它退回默认字体。
+            let _ = unsafe { SendMessageW(label, WM_SETFONT, Some(WPARAM(0)), Some(LPARAM(0))) };
+        }
         // SAFETY: 该句柄由本模块 CreateFontIndirectW 创建，窗口已在销毁、不会再绘制。
         let _ = unsafe { DeleteObject(HGDIOBJ(state.hint_font.0)) };
     }
@@ -745,53 +1370,105 @@ fn draw_row(state: &State<'_>, item: &DRAWITEMSTRUCT) -> Result<()> {
         readable_text_on(background)
     };
     let hint_color = hint_color(state.palette, background, selected);
-    let left = item.rcItem.left + PAD_X;
-    let right = item.rcItem.right - PAD_X;
-    let body = state.name_line + 2 + state.hint_line;
+    let pad = dip(PAD_X, state.dpi);
+    let left = item.rcItem.left + pad;
+    let right = item.rcItem.right - pad;
     // 0.62 的 RECT 没有 height() 辅助方法，自己按 bottom-top 算，再夹掉负值。
     let row = (item.rcItem.bottom - item.rcItem.top).max(0);
-    let top = item.rcItem.top + ((row - body) / 2).max(0);
+    let hint = entry
+        .hint
+        .as_deref()
+        .filter(|hint| !hint.is_empty())
+        .unwrap_or("");
+    let boxes = row_boxes(&state.metrics, item.rcItem.top, row, !hint.is_empty());
     let current = p(PageKey::JumpCurrent);
     let marker_width = if entry.current {
         text_width(dc, state.hint_font, current)
     } else {
         0
     };
-    let gap = if entry.current { 8 } else { 0 };
+    let gap = if entry.current {
+        dip(MARKER_GAP, state.dpi)
+    } else {
+        0
+    };
     let room = (right - left - marker_width - gap).max(24);
     let (main, _) = fold_tail(&entry.main, room, &mut |text| {
         text_width(dc, state.name_font, text)
     });
     draw_line(
         dc,
-        [left, top, left + room, top + state.name_line],
+        [
+            left,
+            boxes.name_top,
+            left + room,
+            boxes.name_top + state.metrics.name_line,
+        ],
         &main,
         text_color,
         state.name_font,
     );
     if entry.current {
+        // 与文件名同一基线、同一列右对齐，右边距就是行内留白 `pad`。
         draw_line(
             dc,
-            [right - marker_width, top, right, top + state.name_line],
+            [
+                right - marker_width,
+                boxes.marker_top,
+                right,
+                boxes.marker_top + state.metrics.hint_line,
+            ],
             current,
             hint_color,
             state.hint_font,
         );
     }
-    if let Some(hint) = entry.hint.as_deref().filter(|hint| !hint.is_empty()) {
-        let hint_top = top + state.name_line + 2;
+    if !hint.is_empty() {
         let (hint, _) = fold_tail(hint, right - left, &mut |text| {
             text_width(dc, state.hint_font, text)
         });
         draw_line(
             dc,
-            [left, hint_top, right, hint_top + state.hint_line],
-            &hint,
+            [
+                left,
+                boxes.hint_top,
+                right,
+                boxes.hint_top + state.metrics.hint_line,
+            ],
+            hint.as_str(),
             hint_color,
             state.hint_font,
         );
     }
     Ok(())
+}
+
+/// 一行里三块文字的顶边。
+///
+/// `DrawTextW` 带 `DT_TOP` 时基线 = 顶边 + tmAscent，两款字体 ascent 不同，同顶边就等于不同
+/// 基线。所以「当前」标记的顶边按两款字体的 ascent 差折算，落下来正好和文件名同一条基线：
+/// `marker_top + hint_ascent == name_top + name_ascent`，差恒为 0 像素。
+fn row_boxes(metrics: &RowMetrics, row_top: i32, row_height: i32, has_hint: bool) -> RowBoxes {
+    let block = metrics.name_line
+        + if has_hint {
+            metrics.gap + metrics.hint_line
+        } else {
+            0
+        };
+    let name_top = row_top + ((row_height - block) / 2).max(0);
+    RowBoxes {
+        name_top,
+        hint_top: name_top + metrics.name_line + metrics.gap,
+        marker_top: name_top + metrics.name_ascent - metrics.hint_ascent,
+    }
+}
+
+/// 一行的三块文字顶边，见 [`row_boxes`]。
+#[derive(Clone, Copy, Debug)]
+struct RowBoxes {
+    name_top: i32,
+    hint_top: i32,
+    marker_top: i32,
 }
 
 /// 次要行文字色：先够对比度，再谈层次。高对比度下 `hint` 等于正文色，自然通过。
@@ -826,7 +1503,8 @@ fn draw_line(dc: HDC, bounds: [i32; 4], text: &str, color: Rgb, font: HFONT) {
             dc,
             &mut units,
             &mut rect,
-            DT_LEFT | DT_SINGLELINE | DT_NOPREFIX,
+            // DT_TOP：顶对齐才让「顶边 + tmAscent = 基线」成立，行内三块文字靠它对齐基线。
+            DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_TOP,
         );
         SelectObject(dc, previous);
     }
@@ -1043,20 +1721,18 @@ fn update_chrome(dialog: HWND, state: &mut State<'_>) -> Result<()> {
 
 /// 选中行变化时刷新「完整名称 / 完整路径」。
 fn show_selection(dialog: HWND, state: &State<'_>) -> Result<()> {
+    // 没有详情带时这两块控件根本不存在，写文本会失败并被当成对话框错误。
+    if !state.detail_band {
+        return Ok(());
+    }
     let entry = selected_original(dialog, state).map(|index| &state.request.entries[index]);
     let Some(entry) = entry else {
         show(dialog, DETAIL_LABEL, false);
         show(dialog, DETAIL_VALUE, false);
         return Ok(());
     };
-    let long = entry.full.chars().count() > DETAIL_TRIGGER
-        || entry.main != entry.full
-        || entry.hint.as_deref().is_some_and(|hint| !hint.is_empty());
-    show(dialog, DETAIL_LABEL, long);
-    show(dialog, DETAIL_VALUE, long);
-    if !long {
-        return Ok(());
-    }
+    // 详情带存在时一直留着，不再按选中行的长短开关：开关会让底部在选中行移动时闪动，
+    // 也让读屏在有些行上取不到完整名称。
     let key = if entry.full.contains('/') || entry.full.contains('\\') || entry.main.contains('›')
     {
         PageKey::JumpFullPath
@@ -1182,11 +1858,53 @@ unsafe extern "system" fn edit_subclass(
             // SAFETY: 列表键已在本子类里处理完，编辑框不需要再响应一次。
             return LRESULT(0);
         }
+        EM_GETCUEBANNER => {
+            // 跨进程 SendMessage 不会替这条消息搬缓冲区：wparam 很可能是发送方地址空间里的指针，
+            // 编辑框照它写就把本进程写崩（实测退出码 0xC000041D）。先验这段地址在本进程里可写，
+            // 不可写就按「取不到提示语」回 0，绝不让控件去写别人的地址。
+            let capacity = (lparam.0 as usize).saturating_mul(size_of::<u16>());
+            if !buffer_is_writable(wparam.0, capacity) {
+                return LRESULT(0);
+            }
+        }
         WM_CHAR => state.ime.allow_enter(),
         _ => {}
     }
     // SAFETY: 除上面明确拦下的按键之外，一律走编辑框默认处理。
     unsafe { DefSubclassProc(filter, message, wparam, lparam) }
+}
+
+/// 这段地址是不是本进程里已提交且可写的内存。跨进程发来的指针通常落在保留或未提交的页上，
+/// 直接交给控件写就是野指针写。
+fn buffer_is_writable(pointer: usize, len: usize) -> bool {
+    if pointer == 0 || len == 0 {
+        return false;
+    }
+    let mut info = MEMORY_BASIC_INFORMATION::default();
+    // SAFETY: info 是本函数的可写局部量，size 与结构体大小一致；VirtualQuery 只填这张结构，
+    // 不去读 pointer 指向的内容。
+    let queried = unsafe {
+        VirtualQuery(
+            Some(pointer as *const core::ffi::c_void),
+            &mut info as *mut MEMORY_BASIC_INFORMATION,
+            size_of::<MEMORY_BASIC_INFORMATION>(),
+        )
+    };
+    if queried != size_of::<MEMORY_BASIC_INFORMATION>() {
+        return false;
+    }
+    let writable = [
+        PAGE_READWRITE,
+        PAGE_WRITECOPY,
+        PAGE_EXECUTE_READWRITE,
+        PAGE_EXECUTE_WRITECOPY,
+    ];
+    info.State == MEM_COMMIT
+        && writable.contains(&info.Protect)
+        && info
+            .RegionSize
+            .saturating_sub(pointer - info.BaseAddress as usize)
+            >= len
 }
 
 /// 可视行数，供 PageUp/PageDown 翻页。
@@ -1200,7 +1918,7 @@ fn page_rows(dialog: HWND, state: &State<'_>) -> isize {
         return 1;
     }
     // 返回值给 shift_selection 当页长用，是 isize。
-    (((rect.bottom - rect.top).max(0) / state.row_height.max(1)).max(1)) as isize
+    (((rect.bottom - rect.top).max(0) / state.metrics.height.max(1)).max(1)) as isize
 }
 
 /// 在过滤后的集合上移动选中项。`step` 用 `isize::MIN`/`MAX` 表示跳到首/末项。
@@ -1383,7 +2101,279 @@ mod tests {
     use super::*;
     use crate::i18n::{Locale, with_locale};
     // 探针要直接问控件行数与行文本长度；这几个符号只在测试里用，不挤进主模块的 use。
-    use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, LB_GETCOUNT, LB_GETTEXTLEN};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DestroyWindow, GetWindowRect, LB_GETCOUNT, LB_GETITEMHEIGHT, LB_GETTEXTLEN,
+    };
+
+    #[test]
+    #[ignore = "开真窗口量行区与行高，只作本轮回执证据"]
+    fn probe_tmp_measures() -> Result<()> {
+        use crate::settings::Preferences;
+        use crate::theme::SystemAppearance;
+        use windows::Win32::UI::HiDpi::GetDpiForWindow;
+        use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetDlgItem};
+        let ruler = Ruler::new();
+        let mut mm = NONCLIENTMETRICSW {
+            cbSize: size_of::<NONCLIENTMETRICSW>() as u32,
+            ..Default::default()
+        };
+        let _ = unsafe {
+            SystemParametersInfoForDpi(
+                SPI_GETNONCLIENTMETRICS.0,
+                mm.cbSize,
+                Some(&mut mm as *mut NONCLIENTMETRICSW as *mut core::ffi::c_void),
+                0,
+                96,
+            )
+        };
+        // 直接绑定，不要"先 default 再整体覆盖"——那会让首行赋值永远读不到。
+        let mlog = mm.lfMessageFont;
+        let mface = String::from_utf16_lossy(
+            &mlog.lfFaceName[..mlog.lfFaceName.iter().position(|&c| c == 0).unwrap_or(0)],
+        );
+        println!(
+            "ruler base_x={} base_y={} points={} row@owner={:?} msg_font={mface} lfHeight={} lfWidth={} charset={}",
+            ruler.base_x,
+            ruler.base_y,
+            window_dpi(HWND::default()),
+            row_metrics_at(HWND::default(), false).height,
+            mlog.lfHeight,
+            mlog.lfWidth,
+            mlog.lfCharSet.0
+        );
+        for (label, names, hints) in [
+            (
+                "jump3",
+                [
+                    "alpha-checkerboard-700x500.png",
+                    "anim-4frame-120x90.gif",
+                    "opaque-800x600.png",
+                ]
+                .as_slice(),
+                false,
+            ),
+            (
+                "recent12",
+                ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"].as_slice(),
+                true,
+            ),
+        ] {
+            let built: Vec<ChoiceEntry> = names
+                .iter()
+                .map(|name| ChoiceEntry {
+                    main: (*name).to_owned(),
+                    hint: if hints {
+                        Some(format!("照片库\\2026 春\\{name}"))
+                    } else {
+                        None
+                    },
+                    full: (*name).to_owned(),
+                    current: true,
+                })
+                .collect();
+            let request = ChoiceList {
+                title: "跳转到图片",
+                list_label: "图片",
+                entries: &built,
+                initial: 0,
+                search: !hints,
+                empty: None,
+                count_template: PageKey::JumpTotal,
+            };
+            let appearance = SystemAppearance::query().resolve(Preferences::load().theme);
+            let detail = needs_detail(request.entries);
+            let two_line = has_hint_line(&built);
+            let design = ruler.design_rows(two_line);
+            let mut state = State::new(
+                HWND::default(),
+                &request,
+                appearance.palette,
+                detail,
+                two_line,
+            );
+            let template =
+                build_template(&request, state.strings_mode, detail, design.height, &ruler);
+            let dialog = unsafe {
+                template.create_hidden(
+                    Some(dialog_proc),
+                    LPARAM(std::ptr::from_mut(&mut state) as isize),
+                )
+            }?;
+            pump();
+            let list = unsafe { GetDlgItem(Some(dialog), i32::from(LIST)) }?;
+            let mut outer = RECT::default();
+            let mut inner = RECT::default();
+            let mut lr = RECT::default();
+            unsafe {
+                GetWindowRect(dialog, &mut outer)?;
+                let _ = GetClientRect(dialog, &mut inner);
+                GetWindowRect(list, &mut lr)?;
+            }
+            let height = unsafe { SendMessageW(list, LB_GETITEMHEIGHT, Some(WPARAM(0)), None) }.0;
+            let probe_id = if hints { COUNT } else { FILTER };
+            let control = unsafe { GetDlgItem(Some(dialog), i32::from(probe_id)) }?;
+            let handle = unsafe { SendMessageW(control, WM_GETFONT, None, None) }.0;
+            let mut log = LOGFONTW::default();
+            let read = unsafe {
+                GetObjectW(
+                    HGDIOBJ(handle as *mut core::ffi::c_void),
+                    size_of::<LOGFONTW>() as i32,
+                    Some(&mut log as *mut LOGFONTW as *mut core::ffi::c_void),
+                )
+            };
+            let face = String::from_utf16_lossy(
+                &log.lfFaceName[..log.lfFaceName.iter().position(|&c| c == 0).unwrap_or(0)],
+            );
+            let dc = unsafe { GetDC(None) };
+            let mem = unsafe { CreateCompatibleDC(Some(dc)) };
+            let old = unsafe { SelectObject(mem, HGDIOBJ(handle as *mut core::ffi::c_void)) };
+            let mut tm = TEXTMETRICW::default();
+            let _ = unsafe { GetTextMetricsW(mem, &mut tm) };
+            unsafe {
+                SelectObject(mem, old);
+                let _ = DeleteDC(mem);
+                let _ = ReleaseDC(None, dc);
+            }
+            println!(
+                "{label} font: read={read} face={face} lfHeight={} lfWidth={} lfWeight={} charset={} italic={} -> tmAve={} tmHeight={} tmAscent={} tmDescent={} tmInternalLeading={}",
+                log.lfHeight,
+                log.lfWidth,
+                log.lfWeight,
+                log.lfCharSet.0,
+                log.lfItalic,
+                tm.tmAveCharWidth,
+                tm.tmHeight,
+                tm.tmAscent,
+                tm.tmDescent,
+                tm.tmInternalLeading
+            );
+            let space = geometry(!hints, detail, names.len(), design.height);
+            println!(
+                "{label}: dpi={} dlg_outer={}x{} dlg_client={}x{} list_screen=({},{})-({},{}) = {}x{} item_height={height} state_row_height={} design_height={} design_list={:?}",
+                unsafe { GetDpiForWindow(dialog) },
+                outer.right - outer.left,
+                outer.bottom - outer.top,
+                inner.right,
+                inner.bottom,
+                lr.left,
+                lr.top,
+                lr.right,
+                lr.bottom,
+                lr.right - lr.left,
+                lr.bottom - lr.top,
+                state.metrics.height,
+                space.height,
+                space.list,
+            );
+            unsafe { DestroyWindow(dialog) }?;
+            pump();
+        }
+        Ok(())
+    }
+
+    /// 单行批次在 96 DPI 下的行高档位，够把布局判据跑一遍。
+    const TEST_ROW: i32 = 29;
+
+    /// 本轮判据一：列表高度按可见行数算，`min(行数, 上限) × 行高 + 上下内边距`。
+    /// 三行必须远短于两万行；行数超过上限才钉在上限高度、由滚动条接手。
+    #[test]
+    fn list_height_follows_the_visible_row_count() {
+        let row = TEST_ROW;
+        let cap = visible_row_cap(row, 96);
+        assert_eq!(cap, 8, "240 DIP 上限 / 29 DIP 行高 = 8 行");
+        // 全程按 i32 算：list_height 的返回就是 i32，混进 usize 只会逼出一堆转换。
+        for rows in [1i32, 2, 3, 5, 8, 9, 12, 20_000] {
+            let rows_usize = usize::try_from(rows).unwrap();
+            let visible = rows.min(cap);
+            let want = visible * row + LIST_PAD_Y * 2;
+            // 不能筛的列表（最近文件夹）没有空态下限，就是公式本身。
+            assert_eq!(
+                list_height(rows_usize, row, false, 96),
+                want.max(if rows == 0 {
+                    NOTICE_MIN_BODY + LIST_PAD_Y * 2
+                } else {
+                    0
+                }),
+                "{rows} 行的列表高度不是按行数算的"
+            );
+            // 能筛的列表随时可能筛到 0 条，行区有空态那一组的下限。
+            assert_eq!(
+                list_height(rows_usize, row, true, 96),
+                want.max(NOTICE_MIN_BODY + LIST_PAD_Y * 2)
+            );
+        }
+        let few = list_height(3, row, true, 96);
+        let many = list_height(20_000, row, true, 96);
+        assert!(
+            few * 2 < many,
+            "三行 ({few}) 的高度必须远小于两万行 ({many})"
+        );
+        // 行高随 DPI 放大，上限行数就跟着变少——同一份判据在两种口径下都成立。
+        assert_eq!(
+            list_height(3, row, false, 96) * 2,
+            list_height(3, row * 2, false, 192),
+            "192 DPI 下同一批行应该正好放大一档"
+        );
+        // 双行批次（最近文件夹）行高更大，钉住的行数更少。
+        assert!(visible_row_cap(44, 96) < visible_row_cap(row, 96));
+    }
+
+    /// 本轮判据二：「当前」标记与文件名同基线。两款字体 ascent 不同，同顶边不等于同基线，
+    /// 所以标记顶边按 ascent 差折算，两条基线之差必须为 0（判据线是 ≤ 2 px）。
+    #[test]
+    fn current_marker_sits_on_the_name_baseline() {
+        for (name_line, name_ascent, hint_line, hint_ascent) in [
+            (15, 12, 13, 10),
+            (20, 16, 17, 14),
+            (30, 24, 26, 21),
+            (12, 10, 9, 8),
+        ] {
+            let metrics = RowMetrics {
+                name_line,
+                hint_line,
+                name_ascent,
+                hint_ascent,
+                gap: HINT_GAP,
+                height: name_line + HINT_GAP + hint_line + ROW_PAD_Y * 2,
+            };
+            for has_hint in [false, true] {
+                let boxes = row_boxes(&metrics, 40, metrics.height, has_hint);
+                let name_baseline = boxes.name_top + metrics.name_ascent;
+                let marker_baseline = boxes.marker_top + metrics.hint_ascent;
+                assert_eq!(
+                    (name_baseline - marker_baseline).abs(),
+                    0,
+                    "行高 {name_line}/{hint_line} 双行={has_hint} 时基线差 {name_baseline} vs {marker_baseline}"
+                );
+                // 标记不许顶出这一行。
+                assert!(
+                    boxes.marker_top >= 40 && boxes.marker_top + hint_line <= 40 + metrics.height
+                );
+                // 单行批次里文字要居中。整数除法在余数为奇数时必然上 14 下 15，
+                // 所以判据是"偏差不超过 1 px"，写死相等是在断一个做不到的事。
+                if !has_hint {
+                    let above = boxes.name_top - 40;
+                    let below = 40 + metrics.height - (boxes.name_top + name_line);
+                    assert!(
+                        (above - below).abs() <= 1,
+                        "行高 {name_line}/{hint_line} 单行居中偏了：上 {above} 下 {below}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// 本轮判据三：筛选框上面有标签，且标签在框之上、框在列表之上。
+    #[test]
+    fn filter_label_sits_above_the_filter_box() {
+        let space = geometry(true, true, 3, TEST_ROW);
+        assert!(space.filter_label[1] < space.edit[1]);
+        assert!(space.edit[1] + space.edit[3] <= space.list[1]);
+        assert!(!p(PageKey::JumpFilterLabel).trim().is_empty());
+        with_locale(Locale::En, || {
+            assert!(!p(PageKey::JumpFilterLabel).trim().is_empty());
+        });
+    }
 
     fn entries(names: &[&str]) -> Vec<ChoiceEntry> {
         names
@@ -1665,23 +2655,46 @@ mod tests {
 
     #[test]
     fn layout_keeps_every_part_inside_the_dialog() {
+        let ruler = Ruler::new();
         for search in [true, false] {
-            let space = geometry(search);
-            assert!(space.width <= 440, "外壳宽度贴着设计稿的 436");
-            assert!(space.list[1] + space.list[3] <= space.detail_label[1]);
-            assert!(space.detail_label[1] + space.detail_label[3] <= space.count[1]);
-            assert!(space.open[1] + 26 <= space.height);
-            assert!(space.cancel[0] > space.open[0] + 26, "取消在打开右边");
-            assert!(
-                space.count[0] + space.count[2] < space.open[0],
-                "计数行不与按钮重叠"
-            );
-            assert!(dlu(space.open[2]) >= 40, "按钮宽度换算后不能塌成 0");
-            // dlu 是向下取整的换算，允许 1 DLU 的舍入误差（3 档里少 2 档）。
-            assert!(
-                dlu(space.width) * 3 + 2 >= (space.width as u16) * 2,
-                "宽度换算的误差不得超过 1 DLU"
-            );
+            for detail in [true, false] {
+                let space = geometry(search, detail, 3, TEST_ROW);
+                assert!(space.width <= 440, "外壳宽度贴着设计稿的 436");
+                assert!(space.open[1] + 24 <= space.height, "按钮不顶出对话框");
+                assert!(space.cancel[0] > space.open[0] + 24, "取消在打开右边");
+                assert!(
+                    space.count[0] + space.count[2] < space.open[0],
+                    "计数行不与按钮重叠"
+                );
+                assert!(
+                    space.list[1] + space.list[3] <= space.count[1],
+                    "列表不压计数行"
+                );
+                if detail {
+                    assert!(space.list[1] + space.list[3] <= space.detail_label[1]);
+                    assert!(space.detail_label[1] + space.detail_label[3] <= space.count[1]);
+                } else {
+                    // 没有长名条目就不预留详情带：底部只留一条呼吸间距，不留一整行空白。
+                    let gap = space.count[1] - (space.list[1] + space.list[3]);
+                    assert!(gap <= 20, "无详情带时底部空了 {gap} 像素");
+                }
+                assert!(ruler.dlu_x(space.open[2]) >= 40, "按钮宽度换算后不能塌成 0");
+                // 换算回设计像素的误差不得超过一个基准单位：写死 1.5 像素一档时纵向差 4 成。
+                let back_x = i32::from(ruler.dlu_x(space.width)) * ruler.base_x / 4;
+                let back_y = i32::from(ruler.dlu_y(space.height)) * ruler.base_y / 8;
+                assert!(
+                    (back_x - space.width).abs() <= ruler.base_x,
+                    "横向换算偏 {} 像素（基准 {}",
+                    (back_x - space.width).abs(),
+                    ruler.base_x
+                );
+                assert!(
+                    (back_y - space.height).abs() <= ruler.base_y,
+                    "纵向换算偏 {} 像素（基准 {}",
+                    (back_y - space.height).abs(),
+                    ruler.base_y
+                );
+            }
         }
     }
 
@@ -1732,7 +2745,13 @@ mod tests {
             empty: None,
             count_template: PageKey::JumpTotal,
         };
-        let state = State::new(HWND::default(), &request, palette);
+        let state = State::new(
+            HWND::default(),
+            &request,
+            palette,
+            needs_detail(request.entries),
+            has_hint_line(request.entries),
+        );
         assert!(
             state.strings_mode,
             "12 行的最近文件夹必须保留 LBS_HASSTRINGS"
@@ -1746,7 +2765,7 @@ mod tests {
         // 默认焦点判据：跳转 = 筛选框，最近 = 列表。这里钉住入参组合，真正的 SetFocus
         // 由 `initialize` 走，实测在本模块的对话框上（见 probe 与手工验收）。
         for search in [true, false] {
-            let space = geometry(search);
+            let space = geometry(search, true, 3, TEST_ROW);
             let edit_first = space.edit[1] < space.list[1];
             assert_eq!(edit_first, search, "筛选框必须排在列表前面");
         }
@@ -1800,11 +2819,25 @@ mod tests {
         };
         let opened = Instant::now();
         let appearance = SystemAppearance::query().resolve(Preferences::load().theme);
-        let mut state = State::new(HWND::default(), &request, appearance.palette);
+        let mut state = State::new(
+            HWND::default(),
+            &request,
+            appearance.palette,
+            needs_detail(request.entries),
+            has_hint_line(request.entries),
+        );
         let built = opened.elapsed();
         assert!(!state.strings_mode, "两万行必须走虚拟化");
         assert_eq!(state.keys.len(), total);
-        let template = build_template(&request, state.strings_mode);
+        let ruler = Ruler::new();
+        let design = ruler.design_rows(has_hint_line(request.entries));
+        let template = build_template(
+            &request,
+            state.strings_mode,
+            needs_detail(request.entries),
+            design.height,
+            &ruler,
+        );
         // SAFETY: 状态由本测试的栈帧持有，窗口在函数末尾销毁；owner 为空句柄，
         // 本探针不走 EndDialog，只走 DestroyWindow。
         let dialog = unsafe {

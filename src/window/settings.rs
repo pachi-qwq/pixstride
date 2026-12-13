@@ -727,6 +727,13 @@ const THEMED_CONTROL_IDS: &[u16] = &[
     CLOSE_ID,
     THEME_COMBO,
     LANGUAGE_COMBO,
+    // 四颗浏览页复选框以前不在这里，深色档下它们的文字是 uxtheme 按浅色画的深灰，
+    // 压在深色对话框底上几乎读不出来（用户实拍）。`SetWindowTheme` 管得住 BUTTON 的
+    // 字色；`WM_CTLCOLORBTN` 改不了主题画的字，加那条属于假修。
+    PREF_REMEMBER,
+    PREF_NATIVE,
+    PREF_NEAREST,
+    PREF_RECYCLE,
     INPUT_BUTTON,
     ASSOC_LIST,
     FILTER_OTHER,
@@ -2073,6 +2080,47 @@ mod tests {
             classify(None, Some("Pixstride"), false),
             OwnerState::Pixstride
         );
+    }
+
+    /// 每一颗会自己画字的按钮/列表/下拉都必须在受主题清单里。
+    ///
+    /// 这条是被真实事故逼出来的：浏览页四颗复选框以前不在清单里，深色档下它们的文字由
+    /// uxtheme 按浅色画成深灰，压在深色对话框底上几乎读不出来——用户实拍才发现。
+    /// 清单完整性写成断言，是为了以后**新增控件时漏加**会当场红，而不是等下一轮截图。
+    #[test]
+    fn every_self_themed_control_is_in_the_themed_list() {
+        // 会自画字或自画底的控件。纯文本 STATIC 不吃主题（字色走 HINT_IDS / WM_CTLCOLORSTATIC），
+        // 所以不在这里，别把它混进来凑数。
+        let needs_theme: &[u16] = &[
+            NAV_ID,
+            CLOSE_ID,
+            THEME_COMBO,
+            LANGUAGE_COMBO,
+            PREF_REMEMBER,
+            PREF_NATIVE,
+            PREF_NEAREST,
+            PREF_RECYCLE,
+            INPUT_BUTTON,
+            ASSOC_LIST,
+            FILTER_OTHER,
+            CONFIRM_WINDOWS,
+            REQUERY,
+            EXPLORER_ADD,
+            EXPLORER_REMOVE,
+        ];
+        for id in needs_theme {
+            assert!(
+                THEMED_CONTROL_IDS.contains(id),
+                "控件 {id} 会自画字/底，却不在 THEMED_CONTROL_IDS 里 —— 深色档下它会用浅色字色"
+            );
+        }
+        // 反向也钉：清单里不许出现不存在的号（漏删会让 refresh 静默少贴一个窗口）。
+        for id in THEMED_CONTROL_IDS {
+            assert!(
+                needs_theme.contains(id),
+                "THEMED_CONTROL_IDS 里的 {id} 不在已知控件表里，检查是不是漏删或写错号"
+            );
+        }
     }
 
     /// 11 个后缀必须与 `ASSOCIATION_EXTENSIONS` 一一对应：漏一个、多一个、换序都算红。
