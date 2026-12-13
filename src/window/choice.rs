@@ -187,7 +187,14 @@ pub(crate) fn choose(owner: HWND, request: &ChoiceList<'_>) -> Result<Option<usi
     // 用列表控件实际在用的字体再量一次，并把行区落位到实测像素。
     let design = ruler.design_rows(two_line);
     let mut state = State::new(owner, request, appearance.palette, detail, two_line);
-    let template = build_template(request, state.strings_mode, detail, design.height, &ruler);
+    let template = build_template(
+        request,
+        state.strings_mode,
+        detail,
+        design.height,
+        design.hint_line,
+        &ruler,
+    );
     // SAFETY: owner 由当前消息循环持有。模态调用返回之前，state 与它借用的 request 都活在
     // 本栈帧上；指针只交给本线程的对话框过程读取，不外传、不留到 run 之后。
     let value = unsafe {
@@ -400,12 +407,14 @@ fn list_height(rows: usize, row_height: i32, filterable: bool, dpi: i32) -> i32 
 
 /// 对话框布局。`detail` = 这一批条目里有没有需要「完整名称 / 完整路径」那一行；
 /// `rows` / `row_height` 决定列表行区，窗口高度由它推出来，不再写死。
-fn geometry(search: bool, detail: bool, rows: usize, row_height: i32) -> Geometry {
+fn geometry(search: bool, detail: bool, rows: usize, row_height: i32, label_line: i32) -> Geometry {
     let width = 436;
     let margin = 16;
     let inner = width - margin * 2;
     let top = 14;
-    let label_height = 15;
+    // 标签高度用现量的字体行高，不写死。这里以前是常量 15 DIP，而标签吃的是小号字体：
+    // 15 装不下它的 tmHeight，底部被切掉一两像素，实拍看起来就是"字挤在一起"。
+    let label_height = label_line.max(12);
     let edit_height = 26;
     let list_box_height = list_height(rows, row_height, search, 96);
     let list_top = top
@@ -622,9 +631,16 @@ fn build_template(
     strings_mode: bool,
     detail: bool,
     row_height: i32,
+    label_line: i32,
     ruler: &Ruler,
 ) -> DialogTemplate {
-    let space = geometry(request.search, detail, request.entries.len(), row_height);
+    let space = geometry(
+        request.search,
+        detail,
+        request.entries.len(),
+        row_height,
+        label_line,
+    );
     let mut template = DialogTemplate::new(
         request.title,
         ruler.dlu_x(space.width),
@@ -2191,8 +2207,14 @@ mod tests {
                 detail,
                 two_line,
             );
-            let template =
-                build_template(&request, state.strings_mode, detail, design.height, &ruler);
+            let template = build_template(
+                &request,
+                state.strings_mode,
+                detail,
+                design.height,
+                design.hint_line,
+                &ruler,
+            );
             let dialog = unsafe {
                 template.create_hidden(
                     Some(dialog_proc),
@@ -2247,7 +2269,7 @@ mod tests {
                 tm.tmDescent,
                 tm.tmInternalLeading
             );
-            let space = geometry(!hints, detail, names.len(), design.height);
+            let space = geometry(!hints, detail, names.len(), design.height, design.hint_line);
             println!(
                 "{label}: dpi={} dlg_outer={}x{} dlg_client={}x{} list_screen=({},{})-({},{}) = {}x{} item_height={height} state_row_height={} design_height={} design_list={:?}",
                 unsafe { GetDpiForWindow(dialog) },
@@ -2273,6 +2295,8 @@ mod tests {
 
     /// 单行批次在 96 DPI 下的行高档位，够把布局判据跑一遍。
     const TEST_ROW: i32 = 29;
+    /// 小号标签字体的行高档位（29 的 6/7，与 hint 字体同源）。
+    const TEST_HINT: i32 = 25;
 
     /// 本轮判据一：列表高度按可见行数算，`min(行数, 上限) × 行高 + 上下内边距`。
     /// 三行必须远短于两万行；行数超过上限才钉在上限高度、由滚动条接手。
@@ -2366,13 +2390,26 @@ mod tests {
     /// 本轮判据三：筛选框上面有标签，且标签在框之上、框在列表之上。
     #[test]
     fn filter_label_sits_above_the_filter_box() {
-        let space = geometry(true, true, 3, TEST_ROW);
+        let space = geometry(true, true, 3, TEST_ROW, TEST_HINT);
         assert!(space.filter_label[1] < space.edit[1]);
         assert!(space.edit[1] + space.edit[3] <= space.list[1]);
         assert!(!p(PageKey::JumpFilterLabel).trim().is_empty());
         with_locale(Locale::En, || {
             assert!(!p(PageKey::JumpFilterLabel).trim().is_empty());
         });
+        // 标签高度必须跟着字体行高走。这里以前是常量 15 DIP，而标签吃小号字体，
+        // 15 装不下 tmHeight，底部被切掉一两像素——实拍看起来就是"字挤在一起"。
+        // 断言两个不同行高算出两个不同标签高，任何退回写死的改法都会当场红。
+        let tall = geometry(true, true, 3, TEST_ROW, 34).filter_label[3];
+        let short = geometry(true, true, 3, TEST_ROW, 18).filter_label[3];
+        assert!(
+            tall > short,
+            "标签高度没随字体行高变化（34 档得 {tall}，18 档得 {short}）—— 又写死了？"
+        );
+        assert!(
+            tall >= 34 && short >= 18,
+            "标签高度小于字体行高，文字会被切：{tall} / {short}"
+        );
     }
 
     fn entries(names: &[&str]) -> Vec<ChoiceEntry> {
@@ -2658,7 +2695,7 @@ mod tests {
         let ruler = Ruler::new();
         for search in [true, false] {
             for detail in [true, false] {
-                let space = geometry(search, detail, 3, TEST_ROW);
+                let space = geometry(search, detail, 3, TEST_ROW, TEST_HINT);
                 assert!(space.width <= 440, "外壳宽度贴着设计稿的 436");
                 assert!(space.open[1] + 24 <= space.height, "按钮不顶出对话框");
                 assert!(space.cancel[0] > space.open[0] + 24, "取消在打开右边");
@@ -2765,7 +2802,7 @@ mod tests {
         // 默认焦点判据：跳转 = 筛选框，最近 = 列表。这里钉住入参组合，真正的 SetFocus
         // 由 `initialize` 走，实测在本模块的对话框上（见 probe 与手工验收）。
         for search in [true, false] {
-            let space = geometry(search, true, 3, TEST_ROW);
+            let space = geometry(search, true, 3, TEST_ROW, TEST_HINT);
             let edit_first = space.edit[1] < space.list[1];
             assert_eq!(edit_first, search, "筛选框必须排在列表前面");
         }
@@ -2836,6 +2873,7 @@ mod tests {
             state.strings_mode,
             needs_detail(request.entries),
             design.height,
+            design.hint_line,
             &ruler,
         );
         // SAFETY: 状态由本测试的栈帧持有，窗口在函数末尾销毁；owner 为空句柄，
