@@ -4,6 +4,7 @@ mod associations;
 pub(crate) mod boundary;
 pub(crate) mod choice;
 mod dialog_template;
+pub(crate) mod font;
 pub(crate) mod fullscreen;
 pub(crate) mod info;
 pub(crate) mod input_bindings;
