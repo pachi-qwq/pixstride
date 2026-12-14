@@ -1500,13 +1500,12 @@ fn centered_over(owner: HWND, work: Option<RECT>, width: i32, height: i32) -> Op
             rect.left + ((rect.right - rect.left) - width) / 2,
             rect.top + ((rect.bottom - rect.top) - height) / 2,
         )
-    } else if let Some(rc) = work {
+    } else {
+        let rc = work?;
         (
             rc.left + ((rc.right - rc.left) - width) / 2,
             rc.top + ((rc.bottom - rc.top) - height) / 2,
         )
-    } else {
-        return None;
     };
     if let Some(rc) = work {
         let max_x = (rc.right - width).max(rc.left);
