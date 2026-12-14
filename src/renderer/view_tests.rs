@@ -23,6 +23,48 @@ impl Drop for Window {
 }
 
 #[test]
+#[ignore = "Windows Release：回读无图片启动时的实际画布"]
+fn release_empty_startup_gpu_pixels() -> Result<()> {
+    // SAFETY: 系统 STATIC 类无外部指针；窗口由本线程创建并保持隐藏，且晚于 Renderer 析构。
+    let window = Window(unsafe {
+        CreateWindowExW(
+            Default::default(),
+            w!("STATIC"),
+            w!("empty startup"),
+            windows::Win32::UI::WindowsAndMessaging::WS_POPUP,
+            0,
+            0,
+            128,
+            96,
+            None,
+            None,
+            None,
+            None,
+        )
+    }?);
+    let (shared, _wake) = crate::app::tests::test_shared()?;
+    shared.resize(128, 96);
+    let renderer = Renderer::new(window.0, &shared, Instant::now())?;
+    renderer.draw_content(&shared.current_snapshot())?;
+    let pixels = renderer.target_pixels()?;
+    assert_eq!(pixels.len(), 128 * 96 * 4);
+    let mut light_pixels = 0;
+    for (index, pixel) in pixels.chunks_exact(4).enumerate() {
+        let x = index % 128;
+        let y = index / 128;
+        let gray = crate::checker::byte_at(x as f32 + 0.5, y as f32 + 0.5);
+        assert_eq!(pixel, [gray, gray, gray, 255], "空窗像素 ({x}, {y})");
+        light_pixels += usize::from(gray == crate::checker::CHECKER_LIGHT_BYTE);
+    }
+    assert!(light_pixels > 0 && light_pixels < pixels.len() / 4);
+    println!(
+        "EMPTY_STARTUP pixels={} light_pixels={light_pixels}",
+        pixels.len() / 4
+    );
+    Ok(())
+}
+
+#[test]
 #[ignore = "Windows Release：过期帧取消后保留已取得的 DXGI 准入，工作通知仍优先"]
 fn release_frame_admission_survives_stale_selection() -> Result<()> {
     use windows::Win32::{
@@ -100,10 +142,11 @@ fn compare(
     client: (u32, u32),
     scale: f64,
     offset: (f64, f64),
+    cell_px: u32,
 ) -> CheckerStats {
     // 参考公式不调用 ViewTransform，也不读取 GPU 常量作为预期；scale/offset 由用例表手写给出，
     // 只用于算图像矩形在哪。背景是 `crate::checker` 的 CPU 棋盘：与 `PSChecker` 同公式、同 f32
-    // 量化，只取决于屏幕像素坐标，因此 `offset` 根本不进背景的期望值。
+    // 量化，只取决于屏幕像素坐标与当前显示器的棋盘格宽，因此 `offset` 根本不进背景的期望值。
     let mut stats = CheckerStats::default();
     for y in 0..client.1 {
         for x in 0..client.0 {
@@ -113,7 +156,7 @@ fn compare(
             let inside = u >= 0.0 && v >= 0.0 && u < f64::from(size.0) && v < f64::from(size.1);
             // 背景按屏幕像素中心取格。图像矩形之外没有任何混合，回读必须与棋盘逐位相同；
             // 兜底清屏色只有暗格，因此亮格出现即证明背景 quad 真的画上了。
-            let byte = crate::checker::byte_at(x as f32 + 0.5, y as f32 + 0.5);
+            let byte = crate::checker::byte_at_cell(x as f32 + 0.5, y as f32 + 0.5, cell_px);
             if !inside {
                 let pixel = &actual[((y * client.0 + x) * 4) as usize..][..4];
                 assert_eq!(
@@ -288,7 +331,15 @@ fn release_view_transform_gpu_pixels() -> Result<()> {
         r.draw_content(&s)?;
         let actual = r.target_pixels()?;
         assert_eq!(actual.len(), client.0 as usize * client.1 as usize * 4);
-        let stats = compare(&actual, &image.pixels, (8, 6), client, scale, offset);
+        let stats = compare(
+            &actual,
+            &image.pixels,
+            (8, 6),
+            client,
+            scale,
+            offset,
+            s.checker_cell_px,
+        );
         checker.absorb(stats);
         assert_eq!(r.image_cache[&image.source].0.as_raw(), srv);
         assert_eq!(r.gpu_cache_bytes, 8 * 6 * 4);
@@ -344,6 +395,7 @@ fn release_view_transform_gpu_pixels() -> Result<()> {
             (20, 16),
             3.0,
             (5.0, 1.0),
+            s.checker_cell_px,
         );
         checker.absorb(stats);
         assert_eq!(shared.image_generation(), 2);
@@ -480,6 +532,7 @@ fn release_fullscreen_gpu_pixels() -> Result<()> {
                 size,
                 scale,
                 (center.0 - scale + s.pan.0, center.1 - scale + s.pan.1),
+                s.checker_cell_px,
             );
             checker.absorb(stats);
             checked += u64::from(size.0) * u64::from(size.1);
@@ -757,8 +810,32 @@ fn release_checker_background_gpu_pixels() -> Result<()> {
     // 原 (c) 段“负相位坐标按 floor 取格”在这里删除：屏幕像素中心恒为非负，GPU 路径已经不可能
     // 出现负坐标，这条判据失去可观测对象（P08-F 时代 offset 会让相位坐标变负）。公式本身的
     // 完备性留在 `checker::tests::negative_coordinates_keep_floor_semantics`。
+    // (e) 自适应格宽验证：模拟 4K @ 175% 屏对应的 60 px 格宽，确认 GPU 回读与 CPU 参考
+    // `byte_at_cell(..., 60)` 逐位一致且横纵游程确为 60 物理像素（缩放平移仍不改格宽与相位）。
+    let cell_4k = crate::checker::cell_px_for_screen(3840, 2160, 168);
+    assert_eq!(cell_4k, 60);
+    shared.set_checker_cell_px(cell_4k);
+    let shot_4k = shot(&mut r, client, 1.5, (23.0, -17.0))?;
+    for y in 0..client.1 {
+        for x in 0..client.0 {
+            let expected = crate::checker::byte_at_cell(x as f32 + 0.5, y as f32 + 0.5, cell_4k);
+            assert_eq!(
+                px(&shot_4k, client.0, x, y),
+                [expected, expected, expected, 255],
+                "4K 格宽 {cell_4k}px 下棋盘像素不符 pixel=({x},{y})"
+            );
+        }
+    }
+    let runs_4k = runs(&shot_4k, client.0, 10);
+    assert_eq!(runs_4k[0], cell_4k as usize);
+    let shot_4k_panned = shot(&mut r, client, 2.0, (91.0, 44.0))?;
+    assert_eq!(
+        shot_4k, shot_4k_panned,
+        "自适应格宽 {cell_4k}px 下平移/缩放不应改变棋盘像素"
+    );
+
     println!(
-        "CHECKER GPU viewport={}x{} exact_pixels={} light_cells={} dark_cells={} cell_screen_px_measured={} row_runs={row_runs:?} column_runs={base_column_runs:?} pan_invariant=[{}] zoom2_pan32_identical=true resize_overlap_identical=true resize_runs={small_runs:?}",
+        "CHECKER GPU viewport={}x{} exact_pixels={} light_cells={} dark_cells={} cell_screen_px_measured={} row_runs={row_runs:?} column_runs={base_column_runs:?} pan_invariant=[{}] zoom2_pan32_identical=true resize_overlap_identical=true resize_runs={small_runs:?} adaptive_4k_cell_px={cell_4k} adaptive_4k_runs={runs_4k:?}",
         client.0,
         client.1,
         client.0 as usize * client.1 as usize,

@@ -14,6 +14,9 @@ const MAX_PAN: f64 = 1e15;
 pub(crate) enum ViewMode {
     Fit,
     NativePixels,
+    FitLargeOnly,
+    FitWidth,
+    FitHeight,
 }
 
 /// 显示方向：只在视图层旋转/翻转，绝不改写磁盘文件，也不重新解码像素。
@@ -282,19 +285,28 @@ impl ViewTransform {
         }
         let image = (f64::from(display.0), f64::from(display.1));
         let client = (f64::from(client.0), f64::from(client.1));
+        let width_ratio = client.0 / image.0;
+        let height_ratio = client.1 / image.1;
+        let fit = width_ratio.min(height_ratio);
         let base = match mode {
-            ViewMode::Fit => (client.0 / image.0).min(client.1 / image.1),
+            ViewMode::Fit => fit,
             ViewMode::NativePixels => 1.0,
+            ViewMode::FitLargeOnly => fit.min(1.0),
+            ViewMode::FitWidth => width_ratio,
+            ViewMode::FitHeight => height_ratio,
         };
         let scale = base * zoom;
-        let center = match mode {
-            ViewMode::Fit => (client.0 * 0.5, client.1 * 0.5),
+        let native_alignment =
+            mode == ViewMode::NativePixels || (mode == ViewMode::FitLargeOnly && fit >= 1.0);
+        let center = if native_alignment {
             // 奇数像素余量留在右/下方。100%、Pan=0 时边界落在整数像素，
             // 避免把一个源像素的中心置于两个屏幕像素中心之间。
-            ViewMode::NativePixels => (
+            (
                 ((client.0 - image.0) * 0.5).floor() + image.0 * 0.5,
                 ((client.1 - image.1) * 0.5).floor() + image.1 * 0.5,
-            ),
+            )
+        } else {
+            (client.0 * 0.5, client.1 * 0.5)
         };
         Some(Self {
             source,
@@ -556,6 +568,46 @@ mod tests {
             "{a:?} != {b:?}"
         );
     }
+    #[test]
+    fn fit_large_only_preserves_small_pixels_and_fits_large_images() {
+        let small = (41, 31);
+        let client = (80, 60);
+        let native =
+            ViewTransform::new(small, client, ViewMode::NativePixels, 1.0, (0.0, 0.0)).unwrap();
+        let fit_small =
+            ViewTransform::new(small, client, ViewMode::FitLargeOnly, 1.0, (0.0, 0.0)).unwrap();
+        assert_eq!((fit_small.scale, fit_small.offset), (1.0, native.offset));
+        let large = (160, 80);
+        let fit_large =
+            ViewTransform::new(large, client, ViewMode::FitLargeOnly, 1.0, (0.0, 0.0)).unwrap();
+        assert_eq!((fit_large.scale, fit_large.offset), (0.5, (0.0, 10.0)));
+    }
+
+    #[test]
+    fn fit_width_and_height_use_rotated_display_dimensions() {
+        let rotated = ViewOrientation::from_exif(6).unwrap();
+        let width = ViewTransform::oriented(
+            (160, 80),
+            (100, 80),
+            ViewMode::FitWidth,
+            1.0,
+            (0.0, 0.0),
+            rotated,
+        )
+        .unwrap();
+        let height = ViewTransform::oriented(
+            (160, 80),
+            (100, 80),
+            ViewMode::FitHeight,
+            1.0,
+            (0.0, 0.0),
+            rotated,
+        )
+        .unwrap();
+        assert_eq!((width.scale, width.offset), (1.25, (0.0, -60.0)));
+        assert_eq!((height.scale, height.offset), (0.5, (30.0, 0.0)));
+    }
+
     #[test]
     fn fit_native_corners_and_oriented_dimensions() {
         let fit =

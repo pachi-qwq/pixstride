@@ -1,5 +1,7 @@
 //! 创建应用状态、启动渲染线程并运行 Win32 消息循环。
 
+pub(crate) mod reading;
+
 #[cfg(test)]
 #[path = "app/apng_tests.rs"]
 mod apng_tests;
@@ -43,7 +45,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use windows::Win32::{
-    Foundation::{CloseHandle, HANDLE, WAIT_EVENT, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT},
+    Foundation::{CloseHandle, HANDLE, HWND, WAIT_EVENT, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT},
     System::Threading::{CreateEventW, GetCurrentThreadId, INFINITE, SetEvent},
     UI::Controls::Dialogs::{
         CommDlgExtendedError, GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
@@ -51,29 +53,36 @@ use windows::Win32::{
     },
     UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
     UI::WindowsAndMessaging::{
-        DestroyWindow, DispatchMessageW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW,
-        QS_ALLINPUT, TranslateMessage, WM_QUIT,
+        DestroyWindow, DispatchMessageW, IsDialogMessageW, IsWindow, MSG,
+        MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT, TranslateMessage, WM_QUIT,
     },
     UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW, SetWindowTextW},
 };
 use windows::core::w;
 
 const IMAGE_WORKER_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+/// 真正慢于此阈值仍未上屏时，才显示标题栏与左下角紧凑加载提示；常规本地图与缓存命中全程零出现。
+const LOADING_NOTICE_DELAY: Duration = Duration::from_millis(400);
 
 use crate::{
     diagnostics::{self, Counter, ImageTaskTrace, Metric, Metrics},
+    i18n::{self, LanguageChoice},
     image::{
         DecodedImage, ImageBudget, SourceIdentity,
-        navigation::{ImageDirectory, absolute_path},
-        worker::{ImageLoader, LoaderMessage},
+        navigation::{
+            FolderDirection, ImageDirectory, RecentDirectories, SortKey, SortOrder, absolute_path,
+        },
+        worker::{ImageLoader, LoaderMessage, LocateImage, LocatedImage},
     },
-    renderer, window,
+    renderer,
+    settings::{Preference, Preferences},
+    view_transform::{MAX_ZOOM, MIN_ZOOM, ViewTransform},
+    window,
 };
 
 #[derive(Clone, Copy)]
 pub(crate) struct RenderSnapshot {
     pub(crate) sequence: u64,
-    pub(crate) texture_index: usize,
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) requested_at: Instant,
@@ -89,6 +98,8 @@ pub(crate) struct RenderSnapshot {
     /// 放大取样模式：false = 双线性（默认，与历史行为逐字节一致），true = 最近邻，用于逐像素查看。
     /// 这是显示偏好，**不随切图复位**：连续对比多张图的像素时不该被切图打断。
     pub(crate) nearest: bool,
+    /// 当前显示器分辨率与 DPI 选定的棋盘格宽（屏幕物理像素），仅随显示器/DPI 变化，与图片缩放平移无关。
+    pub(crate) checker_cell_px: u32,
 }
 
 pub(crate) use crate::view_transform::{ViewMode, ViewOrientation};
@@ -138,6 +149,8 @@ struct PendingState {
     // 连按不会累积出无界待办，也不会让同一按键被后续帧重复消费。
     animation_step: Option<FrameStep>,
     snapshot: RenderSnapshot,
+    lock_zoom: bool,
+    reading_page: bool,
     // 只描述已接受图片的像素源（尺寸与原生方向），不是目标选择；GIF 换帧不改变它。
     view_image: Option<Viewed>,
     // Ctrl+C 的取源。这里**只存 Weak**：CPU 缓存与渲染线程才是像素的持有者，
@@ -156,6 +169,8 @@ struct PendingState {
     // 选择代际、共享像素所有权、CPU 命中标记；最后一项只用于诊断，不是另一套版本号。
     image_update: Option<(u64, Arc<DecodedImage>, bool)>,
     large_request: Option<crate::large::worker::Request>,
+    /// 明确要求渲染线程解除当前显示图片并重画空棋盘（例如删空目录后）。
+    clear_image: bool,
     #[cfg(test)]
     clear_gpu_cache: bool,
     gpu_probe: Option<ResolvedSelection>,
@@ -178,6 +193,7 @@ pub(crate) struct PendingRenderWork {
     pub(crate) shutdown: bool,
     pub(crate) image: Option<(u64, Arc<DecodedImage>, bool)>,
     pub(crate) large_request: Option<crate::large::worker::Request>,
+    pub(crate) clear_image: bool,
     #[cfg(test)]
     pub(crate) clear_gpu_cache: bool,
     pub(crate) gpu_probe: Option<ResolvedSelection>,
@@ -422,6 +438,7 @@ impl Shared {
             shutdown: pending.shutdown,
             image: pending.image_update.take(),
             large_request: pending.large_request.take(),
+            clear_image: std::mem::take(&mut pending.clear_image),
             #[cfg(test)]
             clear_gpu_cache: std::mem::take(&mut pending.clear_gpu_cache),
             gpu_probe: pending.gpu_probe.take(),
@@ -481,6 +498,70 @@ impl Shared {
         }
     }
 
+    /// 当前显示器分辨率或 DPI 变化时更新棋盘格宽；数值未变时不触发重绘。
+    pub(crate) fn set_checker_cell_px(&self, cell_px: u32) {
+        let clamped = cell_px.clamp(
+            crate::checker::CHECKER_MIN_CELL_PX,
+            crate::checker::CHECKER_MAX_CELL_PX,
+        );
+        let changed = {
+            let mut pending = self.pending();
+            if pending.shutdown || pending.snapshot.checker_cell_px == clamped {
+                false
+            } else {
+                pending.snapshot.checker_cell_px = clamped;
+                pending.snapshot.sequence = pending.snapshot.sequence.wrapping_add(1);
+                pending.snapshot.requested_at = Instant::now();
+                pending.snapshot.request_origin = RequestOrigin::Paint;
+                pending.redraw = true;
+                true
+            }
+        };
+        if changed {
+            self.wake_render_thread();
+        }
+    }
+
+    /// 删空目录等明确回到无图态时调用：清掉所有在途/已接受图片与动画状态，
+    /// 通知渲染线程立刻清空当前展示引用并重绘空棋盘。
+    pub(crate) fn clear_image(&self) {
+        {
+            let mut pending = self.pending();
+            if pending.shutdown {
+                return;
+            }
+            pending.view_image = None;
+            pending.displayed = None;
+            pending.image_update = None;
+            pending.large_request = None;
+            pending.gpu_probe = None;
+            pending.preload_uploads.clear();
+            pending.cancel_preloads = true;
+            pending.progress_floor = None;
+            pending.animation_control = AnimationControl::default();
+            pending.animation_step = None;
+            pending.clear_image = true;
+            pending.snapshot.sequence = pending.snapshot.sequence.wrapping_add(1);
+            pending.snapshot.requested_at = Instant::now();
+            pending.snapshot.request_origin = RequestOrigin::Paint;
+            pending.redraw = true;
+        }
+        *self
+            .large_progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.clear_overview();
+        self.wake_render_thread();
+    }
+
+    /// 读取最近一次已成功 Present 的选择代际，供删除目标一致性核对与加载态收敛使用。
+    pub(crate) fn presented_generation(&self) -> u64 {
+        self.metrics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .presented_generation()
+    }
+
     /// 新候选不能覆盖已接受的更新代际，长按进度也必须落在当前方向的有效区间。
     pub(crate) fn can_present_image_generation(&self, generation: u64) -> bool {
         let pending = self.pending();
@@ -526,6 +607,11 @@ impl Shared {
             base,
         };
         if p.view_image != Some(viewed) {
+            let locked_scale = p
+                .lock_zoom
+                .then(|| view_transform(&p))
+                .flatten()
+                .map(|view| view.scale);
             p.view_image = Some(viewed);
             p.snapshot.zoom = 1.0;
             p.snapshot.pan = (0.0, 0.0);
@@ -533,6 +619,12 @@ impl Shared {
             // 恒等仍是静态路径的复位落点（它的 base 恒为 IDENTITY），所以普通图片行为逐字不变；
             // 带 EXIF 的超大 JPEG 因此一打开就是正着的，而不是先歪一下再等用户按键。
             p.snapshot.orientation = base;
+            if let (Some(scale), Some(new_view)) = (locked_scale, view_transform(&p)) {
+                p.snapshot.zoom = (scale / new_view.scale).clamp(MIN_ZOOM, MAX_ZOOM);
+            }
+            if p.reading_page {
+                align_reading_page(&mut p);
+            }
         }
         Some(p.snapshot)
     }
@@ -547,6 +639,17 @@ impl Shared {
         metrics.record_presented_generation(generation);
         if progress {
             metrics.increment(Counter::NavigationProgressPresented);
+        }
+        drop(metrics);
+        if !progress {
+            let event = *self
+                .ui_ready_event
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if event != 0 {
+                // SAFETY: UI 在渲染线程退出后才释放借出的通知事件。
+                let _ = unsafe { SetEvent(HANDLE(event as _)) };
+            }
         }
     }
 
@@ -616,6 +719,7 @@ impl Shared {
     /// 标题栏用它：静态路径的像素已烘焙，所以它就是纹理尺寸（与历史逐字一致）；瓦片路径按索引
     /// 里的 EXIF 方向换算，于是同一个 EXIF 6 的文件，两条路径报出同一个尺寸。用户按键**不**改它
     /// ——那是"这张图本身多大"，不是"现在屏幕横竖"。还没上图时返回 `None`。
+    #[cfg(test)]
     pub(crate) fn viewed_display_size(&self) -> Option<(u32, u32)> {
         let viewed = self.pending().view_image?;
         Some(viewed.base.display_size(viewed.source))
@@ -724,12 +828,19 @@ impl Shared {
     /// 对普通图片与历史逐字相同。
     pub(crate) fn reset_view(&self) {
         self.publish(RequestOrigin::KeyInput, |pending| {
-            pending.snapshot.view_mode = ViewMode::Fit;
+            pending.snapshot.view_mode = if pending.reading_page {
+                ViewMode::FitWidth
+            } else {
+                ViewMode::Fit
+            };
             pending.snapshot.zoom = 1.0;
             pending.snapshot.pan = (0.0, 0.0);
             pending.snapshot.orientation = pending
                 .view_image
                 .map_or(ViewOrientation::IDENTITY, |viewed| viewed.base);
+            if pending.reading_page {
+                align_reading_page(pending);
+            }
         });
     }
 
@@ -878,12 +989,6 @@ impl Shared {
         });
     }
 
-    pub(crate) fn select_texture(&self, texture_index: usize) -> std::time::Duration {
-        self.publish(RequestOrigin::KeyInput, |pending| {
-            pending.snapshot.texture_index = texture_index
-        })
-    }
-
     pub(crate) fn redraw(&self) {
         self.publish(RequestOrigin::Paint, |_| {});
     }
@@ -918,6 +1023,7 @@ impl Shared {
             pending.snapshot.sequence = pending.snapshot.sequence.wrapping_add(1);
             pending.snapshot.requested_at = requested_at;
             pending.snapshot.request_origin = RequestOrigin::ImageReady;
+            pending.clear_image = false;
             pending.image_update = Some((generation, image, cpu_cache_hit));
             pending.redraw = true;
         }
@@ -965,6 +1071,39 @@ impl Shared {
         unsafe {
             let _ = SetEvent(HANDLE(self.wake_event as _));
         }
+    }
+
+    fn image_geometry(&self, generation: u64) -> (Option<(u32, u32)>, Option<f64>) {
+        let pending = self.pending();
+        let Some(image) = pending
+            .view_image
+            .filter(|image| image.generation == generation)
+        else {
+            return (None, None);
+        };
+        (
+            Some(image.base.display_size(image.source)),
+            view_transform(&pending).map(|view| view.scale),
+        )
+    }
+
+    pub(crate) fn scroll_reading(&self, delta: f64) {
+        self.publish(RequestOrigin::KeyInput, |pending| {
+            let (Some(view), Some(image)) = (view_transform(pending), pending.view_image) else {
+                return;
+            };
+            let viewport = f64::from(pending.last_viewport.1);
+            let image_height =
+                f64::from(pending.snapshot.orientation.display_size(image.source).1) * view.scale;
+            if image_height > viewport {
+                let top = (view.offset.1 + delta).clamp(viewport - image_height, 0.0);
+                pending.snapshot.pan.1 += top - view.offset.1;
+            }
+        });
+    }
+
+    pub(crate) fn zoom_locked(&self) -> bool {
+        self.pending().lock_zoom
     }
 
     pub(crate) fn set_view_mode(&self, mode: ViewMode) {
@@ -1069,6 +1208,17 @@ fn candidate_allowed(pending: &PendingState, generation: u64) -> bool {
 pub(crate) struct WindowContext {
     pub(crate) shared: Arc<Shared>,
     pub(crate) fullscreen: window::fullscreen::State,
+    pub(crate) preferences: Preferences,
+    pub(crate) reader: reading::ReadingState,
+    pub(crate) input: window::input_bindings::InputBindings,
+    /// 同一时刻只允许一个非模态窗口（图片信息）。这里存它的句柄，消息泵据此把键盘消息
+    /// 先交给对话框管理器处理，否则 Tab 键会在主窗口和它之间乱跳。
+    pub(crate) info_window: Option<HWND>,
+    /// 画布上的反馈层（空态 / 进度 / 播放 / 失败），由 `sync_feedback` 统一决定该显示哪一块。
+    pub(crate) notices: window::notice::Notices,
+    /// 待发的一次性失败卡。放进上下文而不是直接画，是为了让"显示反馈"只有一个入口，
+    /// 不会出现某条错误路径忘了刷卡片、或者卡片每帧重弹。
+    pub(crate) alert: Option<window::notice::Notice>,
     pub(crate) close_started: bool,
     pub(crate) drag_position: Option<(i32, i32)>,
     pub(crate) action: Option<WindowAction>,
@@ -1080,6 +1230,25 @@ pub(crate) struct WindowContext {
 pub(crate) enum WindowAction {
     ToggleAnimation,
     Open,
+    /// 设置：从菜单条、Alt+S 或画布上的入口打开**同一个**设置窗口。
+    OpenSettings,
+    FileAssociations,
+    SetExplorerOpenCommand(bool),
+    TogglePreference(Preference),
+    ConfigureInput,
+    SortBy(SortKey),
+    ReverseSort,
+    Folder(FolderDirection),
+    RecentFolders,
+    JumpToImage,
+    SetViewMode(ViewMode),
+    ToggleZoomLock,
+    ImageInfo,
+    Slideshow(Option<u32>),
+    SlideshowTick,
+    ReadingMode(reading::ReadingMode),
+    NavigateOnce(isize),
+    ContinueNavigation(isize),
     /// 拖放进来的单个路径：目录直接浏览，图片直接打开。
     OpenPath(PathBuf),
     Previous,
@@ -1119,7 +1288,37 @@ pub(crate) enum WindowAction {
     StopNavigation,
 }
 
+fn view_transform(pending: &PendingState) -> Option<ViewTransform> {
+    let snapshot = pending.snapshot;
+    ViewTransform::oriented(
+        pending.view_image?.source,
+        pending.last_viewport,
+        snapshot.view_mode,
+        snapshot.zoom,
+        snapshot.pan,
+        snapshot.orientation,
+    )
+}
+
+fn align_reading_page(pending: &mut PendingState) {
+    if let Some(view) = view_transform(pending) {
+        pending.snapshot.pan.1 -= view.offset.1.min(0.0);
+    }
+}
+
 impl WindowContext {
+    pub(crate) fn orient_input_action(&self, action: WindowAction) -> WindowAction {
+        if self.reader.mode != reading::ReadingMode::RightToLeft {
+            return action;
+        }
+        match action {
+            WindowAction::Next => WindowAction::Previous,
+            WindowAction::Previous => WindowAction::Next,
+            WindowAction::NavigateOnce(delta) => WindowAction::NavigateOnce(-delta),
+            _ => action,
+        }
+    }
+
     /// UI 在 WM_KEYUP 回调内立即关闭进度窗口，再交给消息循环更新 Worker 与松键诊断。
     pub(crate) fn navigation_key_released(&mut self, direction: isize, at: Instant) {
         if self.navigation.direction == Some(direction) {
@@ -1129,16 +1328,123 @@ impl WindowContext {
     }
 }
 
+/// 待出图阶段的等待状态：未越过 `LOADING_NOTICE_DELAY` 前 `revealed = false`，界面零提示；
+/// 越过阈值后 `revealed = true`，标题栏与左下角同步显示加载进度；连续切慢图期间沿用首次
+/// `since` 与 `revealed`，原地换文件名不闪烁；目标上屏、报错或取消时立刻清空。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LoadingWait {
+    since: Instant,
+    revealed: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum LoadingKind {
+    #[default]
+    Image,
+    ArchiveFirstPage,
+    ArchivePage,
+    Folder,
+}
+
 #[derive(Default)]
 struct UiNavigation {
     generation: u64,
     current_path: Option<PathBuf>,
     directory: Option<ImageDirectory>,
+    recent: RecentDirectories,
     pending_steps: i32,
     requested_at: Option<Instant>,
-    fallback: Option<(Option<PathBuf>, Option<ImageDirectory>)>,
+    fallback: Option<PreviousSelection>,
+    archive: Option<ArchiveSelection>,
+    archive_target: Option<usize>,
+    directory_order: Option<SortOrder>,
+    titled_generation: u64,
+    /// 最近一次写入「正在加载」标题栏对应的代际；已展示加载条期间再次切图靠它触发标题刷新。
+    loading_titled_generation: u64,
+    loading: Option<LoadingWait>,
+    /// 本次加载任务来源，用于区分首次读压缩包首帧、包内翻页、普通读图与目录定位。
+    loading_kind: LoadingKind,
+    /// 压缩包翻页或跨目录尚未换下 `current_path` 时，加载条优先显示此目标名。
+    pending_subject: Option<String>,
+    /// UI 线程持有的当前代际大图构建阶段，避免 `process_large_progress` 取走共享槽后进度卡读空。
+    large_stage: Option<(u64, crate::large::progress::Stage)>,
+    /// 每次独立失败提示的单调序号，供 `Notice::Alert` 区分同一错误文案的先后两次触发。
+    alert_sequence: u64,
     direction: Option<isize>,
     progress_floor: Option<u64>,
+}
+
+fn begin_loading_wait(navigation: &mut UiNavigation, now: Instant) {
+    navigation.loading.get_or_insert(LoadingWait {
+        since: now,
+        revealed: false,
+    });
+}
+
+fn clear_loading_wait(navigation: &mut UiNavigation) {
+    navigation.loading = None;
+    navigation.loading_kind = LoadingKind::Image;
+    navigation.loading_titled_generation = 0;
+    navigation.pending_subject = None;
+    navigation.large_stage = None;
+}
+
+fn loading_wait_timeout_ms(loading: Option<LoadingWait>, now: Instant) -> Option<u32> {
+    let wait = loading?;
+    if wait.revealed {
+        return None;
+    }
+    let due = wait.since + LOADING_NOTICE_DELAY;
+    Some(
+        due.saturating_duration_since(now)
+            .as_millis()
+            .clamp(1, u32::MAX as u128) as u32,
+    )
+}
+
+fn loading_subject(navigation: &UiNavigation) -> String {
+    if let Some(subject) = navigation.pending_subject.as_ref() {
+        return subject.clone();
+    }
+    // 压缩包解包完成后 `current_path` 是临时序号文件（如 0.png），这里回退读取压缩包条目原名。
+    if let Some(archive) = navigation.archive.as_ref() {
+        let index = navigation.archive_target.unwrap_or(archive.index);
+        if let Some(entry) = archive.reader.entries().get(index) {
+            return entry.name.clone();
+        }
+    }
+    navigation
+        .current_path
+        .as_ref()
+        .and_then(|path| path.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+struct PreviousSelection {
+    path: Option<PathBuf>,
+    directory: Option<ImageDirectory>,
+    archive: Option<ArchiveSelection>,
+}
+
+struct ArchiveSelection {
+    reader: crate::image::archive::ArchiveReader,
+    index: usize,
+    // Worker 及动画在打开文件期间依赖该路径继续有效。
+    _page: crate::image::archive::StagedPage,
+}
+
+impl UiNavigation {
+    fn preserve_selection(&mut self) {
+        if self.fallback.is_none() {
+            self.fallback = Some(PreviousSelection {
+                path: self.current_path.take(),
+                directory: self.directory.take(),
+                archive: self.archive.take(),
+            });
+        }
+        self.archive_target = None;
+    }
 }
 
 /// UI 独占的渲染唤醒事件；所有发布者停止且 Render Thread join 后才释放句柄。
@@ -1211,12 +1517,182 @@ fn run_render_worker(shared: &Shared, render: impl FnOnce() -> Result<()>) {
     shared.record_shutdown();
 }
 
+/// 把语言选项落到文案层。启动时与设置页改动共用这一条解析，避免出现「设置里选了 English
+/// 但下次启动又回到中文」这种两处解释不一致的情况。
+fn apply_language(choice: LanguageChoice) {
+    i18n::set_locale(match choice {
+        LanguageChoice::System => i18n::system_locale(),
+        LanguageChoice::ZhCn => i18n::Locale::ZhCn,
+        LanguageChoice::En => i18n::Locale::En,
+    });
+}
+
+/// 设置窗口关闭后，把窗口里的改动落到主窗口上：
+/// 1. 语言换了 → 重解析文案、重建菜单条、重发标题；
+/// 2. 启动视图 / 取样偏好换了 → 立刻发布新的渲染快照。
+fn apply_settings_outcome(
+    context: &mut WindowContext,
+    hwnd: windows::Win32::Foundation::HWND,
+    outcome: &window::settings::SettingsOutcome,
+) {
+    if outcome.language_changed {
+        apply_language(context.preferences.language);
+        if let Err(error) = window::rebuild_menu(context, hwnd) {
+            show_non_modal_error(
+                hwnd,
+                &crate::page_text::formatted(
+                    crate::page_text::PageKey::ErrorMenuRebuild,
+                    &[&format!("{error:#}")],
+                ),
+            );
+        }
+        if let Some(path) = context.navigation.current_path.clone() {
+            refresh_image_title(context, hwnd, &path);
+        }
+    }
+    if outcome.startup_view_changed {
+        window::cancel_drag(context);
+        context
+            .shared
+            .set_view_mode(context.preferences.startup_view);
+    }
+    if outcome.nearest_changed {
+        let nearest = context.preferences.nearest;
+        context
+            .shared
+            .publish(RequestOrigin::KeyInput, move |pending| {
+                pending.snapshot.nearest = nearest;
+            });
+    }
+    if outcome.info_file_default_changed {
+        reading::sync_info(context);
+    }
+}
+
+fn playback_notice(
+    has_image: bool,
+    has_animation: bool,
+    paused: bool,
+) -> Option<window::notice::Notice> {
+    if has_image && has_animation && paused {
+        // 帧号与总帧数故意留 0：`image::animation` 的有界流水线才是帧序号的唯一真值，
+        // UI 里再存一份就会在步进与连播之间漂移。notice 层收到 0 时不画读数。
+        return Some(window::notice::Notice::Playback {
+            paused: true,
+            frame: 0,
+            frames: 0,
+        });
+    }
+    None
+}
+
+/// 客户区左下角此刻该显示哪一块反馈。三类互斥，优先级固定：
+/// 失败提示 > 超阈值仍在等待的加载进度 > 动图暂停态控制条 > 无（画布保持干净）。
+///
+/// 无图启动与动图正常播放时均返回 `None`，绝不铺居中空态白卡或常驻播放条遮挡画面。
+fn desired_feedback(context: &WindowContext) -> Option<window::notice::Notice> {
+    if let Some(alert) = context.alert.clone() {
+        return Some(alert);
+    }
+    if let Some(progress) = in_flight_progress(context) {
+        return Some(progress);
+    }
+    playback_notice(
+        context.navigation.current_path.is_some(),
+        context.shared.animation_done_handle().is_some(),
+        context.shared.animation_paused(),
+    )
+}
+
+/// 真正达到延迟阈值仍在等待的读取/大图构建进度。
+/// 只有在 `loading` 已 `revealed == true` 时才会返回，彻底杜绝快图 0ms 弹出再瞬间消失。
+fn in_flight_progress(context: &WindowContext) -> Option<window::notice::Notice> {
+    use crate::large::progress::Stage;
+    use crate::page_text::PageKey as K;
+    use crate::window::notice::Notice;
+    if !context.navigation.loading.is_some_and(|wait| wait.revealed) {
+        return None;
+    }
+    let generation = context.navigation.generation;
+    let building = context
+        .navigation
+        .large_stage
+        .filter(|(known, stage)| *known == generation && !matches!(stage, Stage::Ready))
+        .map(|(_, stage)| stage);
+    let subject = loading_subject(&context.navigation);
+    if let Some(stage) = building {
+        let (heading, done, total, unit) = match stage {
+            Stage::Scanning { rows, total } => {
+                (K::StatusScanning, Some(rows), Some(total), K::UnitRows)
+            }
+            Stage::Checksumming { tiles, total } => (
+                K::StatusVerifying,
+                Some(tiles.min(u32::MAX as usize) as u32),
+                Some(total.min(u32::MAX as usize) as u32),
+                K::UnitTiles,
+            ),
+            Stage::Syncing => (K::StatusSyncing, None, None, K::UnitImages),
+            Stage::Reserving | Stage::Checking => (K::StatusWaitingDisk, None, None, K::UnitImages),
+            Stage::Publishing | Stage::Preview => (K::StatusReadingData, None, None, K::UnitImages),
+            Stage::Ready => return None,
+        };
+        return Some(Notice::Progress {
+            heading,
+            subject,
+            done,
+            total,
+            unit,
+        });
+    }
+    let heading = match context.navigation.loading_kind {
+        LoadingKind::ArchiveFirstPage => K::StatusFirstPage,
+        LoadingKind::ArchivePage => K::StatusArchivePage,
+        LoadingKind::Image | LoadingKind::Folder => K::StatusOpening,
+    };
+    Some(Notice::Progress {
+        heading,
+        subject,
+        done: None,
+        total: None,
+        unit: K::UnitImages,
+    })
+}
+
+/// 把反馈层刷成 `desired_feedback` 算出的样子。**所有状态变更点都只调这一个函数**，
+/// 这样不会出现"标题更新了、卡片还留着上一次"的两处真相。
+fn sync_feedback(context: &mut WindowContext, hwnd: windows::Win32::Foundation::HWND) {
+    // 信息窗口是非模态的，用户随时能关。句柄失效后必须清掉，否则 `info::show` 会试图
+    // 向一个已销毁的窗口发消息，"重新打开信息窗口"也会变成没反应。
+    if let Some(dialog) = context.info_window {
+        // SAFETY: IsWindow 只做句柄有效性判断，不解引用任何内存。
+        if !unsafe { IsWindow(Some(dialog)) }.as_bool() {
+            context.info_window = None;
+        }
+    }
+    let want = desired_feedback(context);
+    if let Err(error) = context.notices.sync(hwnd, want.as_ref()) {
+        // 反馈层自己坏了不能再盖住它本来要报的错，只留 stderr。
+        eprintln!("画布反馈层更新失败：{error:#}");
+    }
+}
+
+/// 模态对话框结束后的统一收尾：恢复动画时钟，并把键盘焦点明确还给画布。
+///
+/// 这两件事必须成对发生。只恢复动画会出现"对话框关了但焦点还在里面的按钮上，方向键不翻图"；
+/// 只设焦点会出现"对话框还开着，动画在背后继续跑"。所有对话框出口都走这里，
+/// 漏一处就是一个只有某条路径才复现的焦点 bug。
+fn end_dialog(context: &WindowContext, hwnd: windows::Win32::Foundation::HWND) {
+    context.shared.animation_dialog(false);
+    window::focus_canvas(hwnd);
+}
+
 pub(crate) fn run() -> Result<()> {
     // 冷启动探针在这里登记进程锚点；未配置 PIXSTRIDE_COLD_START_PROBE 时等价于 Instant::now()。
     let process_started = diagnostics::cold_start_begin(
         std::env::var_os(diagnostics::COLD_START_ENV).map(PathBuf::from),
     );
     diagnostics::cold_start_mark("process_start");
+    let preferences = Preferences::load();
     // SAFETY: 本进程在创建任何 HWND 前设置 Per-Monitor DPI Awareness，后续不会再次更改进程级 DPI 模式。
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
@@ -1231,22 +1707,24 @@ pub(crate) fn run() -> Result<()> {
 
     let initial_snapshot = RenderSnapshot {
         sequence: 0,
-        texture_index: 0,
         width: 0,
         height: 0,
         requested_at: process_started,
         request_origin: RequestOrigin::InitialWindowSize,
-        view_mode: ViewMode::Fit,
+        view_mode: preferences.startup_view,
         zoom: 1.0,
         pan: (0.0, 0.0),
         orientation: ViewOrientation::IDENTITY,
-        nearest: false,
+        nearest: preferences.nearest,
+        checker_cell_px: crate::checker::CHECKER_CELL_SCREEN_PX,
     };
     let shared = Arc::new(Shared {
         pending: Mutex::new(PendingState {
             animation_control: AnimationControl::default(),
             animation_step: None,
             snapshot: initial_snapshot,
+            lock_zoom: false,
+            reading_page: false,
             view_image: None,
             displayed: None,
             last_viewport: (0, 0),
@@ -1258,6 +1736,7 @@ pub(crate) fn run() -> Result<()> {
             shutdown_started: None,
             image_update: None,
             large_request: None,
+            clear_image: false,
             #[cfg(test)]
             clear_gpu_cache: false,
             gpu_probe: None,
@@ -1278,15 +1757,28 @@ pub(crate) fn run() -> Result<()> {
 
     let mut loader = ImageLoader::start(ImageBudget::default(), Arc::clone(&shared))?;
     shared.set_ui_ready_event(loader.ready_handle());
+    // 语言必须在建窗口之前定下来：窗口标题和菜单条标签都会直接读取当前语言。
+    apply_language(preferences.language);
     let mut context = Box::new(WindowContext {
         shared: Arc::clone(&shared),
         close_started: false,
         drag_position: None,
         fullscreen: Default::default(),
+        preferences,
+        reader: Default::default(),
+        input: window::input_bindings::InputBindings::load(),
+        info_window: None,
+        notices: Default::default(),
+        alert: None,
         action: None,
-        navigation: UiNavigation::default(),
+        navigation: UiNavigation {
+            recent: RecentDirectories::load(),
+            ..Default::default()
+        },
     });
     let hwnd = window::create_main_window(&mut context).context("创建 Win32 主窗口失败")?;
+    // 在渲染线程起跑前按当前显示器分辨率与 DPI 定好棋盘格宽，首帧即用正确尺寸。
+    window::sync_checker_cell_px(hwnd, &shared);
     let startup_elapsed = process_started.elapsed();
     shared.record(Metric::Startup, startup_elapsed);
     diagnostics::cold_start_mark("window_created");
@@ -1341,13 +1833,17 @@ pub(crate) fn run() -> Result<()> {
     let mut startup_argument_error = None;
     let has_extra_arguments = std::env::args_os().nth(2).is_some();
     if has_extra_arguments {
-        startup_argument_error = Some("Pixstride 一次只接受一个图片路径参数。".to_owned());
+        startup_argument_error =
+            Some(crate::page_text::p(crate::page_text::PageKey::ErrorStartupArgument).to_owned());
     }
     if let Some(path) = initial_argument.filter(|_| !has_extra_arguments) {
-        let opened = request_open(&mut context, &loader, hwnd, path);
+        let opened = request_open_target(&mut context, &loader, hwnd, path);
         diagnostics::cold_start_mark("open_requested");
         if let Err(error) = opened {
-            startup_argument_error = Some(format!("无法打开命令行图片：{error:#}"));
+            startup_argument_error = Some(crate::page_text::formatted(
+                crate::page_text::PageKey::ErrorCommandLineOpen,
+                &[&format!("{error:#}")],
+            ));
         }
     }
     if let Some(error) = startup_argument_error {
@@ -1401,8 +1897,9 @@ pub(crate) fn run() -> Result<()> {
         }
         let timeout = loader_shutdown_started
             .map(remaining_worker_shutdown_ms)
+            .or_else(|| loading_wait_timeout_ms(context.navigation.loading, Instant::now()))
             .unwrap_or(INFINITE);
-        // SAFETY: 事件句柄在所属线程停止前保持有效；运行时等待事件，关闭期只等待剩余宽限时间。
+        // SAFETY: 事件句柄在所属线程停止前保持有效；超时仅用于刷新加载提示或结束关闭宽限期。
         let result =
             unsafe { MsgWaitForMultipleObjects(Some(&handles), false, timeout, QS_ALLINPUT) };
         let signaled_target = if result.0 < WAIT_OBJECT_0.0 + handles.len() as u32 {
@@ -1433,6 +1930,9 @@ pub(crate) fn run() -> Result<()> {
             Some(WaitTarget::LoaderReady) => {
                 process_loader_messages(&mut context, &loader, hwnd);
                 process_gpu_probe_reply(&mut context, &loader, hwnd);
+                refresh_presented_title(&mut context, hwnd);
+                // 读取结果落地之后统一刷一次画布反馈（进度卡该出现还是该消失）。
+                sync_feedback(&mut context, hwnd);
             }
             Some(WaitTarget::LoaderDone) => {
                 loader_done = true;
@@ -1458,6 +1958,16 @@ pub(crate) fn run() -> Result<()> {
                         shared.request_shutdown();
                         continue;
                     }
+                    // 非模态窗口（图片信息）的消息要先过对话框管理器，否则 Tab / 方向键 /
+                    // 默认按钮都不生效——User32 只在模态循环里替我们做这件事。
+                    // 消息已被它消费时直接进下一轮，不能再 Translate/Dispatch 一次。
+                    if let Some(dialog) = context.info_window {
+                        // SAFETY: dialog 由本线程创建且仍在世（销毁时会被置回 None）；
+                        // message 是刚从本线程队列取出的消息。
+                        if unsafe { IsDialogMessageW(dialog, &message) }.as_bool() {
+                            continue;
+                        }
+                    }
                     // SAFETY: 消息已从当前线程队列取出；Translate/Dispatch 与窗口线程归属一致。
                     unsafe {
                         let _ = TranslateMessage(&message);
@@ -1465,6 +1975,9 @@ pub(crate) fn run() -> Result<()> {
                     }
                     process_window_action(&mut context, &loader, hwnd);
                 }
+                // 一轮消息处理完之后刷一次反馈层：动作可能改了图片、暂停态或失败卡，
+                // 而 sync 是幂等的，同一状态反复调用不会重建行。
+                sync_feedback(&mut context, hwnd);
             }
             None if result == WAIT_TIMEOUT
                 && loader_shutdown_started.is_some()
@@ -1490,6 +2003,10 @@ pub(crate) fn run() -> Result<()> {
                 shared.request_shutdown();
             }
             _ => {}
+        }
+
+        if !context.close_started {
+            refresh_loading_feedback(&mut context, hwnd, Instant::now());
         }
 
         if context.close_started && !loader_stop_sent {
@@ -1546,25 +2063,45 @@ fn request_open(
     hwnd: windows::Win32::Foundation::HWND,
     path: PathBuf,
 ) -> Result<()> {
+    if crate::image::archive::is_archive_path(&path) {
+        let name = path
+            .file_name()
+            .map(|value| value.to_string_lossy().into_owned());
+        locate_image(
+            context,
+            loader,
+            LocateImage::OpenArchive(absolute_path(&path)?),
+            name,
+        );
+        set_window_title(hwnd, i18n::t(i18n::TextKey::StatusOpeningArchive));
+        return Ok(());
+    }
     if !crate::image::is_supported_path(&path) {
         bail!(
-            "不支持该文件格式：{}（支持 JPEG、PNG、BMP、GIF、WebP、APNG、ICO、TIFF，以及依赖系统组件的 AVIF/HEIC）",
-            path.display()
+            "{}",
+            crate::page_text::formatted(
+                crate::page_text::PageKey::ErrorUnsupportedFormat,
+                &[&path.display().to_string()],
+            )
         );
     }
     let path = absolute_path(&path)?;
     window::cancel_drag(context);
     stop_navigation(context, loader);
     context.navigation.generation = context.navigation.generation.wrapping_add(1).max(1);
-    if context.navigation.fallback.is_none() {
-        context.navigation.fallback = Some((
-            context.navigation.current_path.take(),
-            context.navigation.directory.take(),
-        ));
-    }
+    context.navigation.preserve_selection();
+    let requested_at = Instant::now();
+    context.alert = None;
+    context.navigation.archive = None;
+    context.navigation.directory = None;
+    context.navigation.directory_order = None;
     context.navigation.current_path = Some(path.clone());
     context.navigation.pending_steps = 0;
-    context.navigation.requested_at = Some(Instant::now());
+    context.navigation.loading_kind = LoadingKind::Image;
+    context.navigation.pending_subject = None;
+    context.navigation.large_stage = None;
+    begin_loading_wait(&mut context.navigation, requested_at);
+    context.navigation.requested_at = Some(requested_at);
     context
         .shared
         .set_image_generation(context.navigation.generation);
@@ -1573,8 +2110,15 @@ fn request_open(
         context.navigation.generation,
         path.clone(),
         context.navigation.requested_at.unwrap_or_else(Instant::now),
+        context.preferences.sort,
     );
-    set_window_title(hwnd, &format!("正在打开：{}", path.display()));
+    set_window_title(
+        hwnd,
+        &crate::page_text::formatted(
+            crate::page_text::PageKey::TitleOpening,
+            &[&path.display().to_string()],
+        ),
+    );
     Ok(())
 }
 
@@ -1587,6 +2131,32 @@ fn process_window_action(
         return;
     };
     match action {
+        // 设置：菜单条、Alt+S、画布入口三条路都落到同一个窗口。窗口内改主题/语言即刻自绘，
+        // 主窗口的菜单与标题在窗口关闭后按返回结果刷新（模态期间主循环本就不在跑）。
+        WindowAction::OpenSettings => {
+            window::cancel_drag(context);
+            stop_navigation(context, loader);
+            context.shared.animation_dialog(true);
+            let outcome = window::settings::show(hwnd, &mut context.preferences);
+            end_dialog(context, hwnd);
+            match outcome {
+                Ok(outcome) => {
+                    let open_bindings = outcome.open_input_dialog;
+                    apply_settings_outcome(context, hwnd, &outcome);
+                    if open_bindings {
+                        // 键鼠对话框在设置窗口之后再开，避免两层模态嵌套。
+                        context.action = Some(WindowAction::ConfigureInput);
+                    }
+                }
+                Err(error) => show_error(
+                    hwnd,
+                    &crate::page_text::formatted(
+                        crate::page_text::PageKey::ErrorSettingsOpen,
+                        &[&format!("{error:#}")],
+                    ),
+                ),
+            }
+        }
         WindowAction::ToggleAnimation => {
             context.shared.toggle_animation_pause();
             // 暂停状态要立刻反映到标题栏，否则用户只能靠画面静止来判断。
@@ -1594,24 +2164,156 @@ fn process_window_action(
                 refresh_image_title(context, hwnd, &path);
             }
         }
+        WindowAction::ConfigureInput => {
+            window::cancel_drag(context);
+            stop_navigation(context, loader);
+            context.shared.animation_dialog(true);
+            let choice = window::input_bindings::edit(hwnd, context.input);
+            end_dialog(context, hwnd);
+            match choice {
+                Ok(Some(input)) => context.input = input,
+                Ok(None) => {}
+                Err(error) => show_error(
+                    hwnd,
+                    &crate::page_text::formatted(
+                        crate::page_text::PageKey::ErrorInputSettings,
+                        &[&format!("{error:#}")],
+                    ),
+                ),
+            }
+        }
+        WindowAction::SortBy(key) => set_sort(
+            context,
+            loader,
+            hwnd,
+            SortOrder {
+                key,
+                ..context.preferences.sort
+            },
+        ),
+        WindowAction::ReverseSort => set_sort(
+            context,
+            loader,
+            hwnd,
+            SortOrder {
+                reverse: !context.preferences.sort.reverse,
+                ..context.preferences.sort
+            },
+        ),
+        WindowAction::Folder(direction) => change_folder(context, loader, hwnd, direction),
+        WindowAction::RecentFolders => choose_recent_folder(context, loader, hwnd),
+        WindowAction::JumpToImage => choose_browse_target(context, loader, hwnd),
+        WindowAction::SetViewMode(mode) => {
+            window::cancel_drag(context);
+            context.shared.set_view_mode(mode);
+            if let Some(path) = context.navigation.current_path.as_ref() {
+                refresh_image_title(context, hwnd, path);
+            }
+        }
+        WindowAction::ToggleZoomLock => {
+            let mut pending = context.shared.pending();
+            pending.lock_zoom = !pending.lock_zoom;
+        }
+        WindowAction::ImageInfo => reading::show_info(context, hwnd),
+        WindowAction::Slideshow(interval) => reading::set_slideshow(context, hwnd, interval),
+        WindowAction::SlideshowTick => reading::tick(context, loader, hwnd),
+        WindowAction::ReadingMode(mode) => reading::set_mode(context, mode),
+        WindowAction::NavigateOnce(delta) => navigate_manually(context, loader, hwnd, delta, true),
+        WindowAction::ContinueNavigation(delta) => {
+            if delta.unsigned_abs() == 1 {
+                navigate(context, loader, delta);
+            } else {
+                navigate_once(context, loader, delta);
+            }
+        }
+        WindowAction::FileAssociations => {
+            if let Err(error) = window::open_association_settings(hwnd) {
+                show_error(
+                    hwnd,
+                    &i18n::formatted(i18n::TextKey::ErrorOpenSettings, &[&format!("{error:#}")]),
+                );
+            }
+        }
+        WindowAction::SetExplorerOpenCommand(enabled) => {
+            match window::set_explorer_open_command(enabled) {
+                Ok(()) => {
+                    // 文案要说清"去哪里用得着这个入口"，否则用户只会看到"已添加"而不知道下一步。
+                    let message = if enabled {
+                        crate::page_text::p(crate::page_text::PageKey::SettingsExplorerAdded)
+                    } else {
+                        crate::page_text::p(crate::page_text::PageKey::SettingsExplorerRemoved)
+                    };
+                    let wide = i18n::WideString::new(message);
+                    let title = i18n::WideString::new(i18n::t(i18n::TextKey::ErrorTitle));
+                    // SAFETY: hwnd 属于当前 UI 线程；两个 WideString 缓冲活到 MessageBoxW 返回。
+                    unsafe {
+                        MessageBoxW(
+                            Some(hwnd),
+                            wide.pcwstr(),
+                            title.pcwstr(),
+                            MB_OK | windows::Win32::UI::WindowsAndMessaging::MB_ICONINFORMATION,
+                        );
+                    }
+                }
+                Err(error) => show_error(
+                    hwnd,
+                    &crate::page_text::formatted(
+                        crate::page_text::PageKey::ErrorExplorerUpdate,
+                        &[&format!("{error:#}")],
+                    ),
+                ),
+            }
+        }
+        WindowAction::TogglePreference(preference) => {
+            if let Err(error) = context.preferences.toggle(preference) {
+                show_error(hwnd, &format!("{error:#}"));
+                return;
+            }
+            match preference {
+                Preference::NativePixels => {
+                    window::cancel_drag(context);
+                    context
+                        .shared
+                        .set_view_mode(context.preferences.startup_view);
+                }
+                Preference::Nearest => {
+                    context.shared.publish(RequestOrigin::KeyInput, |pending| {
+                        pending.snapshot.nearest = context.preferences.nearest;
+                    });
+                }
+                Preference::RememberWindow | Preference::ConfirmRecycle => {}
+            }
+            if let Some(path) = context.navigation.current_path.as_ref() {
+                refresh_image_title(context, hwnd, path);
+            }
+        }
         WindowAction::Open => {
             window::cancel_drag(context);
             stop_navigation(context, loader);
             context.shared.animation_dialog(true);
             let chosen = choose_image(hwnd);
-            context.shared.animation_dialog(false);
+            end_dialog(context, hwnd);
             match chosen {
                 Ok(Some(path)) => {
                     if let Err(error) = request_open(context, loader, hwnd, path) {
-                        show_error(hwnd, &format!("无法打开图片：{error:#}"));
+                        show_error(
+                            hwnd,
+                            &crate::page_text::formatted(
+                                crate::page_text::PageKey::ErrorOpenFile,
+                                &[&format!("{error:#}")],
+                            ),
+                        );
                     }
                 }
                 Ok(None) => {}
-                Err(error) => show_error(hwnd, &format!("文件选择失败：{error:#}")),
+                Err(error) => show_error(
+                    hwnd,
+                    &i18n::formatted(i18n::TextKey::ErrorOpenPicker, &[&format!("{error:#}")]),
+                ),
             }
         }
-        WindowAction::Previous => navigate(context, loader, -1),
-        WindowAction::Next => navigate(context, loader, 1),
+        WindowAction::Previous => navigate_manually(context, loader, hwnd, -1, false),
+        WindowAction::Next => navigate_manually(context, loader, hwnd, 1, false),
         WindowAction::Fit => {
             window::cancel_drag(context);
             context.shared.set_view_mode(ViewMode::Fit);
@@ -1659,6 +2361,10 @@ fn process_window_action(
                 } else {
                     FrameStep::Backward
                 });
+            // 正常播放期间直接逐帧步进会把动画接管为暂停，标题栏必须与控制条同步显示暂停状态。
+            if let Some(path) = context.navigation.current_path.clone() {
+                refresh_image_title(context, hwnd, &path);
+            }
         }
         WindowAction::ToggleSampling => {
             window::cancel_drag(context);
@@ -1675,7 +2381,7 @@ fn process_window_action(
             match context.shared.displayed_image() {
                 None => show_error(
                     hwnd,
-                    "没有可复制的画面：等图片显示出来之后再按 Ctrl+C（大图仍在构建时也还没有可复制的像素）",
+                    crate::page_text::p(crate::page_text::PageKey::ErrorNothingToCopyLong),
                 ),
                 Some(image) => {
                     let dib = crate::image::build_dib(&image);
@@ -1683,15 +2389,21 @@ fn process_window_action(
                     let png = crate::image::build_png(&image).ok();
                     if let Err(error) = window::copy_image_to_clipboard(hwnd, &dib, png.as_deref())
                     {
-                        show_error(hwnd, &format!("复制失败：{error:#}"));
+                        show_error(
+                            hwnd,
+                            &i18n::formatted(
+                                i18n::TextKey::ErrorClipboard,
+                                &[&format!("{error:#}")],
+                            ),
+                        );
                     }
                 }
             }
         }
         WindowAction::First => navigate_to(context, loader, 0),
         WindowAction::Last => navigate_to(context, loader, usize::MAX),
-        WindowAction::PagePrevious => navigate(context, loader, -10),
-        WindowAction::PageNext => navigate(context, loader, 10),
+        WindowAction::PagePrevious => navigate_manually(context, loader, hwnd, -10, true),
+        WindowAction::PageNext => navigate_manually(context, loader, hwnd, 10, true),
         WindowAction::OpenPath(path) => {
             if let Err(error) = request_open_target(context, loader, hwnd, path) {
                 show_non_modal_error(hwnd, &format!("{error:#}"));
@@ -1714,16 +2426,371 @@ fn request_open_target(
     hwnd: windows::Win32::Foundation::HWND,
     path: PathBuf,
 ) -> Result<()> {
-    let path = if path.is_dir() {
-        ImageDirectory::first_image(&path)?
-    } else {
-        path
-    };
+    if path.is_dir() {
+        let name = path
+            .file_name()
+            .map(|value| value.to_string_lossy().into_owned());
+        locate_image(
+            context,
+            loader,
+            LocateImage::FirstInFolder(absolute_path(&path)?, context.preferences.sort),
+            name,
+        );
+        set_window_title(hwnd, i18n::t(i18n::TextKey::StatusScanningFolder));
+        return Ok(());
+    }
     request_open(context, loader, hwnd, path)
+}
+
+fn locate_image(
+    context: &mut WindowContext,
+    loader: &ImageLoader,
+    request: LocateImage,
+    subject: Option<String>,
+) {
+    window::cancel_drag(context);
+    stop_navigation(context, loader);
+    context.alert = None;
+    let loading_kind = match &request {
+        LocateImage::OpenArchive(_) => LoadingKind::ArchiveFirstPage,
+        LocateImage::ArchivePage(_, _) => LoadingKind::ArchivePage,
+        LocateImage::FirstInFolder(_, _) | LocateImage::AdjacentFolder(_, _, _) => {
+            LoadingKind::Folder
+        }
+    };
+    let navigation = &mut context.navigation;
+    navigation.generation = navigation.generation.wrapping_add(1).max(1);
+    navigation.loading_kind = loading_kind;
+    navigation.pending_subject = subject;
+    navigation.large_stage = None;
+    begin_loading_wait(navigation, Instant::now());
+    navigation.pending_steps = 0;
+    context.shared.set_image_generation(navigation.generation);
+    context.shared.cancel_pending_preloads();
+    loader.locate(navigation.generation, request);
+}
+
+fn select_archive_page(context: &mut WindowContext, loader: &ImageLoader, index: usize) {
+    let Some(archive) = context.navigation.archive.as_ref() else {
+        return;
+    };
+    let index = index.min(archive.reader.entries().len() - 1);
+    let target = context.navigation.archive_target.unwrap_or(archive.index);
+    if index != target {
+        let reader = archive.reader.clone();
+        let entry_name = archive.reader.entries()[index].name.clone();
+        context.navigation.archive_target = Some(index);
+        locate_image(
+            context,
+            loader,
+            LocateImage::ArchivePage(reader, index),
+            Some(entry_name),
+        );
+    }
+}
+
+fn set_sort(
+    context: &mut WindowContext,
+    loader: &ImageLoader,
+    hwnd: windows::Win32::Foundation::HWND,
+    order: SortOrder,
+) {
+    if let Err(error) = context.preferences.set_sort(order) {
+        show_error(
+            hwnd,
+            &crate::page_text::formatted(
+                crate::page_text::PageKey::ErrorSortSave,
+                &[&format!("{error:#}")],
+            ),
+        );
+        return;
+    }
+    stop_navigation(context, loader);
+    rescan_if_order_changed(context, loader);
+}
+
+fn rescan_if_order_changed(context: &WindowContext, loader: &ImageLoader) {
+    if context.navigation.archive.is_none()
+        && context.navigation.archive_target.is_none()
+        && context.navigation.directory_order != Some(context.preferences.sort)
+    {
+        if let Some(path) = context.navigation.current_path.as_ref() {
+            loader.rescan(
+                context.navigation.generation,
+                path.clone(),
+                context.preferences.sort,
+            );
+        }
+    }
+}
+
+fn change_folder(
+    context: &mut WindowContext,
+    loader: &ImageLoader,
+    hwnd: windows::Win32::Foundation::HWND,
+    direction: FolderDirection,
+) {
+    let source = context
+        .navigation
+        .archive
+        .as_ref()
+        .map(|archive| archive.reader.source())
+        .or(context.navigation.current_path.as_deref());
+    let Some(folder) = source
+        .and_then(std::path::Path::parent)
+        .map(std::path::Path::to_owned)
+    else {
+        show_non_modal_error(hwnd, i18n::t(i18n::TextKey::ErrorNoImage));
+        return;
+    };
+    locate_image(
+        context,
+        loader,
+        LocateImage::AdjacentFolder(folder, direction, context.preferences.sort),
+        None,
+    );
+}
+
+fn choose_recent_folder(
+    context: &mut WindowContext,
+    loader: &ImageLoader,
+    hwnd: windows::Win32::Foundation::HWND,
+) {
+    let paths = context.navigation.recent.entries().to_vec();
+    let labels: Vec<String> = paths
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect();
+    let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+    // 主行用"最短唯一后缀"区分重名目录（定稿 §11），完整路径放次要行与详情块。
+    let mains = window::choice::fold_recent_rows(&refs);
+    let current_folder = context
+        .navigation
+        .current_path
+        .as_ref()
+        .and_then(|path| path.parent())
+        .map(|parent| parent.display().to_string());
+    let entries: Vec<window::choice::ChoiceEntry> = mains
+        .iter()
+        .zip(&labels)
+        .map(|(main, full)| window::choice::ChoiceEntry {
+            main: main.clone(),
+            hint: Some(full.clone()),
+            full: full.clone(),
+            current: current_folder.as_deref() == Some(full.as_str()),
+        })
+        .collect();
+    let request = window::choice::ChoiceList {
+        title: i18n::t(i18n::TextKey::RecentTitle),
+        list_label: crate::page_text::p(crate::page_text::PageKey::RecentListLabel),
+        entries: &entries,
+        initial: 0,
+        search: false,
+        empty: entries.is_empty().then(|| {
+            (
+                crate::page_text::p(crate::page_text::PageKey::RecentNone),
+                crate::page_text::p(crate::page_text::PageKey::RecentNoneHint),
+            )
+        }),
+        count_template: crate::page_text::PageKey::RecentTotal,
+    };
+    if let Some(index) = choose_list(context, hwnd, &request) {
+        if let Err(error) = request_open_target(context, loader, hwnd, paths[index].clone()) {
+            show_error(
+                hwnd,
+                &crate::page_text::formatted(
+                    crate::page_text::PageKey::ErrorFolderOpen,
+                    &[&format!("{error:#}")],
+                ),
+            );
+        }
+    }
+}
+
+/// 推算双模式跳转「按路径打开」的默认起始目录：
+/// 优先当前打开的目录或压缩包所在目录，其次最近浏览目录，最后回退到 `%USERPROFILE%\Pictures`。
+fn jump_initial_dir(context: &WindowContext) -> Option<PathBuf> {
+    if let Some(directory) = &context.navigation.directory {
+        if let Some(parent) = directory
+            .files
+            .get(directory.selected)
+            .or_else(|| directory.files.first())
+            .and_then(|path| path.parent())
+        {
+            return Some(parent.to_path_buf());
+        }
+    }
+    if let Some(archive) = &context.navigation.archive {
+        if let Some(parent) = archive.reader.source().parent() {
+            return Some(parent.to_path_buf());
+        }
+    }
+    if let Some(parent) = context
+        .navigation
+        .current_path
+        .as_deref()
+        .and_then(std::path::Path::parent)
+    {
+        return Some(parent.to_path_buf());
+    }
+    if let Some(recent) = context
+        .navigation
+        .recent
+        .entries()
+        .iter()
+        .find(|path| path.is_dir())
+    {
+        return Some(recent.clone());
+    }
+    std::env::var_os("USERPROFILE")
+        .map(|home| PathBuf::from(home).join("Pictures"))
+        .filter(|dir| dir.is_dir())
+}
+
+fn choose_browse_target(
+    context: &mut WindowContext,
+    loader: &ImageLoader,
+    hwnd: windows::Win32::Foundation::HWND,
+) {
+    let (labels, initial): (Vec<String>, usize) = if let Some(archive) = &context.navigation.archive
+    {
+        (
+            archive
+                .reader
+                .entries()
+                .iter()
+                .map(|entry| entry.name.clone())
+                .collect(),
+            archive.index,
+        )
+    } else if let Some(directory) = &context.navigation.directory {
+        (
+            directory
+                .files
+                .iter()
+                .map(|path| {
+                    path.file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect(),
+            directory.selected,
+        )
+    } else {
+        (Vec::new(), 0)
+    };
+    // 压缩包成员可能带包内目录（`第01卷/封面.jpg`），主行只写文件名、目录留在次要行，
+    // 完整路径进详情块；普通目录的条目没有层级，主行即文件名。
+    let archive = context.navigation.archive.is_some();
+    let entries: Vec<window::choice::ChoiceEntry> = labels
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            let (main, hint) = if archive {
+                match name.rsplit_once(['/', '\\']) {
+                    Some((head, tail)) => (tail.to_owned(), Some(format!("{head}/"))),
+                    None => (name.clone(), None),
+                }
+            } else {
+                (name.clone(), None)
+            };
+            window::choice::ChoiceEntry {
+                main,
+                hint,
+                full: name.clone(),
+                current: index == initial,
+            }
+        })
+        .collect();
+    let request = window::choice::ChoiceList {
+        title: i18n::t(if archive {
+            i18n::TextKey::JumpArchiveTitle
+        } else {
+            i18n::TextKey::JumpTitle
+        }),
+        list_label: crate::page_text::p(crate::page_text::PageKey::JumpListLabel),
+        entries: &entries,
+        initial,
+        search: true,
+        // 空文件夹给出"这个文件夹没有图片"这一支；筛不出结果时列表自己会显示"没有匹配的图片"。
+        empty: if entries.is_empty() {
+            Some((
+                crate::page_text::p(crate::page_text::PageKey::JumpFolderEmpty),
+                crate::page_text::p(crate::page_text::PageKey::JumpOpenOtherFolder),
+            ))
+        } else {
+            None
+        },
+        count_template: crate::page_text::PageKey::JumpTotal,
+    };
+    let initial_dir = jump_initial_dir(context);
+    context.shared.animation_dialog(true);
+    let chosen = window::choice::choose_jump(hwnd, &request, initial_dir.as_deref());
+    end_dialog(context, hwnd);
+    match chosen {
+        Ok(Some(window::choice::JumpSelection::CurrentEntry(index))) => {
+            navigate_to(context, loader, index);
+        }
+        Ok(Some(window::choice::JumpSelection::OpenPath(path))) => {
+            let error_key = if path.is_dir() {
+                crate::page_text::PageKey::ErrorFolderOpen
+            } else {
+                crate::page_text::PageKey::ErrorOpenFile
+            };
+            if let Err(error) = request_open_target(context, loader, hwnd, path) {
+                show_error(
+                    hwnd,
+                    &crate::page_text::formatted(error_key, &[&format!("{error:#}")]),
+                );
+            }
+        }
+        Ok(None) => {}
+        Err(error) => show_error(
+            hwnd,
+            &crate::page_text::formatted(
+                crate::page_text::PageKey::ErrorChoiceOpen,
+                &[&format!("{error:#}")],
+            ),
+        ),
+    }
+}
+
+/// 打开一个列表对话框。动画在模态期间暂停，与其他对话框同一条路径。
+/// 空集合且调用方没给空态文案时，写一次标题栏提示而不是弹一个空窗口。
+fn choose_list(
+    context: &WindowContext,
+    hwnd: windows::Win32::Foundation::HWND,
+    request: &window::choice::ChoiceList<'_>,
+) -> Option<usize> {
+    if request.entries.is_empty() && request.empty.is_none() {
+        show_non_modal_error(hwnd, i18n::t(i18n::TextKey::ErrorEmptyChoice));
+        return None;
+    }
+    context.shared.animation_dialog(true);
+    let chosen = window::choice::choose(hwnd, request);
+    end_dialog(context, hwnd);
+    match chosen {
+        Ok(index) => index,
+        Err(error) => {
+            show_error(
+                hwnd,
+                &crate::page_text::formatted(
+                    crate::page_text::PageKey::ErrorChoiceOpen,
+                    &[&format!("{error:#}")],
+                ),
+            );
+            None
+        }
+    }
 }
 
 /// 跳到目录内的绝对位置（Home / End）。越界由 `jump_to` 钳制；位置没变就不重复调度。
 fn navigate_to(context: &mut WindowContext, loader: &ImageLoader, index: usize) {
+    if context.navigation.archive.is_some() {
+        select_archive_page(context, loader, index);
+        return;
+    }
     window::cancel_drag(context);
     stop_navigation(context, loader);
     let Some(directory) = context.navigation.directory.as_mut() else {
@@ -1750,11 +2817,12 @@ fn window_title(
     let mut parts = vec![file_name.to_string()];
     // 还没上图（尺寸为 0）时不写假数据，只保留文件名与缩放。
     if size.0 > 0 && size.1 > 0 {
-        parts.push(format!("{}×{}", size.0, size.1));
+        parts.push(format!("{} × {}", size.0, size.1));
     }
     parts.push(format!("{:.0}%", zoom * 100.0));
     if let Some((index, total)) = position {
-        parts.push(format!("{index}/{total}"));
+        // 斜杠两侧留空格并按定稿用等宽数字排版，快速翻图时序号不会左右跳动。
+        parts.push(format!("{index} / {total}"));
     }
     if let Some(state) = state.filter(|text| !text.is_empty()) {
         parts.push(state.to_string());
@@ -1763,67 +2831,197 @@ fn window_title(
 }
 
 /// 标题栏的状态段：先给有时限的瞬时状态（大图构建进度优先，其次 GIF 已暂停），
-/// 再固定附上当前放大取样模式，因为 N 是静默切换——没有画面差异可看，只能靠标题确认。
+/// 仅在开启像素格显示（不平滑）时追加状态标签；默认平滑模式不占用标题栏。
 ///
 /// 只读现有状态，不新增计时或通知；构建完成（Ready）后不再占用标题。
-/// 默认段是"双线性"，即历史行为；默认路径上那张采样器本身一点没被改过。
 fn title_state(context: &WindowContext) -> Option<String> {
-    let transient = {
-        let progress = context
-            .shared
-            .large_progress
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let building = progress.as_ref().is_some_and(|(generation, stage, _)| {
+    let transient = context
+        .navigation
+        .large_stage
+        .filter(|(generation, stage)| {
             *generation == context.navigation.generation
                 && !matches!(stage, crate::large::progress::Stage::Ready)
-        });
-        if building {
-            // 只读锁内已有的阶段值，description 不触碰共享状态。
-            let stage = progress.as_ref().map(|(_, stage, _)| *stage);
-            drop(progress);
-            stage.map(|stage| stage.description())
-        } else {
-            drop(progress);
+        })
+        .map(|(_, stage)| stage.description())
+        .or_else(|| {
             context
                 .shared
                 .animation_paused()
-                .then(|| "已暂停".to_string())
-        }
-    };
-    let sampling = if context.shared.current_snapshot().nearest {
-        "最近邻"
-    } else {
-        "双线性"
-    };
-    Some(match transient {
-        Some(transient) => format!("{transient} · {sampling}"),
-        None => sampling.to_string(),
-    })
+                .then(|| i18n::t(i18n::TextKey::StatusPaused).to_string())
+        });
+    let nearest = context
+        .shared
+        .current_snapshot()
+        .nearest
+        .then(|| i18n::t(i18n::TextKey::StatusNearest));
+    match (transient, nearest) {
+        (Some(transient), Some(nearest)) => Some(format!("{transient} · {nearest}")),
+        (Some(transient), None) => Some(transient),
+        (None, Some(nearest)) => Some(nearest.to_string()),
+        (None, None) => None,
+    }
 }
 
-/// 用当前视图与导航状态刷新标题；拿不到尺寸或目录时退回文件名，不做假数据。
+fn refresh_presented_title(context: &mut WindowContext, hwnd: windows::Win32::Foundation::HWND) {
+    let generation = context.navigation.generation;
+    let presented = context
+        .shared
+        .metrics
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .presented_generation();
+    if generation == 0
+        || generation != presented
+        || generation == context.navigation.titled_generation
+    {
+        return;
+    }
+    if let Some(path) = context.navigation.current_path.clone() {
+        context.alert = None;
+        clear_loading_wait(&mut context.navigation);
+        refresh_image_title(context, hwnd, &path);
+        context.navigation.titled_generation = generation;
+    }
+}
+
+fn advance_loading_wait(
+    loading: &mut Option<LoadingWait>,
+    generation: u64,
+    presented: u64,
+    now: Instant,
+) -> bool {
+    let Some(wait) = loading.as_mut() else {
+        return false;
+    };
+    if generation != 0 && presented == generation {
+        *loading = None;
+        return true;
+    }
+    if wait.revealed || now.saturating_duration_since(wait.since) < LOADING_NOTICE_DELAY {
+        return false;
+    }
+    wait.revealed = true;
+    true
+}
+
+fn loading_title_location(context: &WindowContext) -> Option<(String, Option<(usize, usize)>)> {
+    if let Some(archive) = context.navigation.archive.as_ref() {
+        let index = context.navigation.archive_target.unwrap_or(archive.index);
+        if let Some(entry) = archive.reader.entries().get(index) {
+            let book = archive
+                .reader
+                .source()
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy();
+            return Some((
+                format!("{} · {book}", entry.name),
+                Some((index + 1, archive.reader.entries().len())),
+            ));
+        }
+    }
+    if let Some(subject) = context
+        .navigation
+        .pending_subject
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    {
+        return Some((subject.to_owned(), None));
+    }
+    context
+        .navigation
+        .current_path
+        .as_ref()
+        .map(|path| image_title_location(context, path))
+}
+
+fn refresh_loading_feedback(
+    context: &mut WindowContext,
+    hwnd: windows::Win32::Foundation::HWND,
+    now: Instant,
+) {
+    let presented = context.shared.presented_generation();
+    let changed = advance_loading_wait(
+        &mut context.navigation.loading,
+        context.navigation.generation,
+        presented,
+        now,
+    );
+    let revealed = context.navigation.loading.is_some_and(|wait| wait.revealed);
+    // 已显示加载条期间连续切图时，`advance_loading_wait` 会因 `revealed == true` 返回 false；
+    // 只要目标代际前进，就必须同步刷新标题栏与画布提示，不让标题停在旧文件。
+    let target_title_stale = revealed
+        && context.navigation.generation != 0
+        && context.navigation.loading_titled_generation != context.navigation.generation;
+    if !changed && !target_title_stale {
+        return;
+    }
+    if context.navigation.loading.is_none() {
+        clear_loading_wait(&mut context.navigation);
+        sync_feedback(context, hwnd);
+        return;
+    }
+    if let Some((display_name, position)) = loading_title_location(context) {
+        // 序号没有到达时只报文件名，不能编一个 "3 / 0" 出来。
+        let counter = position
+            .map(|(index, count)| format!("{index} / {count}"))
+            .unwrap_or_default();
+        set_window_title(
+            hwnd,
+            &i18n::formatted(i18n::TextKey::StatusLoading, &[&display_name, &counter]),
+        );
+        context.navigation.loading_titled_generation = context.navigation.generation;
+    }
+    sync_feedback(context, hwnd);
+}
+
+fn image_title_location(
+    context: &WindowContext,
+    path: &std::path::Path,
+) -> (String, Option<(usize, usize)>) {
+    if let Some(archive) = context.navigation.archive.as_ref() {
+        let entry = &archive.reader.entries()[archive.index];
+        let book = archive
+            .reader
+            .source()
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy();
+        (
+            format!("{} · {book}", entry.name),
+            Some((archive.index + 1, archive.reader.entries().len())),
+        )
+    } else {
+        let position = context
+            .navigation
+            .directory
+            .as_ref()
+            .and_then(ImageDirectory::position);
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        (name, position)
+    }
+}
+
+/// 用当前视图与导航状态刷新标题；拿不到尺寸或目录时退回文件名。
 fn refresh_image_title(
     context: &WindowContext,
     hwnd: windows::Win32::Foundation::HWND,
     path: &std::path::Path,
 ) {
-    let snapshot = context.shared.current_snapshot();
-    let size = context.shared.viewed_display_size().unwrap_or((0, 0));
-    let position = context
-        .navigation
-        .directory
-        .as_ref()
-        .and_then(ImageDirectory::position);
-    let file_name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().to_string())
-        .unwrap_or_else(|| path.display().to_string());
+    let (size, zoom) = context.shared.image_geometry(context.navigation.generation);
+    let (file_name, position) = image_title_location(context, path);
+    let zoom = zoom.unwrap_or(1.0);
+    let size = size.unwrap_or((0, 0));
     let state = title_state(context);
     set_window_title(
         hwnd,
-        &window_title(&file_name, size, snapshot.zoom, position, state.as_deref()),
+        &window_title(&file_name, size, zoom, position, state.as_deref()),
     );
+    // 信息窗口是非模态的，翻图时它必须跟着换页：同一处收口，标题与信息不会各走各的时机。
+    reading::sync_info(context);
 }
 
 /// 删除点的静默动作，三件事钉死在这一个具名函数里：**代际失效 → 取消预载队列 → 取消动画
@@ -1855,15 +3053,96 @@ fn quiesce_delete_target(
 ///
 /// 删除失败时把条目**放回原位并重新调度该图**：会话刚被静默，不重排的话画面会永远
 /// 停在旧帧上。回收站语义由 `window::recycle_file` 里的 `FOF_ALLOWUNDO` 保证。
+/// 核对当前选中的目录项是否就是屏幕上已经呈现的同一张图。
+/// 防止用户看着 A、向右切到慢图 B 尚未上屏时按 Delete 误把 B 移入回收站。
+fn delete_target_matches_displayed(context: &WindowContext) -> bool {
+    let Some(directory) = context
+        .navigation
+        .directory
+        .as_ref()
+        .filter(|dir| !dir.files.is_empty())
+    else {
+        return false;
+    };
+    let generation = context.navigation.generation;
+    generation != 0
+        && context.navigation.pending_steps == 0
+        && context.navigation.loading.is_none()
+        && context.navigation.archive.is_none()
+        && context.navigation.archive_target.is_none()
+        && context.navigation.current_path.as_deref() == Some(directory.current())
+        && context.shared.presented_generation() == generation
+}
+
 fn delete_current_image(
     context: &mut WindowContext,
     loader: &ImageLoader,
     hwnd: windows::Win32::Foundation::HWND,
 ) {
+    const RECYCLE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(25);
+    delete_current_image_with(
+        context,
+        loader,
+        hwnd,
+        window::confirm_recycle,
+        window::recycle_file,
+        || std::thread::sleep(RECYCLE_RETRY_DELAY),
+    );
+}
+
+fn delete_current_image_with(
+    context: &mut WindowContext,
+    loader: &ImageLoader,
+    hwnd: windows::Win32::Foundation::HWND,
+    confirm: impl FnOnce(windows::Win32::Foundation::HWND, &std::path::Path) -> bool,
+    recycle: impl Fn(&std::path::Path) -> Result<()>,
+    sleep: impl Fn(),
+) {
     // 重试预算：20 次 × 25ms，最坏 ~0.5 秒。Delete 是破坏性按键、罕见路径，
     // 短暂无响应换"真的能进回收站"是合算的；超时则报错，文件保证还在原处。
+    if context.navigation.archive.is_some() || context.navigation.archive_target.is_some() {
+        return show_non_modal_error(hwnd, i18n::t(i18n::TextKey::ErrorArchiveReadOnly));
+    }
+    let Some(selected_path) = context
+        .navigation
+        .directory
+        .as_ref()
+        .filter(|dir| !dir.files.is_empty())
+        .map(|dir| dir.current().to_owned())
+    else {
+        return show_error(hwnd, i18n::t(i18n::TextKey::ErrorNoFolder));
+    };
+    // 必须核对实际呈现代际与选中目标一致：正在切向新图且尚未上屏时禁止破坏性删除，
+    // 同时绝不阻断继续切图。
+    if !delete_target_matches_displayed(context) {
+        return show_non_modal_error(
+            hwnd,
+            crate::page_text::p(crate::page_text::PageKey::ErrorDeleteWhileLoading),
+        );
+    }
     const RECYCLE_ATTEMPTS: u32 = 20;
-    const RECYCLE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(25);
+    if context.preferences.confirm_recycle {
+        context.shared.animation_dialog(true);
+        let confirmed = confirm(hwnd, &selected_path);
+        end_dialog(context, hwnd);
+        if !confirmed {
+            return;
+        }
+        // 模态确认期间目标如果已变化，不再执行删除，避免删掉与确认框路径不同的文件。
+        if !delete_target_matches_displayed(context)
+            || context
+                .navigation
+                .directory
+                .as_ref()
+                .map(ImageDirectory::current)
+                != Some(selected_path.as_path())
+        {
+            return show_non_modal_error(
+                hwnd,
+                crate::page_text::p(crate::page_text::PageKey::ErrorDeleteWhileLoading),
+            );
+        }
+    }
     // 先只在目录上做决定，避免后续对 context 的可变借用与目录借用打架。
     let planned = match context.navigation.directory.as_mut() {
         None => None,
@@ -1876,10 +3155,7 @@ fn delete_current_image(
         }
     };
     let Some((index, removed, next)) = planned else {
-        return show_error(
-            hwnd,
-            "没有正在浏览的目录：先打开一张图片或一个文件夹，再按 Delete",
-        );
+        return show_error(hwnd, i18n::t(i18n::TextKey::ErrorNoFolder));
     };
     // 静默旧源：代际失效（解码 Worker、预载、大图扫描/构建）+ 动画会话取消。
     // 代际先赋回再进闭包：闭包只负责"通知"，顺序仍由执行器保证在首次尝试之前。
@@ -1893,8 +3169,8 @@ fn delete_current_image(
                 loader.cancel_animation()
             })
         },
-        &|| window::recycle_file(&path),
-        &|| std::thread::sleep(RECYCLE_RETRY_DELAY),
+        &|| recycle(&path),
+        &sleep,
         RECYCLE_ATTEMPTS,
     );
     match outcome {
@@ -1905,11 +3181,22 @@ fn delete_current_image(
             match next {
                 Some(next) => schedule_selection(context, loader, next),
                 None => {
-                    // 目录被删空：明确停在"没有图片"的状态，而不是留着旧目标继续调度。
+                    // 目录被删空：同时清空渲染线程的当前图像引用、画布反馈和已打开的信息窗，
+                    // 确保后续重绘、缩放或调尺寸一律回到干净棋盘且无旧信息残留。
+                    context.alert = None;
                     context.navigation.directory = None;
                     context.navigation.current_path = None;
                     context.navigation.requested_at = None;
-                    set_window_title(hwnd, "目录已空：最后一张图片已移入回收站");
+                    context.navigation.titled_generation = 0;
+                    clear_loading_wait(&mut context.navigation);
+                    context.shared.clear_image();
+                    reading::set_slideshow(context, hwnd, None);
+                    reading::sync_info(context);
+                    set_window_title(
+                        hwnd,
+                        crate::page_text::p(crate::page_text::PageKey::TitleFolderEmptied),
+                    );
+                    sync_feedback(context, hwnd);
                 }
             }
         }
@@ -1922,9 +3209,13 @@ fn delete_current_image(
             // 带上 shell 的真实错误码与尝试次数：只说"失败"用户没法行动。
             show_error(
                 hwnd,
-                &format!(
-                    "移入回收站失败（静默会话后已尝试 {attempts} 次，文件可能被其它程序占用），文件仍在原处：{}（{error:#}）",
-                    path.display()
+                &crate::page_text::formatted(
+                    crate::page_text::PageKey::ErrorRecycleBusy,
+                    &[
+                        &attempts.to_string(),
+                        &path.display().to_string(),
+                        &format!("{error:#}"),
+                    ],
                 ),
             );
             // 会话已被静默；重新调度这张图，否则动画永远停在旧帧。
@@ -1934,6 +3225,14 @@ fn delete_current_image(
 }
 
 fn navigate(context: &mut WindowContext, loader: &ImageLoader, delta: isize) {
+    if let Some(archive) = context.navigation.archive.as_ref() {
+        let target = context.navigation.archive_target.unwrap_or(archive.index);
+        select_archive_page(context, loader, target.saturating_add_signed(delta));
+        return;
+    }
+    if context.navigation.directory.is_none() && context.navigation.current_path.is_none() {
+        return;
+    }
     if context.navigation.direction != Some(delta) {
         stop_navigation(context, loader);
         context.navigation.direction = Some(delta);
@@ -1941,22 +3240,89 @@ fn navigate(context: &mut WindowContext, loader: &ImageLoader, delta: isize) {
             Some(context.navigation.generation.wrapping_add(1).max(1));
     }
     if let Some(directory) = context.navigation.directory.as_mut() {
-        if directory.step(delta) {
+        let moved = if delta.unsigned_abs() == 1 {
+            directory.step(delta)
+        } else {
+            directory.jump_to(directory.selected.saturating_add_signed(delta))
+        };
+        if moved {
             let path = directory.current().to_owned();
             schedule_selection(context, loader, path);
         }
-    } else if context.navigation.current_path.is_some() {
+    } else {
         context.navigation.pending_steps = context
             .navigation
             .pending_steps
             .saturating_add(delta as i32)
             .clamp(-10_000, 10_000);
-    } else {
-        let current = context.shared.current_snapshot().texture_index;
-        context
-            .shared
-            .select_texture(if delta < 0 { 0 } else { 1 - current });
     }
+}
+
+fn navigate_manually(
+    context: &mut WindowContext,
+    loader: &ImageLoader,
+    hwnd: windows::Win32::Foundation::HWND,
+    delta: isize,
+    once: bool,
+) {
+    if delta == 0 {
+        return;
+    }
+    let forward = delta > 0;
+    let (index, count, archive) = if let Some(archive) = context.navigation.archive.as_ref() {
+        let target = context.navigation.archive_target.unwrap_or(archive.index);
+        (target, archive.reader.entries().len(), true)
+    } else if let Some(directory) = context.navigation.directory.as_ref() {
+        (directory.selected, directory.files.len(), false)
+    } else {
+        (0, 0, false)
+    };
+    let at_edge = count != 0
+        && if forward {
+            index == count - 1
+        } else {
+            index == 0
+        };
+    if !at_edge {
+        if once {
+            navigate_once(context, loader, delta);
+        } else {
+            navigate(context, loader, delta);
+        }
+        return;
+    }
+    if archive && count == 1 {
+        return;
+    }
+    window::cancel_drag(context);
+    stop_navigation(context, loader);
+    context.shared.animation_dialog(true);
+    let choice =
+        window::boundary::ask(hwnd, &mut context.preferences, forward, count > 1, !archive);
+    end_dialog(context, hwnd);
+    match choice {
+        Ok(Some(window::boundary::Choice::Wrap)) => {
+            navigate_to(context, loader, if forward { 0 } else { usize::MAX });
+        }
+        Ok(Some(window::boundary::Choice::Folder)) => {
+            let direction = if forward {
+                FolderDirection::Next
+            } else {
+                FolderDirection::Previous
+            };
+            change_folder(context, loader, hwnd, direction);
+        }
+        Ok(None) => {}
+        Err(error) => show_error(
+            hwnd,
+            &i18n::formatted(i18n::TextKey::ErrorBoundaryDialog, &[&format!("{error:#}")]),
+        ),
+    }
+}
+
+fn navigate_once(context: &mut WindowContext, loader: &ImageLoader, delta: isize) {
+    navigate(context, loader, delta);
+    stop_navigation(context, loader);
 }
 
 fn stop_navigation(context: &mut WindowContext, loader: &ImageLoader) {
@@ -1967,14 +3333,31 @@ fn stop_navigation(context: &mut WindowContext, loader: &ImageLoader) {
 }
 
 fn schedule_selection(context: &mut WindowContext, loader: &ImageLoader, path: PathBuf) {
+    schedule_selection_with_kind(context, loader, path, LoadingKind::Image, None);
+}
+
+fn schedule_selection_with_kind(
+    context: &mut WindowContext,
+    loader: &ImageLoader,
+    path: PathBuf,
+    loading_kind: LoadingKind,
+    subject: Option<String>,
+) {
     window::cancel_drag(context);
+    context.alert = None;
     if context.navigation.current_path.as_ref() != Some(&path) {
         context.shared.increment(Counter::NavigationTargetChanged);
     }
     context.navigation.generation = context.navigation.generation.wrapping_add(1).max(1);
     context.shared.cancel_pending_preloads();
     context.navigation.current_path = Some(path.clone());
-    context.navigation.requested_at = Some(Instant::now());
+    context.navigation.loading_kind = loading_kind;
+    context.navigation.pending_subject = subject;
+    context.navigation.large_stage = None;
+    let requested_at = Instant::now();
+    context.navigation.requested_at = Some(requested_at);
+    // 连按可以换掉目标，提示仍按第一次等待计时；已经显示加载条时原地换文件名不闪烁。
+    begin_loading_wait(&mut context.navigation, requested_at);
     context.shared.set_navigation_generation(
         context.navigation.generation,
         context.navigation.progress_floor,
@@ -1988,10 +3371,13 @@ fn schedule_selection(context: &mut WindowContext, loader: &ImageLoader, path: P
     loader.request_identity(
         context.navigation.generation,
         path,
-        context.navigation.requested_at.unwrap_or_else(Instant::now),
+        requested_at,
         preloads,
         context.navigation.progress_floor,
     );
+    if context.navigation.directory.is_some() {
+        rescan_if_order_changed(context, loader);
+    }
 }
 
 fn process_large_progress(context: &mut WindowContext, hwnd: windows::Win32::Foundation::HWND) {
@@ -2003,19 +3389,36 @@ fn process_large_progress(context: &mut WindowContext, hwnd: windows::Win32::Fou
         .take();
     if let Some((generation, stage, elapsed)) = progress {
         if !context.close_started && context.shared.is_image_generation_current(generation) {
-            if let Some(path) = context.navigation.current_path.as_ref() {
-                if stage == crate::large::progress::Stage::Ready {
+            if stage == crate::large::progress::Stage::Ready {
+                context.navigation.large_stage = None;
+                if let Some(path) = context.navigation.current_path.as_ref() {
                     refresh_image_title(context, hwnd, path.as_ref());
-                } else {
-                    set_window_title(
-                        hwnd,
-                        &format!(
-                            "{} | 大图缓存：{}；已用 {:.1}s；可切换图片或关闭窗口",
-                            path.file_name().unwrap_or_default().to_string_lossy(),
-                            stage.description(),
-                            elapsed.as_secs_f64(),
-                        ),
-                    );
+                }
+            } else {
+                // 把最新阶段留在 UI 线程状态中，保证紧随其后的 `sync_feedback` 能读到真实计数。
+                context.navigation.large_stage = Some((generation, stage));
+                if elapsed >= LOADING_NOTICE_DELAY {
+                    let now = Instant::now();
+                    let wait = context.navigation.loading.get_or_insert(LoadingWait {
+                        since: now.checked_sub(elapsed).unwrap_or(now),
+                        revealed: true,
+                    });
+                    wait.revealed = true;
+                }
+                if context.navigation.loading.is_some_and(|wait| wait.revealed) {
+                    if let Some(path) = context.navigation.current_path.as_ref() {
+                        set_window_title(
+                            hwnd,
+                            &crate::page_text::formatted(
+                                crate::page_text::PageKey::TitleLargeProgress,
+                                &[
+                                    &path.file_name().unwrap_or_default().to_string_lossy(),
+                                    &stage.description(),
+                                    &format!("{:.1}", elapsed.as_secs_f64()),
+                                ],
+                            ),
+                        );
+                    }
                 }
             }
         }
@@ -2037,7 +3440,24 @@ fn process_gpu_probe_reply(
             message,
         } => {
             if context.shared.is_image_generation_current(generation) {
-                show_non_modal_error(hwnd, &message);
+                let subject = loading_subject(&context.navigation);
+                clear_loading_wait(&mut context.navigation);
+                let summary = if subject.is_empty() {
+                    crate::page_text::p(crate::page_text::PageKey::ErrorImageUploadFailed)
+                        .to_owned()
+                } else {
+                    format!(
+                        "{subject} · {}",
+                        crate::page_text::p(crate::page_text::PageKey::ErrorImageUploadFailed)
+                    )
+                };
+                report_failure(
+                    context,
+                    hwnd,
+                    crate::page_text::PageKey::ErrorImageHeading,
+                    summary,
+                    Some(message),
+                );
             }
         }
         GpuProbeReply::Hit { generation, path } => {
@@ -2045,7 +3465,6 @@ fn process_gpu_probe_reply(
                 && context.navigation.current_path.as_deref() == Some(path.as_path())
             {
                 context.navigation.fallback = None;
-                refresh_image_title(context, hwnd, path.as_ref());
                 loader.request_preloads(
                     generation,
                     context
@@ -2062,8 +3481,24 @@ fn process_gpu_probe_reply(
             message,
         } => {
             if context.shared.is_image_generation_current(generation) {
+                let subject = loading_subject(&context.navigation);
                 context.shared.increment(Counter::ImageLoadFailed);
-                show_non_modal_error(hwnd, &format!("大图加载失败：{message}"));
+                restore_navigation(context, hwnd);
+                let summary = if subject.is_empty() {
+                    crate::page_text::p(crate::page_text::PageKey::ErrorLargeImageFailed).to_owned()
+                } else {
+                    format!(
+                        "{subject} · {}",
+                        crate::page_text::p(crate::page_text::PageKey::ErrorLargeImageFailed)
+                    )
+                };
+                report_failure(
+                    context,
+                    hwnd,
+                    crate::page_text::PageKey::ErrorLargeImageFailed,
+                    summary,
+                    Some(message),
+                );
             }
         }
         GpuProbeReply::Miss(selection) => {
@@ -2116,9 +3551,18 @@ fn process_loader_messages(
                         }
                     }
                     Err(error) => {
+                        let subject = loading_subject(&context.navigation);
                         context.shared.increment(Counter::ImageLoadFailed);
                         restore_navigation(context, hwnd);
-                        show_non_modal_error(hwnd, &format!("图片读取失败：{error}"));
+                        // 标题与摘要严格跟随当前界面语言，原始诊断错误链留在可展开的「错误详情」里。
+                        let summary = localized_image_failure_summary(&subject);
+                        report_failure(
+                            context,
+                            hwnd,
+                            crate::page_text::PageKey::ErrorImageHeading,
+                            summary,
+                            Some(error),
+                        );
                     }
                 }
             }
@@ -2148,21 +3592,6 @@ fn process_loader_messages(
                         context
                             .shared
                             .set_image(generation, image, requested_at, cpu_cache_hit);
-                        if target {
-                            refresh_image_title(context, hwnd, path.as_ref());
-                        } else if let Some(target_path) = context.navigation.current_path.as_ref() {
-                            set_window_title(
-                                hwnd,
-                                &format!(
-                                    "{} | 正在加载：{}",
-                                    path.display(),
-                                    target_path
-                                        .file_name()
-                                        .unwrap_or_default()
-                                        .to_string_lossy()
-                                ),
-                            );
-                        }
                     }
                     Err(error) => {
                         if !target {
@@ -2171,9 +3600,17 @@ fn process_loader_messages(
                         if context.navigation.pending_steps != 0 {
                             continue;
                         }
+                        let subject = loading_subject(&context.navigation);
                         context.shared.increment(Counter::ImageLoadFailed);
                         restore_navigation(context, hwnd);
-                        show_non_modal_error(hwnd, &format!("图片加载失败：{error}"));
+                        let summary = localized_image_failure_summary(&subject);
+                        report_failure(
+                            context,
+                            hwnd,
+                            crate::page_text::PageKey::ErrorImageHeading,
+                            summary,
+                            Some(error),
+                        );
                     }
                 }
             }
@@ -2185,7 +3622,7 @@ fn process_loader_messages(
                 if context.shared.is_image_generation_current(generation) {
                     diagnostics::cold_start_mark("large_route");
                     context.navigation.fallback = None;
-                    set_window_title(hwnd, "正在检查大图缓存；可切换图片或关闭窗口");
+                    begin_loading_wait(&mut context.navigation, requested_at);
                     context.shared.request_large(crate::large::worker::Request {
                         generation,
                         path,
@@ -2193,12 +3630,27 @@ fn process_loader_messages(
                     });
                 }
             }
-            LoaderMessage::Directory { generation, result } => {
-                if generation != context.navigation.generation {
+            LoaderMessage::Located { generation, result } => {
+                if generation == context.navigation.generation && !context.close_started {
+                    accept_location(context, loader, hwnd, result);
+                }
+            }
+            LoaderMessage::Directory {
+                generation,
+                order,
+                result,
+            } => {
+                if generation != context.navigation.generation || order != context.preferences.sort
+                {
+                    rescan_if_order_changed(context, loader);
                     continue;
                 }
                 match result {
                     Ok(directory) => {
+                        if let Some(parent) = directory.current().parent() {
+                            let _ = context.navigation.recent.record(parent);
+                        }
+                        context.navigation.directory_order = Some(order);
                         context.navigation.directory = Some(directory);
                         let steps = std::mem::take(&mut context.navigation.pending_steps);
                         if steps != 0 {
@@ -2220,9 +3672,22 @@ fn process_loader_messages(
                         }
                         if let Some(directory) = context.navigation.directory.as_ref() {
                             loader.request_preloads(generation, directory.neighbors());
+                            if context.navigation.titled_generation == generation {
+                                refresh_image_title(context, hwnd, directory.current());
+                            }
                         }
                     }
-                    Err(error) => show_non_modal_error(hwnd, &format!("图片目录扫描失败：{error}")),
+                    Err(error) => {
+                        reading::set_slideshow(context, hwnd, None);
+                        report_failure(
+                            context,
+                            hwnd,
+                            crate::page_text::PageKey::ErrorFolderHeading,
+                            crate::page_text::p(crate::page_text::PageKey::ErrorFolderHeading)
+                                .to_owned(),
+                            Some(error),
+                        );
+                    }
                 }
             }
             LoaderMessage::Preloaded { generation, image } => {
@@ -2239,44 +3704,168 @@ fn process_loader_messages(
     }
 }
 
+fn localized_image_failure_summary(subject: &str) -> String {
+    if subject.is_empty() {
+        crate::page_text::p(crate::page_text::PageKey::ErrorImageHeading).to_owned()
+    } else {
+        crate::page_text::formatted(crate::page_text::PageKey::ErrorImageSummary, &[subject])
+    }
+}
+
+fn accept_location(
+    context: &mut WindowContext,
+    loader: &ImageLoader,
+    hwnd: windows::Win32::Foundation::HWND,
+    result: std::result::Result<LocatedImage, String>,
+) {
+    let loading_kind = context.navigation.loading_kind;
+    let subject = loading_subject(&context.navigation);
+    context.navigation.archive_target = None;
+    match result {
+        Ok(LocatedImage::File(path)) => {
+            if let Err(error) = request_open(context, loader, hwnd, path) {
+                clear_loading_wait(&mut context.navigation);
+                let summary = localized_image_failure_summary(&subject);
+                report_failure(
+                    context,
+                    hwnd,
+                    crate::page_text::PageKey::ErrorImageHeading,
+                    summary,
+                    Some(format!("{error:#}")),
+                );
+            }
+        }
+        Ok(LocatedImage::Archive {
+            reader,
+            index,
+            page,
+        }) => {
+            if let Some(folder) = reader.source().parent() {
+                let _ = context.navigation.recent.record(folder);
+            }
+            let entry_name = reader.entries().get(index).map(|entry| entry.name.clone());
+            context.navigation.preserve_selection();
+            context.navigation.directory = None;
+            let path = page.path().to_owned();
+            context.navigation.archive = Some(ArchiveSelection {
+                reader,
+                index,
+                _page: page,
+            });
+            // 解包完成后进入图片解码：保留压缩包首帧/包内页的真实阶段与包内原名，
+            // 避免把临时序号文件（如 0.png）或错误的「正在读取第一页」显示给用户。
+            let stage_kind = if loading_kind == LoadingKind::ArchiveFirstPage {
+                LoadingKind::ArchiveFirstPage
+            } else {
+                LoadingKind::ArchivePage
+            };
+            schedule_selection_with_kind(context, loader, path, stage_kind, entry_name);
+        }
+        Err(error) => {
+            // 失败出口必须彻底清理等待态、待显示文件名与大图阶段，
+            // 否则超时后仍会弹出「正在打开图片」进度条并波及下一次快图打开。
+            clear_loading_wait(&mut context.navigation);
+            reading::set_slideshow(context, hwnd, None);
+            let (heading, summary) = match loading_kind {
+                LoadingKind::ArchiveFirstPage | LoadingKind::ArchivePage => {
+                    let base =
+                        crate::page_text::p(crate::page_text::PageKey::ErrorArchiveOpenFailed);
+                    let line = if subject.is_empty() {
+                        base.to_owned()
+                    } else {
+                        format!("{subject} · {base}")
+                    };
+                    (crate::page_text::PageKey::ErrorArchiveOpenFailed, line)
+                }
+                LoadingKind::Folder => {
+                    let base = crate::page_text::p(crate::page_text::PageKey::EmptyFolderHeading);
+                    let line = if subject.is_empty() {
+                        base.to_owned()
+                    } else {
+                        format!("{subject} · {base}")
+                    };
+                    (crate::page_text::PageKey::ErrorFolderHeading, line)
+                }
+                LoadingKind::Image => (
+                    crate::page_text::PageKey::ErrorImageHeading,
+                    localized_image_failure_summary(&subject),
+                ),
+            };
+            report_failure(context, hwnd, heading, summary, Some(error));
+        }
+    }
+}
+
+/// 报一次**可以继续浏览**的失败：标题栏保留当前语言摘要（读屏与远程协助看得见），同时在画布上挂
+/// 一张失败卡（说明哪一步失败、详情按需展开、动作可以继续）。
+///
+/// 每次调用递增单调 `alert_sequence`，保证关闭一次失败卡后，后续独立发生的同类失败仍可再次提示。
+fn report_failure(
+    context: &mut WindowContext,
+    hwnd: windows::Win32::Foundation::HWND,
+    heading: crate::page_text::PageKey,
+    summary: String,
+    detail: Option<String>,
+) {
+    show_non_modal_error(hwnd, &summary);
+    context.navigation.alert_sequence = context.navigation.alert_sequence.wrapping_add(1).max(1);
+    context.alert = Some(window::notice::Notice::Alert {
+        occurrence: context.navigation.alert_sequence,
+        heading,
+        summary,
+        detail,
+    });
+    sync_feedback(context, hwnd);
+}
+
 fn show_non_modal_error(hwnd: windows::Win32::Foundation::HWND, message: &str) {
     eprintln!("{message}");
     set_window_title(hwnd, message);
 }
 
 fn restore_navigation(context: &mut WindowContext, hwnd: windows::Win32::Foundation::HWND) {
-    if let Some((path, directory)) = context.navigation.fallback.take() {
+    clear_loading_wait(&mut context.navigation);
+    if let Some(PreviousSelection {
+        path,
+        directory,
+        archive,
+    }) = context.navigation.fallback.take()
+    {
         context.navigation.generation = context.navigation.generation.wrapping_add(1).max(1);
         context
             .shared
             .set_image_generation(context.navigation.generation);
         context.navigation.current_path = path.clone();
         context.navigation.directory = directory;
+        context.navigation.archive = archive;
+        context.navigation.archive_target = None;
         context.navigation.pending_steps = 0;
         context.navigation.requested_at = None;
         if let Some(path) = path {
             refresh_image_title(context, hwnd, path.as_ref());
         } else {
-            set_window_title(hwnd, "");
+            set_window_title(hwnd, "Pixstride");
         }
     }
 }
 
 fn choose_image(hwnd: windows::Win32::Foundation::HWND) -> Result<Option<PathBuf>> {
     // 过滤器与 is_supported_path 保持一致；漏掉扩展名会让人以为功能没实现，而实际只是对话框没显示。
-    let filter: Vec<u16> =
-        "图片文件\0*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.webp;*.apng;*.ico;*.cur;*.tif;*.tiff;*.avif;*.heic;*.heif\0所有文件\0*.*\0\0"
-            .encode_utf16()
-            .collect();
+    let filter_text = format!(
+        "{}\0*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.webp;*.apng;*.ico;*.cur;*.tif;*.tiff;*.avif;*.heic;*.heif;*.zip;*.cbz\0{}\0*.*\0\0",
+        crate::page_text::p(crate::page_text::PageKey::PickerImagesAndArchives),
+        crate::page_text::p(crate::page_text::PageKey::PickerAllFiles),
+    );
+    let filter: Vec<u16> = filter_text.encode_utf16().collect();
     let mut file = vec![0u16; 32_768];
-    let title = w!("打开图片");
+    let title = i18n::WideString::new(crate::page_text::p(crate::page_text::PageKey::PickerTitle));
     let mut dialog = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: hwnd,
         lpstrFilter: windows::core::PCWSTR(filter.as_ptr()),
         lpstrFile: windows::core::PWSTR(file.as_mut_ptr()),
         nMaxFile: file.len() as u32,
-        lpstrTitle: title,
+        lpstrTitle: title.pcwstr(),
         Flags: OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
         ..Default::default()
     };
@@ -2328,7 +3917,7 @@ fn set_window_title(hwnd: windows::Win32::Foundation::HWND, title: &str) {
 pub(crate) mod tests {
     use super::{
         CompletionEvent, CompletionSignal, Metrics, PendingState, RenderSnapshot, Shared,
-        ViewOrientation, WakeEvent, run_render_worker, window_title,
+        ViewOrientation, WakeEvent, run_render_worker, title_state, window_title,
     };
     use anyhow::{Context, Result};
     use std::{
@@ -2341,22 +3930,23 @@ pub(crate) mod tests {
         System::Threading::{CreateEventW, GetCurrentThreadId, WaitForSingleObject},
     };
 
-    /// 标题栏是"文件名 | 宽x高 | 缩放% | 序号/总数 | 状态"的纯函数，格式必须稳定可测。
+    /// 标题栏是"文件名 | 宽 × 高 | 缩放% | 序号 / 总数 | 状态"的纯函数，格式必须稳定可测。
+    /// 尺寸与序号两侧留空格按定稿 §10 的实测串（`764 × 508`、`1 / 5`）来，不是随手加的装饰。
     #[test]
     fn window_title_composes_the_daily_useful_fields() {
         assert_eq!(
             window_title("cat.png", (2400, 1600), 1.0, Some((3, 42)), None),
-            "cat.png | 2400×1600 | 100% | 3/42"
+            "cat.png | 2400 × 1600 | 100% | 3 / 42"
         );
         // 非整倍缩放取整显示，不出现 33.33333% 这种噪声。
         assert_eq!(
             window_title("a.bmp", (800, 600), 0.3333, Some((1, 9)), None),
-            "a.bmp | 800×600 | 33% | 1/9"
+            "a.bmp | 800 × 600 | 33% | 1 / 9"
         );
         // 状态段用于 GIF 暂停与大图构建进度。
         assert_eq!(
             window_title("x.gif", (10, 10), 2.0, None, Some("已暂停")),
-            "x.gif | 10×10 | 200% | 已暂停"
+            "x.gif | 10 × 10 | 200% | 已暂停"
         );
         // 还没上图时不写假尺寸；空状态也不留孤立分隔符。
         assert_eq!(
@@ -2369,11 +3959,65 @@ pub(crate) mod tests {
         );
     }
 
+    /// 标题栏状态段在默认平滑模式下不追加任何后缀；仅当开启像素格模式时才追加 `StatusNearest`，
+    /// 并能与 `StatusPaused` 正确拼接。
+    #[test]
+    fn title_state_omits_default_sampling_and_appends_crisp_pixels_only_when_nearest() -> Result<()>
+    {
+        use crate::i18n::{Locale, TextKey, t, with_locale};
+
+        let (shared, _wake) = test_shared()?;
+        let context = window_context(Arc::clone(&shared));
+        for locale in [Locale::ZhCn, Locale::En] {
+            with_locale(locale, || {
+                shared.pending().snapshot.nearest = false;
+                shared.pending().animation_control.user_paused = false;
+                assert_eq!(
+                    title_state(&context),
+                    None,
+                    "{locale:?} 默认模式不应出现状态后缀"
+                );
+
+                shared.pending().animation_control.user_paused = true;
+                assert_eq!(
+                    title_state(&context),
+                    Some(t(TextKey::StatusPaused).to_owned()),
+                    "{locale:?} 默认平滑 + 暂停只显示暂停状态"
+                );
+
+                shared.pending().snapshot.nearest = true;
+                assert_eq!(
+                    title_state(&context),
+                    Some(format!(
+                        "{} · {}",
+                        t(TextKey::StatusPaused),
+                        t(TextKey::StatusNearest)
+                    )),
+                    "{locale:?} 像素格 + 暂停应拼接两段状态"
+                );
+
+                shared.pending().animation_control.user_paused = false;
+                assert_eq!(
+                    title_state(&context),
+                    Some(t(TextKey::StatusNearest).to_owned()),
+                    "{locale:?} 仅像素格模式应显示像素格标签"
+                );
+            });
+        }
+        Ok(())
+    }
+
     /// 专项窗口仍使用正式 WindowContext；调用方必须在 Box 释放前销毁 HWND。
     pub(crate) fn window_context(shared: Arc<Shared>) -> Box<super::WindowContext> {
         Box::new(super::WindowContext {
             shared,
             fullscreen: Default::default(),
+            preferences: Default::default(),
+            reader: Default::default(),
+            input: Default::default(),
+            info_window: None,
+            notices: Default::default(),
+            alert: None,
             close_started: false,
             drag_position: None,
             action: None,
@@ -2390,7 +4034,6 @@ pub(crate) mod tests {
                 animation_step: None,
                 snapshot: RenderSnapshot {
                     sequence: 0,
-                    texture_index: 0,
                     width: 0,
                     height: 0,
                     requested_at: Instant::now(),
@@ -2400,7 +4043,10 @@ pub(crate) mod tests {
                     pan: (0.0, 0.0),
                     orientation: super::ViewOrientation::IDENTITY,
                     nearest: false,
+                    checker_cell_px: crate::checker::CHECKER_CELL_SCREEN_PX,
                 },
+                lock_zoom: false,
+                reading_page: false,
                 view_image: None,
                 displayed: None,
                 last_viewport: (0, 0),
@@ -2412,6 +4058,7 @@ pub(crate) mod tests {
                 shutdown_started: None,
                 image_update: None,
                 large_request: None,
+                clear_image: false,
                 clear_gpu_cache: false,
                 gpu_probe: None,
                 preload_uploads: VecDeque::new(),
@@ -2496,14 +4143,14 @@ pub(crate) mod tests {
     #[test]
     fn rapid_updates_keep_latest_snapshot_instead_of_queueing_old_states() -> Result<()> {
         let (shared, _event) = test_shared()?;
-        shared.select_texture(1);
+        shared.redraw();
         shared.resize(1200, 800);
-        shared.select_texture(0);
+        shared.set_view_mode(super::ViewMode::NativePixels);
 
         let work = shared.take_pending();
         assert_eq!(work.snapshot.sequence, 3);
-        assert_eq!(work.snapshot.texture_index, 0);
-        assert_eq!(work.snapshot.request_origin, super::RequestOrigin::KeyInput);
+        assert_eq!(work.snapshot.view_mode, super::ViewMode::NativePixels);
+        assert_eq!(work.snapshot.request_origin, super::RequestOrigin::Paint);
         assert_eq!((work.snapshot.width, work.snapshot.height), (1200, 800));
         assert!(work.redraw);
         assert!(!work.shutdown);
@@ -2543,11 +4190,10 @@ pub(crate) mod tests {
     fn shutdown_is_terminal_for_later_state_updates() -> Result<()> {
         let (shared, _event) = test_shared()?;
         shared.request_shutdown();
-        shared.select_texture(1);
-
+        shared.resize(1200, 800);
         let work = shared.take_pending();
         assert_eq!(work.snapshot.sequence, 0);
-        assert_eq!(work.snapshot.texture_index, 0);
+        assert_eq!((work.snapshot.width, work.snapshot.height), (0, 0));
         assert!(!work.redraw);
         assert!(work.shutdown);
         Ok(())
@@ -2716,6 +4362,12 @@ pub(crate) mod tests {
             close_started: false,
             drag_position: None,
             fullscreen: Default::default(),
+            preferences: Default::default(),
+            reader: Default::default(),
+            input: Default::default(),
+            info_window: None,
+            notices: Default::default(),
+            alert: None,
             action: None,
             navigation: super::UiNavigation {
                 generation: 10,
@@ -3237,6 +4889,12 @@ pub(crate) mod tests {
             close_started: false,
             drag_position: None,
             fullscreen: Default::default(),
+            preferences: Default::default(),
+            reader: Default::default(),
+            input: Default::default(),
+            info_window: None,
+            notices: Default::default(),
+            alert: None,
             action: None,
             navigation: super::UiNavigation::default(),
         });
@@ -3392,6 +5050,12 @@ pub(crate) mod tests {
             close_started: false,
             drag_position: None,
             fullscreen: Default::default(),
+            preferences: Default::default(),
+            reader: Default::default(),
+            input: Default::default(),
+            info_window: None,
+            notices: Default::default(),
+            alert: None,
             action: None,
             navigation: super::UiNavigation::default(),
         });
@@ -3653,6 +5317,12 @@ pub(crate) mod tests {
             close_started: false,
             drag_position: None,
             fullscreen: Default::default(),
+            preferences: Default::default(),
+            reader: Default::default(),
+            input: Default::default(),
+            info_window: None,
+            notices: Default::default(),
+            alert: None,
             action: None,
             navigation: super::UiNavigation::default(),
         });
@@ -3784,6 +5454,12 @@ pub(crate) mod tests {
             close_started: false,
             drag_position: None,
             fullscreen: Default::default(),
+            preferences: Default::default(),
+            reader: Default::default(),
+            input: Default::default(),
+            info_window: None,
+            notices: Default::default(),
+            alert: None,
             action: None,
             navigation: super::UiNavigation::default(),
         });
@@ -4612,6 +6288,12 @@ pub(crate) mod tests {
             close_started: false,
             drag_position: None,
             fullscreen: Default::default(),
+            preferences: Default::default(),
+            reader: Default::default(),
+            input: Default::default(),
+            info_window: None,
+            notices: Default::default(),
+            alert: None,
             action: None,
             navigation: super::UiNavigation::default(),
         });

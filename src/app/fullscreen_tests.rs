@@ -45,6 +45,153 @@ fn quiet(context: &mut WindowContext, loader: &ImageLoader, hwnd: HWND) -> Resul
 }
 
 #[test]
+fn native_canvas_double_click_maximizes_and_restores_with_menu_attached() -> Result<()> {
+    let _dpi = window::fullscreen::tests::Dpi::new();
+    let (shared, _wake) = tests::test_shared()?;
+    let mut context = tests::window_context(shared);
+    let hwnd = window::create_main_window(&mut context)?;
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: 只查询和向当前线程拥有的隐藏窗口发送值类型消息。
+        unsafe {
+            assert_ne!(GetClassLongPtrW(hwnd, GCL_STYLE) & CS_DBLCLKS.0 as usize, 0);
+            let menu = GetMenu(hwnd);
+            assert!(!menu.is_invalid());
+            assert!(!IsZoomed(hwnd).as_bool());
+            SendMessageW(hwnd, WM_LBUTTONDBLCLK, Some(WPARAM(1)), Some(LPARAM(0)));
+            assert!(IsZoomed(hwnd).as_bool());
+            assert!(!context.fullscreen.is_fullscreen());
+            assert_eq!(GetMenu(hwnd), menu);
+            SendMessageW(hwnd, WM_LBUTTONDBLCLK, Some(WPARAM(1)), Some(LPARAM(0)));
+            assert!(!IsZoomed(hwnd).as_bool());
+            assert!(!context.fullscreen.is_fullscreen());
+            assert_eq!(GetMenu(hwnd), menu);
+        }
+    }));
+    // SAFETY: 当前线程销毁其隐藏窗口，回调上下文保持有效直到销毁返回。
+    unsafe { DestroyWindow(hwnd) }?;
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+    Ok(())
+}
+
+/// 最小跟踪尺寸要真的写进系统问的 `MINMAXINFO`。
+///
+/// 这条同时是"消息分支有没有被吞掉"的探针：`WM_GETMINMAXINFO` 若在 match 的模式位上写成
+/// 裸标识符而名字没导入成功，它是"匹配任意值"的绑定，会把后面的绘制、DPI、关闭分支全部变成
+/// unreachable —— 编译只给警告，运行期表现是窗口不重画。真发一次消息再读回值才判得住。
+#[test]
+fn minimum_track_size_reaches_the_system() -> Result<()> {
+    use windows::Win32::UI::WindowsAndMessaging::{MINMAXINFO, SendMessageW, WM_GETMINMAXINFO};
+    let (shared, _wake) = tests::test_shared()?;
+    let mut context = tests::window_context(Arc::clone(&shared));
+    let hwnd = window::create_main_window(&mut context)?;
+    let mut info = MINMAXINFO::default();
+    // SAFETY: hwnd 属于当前线程；info 是本函数栈上的结构，系统在本次调用内读写它。
+    unsafe {
+        SendMessageW(
+            hwnd,
+            WM_GETMINMAXINFO,
+            Some(WPARAM::default()),
+            Some(LPARAM(std::ptr::from_mut(&mut info) as isize)),
+        );
+    }
+    let dpi = window::window_dpi(hwnd);
+    let expect = |dip: i32| (dip * dpi as i32 + 48) / 96;
+    assert_eq!(
+        info.ptMinTrackSize.x,
+        expect(window::MIN_TRACK_WIDTH_DIP),
+        "最小宽度没落到 MINMAXINFO（dpi={dpi}）—— 分支可能被吞或换算写错"
+    );
+    assert_eq!(
+        info.ptMinTrackSize.y,
+        expect(window::MIN_TRACK_HEIGHT_DIP),
+        "最小高度没落到 MINMAXINFO（dpi={dpi}）"
+    );
+    // SAFETY: hwnd 由本线程创建且尚未销毁。
+    unsafe { DestroyWindow(hwnd) }?;
+    Ok(())
+}
+
+#[test]
+fn native_settings_menu_dispatches_preferences_and_restores_after_fullscreen() -> Result<()> {
+    let _dpi = window::fullscreen::tests::Dpi::new();
+    let (shared, _wake) = tests::test_shared()?;
+    let loader = ImageLoader::start(ImageBudget::default(), Arc::clone(&shared))?;
+    let mut context = tests::window_context(Arc::clone(&shared));
+    let hwnd = window::create_main_window(&mut context)?;
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: hwnd 在测试线程创建且保持隐藏，两个菜单句柄都由当前窗口持有。
+        let (menu, settings_menu) = unsafe {
+            let menu = GetMenu(hwnd);
+            (menu, GetSubMenu(menu, 1))
+        };
+        assert!(!settings_menu.is_invalid());
+        // 按**动作**找行，不按位置：设置子菜单本轮插了「设置」直达命令，位置推导的索引会全体位移，
+        // 那种断言等于把行序当成契约（本轮已被这类位移红过一次）。
+        let nearest = unsafe {
+            let rows = GetMenuItemCount(Some(settings_menu)).max(0) as u32;
+            let ids: Vec<u32> = (0..rows)
+                .filter_map(|row| match GetMenuItemID(settings_menu, row as i32) {
+                    // GetMenuItemID 对分隔线返回 -1（转成 u32::MAX），跳过。
+                    id if id == u32::MAX => None,
+                    id => Some(id),
+                })
+                .collect();
+            assert!(
+                ids.iter()
+                    .any(|id| window::action_for_command(*id)
+                        == Some(WindowAction::FileAssociations)),
+                "设置子菜单里没有「Windows 默认应用…」"
+            );
+            let nearest = ids
+                .into_iter()
+                .find(|id| {
+                    window::action_for_command(*id)
+                        == Some(WindowAction::TogglePreference(Preference::Nearest))
+                })
+                .expect("设置子菜单里没有「放大时不平滑（保留像素格）」");
+            assert_eq!(
+                GetMenuState(settings_menu, nearest, MF_BYCOMMAND) & MF_CHECKED.0,
+                0
+            );
+            SendMessageW(hwnd, WM_COMMAND, Some(WPARAM(nearest as usize)), None);
+            nearest
+        };
+        process_window_action(&mut context, &loader, hwnd);
+        assert!(context.preferences.nearest);
+        assert!(shared.current_snapshot().nearest);
+        // SAFETY: 选择命令完成后模拟再次展开，同一个子菜单在消息处理期间保持有效。
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_INITMENUPOPUP,
+                Some(WPARAM(settings_menu.0 as usize)),
+                None,
+            );
+            assert_eq!(
+                GetMenuState(settings_menu, nearest, MF_BYCOMMAND) & MF_CHECKED.0,
+                MF_CHECKED.0
+            );
+        }
+        key(hwnd, &mut context, &loader, VK_F11.0);
+        assert!(context.fullscreen.is_fullscreen());
+        // SAFETY: 只查询当前诊断窗口是否仍关联菜单栏。
+        assert!(unsafe { GetMenu(hwnd) }.is_invalid());
+        key(hwnd, &mut context, &loader, VK_ESCAPE.0);
+        assert!(!context.fullscreen.is_fullscreen());
+        // SAFETY: 窗口仍存活，恢复后的菜单必须是进入全屏前的同一实例。
+        assert_eq!(unsafe { GetMenu(hwnd) }, menu);
+    }));
+    // SAFETY: 当前线程销毁自己的诊断窗口，context 在销毁返回前有效。
+    unsafe { DestroyWindow(hwnd) }?;
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+    Ok(())
+}
+
+#[test]
 fn duplicate_client_size_does_not_publish_work_or_reset_view() -> Result<()> {
     let (shared, _wake) = tests::test_shared()?;
     shared.resize(800, 600);

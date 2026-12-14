@@ -97,8 +97,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "crc32fast",
+ "flate2",
  "image-webp",
  "png",
+ "rawzip",
  "windows",
 ]
 
@@ -138,6 +140,12 @@ checksum = "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001"
 dependencies = [
  "proc-macro2",
 ]
+
+[[package]]
+name = "rawzip"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ebe3170012078772481d436f07d89252ed3334a1173de1ea99247459a2931313"
 
 [[package]]
 name = "simd-adler32"

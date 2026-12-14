@@ -1477,7 +1477,6 @@ mod tests {
     fn snapshot(mode: crate::app::ViewMode, width: u32, height: u32) -> RenderSnapshot {
         RenderSnapshot {
             sequence: 0,
-            texture_index: 0,
             width,
             height,
             requested_at: Instant::now(),
@@ -1487,6 +1486,7 @@ mod tests {
             pan: (0.0, 0.0),
             orientation: crate::app::ViewOrientation::IDENTITY,
             nearest: false,
+            checker_cell_px: crate::checker::CHECKER_CELL_SCREEN_PX,
         }
     }
 

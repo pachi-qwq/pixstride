@@ -132,6 +132,12 @@ fn release_view_transform_input_and_playback() -> Result<()> {
         close_started: false,
         drag_position: None,
         fullscreen: Default::default(),
+        preferences: Default::default(),
+        reader: Default::default(),
+        input: Default::default(),
+        info_window: None,
+        notices: Default::default(),
+        alert: None,
         action: None,
         navigation: UiNavigation::default(),
     });

@@ -1,9 +1,11 @@
 //! 定义图片像素契约、WIC 解码和普通图片的资源预算。
 
 pub(crate) mod animation;
+pub(crate) mod archive;
 mod cache;
 #[cfg(test)]
 pub(crate) mod dib_tests;
+pub(crate) mod exif;
 #[cfg(test)]
 pub(crate) mod formats_tests;
 mod gif;
@@ -453,12 +455,29 @@ pub(crate) fn wic_open_hint(code: windows::core::HRESULT) -> &'static str {
     const WINCODEC_ERR_BADIMAGE: i32 = 0x8898_2F60u32 as i32;
     const WINCODEC_ERR_BADHEADER: i32 = 0x8898_2F61u32 as i32;
     const REGDB_E_CLASSNOTREG: i32 = 0x8004_0154u32 as i32;
+    let en = crate::i18n::current_locale() == crate::i18n::Locale::En;
     match code.0 {
         WINCODEC_ERR_COMPONENTNOTFOUND | REGDB_E_CLASSNOTREG => {
-            "系统缺少解码该图片格式的组件，可在「设置 > 应用 > 可选功能」或 Microsoft Store 安装对应图像扩展"
+            if en {
+                "Missing system codec for this image format. Install the matching image extension in Settings > Apps > Optional features or Microsoft Store"
+            } else {
+                "系统缺少解码该图片格式的组件，可在「设置 > 应用 > 可选功能」或 Microsoft Store 安装对应图像扩展"
+            }
         }
-        WINCODEC_ERR_BADIMAGE | WINCODEC_ERR_BADHEADER => "图片文件头或数据损坏，无法按该格式解析",
-        _ => "WIC 无法打开图片",
+        WINCODEC_ERR_BADIMAGE | WINCODEC_ERR_BADHEADER => {
+            if en {
+                "Image header or pixel data is corrupted and cannot be decoded"
+            } else {
+                "图片文件头或数据损坏，无法按该格式解析"
+            }
+        }
+        _ => {
+            if en {
+                "WIC could not open the image"
+            } else {
+                "WIC 无法打开图片"
+            }
+        }
     }
 }
 
@@ -495,34 +514,20 @@ fn widest_ico_frame(decoder: &IWICBitmapDecoder) -> Result<u32> {
     Ok(best)
 }
 
-/// 返回可以浏览与解码的图片扩展名：普通静态格式（jpg/jpeg/png/bmp/gif/webp/apng/ico/cur/tif/tiff）
-/// 加上依赖系统扩展的 avif/heic/heif。后者在没有对应 WIC 组件的机器上会以可读中文提示失败，
-/// 但仍在目录里可见，避免"文件名看得见却整目录被过滤掉"。
+/// 可声明为 Windows 文件关联候选的格式，解码无需安装可选的 WIC 扩展。
+pub(crate) const ASSOCIATION_EXTENSIONS: &[&str] = &[
+    "jpg", "jpeg", "png", "bmp", "gif", "webp", "apng", "ico", "cur", "tif", "tiff",
+];
+
+/// 可选的 WIC 格式也参与浏览；缺少解码器时，由打开路径报告缺失组件。
 pub(crate) fn is_supported_path(path: &Path) -> bool {
     path.extension()
         .and_then(OsStr::to_str)
         .is_some_and(|extension| {
-            matches!(
-                extension.to_ascii_lowercase().as_str(),
-                "jpg"
-                    | "jpeg"
-                    | "png"
-                    | "bmp"
-                    | "gif"
-                    | "webp"
-                    // APNG 与 PNG 同一个容器，动画身份只由这条扩展名决定：带 acTL 的 `.png`
-                    // 仍按 PNG 的后向兼容定义显示为静态默认图，本仓库不去嗅探它。
-                    | "apng"
-                    | "ico"
-                    | "cur"
-                    | "tif"
-                    | "tiff"
-                    // AVIF/HEIC 依赖系统已装的 WIC 扩展；没有扩展时走可读的失败提示而不是崩溃，
-                    // 所以仍然列入可浏览集合，否则目录里会出现"看得见文件名却完全无法打开"的黑洞。
-                    | "avif"
-                    | "heic"
-                    | "heif"
-            )
+            ASSOCIATION_EXTENSIONS
+                .iter()
+                .chain(["avif", "heic", "heif"].iter())
+                .any(|supported| extension.eq_ignore_ascii_case(supported))
         })
 }
 
@@ -1567,6 +1572,15 @@ mod tests {
             "WIC 无法打开图片",
             "尺寸越界不该被归因成文件损坏"
         );
+        crate::i18n::with_locale(crate::i18n::Locale::En, || {
+            for code in [0x8898_2F50u32, 0x8004_0154, 0x8898_2F60, 0x8898_2F51] {
+                let text = wic_open_hint(windows::core::HRESULT(code as i32));
+                assert!(
+                    text.is_ascii() && !text.is_empty(),
+                    "英文界面下 WIC 提示不应混入中文：{text:?}"
+                );
+            }
+        });
     }
 
     #[test]
