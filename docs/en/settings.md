@@ -1,6 +1,6 @@
 [English](settings.md) | [简体中文](../zh-CN/settings.md)
 
-<!-- doc-id: settings; revision: 6; status: active -->
+<!-- doc-id: settings; revision: 7; status: active -->
 
 # Settings window and canvas feedback layer
 
@@ -97,6 +97,20 @@ the setting says. Reinstalling the font restores the choice on the next start.
 
 This row only swaps the face name. **It never changes the size**: height, weight and character set
 always come from the system's `lfMessageFont`.
+
+**The scope has a hard edge.** `ui_font` covers the fonts this app creates itself: the in-app dialogs
+and their controls, the image info list, the jump list, and the canvas feedback layer. The menu bar at
+the top of the window (`File`, `Settings`, `Browse`, `View`, `Read` and their popup items) and the title
+bar are drawn by Windows using the system *menu font*. Win32 exposes no API for an application to set a
+menu font, so those two areas do not follow `ui_font`; changing them means changing the system menu
+font in Windows settings. This app does not owner-draw its menus and does not draw its own window frame.
+
+The canvas feedback layer is light text on a charcoal surface (`#1E1F22`). ClearType's subpixel blending
+always leaves coloured fringes on that combination, so this layer's fonts use grayscale antialiasing
+(`ANTIALIASED_QUALITY`) whenever the system is not in high-contrast mode and font smoothing is on: the
+same line of white text on the card's actual surface drops from 1664 fringed pixels to 0. In
+high-contrast mode nothing is overridden and the quality keeps following whatever the user chose under
+accessibility. The same applies when font smoothing is off.
 
 Anti-aliasing quality is not controlled here; the app keeps the system's reported `lfQuality`. Replacing
 the classic `CLEARTYPE_QUALITY` with `CLEARTYPE_NATURAL_QUALITY` (which stops snapping advances to the

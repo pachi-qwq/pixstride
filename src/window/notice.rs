@@ -1795,8 +1795,12 @@ impl Notices {
         let kind = desired_kind(want.as_ref(), self.dismissed.as_ref());
         self.kind = kind;
         let current_locale = crate::i18n::current_locale();
+        let high_contrast = font::high_contrast_active();
         let fonts_stale = self.fonts.dpi != dpi.max(96)
             || self.fonts.locale != Some(current_locale)
+            || self.fonts.face != font::ui_face()
+            || self.fonts.quality
+                != font::dark_surface_quality(high_contrast, font::font_smoothing_enabled())
             || self.fonts.message.is_none();
         // 先拆除引用旧字体的子控件与卡片，再更新/释放旧 FontSet，严格遵守
         // 「子控件生命周期不越过字体句柄」的 GDI 安全前提。
@@ -1805,7 +1809,7 @@ impl Notices {
         }
         let plan = match (kind, want.as_ref()) {
             (Some(kind), Some(notice)) => {
-                self.fonts.ensure(dpi);
+                self.fonts.ensure(dpi, high_contrast);
                 layout(
                     kind,
                     &Sheet::build(notice, self.details_open),
@@ -1891,8 +1895,9 @@ impl Notices {
     ) -> Result<()> {
         self.teardown();
         ensure_card_class()?;
-        self.fonts.ensure(dpi);
         let high_contrast = fingerprint.3;
+        // 质量档要按这一张卡片实际用的底色决定，所以 `high_contrast` 必须先取到再建字体。
+        self.fonts.ensure(dpi, high_contrast);
         // SAFETY: 读取当前进程模块句柄。
         let module = unsafe { GetModuleHandleW(None) }.context("获取模块句柄失败")?;
         let instance = HINSTANCE(module.0);
@@ -2187,31 +2192,38 @@ struct Fonts {
     /// 必须进缓存键：只比 dpi 与 locale 的话，用户在设置里换字体后这里会判定「不用重建」，
     /// 卡片继续用旧面画，而 `body_line`/`heading_line` 两个行高也停留在旧字体的度量上。
     face: Option<String>,
+    /// 这批字体用的抗锯齿质量档覆盖（`None` = 跟随系统）。与 `face` 同理，不进缓存键就换不掉。
+    quality: Option<windows::Win32::Graphics::Gdi::FONT_QUALITY>,
     message: Option<FontSet>,
     body_line: i32,
     heading_line: i32,
 }
 
 impl Fonts {
-    fn ensure(&mut self, dpi: u32) {
+    /// `high_contrast` 必须进缓存键，也必须决定质量档：高对比度下卡片退回系统配色，
+    /// 字体质量就该跟着系统走；常规主题下卡片是炭灰深底，浅字要灰度抗锯齿才不带彩边。
+    fn ensure(&mut self, dpi: u32, high_contrast: bool) {
         let dpi = dpi.max(96);
         let locale = crate::i18n::current_locale();
         let face = font::ui_face();
+        let quality = font::dark_surface_quality(high_contrast, font::font_smoothing_enabled());
         if self.dpi == dpi
             && self.locale == Some(locale)
             && self.face == face
+            && self.quality == quality
             && self.message.is_some()
         {
             return;
         }
         self.clear();
-        let set = FontSet::new(dpi);
+        let set = FontSet::with_quality(dpi, quality);
         self.body_line = measured_line_dip(set.regular(), Tier::Body, dpi);
         self.heading_line = measured_line_dip(set.semibold(), Tier::Heading, dpi);
         self.message = Some(set);
         self.dpi = dpi;
         self.locale = Some(locale);
         self.face = face;
+        self.quality = quality;
     }
 
     fn font_for(&self, role: Role) -> HFONT {
@@ -2505,10 +2517,134 @@ mod tests {
         assert_eq!(first, second);
     }
 
+    /// 质量档判据本身：四种组合各自的落点。刻意不读系统状态，全部走参数，
+    /// 这样换机器、换主题都不会让这条用例变成随机数。
+    #[test]
+    fn dark_surface_quality_only_overrides_on_the_dark_card() {
+        use windows::Win32::Graphics::Gdi::{ANTIALIASED_QUALITY, CLEARTYPE_QUALITY};
+        // 常规主题 + 开着平滑：这是唯一该接管的情况。
+        assert_eq!(
+            font::dark_surface_quality(false, true),
+            Some(ANTIALIASED_QUALITY)
+        );
+        // 高对比度：不动。用户在辅助功能里给自己定的东西，程序不替他改。
+        assert_eq!(font::dark_surface_quality(true, true), None);
+        // 关掉字体平滑：不动，此时系统本来就是非子像素，没有彩边可去。
+        assert_eq!(font::dark_surface_quality(false, false), None);
+        assert_eq!(font::dark_surface_quality(true, false), None);
+        // 这条断言钉的是「我们没把质量档改成 ClearType」——上面三条若被改成 Some(CLEARTYPE_*)
+        // 就会在这里连带红，而不是靠肉眼看图发现。
+        assert_ne!(
+            font::dark_surface_quality(false, true),
+            Some(CLEARTYPE_QUALITY)
+        );
+    }
+
+    /// 暗房卡片的像素级证据：用本模块真正建出来的字体，在卡片实际底色上画一行白字，
+    /// 彩边像素必须为 0。同一处强制改用 ClearType 档画一遍作为对照组，彩边必须明显大于 0
+    /// ——对照组也是 0 就说明这块测量根本没牙，断言是空转的。
+    #[test]
+    fn dark_card_text_draws_without_subpixel_fringing() {
+        use windows::Win32::Foundation::COLORREF;
+        use windows::Win32::Graphics::Gdi::{
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLEARTYPE_QUALITY, CreateCompatibleDC,
+            CreateDIBSection, DIB_RGB_COLORS, DT_LEFT, DT_SINGLELINE, DeleteDC, DeleteObject,
+            HGDIOBJ, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+        };
+        const W: i32 = 640;
+        const H: i32 = 96;
+        let sample = "已暂停 · landscape-sample-001.png";
+        let surface = HudPalette::resolve(false).surface;
+
+        let fringe = |build: &dyn Fn() -> HFONT| -> usize {
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: W,
+                    biHeight: -H,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut pixels: *mut core::ffi::c_void = std::ptr::null_mut();
+            // SAFETY: 内存 DC 与本线程配对创建与删除；pixels 由 CreateDIBSection 分配，
+            // 大小与 W*H*4 一致，只在本闭包内读写。
+            unsafe {
+                let dc = CreateCompatibleDC(None);
+                let bmp = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut pixels, None, 0)
+                    .expect("应能建出 32bpp DIB");
+                let bytes = (W * H * 4) as usize;
+                let data = std::slice::from_raw_parts_mut(pixels as *mut u8, bytes);
+                let r = (surface & 0xff) as u8;
+                let g = ((surface >> 8) & 0xff) as u8;
+                let b = ((surface >> 16) & 0xff) as u8;
+                for chunk in data.chunks_mut(4) {
+                    chunk[0] = b;
+                    chunk[1] = g;
+                    chunk[2] = r;
+                    chunk[3] = 0xff;
+                }
+                // 必须把这块 DIB 选进内存 DC，否则字是画在 DC 自带的 1×1 单色位图上，
+                // 下面这片缓冲区永远保持底色，彩边测出来恒为 0，两条断言都会空转通过。
+                let old_bmp = SelectObject(dc, HGDIOBJ(bmp.0));
+                let font = build();
+                let old_font = SelectObject(dc, HGDIOBJ(font.0));
+                let mut rect = windows::Win32::Foundation::RECT {
+                    left: 8,
+                    top: 8,
+                    right: W,
+                    bottom: H,
+                };
+                let mut units: Vec<u16> = sample.encode_utf16().collect();
+                SetBkMode(dc, TRANSPARENT);
+                SetTextColor(dc, COLORREF(0x00FF_FFFF));
+                let _ = DrawTextW(dc, &mut units, &raw mut rect, DT_SINGLELINE | DT_LEFT);
+                let mut counted = 0usize;
+                for y in 0..H {
+                    for x in 0..W {
+                        let i = ((y * W + x) * 4) as usize;
+                        let (b, g, r) = (data[i] as i32, data[i + 1] as i32, data[i + 2] as i32);
+                        if (r - g).abs().max((b - g).abs()) > 30 {
+                            counted += 1;
+                        }
+                    }
+                }
+                SelectObject(dc, old_font);
+                SelectObject(dc, old_bmp);
+                let _ = DeleteObject(HGDIOBJ(font.0));
+                let _ = DeleteObject(HGDIOBJ(bmp.0));
+                let _ = DeleteDC(dc);
+                counted
+            }
+        };
+
+        // 生产通路：卡片实际用的那套字体。
+        let mut fonts = Fonts::default();
+        fonts.ensure(168, false);
+        let handle = fonts.handle(Tier::Body);
+        let production = fringe(&|| handle);
+        assert_eq!(
+            production, 0,
+            "暗房卡片的字体在炭灰底上仍有 {production} 个彩边像素"
+        );
+
+        // 对照组：强制 ClearType，必须能量出彩边，否则上面那条 0 是空转出来的。
+        let control = fringe(&|| {
+            font::create_font_with_quality(168, font::WEIGHT_REGULAR, Some(CLEARTYPE_QUALITY))
+        });
+        assert!(
+            control > 0,
+            "对照组彩边为 0，说明这块测量抓不到 ClearType 的彩边，上面的断言没有牙"
+        );
+    }
+
     #[test]
     fn production_measure_reads_the_real_font() {
         let mut fonts = Fonts::default();
-        fonts.ensure(96);
+        fonts.ensure(96, false);
         let sample = "正在读取图像数据 · landscape-sample-001.png";
         let expected_px = font::text_width(fonts.handle(Tier::Heading), sample);
         assert!(expected_px > 0);
