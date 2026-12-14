@@ -482,7 +482,7 @@
       "id": "viewer-ui",
       "en": "docs/en/viewer-ui.md",
       "zh-CN": "docs/zh-CN/viewer-ui.md",
-      "revision": 6,
+      "revision": 7,
       "shared_literals": [
         "6c4a1e61",
         "app.manifest",
@@ -545,22 +545,20 @@
         "verify_pr.ps1",
         "settings.ini",
         "anyhow::Context",
-        "Pixstride-界面设计.html"
+        "Pixstride-界面设计.html",
+        "ANTIALIASED_QUALITY",
+        "dark_surface_quality",
+        "dark_card_text_draws_without_subpixel_fringing"
       ]
     },
     {
       "id": "settings",
       "en": "docs/en/settings.md",
       "zh-CN": "docs/zh-CN/settings.md",
-      "revision": 7,
+      "revision": 5,
       "shared_literals": [
         "%LOCALAPPDATA%\\Pixstride\\settings.ini",
         "info_file_default",
-        "ui_font",
-        "EnumFontFamiliesExW",
-        "CLEARTYPE_NATURAL_QUALITY",
-        "ANTIALIASED_QUALITY",
-        "#1E1F22",
         "MonitorFromWindow",
         "GetMonitorInfoW",
         "SHEET_W",

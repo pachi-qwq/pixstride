@@ -1,6 +1,6 @@
 [English](settings.md) | [简体中文](../zh-CN/settings.md)
 
-<!-- doc-id: settings; revision: 7; status: active -->
+<!-- doc-id: settings; revision: 5; status: active -->
 
 # Settings window and canvas feedback layer
 
@@ -27,7 +27,7 @@ rectangles.
 
 | Tab | What it owns | Footer |
 | --- | --- | --- |
-| General 常规 | display language (`system` / 简体中文 / English), folder-edge behaviour (`ask` / `wrap` / `stay`), Image info file-section default (`auto` / `collapsed` / `expanded`) and Interface font (first entry is Follow system, then this machine's font families sorted case-insensitively) as native `CBS_DROPDOWNLIST` comboboxes, four preference checkboxes (remember window position and size, open at actual pixels 1:1, crisp pixels when zoomed in without smoothing, ask before moving to the Recycle Bin), settings file path with inner horizontal padding and tail visible (`...\Pixstride\settings.ini`) and Open folder | left: Keyboard and mouse…; right: Restore defaults |
+| General 常规 | display language (`system` / 简体中文 / English), folder-edge behaviour (`ask` / `wrap` / `stay`) and Image info file-section default (`auto` / `collapsed` / `expanded`) as native `CBS_DROPDOWNLIST` comboboxes, four preference checkboxes (remember window position and size, open at actual pixels 1:1, crisp pixels when zoomed in without smoothing, ask before moving to the Recycle Bin), settings file path with inner horizontal padding and tail visible (`...\Pixstride\settings.ini`) and Open folder | left: Keyboard and mouse…; right: Restore defaults |
 | Default apps 默认应用 | concise Windows 11 system-settings guidance line, two-column native `SysListView32` (`Format` / `Opens with`, filling full client width) for all 11 supported extensions (cleaning raw legacy ProgIDs such as `jpegfile` to localized fallback names), other-or-unknown filter checkbox with right-aligned summary count, Explorer right-click Open entry (Add / Remove) | left: Open Windows Default apps…; right: Refresh |
 | About 关于 | version, license (`MIT OR Apache-2.0`), runtime environment (architecture and Windows internal build) | left: Open repository, Open-source license |
 
@@ -75,50 +75,6 @@ Windows 11 25H2 on 2026-12-13, that call returns FALSE with `GetLastError` 87. W
 
 Scaling is applied once (`px = dip * dpi / 96` using `GetDpiForWindow`).
 
-## Interface font
-
-The General tab's Interface font row persists as `ui_font`, default `system`. Once another family is
-selected, self-drawn text (image info, the jump list, the canvas feedback layer) and the native dialog
-controls all use that one face, because font definitions come from a single place:
-`window::font::message_font`. Dropdown entries come from `EnumFontFamiliesExW` and **include per-user
-fonts registered only under `HKCU\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts`** (those install
-without administrator rights); vertical writing faces (family names starting with `@`) and symbol
-families are filtered out.
-
-Changing the face applies immediately, no restart needed: the settings dialog re-lays itself out for
-the new metrics (the pixel width of a given label changes with the face, so the label column and the
-page height are recomputed), the canvas feedback layer's rebuild check includes the active face name,
-and the image info window recreates its own fonts when it receives `WM_SETTINGCHANGE`.
-
-If the font is later uninstalled there is no dialog and no error: the original `ui_font` value stays in
-`settings.ini` untouched, the runtime check against the enumeration fails so rendering falls back to the
-system message font, and the dropdown shows Follow system at the same time — what is on screen is what
-the setting says. Reinstalling the font restores the choice on the next start.
-
-This row only swaps the face name. **It never changes the size**: height, weight and character set
-always come from the system's `lfMessageFont`.
-
-**The scope has a hard edge.** `ui_font` covers the fonts this app creates itself: the in-app dialogs
-and their controls, the image info list, the jump list, and the canvas feedback layer. The menu bar at
-the top of the window (`File`, `Settings`, `Browse`, `View`, `Read` and their popup items) and the title
-bar are drawn by Windows using the system *menu font*. Win32 exposes no API for an application to set a
-menu font, so those two areas do not follow `ui_font`; changing them means changing the system menu
-font in Windows settings. This app does not owner-draw its menus and does not draw its own window frame.
-
-The canvas feedback layer is light text on a charcoal surface (`#1E1F22`). ClearType's subpixel blending
-always leaves coloured fringes on that combination, so this layer's fonts use grayscale antialiasing
-(`ANTIALIASED_QUALITY`) whenever the system is not in high-contrast mode and font smoothing is on: the
-same line of white text on the card's actual surface drops from 1664 fringed pixels to 0. In
-high-contrast mode nothing is overridden and the quality keeps following whatever the user chose under
-accessibility. The same applies when font smoothing is off.
-
-Anti-aliasing quality is not controlled here; the app keeps the system's reported `lfQuality`. Replacing
-the classic `CLEARTYPE_QUALITY` with `CLEARTYPE_NATURAL_QUALITY` (which stops snapping advances to the
-pixel grid under fractional scaling) was measured at 4K 175% on this machine: for both `Segoe UI` and
-`LXGW WenKai Screen` the transition-gray pixel counts and ink coverage came out **identical**, with only
-a 2-pixel advance-width drift on Latin runs — which broke width agreement between self-drawn text and
-native controls without removing any jaggies. It was therefore not adopted.
-
 ## Settings file location and schema
 
 The General tab displays `%LOCALAPPDATA%\Pixstride\settings.ini` in a read-only edit field next to
@@ -136,7 +92,6 @@ silently ignored on read and omitted on save.
 | `language` | `system`, `zh-CN`, `en` | `system` |
 | `boundary` | `ask`, `wrap`, `stay` | `ask` |
 | `info_file_default` | `auto`, `collapsed`, `expanded` | `auto` |
-| `ui_font` | `system`, or an installed font family name (may contain spaces, at most 31 UTF-16 code units) | `system` |
 | `sort` | `name`, `modified`, `size`, `extension` | `name` |
 
 Unrecognised values fall back to their defaults. Saving rewrites the whole file, so manual comment
@@ -145,9 +100,9 @@ lines or extra keys do not persist.
 ## Restore defaults
 
 Restore defaults appears on the General tab only. Clicking it opens a native `TaskDialogIndirect`
-confirmation with `No` as the default button and lists the eight keys it resets (`language`,
+confirmation with `No` as the default button and lists the seven keys it resets (`language`,
 `remember_window`, `startup_native_pixels`, `nearest_sampling`, `confirm_recycle`, `boundary`,
-`info_file_default`, `ui_font`).
+`info_file_default`).
 Confirmed resets write to disk first and then update the UI; sort order stays untouched. Default
 apps and About have no persisted application preferences to reset.
 

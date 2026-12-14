@@ -56,9 +56,7 @@ use windows::Win32::{
         DestroyWindow, DispatchMessageW, IsDialogMessageW, IsWindow, MSG,
         MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT, TranslateMessage, WM_QUIT,
     },
-    UI::WindowsAndMessaging::{
-        MB_ICONERROR, MB_OK, MessageBoxW, SendMessageW, SetWindowTextW, WM_SETTINGCHANGE,
-    },
+    UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW, SetWindowTextW},
 };
 use windows::core::w;
 
@@ -1569,16 +1567,6 @@ fn apply_settings_outcome(
     if outcome.info_file_default_changed {
         reading::sync_info(context);
     }
-    if outcome.ui_font_changed {
-        // 换面之后两处自绘文字要重新取字体度量：画布反馈层（它的重建判据含当前面名，
-        // 走 relayout 就会连带重建字体）与信息窗（`WM_SETTINGCHANGE` 是它既有的刷新入口，
-        // 与系统改字体走的是同一条路）。菜单条与标题栏由系统画，不需要这边管。
-        context.notices.relayout(hwnd);
-        if let Some(info) = context.info_window {
-            // SAFETY: info 是本线程创建的信息窗句柄；这条消息只触发它自己的重排与重绘。
-            let _ = unsafe { SendMessageW(info, WM_SETTINGCHANGE, None, None) };
-        }
-    }
 }
 
 fn playback_notice(
@@ -1771,11 +1759,6 @@ pub(crate) fn run() -> Result<()> {
     shared.set_ui_ready_event(loader.ready_handle());
     // 语言必须在建窗口之前定下来：窗口标题和菜单条标签都会直接读取当前语言。
     apply_language(preferences.language);
-    // 界面字体同理——`window::font::message_font` 是全部窗口与原生对话框模板的唯一字体来源，
-    // 窗口建好之后再换面就得逐窗重建字体句柄。盘上的面名先对着系统枚举表判一次可用性：
-    // 用户把那个字体卸载了，这里无声回落系统字体，不弹窗、不影响启动。
-    let ui_face = window::font::ui_face_for(&preferences.ui_font);
-    window::font::set_ui_face(ui_face.as_deref());
     let mut context = Box::new(WindowContext {
         shared: Arc::clone(&shared),
         close_started: false,

@@ -118,8 +118,6 @@ pub(crate) struct SettingsOutcome {
     pub(crate) startup_view_changed: bool,
     pub(crate) nearest_changed: bool,
     pub(crate) info_file_default_changed: bool,
-    /// 界面字体换了。主窗口要拿它重建画布反馈层与信息窗的字体（两者都是自绘文字）。
-    pub(crate) ui_font_changed: bool,
     /// 用户点了「键盘和鼠标…」：先关闭设置窗，由主控接着打开键鼠窗避免两层模态。
     pub(crate) open_input_dialog: bool,
 }
@@ -127,7 +125,7 @@ pub(crate) struct SettingsOutcome {
 /// 打开同步模态设置对话框。
 pub(crate) fn show(owner: HWND, preferences: &mut Preferences) -> Result<SettingsOutcome> {
     ensure_common_controls();
-    let before = preferences.clone();
+    let before = *preferences;
     let session = RefCell::new(Session::new(owner, preferences));
     let sheet = DialogTemplate::new(t(TextKey::SettingsTitle), 260, 200);
     // SAFETY: owner 属于当前 UI 线程；`session` 存活在当前栈帧直到模态调用完全结束，
@@ -145,7 +143,6 @@ pub(crate) fn show(owner: HWND, preferences: &mut Preferences) -> Result<Setting
         startup_view_changed,
         nearest_changed,
         info_file_default_changed,
-        ui_font_changed,
     ) = {
         let state = session.borrow();
         (
@@ -154,7 +151,6 @@ pub(crate) fn show(owner: HWND, preferences: &mut Preferences) -> Result<Setting
             state.preferences.startup_view != before.startup_view,
             state.preferences.nearest != before.nearest,
             state.preferences.info_file_default != before.info_file_default,
-            state.preferences.ui_font != before.ui_font,
         )
     };
     // 在此释放 Session 与其中的 FontSet：所有子控件早已在模态返回前销毁完毕。
@@ -167,7 +163,6 @@ pub(crate) fn show(owner: HWND, preferences: &mut Preferences) -> Result<Setting
         startup_view_changed,
         nearest_changed,
         info_file_default_changed,
-        ui_font_changed,
         open_input_dialog,
     })
 }
@@ -232,8 +227,6 @@ const LBL_BOUNDARY: u16 = 202;
 const CMB_BOUNDARY: u16 = 203;
 const LBL_INFO_FILE_DEFAULT: u16 = 214;
 const CMB_INFO_FILE_DEFAULT: u16 = 215;
-const LBL_UI_FONT: u16 = 216;
-const CMB_UI_FONT: u16 = 217;
 const SEP_GENERAL_1: u16 = 204;
 const CHK_REMEMBER_WINDOW: u16 = 205;
 const CHK_STARTUP_NATIVE: u16 = 206;
@@ -271,8 +264,6 @@ const GENERAL_CONTROLS: &[u16] = &[
     CMB_BOUNDARY,
     LBL_INFO_FILE_DEFAULT,
     CMB_INFO_FILE_DEFAULT,
-    LBL_UI_FONT,
-    CMB_UI_FONT,
     SEP_GENERAL_1,
     CHK_REMEMBER_WINDOW,
     CHK_STARTUP_NATIVE,
@@ -537,7 +528,6 @@ struct LayoutInputs {
     lang_label_w: i32,
     boundary_label_w: i32,
     info_file_label_w: i32,
-    ui_font_label_w: i32,
     open_folder_w: i32,
     add_btn_w: i32,
     remove_btn_w: i32,
@@ -613,7 +603,6 @@ fn layout_page_slots(
                 .lang_label_w
                 .max(inputs.boundary_label_w)
                 .max(inputs.info_file_label_w)
-                .max(inputs.ui_font_label_w)
                 .clamp(72, 152);
             let combo_x = PAGE_PAD + label_w + 10;
             let combo_w = (inner_w - label_w - 10).max(160);
@@ -637,13 +626,6 @@ fn layout_page_slots(
                 (PAGE_PAD, y + (COMBO_H - line_h) / 2, label_w, line_h),
             ));
             page_slots.push((CMB_INFO_FILE_DEFAULT, (combo_x, y, combo_w, COMBO_H)));
-            y += COMBO_H + 8;
-
-            page_slots.push((
-                LBL_UI_FONT,
-                (PAGE_PAD, y + (COMBO_H - line_h) / 2, label_w, line_h),
-            ));
-            page_slots.push((CMB_UI_FONT, (combo_x, y, combo_w, COMBO_H)));
             y += COMBO_H + 12;
 
             page_slots.push((SEP_GENERAL_1, (PAGE_PAD, y, inner_w, SEP_H)));
@@ -939,12 +921,6 @@ struct Session<'a> {
     fonts: Option<FontSet>,
     dpi: u32,
     locale: Locale,
-    /// `fonts` 是按哪个面名建出来的。`rebuild_fonts` 的重建判据必须把它算进来——
-    /// 只比 dpi 与 locale 的话，换字体而语言没变会被判成「不用重建」，界面继续用旧面。
-    face: Option<String>,
-    /// 本机字体族枚举结果，开框时取一次。「界面字体」下拉每回同步控件都要用，
-    /// 而枚举得遍历整张系统字体表，不能放进那条高频路径。
-    font_families: Vec<String>,
     positioned: bool,
     open_input_dialog: bool,
     config_path: Option<String>,
@@ -975,8 +951,6 @@ impl<'a> Session<'a> {
             fonts: None,
             dpi: 96,
             locale: i18n::current_locale(),
-            face: font::ui_face(),
-            font_families: font::installed_ui_faces(),
             positioned: false,
             open_input_dialog: false,
             config_path: settings_path(),
@@ -1474,25 +1448,6 @@ fn init_dialog(dialog: HWND, session: &mut Session<'_>) -> Result<()> {
         page_host,
         instance,
         w!("STATIC"),
-        LBL_UI_FONT,
-        p(PageKey::SettingsUiFont),
-        WS_CHILD.0,
-        WINDOW_EX_STYLE::default(),
-    )?;
-    // 界面字体下拉的条目是运行期枚举本机字体填的（populate_ui_font_combo），这里只建空控件。
-    create_control(
-        page_host,
-        instance,
-        w!("COMBOBOX"),
-        CMB_UI_FONT,
-        "",
-        WS_CHILD.0 | WS_TABSTOP.0 | WS_VSCROLL.0 | CBS_DROPDOWNLIST as u32,
-        WINDOW_EX_STYLE::default(),
-    )?;
-    create_control(
-        page_host,
-        instance,
-        w!("STATIC"),
         SEP_GENERAL_1,
         "",
         WS_CHILD.0 | SS_ETCHEDHORZ,
@@ -1745,18 +1700,11 @@ fn rebuild_fonts(dialog: HWND, session: &mut Session<'_>, force: bool) {
     // SAFETY: dialog 属于当前 UI 线程，仅查询窗口 DPI。
     let dpi = unsafe { GetDpiForWindow(dialog) }.max(96);
     let locale = i18n::current_locale();
-    let face = font::ui_face();
-    if !force
-        && session.fonts.is_some()
-        && session.dpi == dpi
-        && session.locale == locale
-        && session.face == face
-    {
+    if !force && session.fonts.is_some() && session.dpi == dpi && session.locale == locale {
         return;
     }
     session.dpi = dpi;
     session.locale = locale;
-    session.face = face;
     // 先创建新字体并逐一挂到全部控件上，最后再替换旧 FontSet，避免控件短暂持有已删字体句柄。
     let set = FontSet::new(dpi);
     let regular = set.regular();
@@ -1936,7 +1884,6 @@ fn layout_inputs(session: &Session<'_>) -> LayoutInputs {
         lang_label_w: measure_dip(session, p(PageKey::SettingsDisplayLanguage)),
         boundary_label_w: measure_dip(session, p(PageKey::SettingsGroupBoundary)),
         info_file_label_w: measure_dip(session, p(PageKey::SettingsInfoFileDefault)),
-        ui_font_label_w: measure_dip(session, p(PageKey::SettingsUiFont)),
         open_folder_w: button_dip(session, p(PageKey::SettingsOpenFolderShort)),
         add_btn_w: button_dip(session, t(TextKey::SettingsExplorerAdd)),
         remove_btn_w: button_dip(session, t(TextKey::SettingsExplorerRemove)),
@@ -2102,11 +2049,8 @@ fn relayout(dialog: HWND, session: &mut Session<'_>) {
     session.page_slot_rects_px.clear();
     for (id, (x, y, w, h)) in &layout.page_slots {
         // 下拉框高度在 Win32 中包含展开列表区域，给足 180 DIP 防止下拉列表被裁。
-        // 界面字体那一条例外：本机字体族是几百条量级（本机实测 387 族），180 DIP 只能
-        // 露七八行，挑字体变成滚动酷刑；给 320 DIP，超出工作区时由系统自行夹取。
-        let actual_h = if *id == CMB_UI_FONT {
-            sc(dpi, 320)
-        } else if *id == CMB_LANGUAGE || *id == CMB_BOUNDARY || *id == CMB_INFO_FILE_DEFAULT {
+        let actual_h = if *id == CMB_LANGUAGE || *id == CMB_BOUNDARY || *id == CMB_INFO_FILE_DEFAULT
+        {
             sc(dpi, 180)
         } else {
             sc(dpi, *h)
@@ -2441,47 +2385,8 @@ fn populate_info_file_default_combo(page: HWND, current: InfoFileDefault) {
     let _ = unsafe { SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(selected)), None) };
 }
 
-/// 填「界面字体」下拉。第一项是跟随系统，其后按枚举顺序列本机字体族（面名本身就是英文族名，
-/// 不翻译）。条目取自 `Session::font_families` 而不是当场枚举——本函数会随每次勾选控件重跑，
-/// 而枚举要遍历整张系统字体表。
-///
-/// 盘上记的面名不在表里时（字体被卸载）选中第一项：屏幕上画的确实是系统字体，
-/// 下拉就该说系统字体。原来那个值仍留在 `settings.ini` 里不动，字体装回来即恢复。
-fn populate_ui_font_combo(page: HWND, current: &str, families: &[String]) {
-    let Some(combo) = dlg_item(page, CMB_UI_FONT) else {
-        return;
-    };
-    // SAFETY: 清空并重填界面字体下拉项。
-    unsafe {
-        let _ = SendMessageW(combo, CB_RESETCONTENT, None, None);
-    }
-    let follow_system = t(TextKey::SettingsFontSystem);
-    let mut selected = 0usize;
-    let wanted = current.to_lowercase();
-    for (index, label) in std::iter::once(follow_system)
-        .chain(families.iter().map(String::as_str))
-        .enumerate()
-    {
-        let wide = WideString::new(label);
-        // SAFETY: wide 活到同步 CB_ADDSTRING 返回。
-        let _ = unsafe {
-            SendMessageW(
-                combo,
-                CB_ADDSTRING,
-                None,
-                Some(LPARAM(wide.pcwstr().0 as isize)),
-            )
-        };
-        if index > 0 && families[index - 1].to_lowercase() == wanted {
-            selected = index;
-        }
-    }
-    // SAFETY: 设置下拉当前选中下标。
-    let _ = unsafe { SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(selected)), None) };
-}
-
 fn sync_preference_controls(session: &Session<'_>) {
-    let prefs = session.preferences.clone();
+    let prefs = *session.preferences;
     set_check(
         session.page_host,
         CHK_REMEMBER_WINDOW,
@@ -2501,7 +2406,6 @@ fn sync_preference_controls(session: &Session<'_>) {
     populate_language_combo(session.page_host, prefs.language);
     populate_boundary_combo(session.page_host, prefs.boundary);
     populate_info_file_default_combo(session.page_host, prefs.info_file_default);
-    populate_ui_font_combo(session.page_host, &prefs.ui_font, &session.font_families);
 }
 
 fn refresh_about_texts(session: &Session<'_>) {
@@ -2585,7 +2489,6 @@ fn refresh_all_texts(dialog: HWND, session: &mut Session<'_>) {
         LBL_INFO_FILE_DEFAULT,
         p(PageKey::SettingsInfoFileDefault),
     );
-    set_text(session.page_host, LBL_UI_FONT, p(PageKey::SettingsUiFont));
     set_text(
         session.page_host,
         CHK_REMEMBER_WINDOW,
@@ -2715,23 +2618,6 @@ fn handle_command(
             }
             (true, DeferredAction::None)
         }
-        (CMB_UI_FONT, CBN_SELCHANGE) => {
-            if let Some(combo) = dlg_item(session.page_host, CMB_UI_FONT) {
-                // SAFETY: 读取下拉框当前选中下标。
-                let index = unsafe { SendMessageW(combo, CB_GETCURSEL, None, None) }.0;
-                // 第 0 项是「跟随系统」，其余按下标取枚举出来的面名。下标越界（枚举结果与
-                // 条目数不一致的异常情形）不动任何值，宁可不改也不写一个不存在的面。
-                let face = match index {
-                    0 => Some(crate::settings::SYSTEM_FACE.to_string()),
-                    index if index > 0 => session.font_families.get((index - 1) as usize).cloned(),
-                    _ => None,
-                };
-                if let Some(face) = face {
-                    return (true, set_ui_font(dialog, session, &face));
-                }
-            }
-            (true, DeferredAction::None)
-        }
         (CHK_REMEMBER_WINDOW, BN_CLICKED) => {
             (true, toggle_pref(session, Preference::RememberWindow))
         }
@@ -2808,29 +2694,6 @@ fn set_boundary(session: &mut Session<'_>, mode: BoundaryMode) -> DeferredAction
     }
 }
 
-/// 换界面字体。**顺序有讲究**：先写盘，写成功才让进程级面名生效——
-/// 写盘失败时盘上还是旧面名，若此刻已经换了字体，界面就和下次启动看到的不是同一套。
-/// 失败后把下拉选回改动前那一档，并按内存真值重建字体（此时面名未换，重建是空转）。
-fn set_ui_font(dialog: HWND, session: &mut Session<'_>, face: &str) -> DeferredAction {
-    let before = session.preferences.ui_font.clone();
-    let result = session.preferences.set_ui_font(face);
-    if let Err(error) = result {
-        populate_ui_font_combo(session.page_host, &before, &session.font_families);
-        return DeferredAction::ShowWarning(formatted(
-            PageKey::ErrorPreferenceSaveFailed,
-            &[&format!("{error:#}")],
-        ));
-    }
-    // 落盘成功后才换进程级面名。可用性在这里对着开框时枚举到的那一份表判第二次：
-    // 用户在设置窗开着的时候把字体卸载了，这条选中项就不该真被应用上去。
-    let usable = font::face_in_catalog(&session.font_families, &session.preferences.ui_font);
-    font::set_ui_face(usable.as_deref());
-    rebuild_fonts(dialog, session, true);
-    // 面名换了，同一句话的像素宽也跟着换：标签列宽、值列起点与整页高度都得重算。
-    relayout(dialog, session);
-    DeferredAction::None
-}
-
 fn set_info_file_default(session: &mut Session<'_>, mode: InfoFileDefault) -> DeferredAction {
     let result = session.preferences.set_info_file_default(mode);
     sync_preference_controls(session);
@@ -2873,7 +2736,6 @@ fn field_label(field: PrefField) -> &'static str {
         PrefField::ConfirmRecycle => t(TextKey::SettingsConfirmRecycle),
         PrefField::Boundary => p(PageKey::SettingsGroupBoundary),
         PrefField::InfoFileDefault => p(PageKey::SettingsInfoFileDefault),
-        PrefField::UiFont => p(PageKey::SettingsUiFont),
         PrefField::Sort => "",
     }
 }
@@ -3237,7 +3099,6 @@ mod tests {
             lang_label_w: 84,
             boundary_label_w: 96,
             info_file_label_w: 96,
-            ui_font_label_w: 64,
             open_folder_w: 96,
             add_btn_w: 92,
             remove_btn_w: 92,
@@ -3580,7 +3441,6 @@ mod tests {
             language: LanguageChoice::En,
             boundary: BoundaryMode::Wrap,
             info_file_default: InfoFileDefault::Expanded,
-            ui_font: "Test Face Dirty".to_string(),
         };
         let snapshot = dirty.encode();
 

@@ -63,9 +63,9 @@ use windows::Win32::{
             LBS_NOTIFY, LBS_OWNERDRAWFIXED, PostMessageW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE,
             SWP_NOMOVE, SWP_NOZORDER, SendDlgItemMessageW, SendMessageW, SetDlgItemTextW,
             SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WM_CLOSE, WM_COMMAND,
-            WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_INITDIALOG, WM_KEYDOWN, WM_MEASUREITEM,
-            WM_NCDESTROY, WM_SETFONT, WM_SETTINGCHANGE, WM_THEMECHANGED, WM_USER, WS_BORDER,
-            WS_TABSTOP, WS_VSCROLL,
+            WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_GETFONT, WM_INITDIALOG, WM_KEYDOWN,
+            WM_MEASUREITEM, WM_NCDESTROY, WM_SETFONT, WM_SETTINGCHANGE, WM_THEMECHANGED, WM_USER,
+            WS_BORDER, WS_TABSTOP, WS_VSCROLL,
         },
     },
 };
@@ -223,18 +223,12 @@ struct Session {
     geometry: Option<Geometry>,
     /// 本窗口的 DPI。创建时读一次，之后所有换算都从这里走，不做二次缩放。
     dpi: i32,
-    /// 常规档字体。由本文件自建自持（见 `rebuild_custom_fonts`），随窗口一起释放。
-    /// 以前这一格借的是列表控件从对话框模板拿到的字体，模板字体建窗即定死，
-    /// 换界面字体后它回不来，整个信息窗停在旧字面。
+    /// 列表正在使用的对话框字体。句柄归控件所有，这里只借来看，**不删除**。
     body_font: HFONT,
     /// 自建字体：文件名（大号半粗）与分区标题（正文字号半粗）。生命周期跟着窗口走，
     /// `WM_NCDESTROY`（所有子控件销毁后）统一 `DeleteObject`——绘制路径里绝不创建字体。
     name_font: HFONT,
     heading_font: HFONT,
-    /// 这三份字体是按哪个界面字体面名建出来的（`None` = 系统消息字体）。
-    /// 必须进重建判据：只比语言的话，用户在设置里换了字体而语言没动，本窗口会判定
-    /// 「没什么变的」，继续用旧字体画，行高也停在旧度量上。
-    face: Option<String>,
 }
 
 impl Session {
@@ -260,7 +254,6 @@ impl Session {
             body_font: HFONT::default(),
             name_font: HFONT::default(),
             heading_font: HFONT::default(),
-            face: None,
         }
     }
 }
@@ -439,34 +432,6 @@ const CLOSE_BUTTON: u16 = IDCANCEL.0 as u16;
 
 /// 需要换成自建字体的静态控件（文件名用大号半粗）。
 const NAME_FONT_IDS: [u16; 1] = [NAME_TEXT];
-
-/// 吃常规档字体的控件。文件名那一格除外，它用 `NAME_FONT_IDS` 那支大号半粗。
-/// 这一份清单存在的意义是「换界面字体时本窗口要全部重挂一遍」：以前只有文件名是我们自建的，
-/// 其余控件停在对话框模板那份字体上，而模板字体建窗时就定死了，之后怎么换面都回不来。
-const BODY_FONT_IDS: [u16; 6] = [
-    SUMMARY_TEXT,
-    BASIC_TOGGLE,
-    ROWS_LIST,
-    GPS_TOGGLE,
-    COPY_HINT_TEXT,
-    CLOSE_BUTTON,
-];
-
-/// [`template`] 往模板里放的控件全集，逐条对应那里的 7 次 `template.add`。
-/// 单测用它对账「每个控件都被某一份字体清单接管」。局限要说清：这份表是手抄的，
-/// 加了控件却忘了同时改这里和字体清单，对账不会红——它挡的是「清单漏了一项」，
-/// 挡不住「两处一起漏」。彻底的做法是让 `template` 自己吐回它加过的 id，需要改
-/// `DialogTemplate` 的私有缓冲解析，留作后续。
-#[cfg(test)]
-const TEMPLATE_CONTROL_IDS: [u16; 7] = [
-    NAME_TEXT,
-    SUMMARY_TEXT,
-    BASIC_TOGGLE,
-    GPS_TOGGLE,
-    ROWS_LIST,
-    COPY_HINT_TEXT,
-    CLOSE_BUTTON,
-];
 
 // ---------------------------------------------------------------------------
 // 尺寸常量（设计稿 DIP，96 DPI 基准；用 [`sc`] 按窗口 DPI 换算一次）
@@ -1127,8 +1092,8 @@ fn close(dialog: HWND) {
 
 /// 销毁前把使用自建字体的控件切回系统默认字体，确保子控件不再借用 `name_font`。
 fn detach_fonts(dialog: HWND) {
-    for id in NAME_FONT_IDS.into_iter().chain(BODY_FONT_IDS) {
-        // SAFETY: id 来自本对话框模板；传 0 让控件退回系统默认字体，防止销毁期子控件引用已删句柄。
+    for id in NAME_FONT_IDS {
+        // SAFETY: id 来自本对话框模板；传 0 让静态文本退回系统默认字体，防止悬挂字体引用。
         unsafe {
             SendDlgItemMessageW(dialog, i32::from(id), WM_SETFONT, WPARAM(0), LPARAM(0));
         };
@@ -1162,43 +1127,36 @@ fn refresh_window(dialog: HWND, session: &mut Session) {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        // 三份自建字体跟着窗口一起走（`body_font` 现在也是自建的，不再是控件借来的模板字体）。
-        for font in [self.heading_font, self.name_font, self.body_font] {
+        // 自建字体跟着窗口一起走；`body_font` 归列表控件所有，这里绝不删除。
+        for font in [self.heading_font, self.name_font] {
             if !font.is_invalid() {
-                // SAFETY: 这三个句柄都由本文件的 CreateFontIndirectW 创建，此刻子控件已销毁，
-                // 没有任何 DC 还选着它们（`detach_fonts` 在 WM_DESTROY 里先把控件切回默认字体）。
+                // SAFETY: 这两个句柄由本文件的 `CreateFontIndirectW` 创建，窗口已不再绘制。
                 let _ = unsafe { DeleteObject(HGDIOBJ(font.0)) };
             }
         }
         self.heading_font = HFONT::default();
         self.name_font = HFONT::default();
-        self.body_font = HFONT::default();
     }
 }
 
-/// 建自建字体。只在 `WM_INITDIALOG` 与「语言或界面字体变了」这两类时刻跑，绘制路径一次都不建：
-/// 每次绘制都 `CreateFont` 是 GDI 泄漏的常见写法。
+/// 建自建字体。只在 `WM_INITDIALOG`（或语言热切换）跑一次：绘制路径每次 `CreateFont` 是 GDI 泄漏的常见写法。
 fn initialize(dialog: HWND, session: &mut Session) {
-    // 列表控件拿不到就没必要往下走：后面每一档字体都要挂到它身上，挂不上等于白建。
-    if control(dialog, ROWS_LIST).is_none() {
+    let Some(list) = control(dialog, ROWS_LIST) else {
         return;
-    }
-    // SAFETY: 查询本线程刚创建的对话框 DPI，只读。
+    };
+    // SAFETY: 查询本线程刚创建的对话框 DPI，只读；`WM_GETFONT` 返回控件正在使用的字体句柄，
+    // 由控件持有，这里只借句柄、不释放。
     let dpi = unsafe { GetDpiForWindow(dialog) }.max(96) as i32;
     session.dpi = dpi;
-    // 常规档字体由本文件自建自持，不再借用列表控件的 `WM_GETFONT`。
-    // 借的那一份来自对话框模板，建窗时就定死了：之后用户在设置里换界面字体，
-    // 模板字体不会跟着变，整个信息窗就会停在旧字面上（2026-12-14 用户实测到的症状）。
+    session.body_font =
+        HFONT(unsafe { SendMessageW(list, WM_GETFONT, None, None) }.0 as *mut c_void);
     rebuild_custom_fonts(dialog, session);
 }
 
 fn rebuild_custom_fonts(dialog: HWND, session: &mut Session) {
     let dpi = session.dpi.max(96);
-    // 常规档：走 `window::font::message_font` 这个唯一入口建，所以设置里换界面字体会在这一拍跟着换。
-    let new_body = font::create_message_font(dpi as u32, font::WEIGHT_REGULAR);
-    let old_body = std::mem::replace(&mut session.body_font, new_body);
     // 先创建新字体并挂到控件，再删除旧字体句柄，防止子控件短暂持有失效字体。
-    // SAFETY: `session.body_font` 此刻已是新建的那份且本窗口尚未销毁，`variant_of` 只读其定义。
+    // SAFETY: `session.body_font` 归列表控件持有且本窗口尚未销毁，`variant_of` 只读其定义并新建句柄。
     let new_heading =
         unsafe { variant_of(session.body_font, font_pixels(dpi), font::WEIGHT_SEMIBOLD) };
     // 文件名取 14 DIP / 半粗，与正文字号拉开清晰层级而不显厚重。
@@ -1206,35 +1164,12 @@ fn rebuild_custom_fonts(dialog: HWND, session: &mut Session) {
     let new_name = unsafe { variant_of(session.body_font, sc(dpi, 14), font::WEIGHT_SEMIBOLD) };
     let old_heading = std::mem::replace(&mut session.heading_font, new_heading);
     let old_name = std::mem::replace(&mut session.name_font, new_name);
-    apply_body_fonts(dialog, session);
     apply_fonts(dialog, session);
-    for old in [old_heading, old_name, old_body] {
+    for old in [old_heading, old_name] {
         if !old.is_invalid() {
-            // SAFETY: 新字体已通过上面两个 apply 替换到控件，旧句柄不再被任何控件或 DC 引用。
+            // SAFETY: 新字体已通过 apply_fonts 替换到控件，旧句柄不再被任何控件或 DC 引用。
             let _ = unsafe { DeleteObject(HGDIOBJ(old.0)) };
         }
-    }
-    // 记下这批字体用的面名。判据与实际建的字体必须在同一处更新，分开写迟早会漂移。
-    session.face = font::ui_face();
-}
-
-/// 把常规档字体挂到本窗口全部吃它的控件，包含那个列表。
-/// `WM_SETFONT` 的 lParam=1 让控件立刻按新字体重算自身度量并重绘。
-fn apply_body_fonts(dialog: HWND, session: &Session) {
-    if session.body_font.is_invalid() {
-        return;
-    }
-    for id in BODY_FONT_IDS {
-        // SAFETY: id 全部来自本对话框模板；字体句柄由本 Session 创建并活到 WM_DESTROY。
-        unsafe {
-            SendDlgItemMessageW(
-                dialog,
-                i32::from(id),
-                WM_SETFONT,
-                WPARAM(session.body_font.0 as usize),
-                LPARAM(1),
-            );
-        };
     }
 }
 
@@ -1262,12 +1197,6 @@ fn render(dialog: HWND, session: &mut Session) {
     let locale = i18n::current_locale();
     let relabeled = locale != session.locale;
     session.locale = locale;
-    // 界面字体也可能在设置里换过。换面和换语言对这一窗口的影响是同一种：每一行的文字度量都变，
-    // 所以「重建字体」与「重排几何」必须同一拍做完。只重建不重排会留着旧行高切字，
-    // 只重排不重建则继续用旧字面量宽度，两种都表现为屏幕上的错版。
-    if font::ui_face() != session.face {
-        rebuild_custom_fonts(dialog, session);
-    }
 
     let (rows, has_target, has_location, name, summary) = match session.target.as_ref() {
         Some(target) => {
@@ -2572,50 +2501,6 @@ mod tests {
             file_size: Some(112_742),
             format_label: "JPEG".to_owned(),
         }
-    }
-
-    /// 换界面字体要整个窗口都跟着换，所以模板里每个控件都必须被某一份字体清单接管。
-    /// 2026-12-14 用户实测「只有设置窗换了字体，别处都没变」的根因就是这一格漏了：
-    /// 信息窗只重挂文件名，列表那六格一直停在对话框模板那份建窗定死的字体上。
-    #[test]
-    fn every_template_control_is_assigned_a_font() {
-        let mut taken: Vec<u16> = Vec::new();
-        for id in NAME_FONT_IDS.into_iter().chain(BODY_FONT_IDS) {
-            assert!(
-                !taken.contains(&id),
-                "控件 {id} 同时被两份字体清单接管，挂哪一份看遍历顺序，这是两套真相"
-            );
-            taken.push(id);
-        }
-        for id in TEMPLATE_CONTROL_IDS {
-            assert!(
-                taken.contains(&id),
-                "模板里的控件 {id} 没人接管字体，换界面字体时它会停在旧字面"
-            );
-        }
-        assert_eq!(
-            taken.len(),
-            TEMPLATE_CONTROL_IDS.len(),
-            "字体清单接管了模板里不存在的控件，或者模板控件数与对账表不一致"
-        );
-        // 列表必须走常规档：它是这个窗口的正文本体，接管不到它就等于整个窗口没换。
-        assert!(BODY_FONT_IDS.contains(&ROWS_LIST));
-    }
-
-    /// 换面判据必须落在重建通路上，而不是只落在字段里：`Session::new` 之后 `face` 是 `None`，
-    /// 第一次 `render` 因此一定重建一次，之后只在面名变了的那一拍重建。
-    #[test]
-    fn face_change_is_a_rebuild_trigger_independent_of_locale() {
-        // 这里只钉「面名与语言是两个独立维度」这一点：两者都进判据，且互不掩盖。
-        let session = Session::new(HWND::default(), target(), InfoFileDefault::Auto);
-        assert_eq!(
-            session.face, None,
-            "新建会话不该声称自己已经按某个面建过字体"
-        );
-        assert!(
-            session.body_font.is_invalid(),
-            "新建会话不该已经有字体句柄，重建要等 initialize"
-        );
     }
 
     fn full_exif() -> Exif {

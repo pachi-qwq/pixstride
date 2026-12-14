@@ -155,7 +155,7 @@ pub(crate) struct Notices {
     card: HWND,
     items: Vec<(u32, HWND, Role, bool)>,
     plan: Option<Plan>,
-    painted: Option<(u32, u32, u32, bool, Option<String>)>,
+    painted: Option<(u32, u32, u32, bool)>,
     fonts: Fonts,
     dismissed: Option<DismissKey>,
     details_open: bool,
@@ -1798,7 +1798,6 @@ impl Notices {
         let high_contrast = font::high_contrast_active();
         let fonts_stale = self.fonts.dpi != dpi.max(96)
             || self.fonts.locale != Some(current_locale)
-            || self.fonts.face != font::ui_face()
             || self.fonts.quality
                 != font::dark_surface_quality(high_contrast, font::font_smoothing_enabled())
             || self.fonts.message.is_none();
@@ -1825,11 +1824,8 @@ impl Notices {
             return;
         };
         let fingerprint = self.appearance_fingerprint();
-        // 指纹里带面名字符串，整体不再 `Copy`：原地更新分支只要那个高对比度位，
-        // 先取出来，别把整个指纹移动掉。
-        let high_contrast = fingerprint.3;
         let full_rebuild_needed = self.card.is_invalid()
-            || self.painted.as_ref() != Some(&fingerprint)
+            || self.painted != Some(fingerprint)
             || fonts_stale
             || self.plan.as_ref().map(|old| old.kind) != Some(plan.kind);
         if full_rebuild_needed {
@@ -1837,7 +1833,7 @@ impl Notices {
                 eprintln!("画布反馈层重建失败：{error:#}");
                 self.teardown();
             }
-        } else if let Err(error) = self.update_in_place(&plan, dpi, high_contrast) {
+        } else if let Err(error) = self.update_in_place(&plan, dpi, fingerprint.3) {
             eprintln!("画布反馈层原地更新失败：{error:#}");
             if let Err(rebuild_error) = self.rebuild(owner, &plan, dpi, fingerprint) {
                 eprintln!("画布反馈层回退重建失败：{rebuild_error:#}");
@@ -1846,12 +1842,7 @@ impl Notices {
         }
     }
 
-    /// 卡片「长什么样」的指纹。任一项变了就整体重建，而不是试图原地换字体。
-    ///
-    /// 界面字体面名也在里面：卡片的宽高、按钮文案宽度和行高都是按当时的字体量出来的，
-    /// 换面之后只改文字不改几何，就会出现字被裁或留一大块空白。把它放进指纹，
-    /// 「设置里换了字体」与「系统改了字体」就共用同一条重建通路，不需要另设通知。
-    fn appearance_fingerprint(&self) -> (u32, u32, u32, bool, Option<String>) {
+    fn appearance_fingerprint(&self) -> (u32, u32, u32, bool) {
         // SAFETY: 读取当前系统配色表与高对比度开关，切换高对比度或主题色时触发卡片重建。
         unsafe {
             (
@@ -1859,7 +1850,6 @@ impl Notices {
                 GetSysColor(COLOR_WINDOWTEXT),
                 GetSysColor(COLOR_3DSHADOW),
                 font::high_contrast_active(),
-                font::ui_face(),
             )
         }
     }
@@ -1891,7 +1881,7 @@ impl Notices {
         owner: HWND,
         plan: &Plan,
         dpi: u32,
-        fingerprint: (u32, u32, u32, bool, Option<String>),
+        fingerprint: (u32, u32, u32, bool),
     ) -> Result<()> {
         self.teardown();
         ensure_card_class()?;
@@ -2188,11 +2178,8 @@ fn apply_counts(hwnd: HWND, placed: &Placed, high_contrast: bool) {
 struct Fonts {
     dpi: u32,
     locale: Option<crate::i18n::Locale>,
-    /// 建这批字体时生效的界面字体面名（`None` = 系统消息字体）。
-    /// 必须进缓存键：只比 dpi 与 locale 的话，用户在设置里换字体后这里会判定「不用重建」，
-    /// 卡片继续用旧面画，而 `body_line`/`heading_line` 两个行高也停留在旧字体的度量上。
-    face: Option<String>,
-    /// 这批字体用的抗锯齿质量档覆盖（`None` = 跟随系统）。与 `face` 同理，不进缓存键就换不掉。
+    /// 这批字体用的抗锯齿质量档覆盖（`None` = 跟随系统）。它决定卡片文字的像素，
+    /// 不进缓存键的话，切换高对比度会沿用旧质量档，`body_line`/`heading_line` 也停在旧度量上。
     quality: Option<windows::Win32::Graphics::Gdi::FONT_QUALITY>,
     message: Option<FontSet>,
     body_line: i32,
@@ -2205,11 +2192,9 @@ impl Fonts {
     fn ensure(&mut self, dpi: u32, high_contrast: bool) {
         let dpi = dpi.max(96);
         let locale = crate::i18n::current_locale();
-        let face = font::ui_face();
         let quality = font::dark_surface_quality(high_contrast, font::font_smoothing_enabled());
         if self.dpi == dpi
             && self.locale == Some(locale)
-            && self.face == face
             && self.quality == quality
             && self.message.is_some()
         {
@@ -2222,7 +2207,6 @@ impl Fonts {
         self.message = Some(set);
         self.dpi = dpi;
         self.locale = Some(locale);
-        self.face = face;
         self.quality = quality;
     }
 

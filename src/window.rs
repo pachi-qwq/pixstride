@@ -15,7 +15,7 @@ pub(crate) mod settings;
 /// 按当前语言与状态重建整条菜单。语言切换之后必须走这里，因为标签在装填时就被拷成
 /// UTF-16 写进 `HMENU`，改 `TextKey` 表不会自动传到一个已经建好的菜单上。
 pub(crate) fn rebuild_menu(context: &WindowContext, hwnd: HWND) -> Result<()> {
-    menu_bar::install(hwnd, &menu_bar::MenuState::from(context))
+    menu_bar::install(hwnd, menu_bar::MenuState::from(context))
 }
 
 pub(crate) fn open_association_settings(hwnd: HWND) -> Result<()> {
@@ -332,7 +332,7 @@ pub(crate) fn create_main_window(context: &mut Box<WindowContext>) -> Result<HWN
     // SAFETY: hwnd 刚由本线程创建且仍然有效，DragAcceptFiles 只设置窗口状态位。
     unsafe { DragAcceptFiles(hwnd, true) };
 
-    if let Err(error) = menu_bar::install(hwnd, &menu_bar::MenuState::from(&**context)) {
+    if let Err(error) = menu_bar::install(hwnd, menu_bar::MenuState::from(&**context)) {
         // SAFETY: hwnd 属于当前 UI 线程。先解除上下文绑定，再销毁创建失败的窗口。
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -737,7 +737,7 @@ unsafe extern "system" fn window_proc(
         // 避免鼠标从「文件」划向「浏览」时路过「设置」误弹模态设置窗。
         WM_INITMENUPOPUP if !context.close_started => {
             let menu = windows::Win32::UI::WindowsAndMessaging::HMENU(wparam.0 as *mut c_void);
-            menu_bar::update_checks(menu, &menu_bar::MenuState::from(&*context));
+            menu_bar::update_checks(menu, menu_bar::MenuState::from(&*context));
             LRESULT(0)
         }
         WM_TIMER if !context.close_started && wparam.0 == crate::app::reading::SLIDESHOW_TIMER => {

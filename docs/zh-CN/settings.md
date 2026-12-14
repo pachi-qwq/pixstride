@@ -1,6 +1,6 @@
 [English](../en/settings.md) | [简体中文](settings.md)
 
-<!-- doc-id: settings; revision: 7; status: active -->
+<!-- doc-id: settings; revision: 5; status: active -->
 
 # 设置窗口与画布反馈层
 
@@ -23,7 +23,7 @@
 
 | 标签 | 这一页管什么 | 页脚 |
 | --- | --- | --- |
-| 常规 | 界面语言（跟随系统 / 简体中文 / English）、到目录首尾时（还问我 / 直接循环到另一端 / 停在这张不动）、信息窗文件段默认状态（自动 / 默认收起 / 默认展开）与界面字体（第一项跟随系统，其后按不区分大小写排列的本机字体族名）四项原生下拉框 `CBS_DROPDOWNLIST`、四项偏好复选框（记住窗口位置和大小、默认用原始像素 1:1、放大时不平滑保留像素格、移入回收站前确认）、带左右内边距且默认滚动到末尾可见 `...\Pixstride\settings.ini` 的配置文件路径框与「打开文件夹」 | 左：键盘和鼠标…；右：恢复默认 |
+| 常规 | 界面语言（跟随系统 / 简体中文 / English）、到目录首尾时（还问我 / 直接循环到另一端 / 停在这张不动）与信息窗文件段默认状态（自动 / 默认收起 / 默认展开）两项原生下拉框 `CBS_DROPDOWNLIST`、四项偏好复选框（记住窗口位置和大小、默认用原始像素 1:1、放大时不平滑保留像素格、移入回收站前确认）、带左右内边距且默认滚动到末尾可见 `...\Pixstride\settings.ini` 的配置文件路径框与「打开文件夹」 | 左：键盘和鼠标…；右：恢复默认 |
 | 默认应用 | 顶部 Windows 11 系统设置操作指引、填满客户区宽度的两列原生 `SysListView32`（格式 / 打开方式）显示全部 11 个受支持扩展名（屏蔽 `jpegfile` 等底层 ProgID 标识并回落本地化名称）、仅看其他或未知筛选勾选与右对齐汇总计数、资源管理器右键「打开」入口（添加 / 移除） | 左：前往 Windows 设置设为默认…；右：刷新状态 |
 | 关于 | 版本号、许可（`MIT OR Apache-2.0`）、运行环境（架构与 Windows 内部版本） | 左：打开仓库、开源许可 |
 
@@ -63,40 +63,6 @@
 
 缩放换算只执行一次（`px = dip * dpi / 96`，`dpi` 来自 `GetDpiForWindow`）。
 
-## 界面字体
-
-「常规 → 界面字体」的落盘键是 `ui_font`，默认值 `system`。选了别的字体之后，自绘文字（图片信息、
-跳转列表、画布左下角反馈层）与原生对话框控件用的是同一支字体——字体定义只从
-`window::font::message_font` 一处出。下拉条目取自 `EnumFontFamiliesExW`，**包含只登记在当前用户
-`HKCU\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts` 下的每用户字体**（这类字体安装时不要
-管理员权限），并过滤掉竖排专用面（面名以 `@` 开头）与符号族。
-
-换面立即生效，不需要重启：设置窗口按新字体重排一次（同一句话的像素宽会随面名变，标签列宽与整页
-高度都要重算），画布反馈层的重建判据里含当前面名，图片信息窗收到 `WM_SETTINGCHANGE` 后重建自绘
-字体。
-
-字体哪天被卸载：不弹窗、不报错，`ui_font` 的原值留在 `settings.ini` 里不动，运行期对着枚举表判不过
-就回落系统消息字体，下拉同时显示「跟随系统」——屏幕上画的是什么，设置里就写什么。字体装回来后
-重启即恢复原选择。
-
-这一档只换面名，**不换字号**：字高、字重与字符集始终取系统的 `lfMessageFont`。
-
-**作用范围有边界**：`ui_font` 管的是本程序自己建的字体——程序内的对话框与它们的控件、图片信息
-列表、跳转列表、画布左下角的反馈层。窗口顶部的菜单栏（`文件`、`设置`、`浏览`、`查看`、`阅读`
-及其弹出的菜单项）与标题栏由 Windows 自己绘制，用的是系统「菜单字体」，Win32 没有给程序设置
-菜单字体的接口，因此这两处不跟随 `ui_font`，要改只能改系统的菜单字体设置。本程序不做自绘菜单，
-也不自绘窗口边框。
-
-画布反馈层是浅字配深灰底（`#1E1F22`）。ClearType 的子像素混合在这种组合下必然在字边缘留下彩色
-毛边，所以这一层的字体在非高对比度且系统开启字体平滑时改用灰度抗锯齿（`ANTIALIASED_QUALITY`）：
-同一行白字在卡片实际底色上，彩边像素从 1664 降到 0。高对比度模式下不改，字体质量继续跟随用户在
-辅助功能里设定的值；系统关闭字体平滑时同样不改。
-
-抗锯齿档位不由这里管，程序沿用系统报的 `lfQuality`。曾试过把它从经典 `CLEARTYPE_QUALITY` 换成
-`CLEARTYPE_NATURAL_QUALITY`（非整数倍缩放下字距不再吸附到整像素），本机 4K 175% 实测两支字体
-（`Segoe UI` 与 `LXGW WenKai Screen`）的过渡灰像素数与墨量**逐项相同**，只有拉丁串宽多出 2 像素，
-反而让自绘文字与原生控件量到的字宽不再一致，因此没有采用。
-
 ## 配置文件存储位置与格式
 
 「常规」页以只读编辑框展示 `%LOCALAPPDATA%\Pixstride\settings.ini`，右侧附带「打开文件夹」按钮；
@@ -112,7 +78,6 @@
 | `language` | `system`、`zh-CN`、`en` | `system` |
 | `boundary` | `ask`、`wrap`、`stay` | `ask` |
 | `info_file_default` | `auto`、`collapsed`、`expanded` | `auto` |
-| `ui_font` | `system`，或本机字体族名（含空格，最多 31 个 UTF-16 码元） | `system` |
 | `sort` | `name`、`modified`、`size`、`extension` | `name` |
 
 无法识别的值会回落到默认值。每次保存整表重写，手工添加的注释行和多余键不会保留。
@@ -120,8 +85,8 @@
 ## 恢复默认
 
 「恢复默认」仅出现在「常规」页。点击后弹出原生 `TaskDialogIndirect` 确认框（默认按钮为「否」），
-列出本次恢复的八项偏好（`language`、`remember_window`、`startup_native_pixels`、`nearest_sampling`、
-`confirm_recycle`、`boundary`、`info_file_default`、`ui_font`）。用户确认后先写盘再刷新界面，排序设置不受影响。「默认应用」与
+列出本次恢复的七项偏好（`language`、`remember_window`、`startup_native_pixels`、`nearest_sampling`、
+`confirm_recycle`、`boundary`、`info_file_default`）。用户确认后先写盘再刷新界面，排序设置不受影响。「默认应用」与
 「关于」页不持有可恢复的应用偏好，因此没有该按钮。
 
 ## 后台默认应用查询生命周期
