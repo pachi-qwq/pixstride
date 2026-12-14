@@ -6,7 +6,7 @@
 
 use std::{ffi::OsStr, fs, os::windows::ffi::OsStrExt, path::Path};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, bail};
 use windows::{
     Win32::{
         Foundation::{
@@ -42,11 +42,43 @@ const WINDOWS_11_BUILD: u32 = 22000;
 const EXPLORER_VERB: &str = "Pixstride.OpenImage";
 const EXPLORER_OWNER: &str = "PixstrideOwner";
 
+/// 同名右键命令归属其他程序时的结构化错误，供设置页将其与权限/注册表错误区分呈现。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ExplorerVerbConflict {
+    pub(crate) extension: &'static str,
+}
+
+impl std::fmt::Display for ExplorerVerbConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, ".{} 的同名右键命令属于其他程序", self.extension)
+    }
+}
+
+impl std::error::Error for ExplorerVerbConflict {}
+
 use crate::settings::{SettingsLock, user_state_dir};
 
+fn localized(zh: &'static str, en: &'static str) -> &'static str {
+    if crate::i18n::current_locale() == crate::i18n::Locale::En {
+        en
+    } else {
+        zh
+    }
+}
+
 pub(super) fn open_settings(owner: HWND) -> Result<()> {
-    let executable = std::env::current_exe().context("无法取得 Pixstride 的程序路径")?;
-    register(&executable).context("登记 Pixstride 文件类型失败")?;
+    let executable = std::env::current_exe().with_context(|| {
+        localized(
+            "无法取得 Pixstride 的程序路径",
+            "Could not locate the Pixstride executable",
+        )
+    })?;
+    register(&executable).with_context(|| {
+        localized(
+            "登记 Pixstride 文件类型失败",
+            "Could not register Pixstride file associations",
+        )
+    })?;
     notify_association_change();
 
     if windows_build().is_some_and(|build| build >= WINDOWS_11_BUILD)
@@ -59,6 +91,9 @@ pub(super) fn open_settings(owner: HWND) -> Result<()> {
     }
     let status = launch(owner, w!("ms-settings:defaultapps"));
     if status <= 32 {
+        if crate::i18n::current_locale() == crate::i18n::Locale::En {
+            bail!("Could not open Windows Default apps settings (ShellExecuteW returned {status})");
+        }
         bail!("无法打开 Windows 的默认应用设置（ShellExecuteW 返回 {status}）");
     }
     Ok(())
@@ -95,7 +130,12 @@ fn register(executable: &Path) -> Result<()> {
 }
 
 pub(super) fn add_explorer_verb() -> Result<()> {
-    let executable = std::env::current_exe().context("无法取得 Pixstride 的程序路径")?;
+    let executable = std::env::current_exe().with_context(|| {
+        localized(
+            "无法取得 Pixstride 的程序路径",
+            "Could not locate the Pixstride executable",
+        )
+    })?;
     update_explorer_verb(|root| register_explorer_verb(root, &executable))
 }
 
@@ -104,8 +144,18 @@ pub(super) fn remove_explorer_verb() -> Result<()> {
 }
 
 fn update_explorer_verb(update: impl FnOnce(HKEY) -> Result<()>) -> Result<()> {
-    let directory = user_state_dir().context("无法定位用户设置目录")?;
-    fs::create_dir_all(&directory).context("无法创建用户设置目录")?;
+    let directory = user_state_dir().with_context(|| {
+        localized(
+            "无法定位用户设置目录",
+            "Could not locate the user settings folder",
+        )
+    })?;
+    fs::create_dir_all(&directory).with_context(|| {
+        localized(
+            "无法创建用户设置目录",
+            "Could not create the user settings folder",
+        )
+    })?;
     let _lock = SettingsLock::acquire(&directory)?;
     let result = update(HKEY_CURRENT_USER);
     notify_association_change();
@@ -125,10 +175,9 @@ fn register_explorer_verb(root: HKEY, executable: &Path) -> Result<()> {
     for extension in crate::image::ASSOCIATION_EXTENSIONS {
         let path = explorer_verb_key(extension);
         if let Some(key) = open_verb(root, &path)? {
-            ensure!(
-                owns_explorer_verb(key.0, PCWSTR::null())?,
-                ".{extension} 的同名右键命令属于其他程序"
-            );
+            if !owns_explorer_verb(key.0, PCWSTR::null())? {
+                return Err(ExplorerVerbConflict { extension }.into());
+            }
         }
     }
     let owner = wide(OsStr::new(EXPLORER_VERB));
@@ -140,11 +189,8 @@ fn register_explorer_verb(root: HKEY, executable: &Path) -> Result<()> {
         let (key, created) = create_key(root, &path, KEY_SET_VALUE | KEY_QUERY_VALUE)?;
         if created {
             write_value(key.0, EXPLORER_OWNER, Some(&owner))?;
-        } else {
-            ensure!(
-                owns_explorer_verb(key.0, PCWSTR::null())?,
-                ".{extension} 的同名右键命令属于其他程序"
-            );
+        } else if !owns_explorer_verb(key.0, PCWSTR::null())? {
+            return Err(ExplorerVerbConflict { extension }.into());
         }
 
         // Explorer 只在选中一张图片时显示此命令。NeverDefault 防止它成为双击动作。
@@ -665,7 +711,7 @@ mod tests {
                 age.as_nanos()
             );
             let (key, created) = create_key(HKEY_CURRENT_USER, &path, KEY_ALL_ACCESS)?;
-            ensure!(created, "测试注册表项已存在");
+            anyhow::ensure!(created, "测试注册表项已存在");
             Ok(Self {
                 key,
                 path: wide(OsStr::new(&path)),

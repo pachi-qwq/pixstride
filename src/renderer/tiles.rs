@@ -1486,6 +1486,7 @@ mod tests {
             pan: (0.0, 0.0),
             orientation: crate::app::ViewOrientation::IDENTITY,
             nearest: false,
+            checker_cell_px: crate::checker::CHECKER_CELL_SCREEN_PX,
         }
     }
 

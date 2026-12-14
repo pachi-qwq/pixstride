@@ -12,23 +12,29 @@
 //! 不等对话框关闭——用户点完就关程序时这一档也该留下。选「直接循环」或「停在这张」以后不再弹窗；
 //! 要改回来目前只能编辑该文件，设置窗口「浏览习惯」页还没有这一项（该文件本轮归别的代理改）。
 
+use std::cell::RefCell;
+
 use anyhow::Result;
 use windows::Win32::{
-    Foundation::{HWND, LPARAM, WPARAM},
+    Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
     Graphics::Gdi::{InvalidateRect, UpdateWindow},
     UI::{
-        Input::KeyboardAndMouse::{VK_D, VK_F},
+        Input::KeyboardAndMouse::{GetKeyState, SetFocus, VK_CONTROL, VK_D, VK_F, VK_MENU},
+        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
             BM_SETCHECK, BN_CLICKED, BS_AUTORADIOBUTTON, BS_DEFPUSHBUTTON, EndDialog, GWL_STYLE,
-            GWLP_USERDATA, GetDlgItem, GetWindowLongPtrW, IDCANCEL, IDNO, IDYES, SetWindowLongPtrW,
-            WM_COMMAND, WM_INITDIALOG, WM_KEYDOWN, WS_CLIPCHILDREN, WS_GROUP, WS_TABSTOP,
+            GWLP_USERDATA, GetDlgItem, GetParent, GetWindowLongPtrW, GetWindowRect, IDCANCEL, IDNO,
+            IDYES, SW_HIDE, SW_SHOW, SWP_NOMOVE, SWP_NOZORDER, SendMessageW, SetDlgItemTextW,
+            SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_COMMAND, WM_INITDIALOG, WM_KEYDOWN,
+            WM_NCDESTROY, WS_CLIPCHILDREN, WS_GROUP, WS_TABSTOP,
         },
     },
 };
 
 use super::choice::Ruler;
 use super::dialog_template::{BUTTON, DialogTemplate, STATIC};
-use crate::i18n::{TextKey, formatted, t};
+use crate::i18n::{TextKey, WideString, formatted, t};
+use crate::page_text::{PageKey, p};
 use crate::settings::{BoundaryMode, Preferences};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -47,9 +53,15 @@ const STAY_KEY: &str = "Esc";
 const RADIO_ASK: u16 = 201;
 const RADIO_WRAP: u16 = 202;
 const RADIO_STAY: u16 = 203;
+/// 写盘失败时原地显示的回退提示（不叠第二层模态弹窗，避免重入）。
+const STATUS_TEXT: u16 = 204;
 
-/// `BST_CHECKED`（windows 0.62 没导出该常量，值见 Winuser.h）。
+/// `BST_CHECKED` / `BST_UNCHECKED`（windows 0.62 没导出该常量，值见 Winuser.h）。
 const CHECKED: usize = 1;
+const UNCHECKED: usize = 0;
+/// `DM_SETDEFID`（Winuser.h：`WM_USER + 1`）。
+const DM_SETDEFID: u32 = 0x0401;
+const CHILD_SUBCLASS_ID: usize = 0x5058_4244;
 
 /// 布局常量，全部是 96 DPI 设计像素；`Ruler` 负责换成模板要的 DLU。
 const MARGIN: i32 = 16;
@@ -68,17 +80,36 @@ const RADIO_BULLET: i32 = 22;
 struct Context {
     wrap: bool,
     folder: bool,
+    /// 当前保存偏好的闭包。默认路径调用 `Preferences::set_boundary_mode`，单测可注入失败替身。
+    save_mode: Box<dyn FnMut(BoundaryMode) -> Result<()>>,
+    /// 内存里实际生效的策略，写盘失败时按它回写三颗单选的勾选态。
+    current_mode: BoundaryMode,
+    /// 是否已经把保存失败提示行展开到界面上。
+    error_visible: bool,
+    /// 无状态模式（如单测直接驱动隐藏对话框）里记录到的结果按钮 ID。
+    chosen: Option<i32>,
 }
 
-/// 打开边界对话框。返回 `None` 表示留在当前这张（含 `Esc` 与关闭）。
-pub(crate) fn ask(hwnd: HWND, forward: bool, wrap: bool, folder: bool) -> Result<Option<Choice>> {
-    // 偏好不是「每次都问」时连窗都不开，直接按策略走。
-    match Preferences::load().boundary {
-        BoundaryMode::Wrap if wrap => return Ok(Some(Choice::Wrap)),
-        BoundaryMode::Wrap | BoundaryMode::Stay => return Ok(None),
-        BoundaryMode::Ask => {}
+/// 不弹窗时直接按当前策略给出动作；需要询问用户时返回 `None`。
+fn auto_choice(mode: BoundaryMode, wrap: bool) -> Option<Option<Choice>> {
+    match mode {
+        BoundaryMode::Wrap if wrap => Some(Some(Choice::Wrap)),
+        BoundaryMode::Wrap | BoundaryMode::Stay => Some(None),
+        BoundaryMode::Ask => None,
     }
+}
 
+fn default_action_id(wrap: bool, folder: bool) -> i32 {
+    if wrap {
+        IDYES.0
+    } else if folder {
+        IDNO.0
+    } else {
+        IDCANCEL.0
+    }
+}
+
+fn build_boundary_template(forward: bool, wrap: bool, folder: bool) -> DialogTemplate {
     let title = if forward {
         t(TextKey::BoundaryLastTitle)
     } else {
@@ -113,7 +144,6 @@ pub(crate) fn ask(hwnd: HWND, forward: bool, wrap: bool, folder: bool) -> Result
     let stay_action = formatted(TextKey::BoundaryStay, &[STAY_KEY]);
 
     let ruler = Ruler::new();
-    // 动作按钮从右往左排：默认动作贴右下角，其余动作按承诺从轻到重往左放。
     let mut actions: Vec<(u16, String, i32)> = Vec::new();
     if wrap {
         let measured = ruler.width(&wrap_action) + 2 * BUTTON_PAD;
@@ -148,10 +178,12 @@ pub(crate) fn ask(hwnd: HWND, forward: bool, wrap: bool, folder: bool) -> Result
     let width = MARGIN + content + MARGIN;
 
     let body_top = MARGIN;
-    let policy_top = body_top + LINE + 14;
+    let policy_top = body_top + LINE + 12;
     let radio_top = policy_top + LINE + 6;
-    let action_top = radio_top + RADIO_PITCH * (radios.len() as i32 - 1) + LINE + 16;
+    let status_top = radio_top + RADIO_PITCH * (radios.len() as i32 - 1) + LINE + 8;
+    let action_top = status_top + 8;
     let height = action_top + BUTTON_HEIGHT + MARGIN;
+    let default_id = default_action_id(wrap, folder) as u16;
 
     let mut template = DialogTemplate::new(title, ruler.dlu_x(width), ruler.dlu_y(height));
     template.add(
@@ -187,12 +219,20 @@ pub(crate) fn ask(hwnd: HWND, forward: bool, wrap: bool, folder: bool) -> Result
             style,
         );
     }
+    // 保存失败提示行默认空文本且在 WM_INITDIALOG 隐藏；仅当写盘失败时显示并展开高度。
+    template.add(
+        STATIC,
+        STATUS_TEXT,
+        "",
+        ruler.rect([MARGIN, status_top, content, LINE]),
+        0,
+    );
     let mut right = width - MARGIN;
-    for (index, (id, text, button_width)) in actions.iter().rev().enumerate() {
+    for (id, text, button_width) in actions.iter().rev() {
         let x = right - button_width;
         // 动作按钮重新起一组，把单选组的边界钉死。
         let mut style = WS_TABSTOP.0 | WS_GROUP.0;
-        if *id == IDYES.0 as u16 {
+        if *id == default_id {
             style |= BS_DEFPUSHBUTTON as u32;
         }
         template.add(
@@ -203,17 +243,45 @@ pub(crate) fn ask(hwnd: HWND, forward: bool, wrap: bool, folder: bool) -> Result
             style,
         );
         right = x - BUTTON_GAP;
-        let _ = index;
+    }
+    template
+}
+
+/// 打开边界对话框。返回 `None` 表示留在当前这张（含 `Esc` 与关闭）。
+pub(crate) fn ask(
+    hwnd: HWND,
+    preferences: &mut Preferences,
+    forward: bool,
+    wrap: bool,
+    folder: bool,
+) -> Result<Option<Choice>> {
+    // 偏好不是「每次都问」时连窗都不开，直接按内存里的实时策略走。
+    if let Some(decided) = auto_choice(preferences.boundary, wrap) {
+        return Ok(decided);
     }
 
-    let mut context = Context { wrap, folder };
+    let template = build_boundary_template(forward, wrap, folder);
+    let current_mode = preferences.boundary;
+    let prefs_ptr = std::ptr::from_mut(preferences);
+    let context = RefCell::new(Context {
+        wrap,
+        folder,
+        current_mode,
+        error_visible: false,
+        chosen: None,
+        save_mode: Box::new(move |mode| {
+            // SAFETY: `preferences` 由 `ask` 的栈帧独占持有到下方 `template.run` 返回之后，
+            // 且回调仅在同一 UI 线程的同步模态循环中调用。
+            unsafe { (*prefs_ptr).set_boundary_mode(mode) }
+        }),
+    });
     // SAFETY: hwnd 属于当前 UI 线程；context 与模板里的字符串都在 run 返回前一直活在栈上，
-    // 指针只交给本线程的对话框过程读取。
+    // 指针只交给本线程的对话框过程读取，经 RefCell 保证不出现重入可变别名。
     let value = unsafe {
         template.run(
             hwnd,
             Some(dialog_proc),
-            LPARAM(std::ptr::from_mut(&mut context) as isize),
+            LPARAM(std::ptr::from_ref(&context) as isize),
         )
     }?;
     Ok(match value as i32 {
@@ -221,6 +289,141 @@ pub(crate) fn ask(hwnd: HWND, forward: bool, wrap: bool, folder: bool) -> Result
         id if id == IDNO.0 && folder => Some(Choice::Folder),
         _ => None,
     })
+}
+
+fn sync_boundary_radios(dialog: HWND, mode: BoundaryMode) {
+    for (id, target) in [
+        (RADIO_ASK, BoundaryMode::Ask),
+        (RADIO_WRAP, BoundaryMode::Wrap),
+        (RADIO_STAY, BoundaryMode::Stay),
+    ] {
+        // SAFETY: 三颗单选按钮均为本对话框模板创建的子控件，BM_SETCHECK 只改勾选态。
+        if let Ok(radio) = unsafe { GetDlgItem(Some(dialog), i32::from(id)) } {
+            let state = if mode == target { CHECKED } else { UNCHECKED };
+            let _ = unsafe { SendMessageW(radio, BM_SETCHECK, Some(WPARAM(state)), None) };
+        }
+    }
+}
+
+fn show_save_error(dialog: HWND, expanded: &mut bool) {
+    let message = WideString::new(p(PageKey::ErrorBoundarySaveFailed));
+    // SAFETY: STATUS_TEXT 为本对话框子控件，message 活到同步调用返回。
+    let _ = unsafe { SetDlgItemTextW(dialog, i32::from(STATUS_TEXT), message.pcwstr()) };
+    if let Ok(status) = unsafe { GetDlgItem(Some(dialog), i32::from(STATUS_TEXT)) } {
+        // SAFETY: status 为本对话框子控件，ShowWindow 只改显隐。
+        let _ = unsafe { ShowWindow(status, SW_SHOW) };
+        if !*expanded {
+            *expanded = true;
+            // 把底部动作按钮与对话框本身往下让出一条提示行高度，防止提示文字压到按钮上。
+            let mut status_rect = RECT::default();
+            // SAFETY: 读取状态行高度与主对话框外框，均在当前 UI 线程执行。
+            let shift = if unsafe { GetWindowRect(status, &mut status_rect) }.is_ok() {
+                (status_rect.bottom - status_rect.top).max(16) + 8
+            } else {
+                24
+            };
+            for id in [IDYES.0 as u16, IDNO.0 as u16, IDCANCEL.0 as u16] {
+                // SAFETY: id 来自本对话框模板，仅查询当前 UI 线程的子按钮句柄。
+                if let Ok(btn) = unsafe { GetDlgItem(Some(dialog), i32::from(id)) } {
+                    let mut r = RECT::default();
+                    // SAFETY: btn 归本对话框所有，r 为栈上可写结构。
+                    if unsafe { GetWindowRect(btn, &mut r) }.is_ok() {
+                        let mut pt = windows::Win32::Foundation::POINT {
+                            x: r.left,
+                            y: r.top,
+                        };
+                        // SAFETY: 把屏幕坐标折回对话框客户区以移动按钮。
+                        let _ = unsafe {
+                            windows::Win32::Graphics::Gdi::ScreenToClient(dialog, &mut pt)
+                        };
+                        // SAFETY: btn 为本对话框子控件，只调整纵向位置不改 Z 序。
+                        let _ = unsafe {
+                            SetWindowPos(
+                                btn,
+                                None,
+                                pt.x,
+                                pt.y + shift,
+                                r.right - r.left,
+                                r.bottom - r.top,
+                                SWP_NOZORDER,
+                            )
+                        };
+                    }
+                }
+            }
+            let mut dlg_rect = RECT::default();
+            // SAFETY: dialog 属于当前 UI 线程，dlg_rect 为栈上可写结构。
+            if unsafe { GetWindowRect(dialog, &mut dlg_rect) }.is_ok() {
+                // SAFETY: 仅把对话框高度增加一条状态提示行，保持原位置与 Z 序。
+                let _ = unsafe {
+                    SetWindowPos(
+                        dialog,
+                        None,
+                        0,
+                        0,
+                        dlg_rect.right - dlg_rect.left,
+                        (dlg_rect.bottom - dlg_rect.top) + shift,
+                        SWP_NOMOVE | SWP_NOZORDER,
+                    )
+                };
+            }
+        }
+    }
+}
+
+fn clear_save_error(dialog: HWND) {
+    let empty = WideString::new("");
+    // SAFETY: STATUS_TEXT 为本对话框子控件，empty 活到同步调用返回。
+    let _ = unsafe { SetDlgItemTextW(dialog, i32::from(STATUS_TEXT), empty.pcwstr()) };
+    if let Ok(status) = unsafe { GetDlgItem(Some(dialog), i32::from(STATUS_TEXT)) } {
+        // SAFETY: status 为本对话框子控件。
+        let _ = unsafe { ShowWindow(status, SW_HIDE) };
+    }
+}
+
+/// 在任何子控件或对话框自身收到裸按键 `F` / `D` 时匹配动作；带 Ctrl/Alt 修饰不拦截。
+fn shortcut_action_for_key(dialog: HWND, key: u32) -> Option<i32> {
+    // SAFETY: GetKeyState 只读当前 UI 线程的键盘修饰状态。
+    let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+    let alt = unsafe { GetKeyState(VK_MENU.0 as i32) } < 0;
+    if ctrl || alt {
+        return None;
+    }
+    let (wrap, folder) =
+        with_context(dialog, |ctx| (ctx.wrap, ctx.folder)).unwrap_or((false, false));
+    if key == VK_F.0 as u32 && wrap {
+        Some(IDYES.0)
+    } else if key == VK_D.0 as u32 && folder {
+        Some(IDNO.0)
+    } else {
+        None
+    }
+}
+
+unsafe extern "system" fn child_key_subclass(
+    control: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    subclass_id: usize,
+    _ref_data: usize,
+) -> LRESULT {
+    if message == WM_KEYDOWN {
+        // SAFETY: 读取当前子控件所属对话框句柄。
+        if let Ok(dialog) = unsafe { GetParent(control) } {
+            if let Some(chosen) = shortcut_action_for_key(dialog, wparam.0 as u32) {
+                let _ = with_context(dialog, |ctx| ctx.chosen = Some(chosen));
+                // SAFETY: dialog 为当前线程的活动模态对话框，EndDialog 结束本模态循环。
+                let _ = unsafe { EndDialog(dialog, chosen as isize) };
+                return LRESULT(0);
+            }
+        }
+    } else if message == WM_NCDESTROY {
+        // SAFETY: 控件销毁前卸载自身子类过程。
+        let _ = unsafe { RemoveWindowSubclass(control, Some(child_key_subclass), subclass_id) };
+    }
+    // SAFETY: 其余消息交还控件原始窗口过程（保留 Tab/方向键/Space/Enter/Esc 行为）。
+    unsafe { DefSubclassProc(control, message, wparam, lparam) }
 }
 
 unsafe extern "system" fn dialog_proc(
@@ -231,41 +434,57 @@ unsafe extern "system" fn dialog_proc(
 ) -> isize {
     match message {
         WM_INITDIALOG => {
-            // SAFETY: DialogTemplate::run 把 ask 的栈上状态原样交回，此刻指针有效。
+            // SAFETY: DialogTemplate::run 把 ask 的栈上 RefCell<Context> 指针原样交回。
             unsafe { SetWindowLongPtrW(dialog, GWLP_USERDATA, lparam.0) };
             // 父窗擦背景不许盖住子控件，否则一次整窗擦除就把画好的按钮还原成底色。
             // SAFETY: dialog 属于当前线程，只读写它自己的样式位。
             let style = unsafe { GetWindowLongPtrW(dialog, GWL_STYLE) };
             unsafe { SetWindowLongPtrW(dialog, GWL_STYLE, style | WS_CLIPCHILDREN.0 as isize) };
-            // 当前策略就是「每次都问」——非问的策略在上面已经直接返回，不会走到这里。
-            if let Ok(radio) = unsafe { GetDlgItem(Some(dialog), i32::from(RADIO_ASK)) } {
-                // SAFETY: radio 是本对话框刚创建的子控件，BM_SETCHECK 只改勾选状态。
-                let _ = unsafe {
-                    windows::Win32::UI::WindowsAndMessaging::SendMessageW(
-                        radio,
-                        BM_SETCHECK,
-                        Some(WPARAM(CHECKED)),
-                        None,
-                    )
-                };
+            let (mode, default_id) = with_context(dialog, |ctx| {
+                (ctx.current_mode, default_action_id(ctx.wrap, ctx.folder))
+            })
+            .unwrap_or((BoundaryMode::Ask, IDCANCEL.0));
+            sync_boundary_radios(dialog, mode);
+            clear_save_error(dialog);
+            // 为所有可聚焦子控件装上按键子类，保证焦点停在单选框或任意按钮上时
+            // 裸按 F / D 仍与按钮文案上的快捷键提示一致。
+            for id in [
+                RADIO_ASK,
+                RADIO_WRAP,
+                RADIO_STAY,
+                IDYES.0 as u16,
+                IDNO.0 as u16,
+                IDCANCEL.0 as u16,
+            ] {
+                // SAFETY: id 来自本对话框模板，仅查询当前 UI 线程所属子控件句柄。
+                if let Ok(child) = unsafe { GetDlgItem(Some(dialog), i32::from(id)) } {
+                    // SAFETY: child 为本对话框创建的子控件；子类在 WM_NCDESTROY 自卸载。
+                    let _ = unsafe {
+                        SetWindowSubclass(child, Some(child_key_subclass), CHILD_SUBCLASS_ID, 0)
+                    };
+                }
+            }
+            // SAFETY: DM_SETDEFID 指定默认按钮 ID；明确把初始焦点放到默认动作按钮上再返回 0，
+            // 避免返回 0 却未调 SetFocus 导致初始焦点落成 NULL。
+            let _ = unsafe {
+                SendMessageW(dialog, DM_SETDEFID, Some(WPARAM(default_id as usize)), None)
+            };
+            // SAFETY: dialog 归本 UI 线程所有，default_id 为模板中存在的默认动作按钮 ID。
+            if let Ok(button) = unsafe { GetDlgItem(Some(dialog), default_id) } {
+                // SAFETY: button 为本对话框的子控件，与当前 UI 线程一致。
+                let _ = unsafe { SetFocus(Some(button)) };
             }
             paint_first_frame(dialog);
-            // 返回 FALSE：焦点由系统按默认按钮放，正好落在右下角那个唯一的主按钮上。
             0
         }
         WM_KEYDOWN => {
-            let state = unsafe { context_of(dialog) };
-            let code = wparam.0 as u32;
-            let chosen = if code == VK_F.0 as u32 && state.is_none_or(|state| state.wrap) {
-                IDYES.0
-            } else if code == VK_D.0 as u32 && state.is_none_or(|state| state.folder) {
-                IDNO.0
-            } else {
-                return 0;
-            };
-            // SAFETY: 本线程创建的模态对话框，EndDialog 只结束它自己的循环。
-            let _ = unsafe { EndDialog(dialog, chosen as isize) };
-            1
+            if let Some(chosen) = shortcut_action_for_key(dialog, wparam.0 as u32) {
+                let _ = with_context(dialog, |ctx| ctx.chosen = Some(chosen));
+                // SAFETY: 本线程创建的模态对话框，EndDialog 只结束它自己的循环。
+                let _ = unsafe { EndDialog(dialog, chosen as isize) };
+                return 1;
+            }
+            0
         }
         WM_COMMAND => {
             let id = wparam.0 as u16;
@@ -278,32 +497,57 @@ unsafe extern "system" fn dialog_proc(
             };
             if let Some(mode) = mode {
                 if notification == BN_CLICKED {
-                    // 点单选就落盘，不等关闭：这一档是"以后的做法"，与这次怎么选无关。
-                    let mut preferences = Preferences::load();
-                    let _ = preferences.set_boundary_mode(mode);
+                    let outcome = with_context(dialog, |ctx| match (ctx.save_mode)(mode) {
+                        Ok(()) => {
+                            ctx.current_mode = mode;
+                            Ok(mode)
+                        }
+                        Err(_) => Err(ctx.current_mode),
+                    });
+                    match outcome {
+                        Some(Ok(_)) => clear_save_error(dialog),
+                        Some(Err(previous)) => {
+                            // 写盘失败时立刻把单选勾选态回退到内存实际值，并在原地给出失败提示。
+                            sync_boundary_radios(dialog, previous);
+                            let mut expanded =
+                                with_context(dialog, |ctx| ctx.error_visible).unwrap_or(false);
+                            show_save_error(dialog, &mut expanded);
+                            let _ = with_context(dialog, |ctx| ctx.error_visible = expanded);
+                        }
+                        None => {}
+                    }
                 }
                 return 1;
             }
             if [IDYES.0, IDNO.0, IDCANCEL.0].contains(&i32::from(id)) {
+                let _ = with_context(dialog, |ctx| ctx.chosen = Some(i32::from(id)));
                 // SAFETY: 当前线程创建了模态对话框，id 是选择的按钮 ID。
                 let _ = unsafe { EndDialog(dialog, id as isize) };
                 return 1;
             }
             0
         }
+        WM_NCDESTROY => {
+            // SAFETY: 所有子控件已销毁，清零槽位防止后续消息触碰已出栈的 RefCell。
+            unsafe { SetWindowLongPtrW(dialog, GWLP_USERDATA, 0) };
+            0
+        }
         _ => 0,
     }
 }
 
-/// 取回 `ask` 放在窗口槽位里的上下文。
-///
-/// # Safety
-/// 只能在模态调用期间调用：槽位在 `WM_INITDIALOG` 安装，指向的状态由其栈上所有者持有到
-/// 窗口销毁，且只有创建该窗口的线程会读它。
-unsafe fn context_of(dialog: HWND) -> Option<&'static Context> {
-    // SAFETY: 查询本对话框自己的窗口长；没装过就是 0。
-    let pointer = unsafe { GetWindowLongPtrW(dialog, GWLP_USERDATA) } as *const Context;
-    (!pointer.is_null()).then_some(unsafe { &*pointer })
+/// 在局部作用域内安全借用 `GWLP_USERDATA` 中的 `RefCell<Context>`。
+/// 先判空指针再解引用（不使用提前求值的 `then_some`），并用 `try_borrow_mut` 防止重入别名。
+fn with_context<R>(dialog: HWND, f: impl FnOnce(&mut Context) -> R) -> Option<R> {
+    // SAFETY: 查询本对话框自己的窗口槽位；未安装或已在 WM_NCDESTROY 清零时返回 0。
+    let raw = unsafe { GetWindowLongPtrW(dialog, GWLP_USERDATA) };
+    if raw == 0 {
+        return None;
+    }
+    let cell = raw as *const RefCell<Context>;
+    // SAFETY: 槽位非零仅发生在 `ask`（或测试隐藏窗口）生命周期内，指针由本线程栈帧持有。
+    let mut guard = unsafe { &*cell }.try_borrow_mut().ok()?;
+    Some(f(&mut guard))
 }
 
 /// 对话框与它的每个子控件都同步画一遍，让窗口可见时的第一帧就是完整的一帧。
@@ -478,5 +722,119 @@ mod tests {
             assert!(measured < 460, "按钮实测宽度失控：{measured}");
             assert!(measured >= BUTTON_MIN, "按钮比原生最小宽度还窄：{measured}");
         });
+    }
+
+    /// B9、B10 与 §2.5：写盘失败时单选回退到内存真值并原地显示错误提示；
+    /// `WM_INITDIALOG` 明确把焦点落到默认动作按钮；焦点在单选框上时裸按 F 触发循环动作；
+    /// 空 `GWLP_USERDATA` 安全返回 `None`。
+    #[test]
+    fn boundary_dialog_reverts_on_save_failure_sets_initial_focus_and_handles_radio_hotkeys()
+    -> Result<()> {
+        use windows::Win32::UI::{
+            Input::KeyboardAndMouse::GetFocus,
+            WindowsAndMessaging::{BM_GETCHECK, DestroyWindow, WS_VISIBLE},
+        };
+
+        let child_has_visible_style = |hwnd: HWND| -> bool {
+            // 隐藏父对话框下 `IsWindowVisible` 恒为 false，直接检查子控件自身的 `WS_VISIBLE` 位。
+            // SAFETY: hwnd 归本测试线程的隐藏对话框所有，只读其样式位。
+            (unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32 & WS_VISIBLE.0) != 0
+        };
+
+        struct HiddenDialog(HWND);
+        impl Drop for HiddenDialog {
+            fn drop(&mut self) {
+                // SAFETY: 本测试线程创建并独占该隐藏对话框。
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+
+        // B10：无效/未装槽句柄安全返回 None，绝不解引用空指针。
+        assert!(with_context(HWND::default(), |_| ()).is_none());
+
+        let context = RefCell::new(Context {
+            wrap: true,
+            folder: true,
+            save_mode: Box::new(|_| anyhow::bail!("simulated write failure")),
+            current_mode: BoundaryMode::Ask,
+            error_visible: false,
+            chosen: None,
+        });
+        let template = build_boundary_template(true, true, true);
+        // SAFETY: context 存活至隐藏对话框销毁之后。
+        let dialog = HiddenDialog(unsafe {
+            template.create_hidden(
+                Some(dialog_proc),
+                LPARAM(std::ptr::from_ref(&context) as isize),
+            )
+        }?);
+
+        // §2.5：初始焦点应落在默认动作按钮（IDYES）而非 NULL 或单选框。
+        // SAFETY: dialog.0 与其模板子控件均由本测试线程创建并存活至函数结束。
+        let yes_btn = unsafe { GetDlgItem(Some(dialog.0), IDYES.0) }?;
+        // SAFETY: GetFocus 只读当前线程焦点窗口句柄，无指针解引用。
+        let focus = unsafe { GetFocus() };
+        if !focus.is_invalid() {
+            assert_eq!(focus, yes_btn, "边界弹窗初始焦点应落在默认动作按钮上");
+        }
+
+        // B9：点击 RADIO_WRAP 触发写盘失败，必须回退到 RADIO_ASK 并显示 STATUS_TEXT。
+        // SAFETY: 三个控件号均属于本测试创建的隐藏对话框模板。
+        let (ask_radio, wrap_radio, status) = unsafe {
+            (
+                GetDlgItem(Some(dialog.0), i32::from(RADIO_ASK))?,
+                GetDlgItem(Some(dialog.0), i32::from(RADIO_WRAP))?,
+                GetDlgItem(Some(dialog.0), i32::from(STATUS_TEXT))?,
+            )
+        };
+        assert!(!child_has_visible_style(status));
+        // SAFETY: 同步向本测试对话框发送单选点击命令，不传入外部指针。
+        unsafe {
+            let _ = SendMessageW(
+                dialog.0,
+                WM_COMMAND,
+                Some(WPARAM(
+                    usize::from(RADIO_WRAP) | ((BN_CLICKED as usize) << 16),
+                )),
+                Some(LPARAM(wrap_radio.0 as isize)),
+            );
+        }
+        // SAFETY: ask_radio 与 wrap_radio 为本对话框单选子控件，BM_GETCHECK 只读勾选态。
+        let (ask_checked, wrap_checked) = unsafe {
+            (
+                SendMessageW(ask_radio, BM_GETCHECK, None, None).0,
+                SendMessageW(wrap_radio, BM_GETCHECK, None, None).0,
+            )
+        };
+        assert_eq!(
+            ask_checked, CHECKED as isize,
+            "写盘失败后 RADIO_ASK 必须保持勾选"
+        );
+        assert_eq!(
+            wrap_checked, UNCHECKED as isize,
+            "写盘失败后 RADIO_WRAP 必须撤销勾选"
+        );
+        assert!(
+            context.borrow().error_visible,
+            "写盘失败后应展开原地错误提示"
+        );
+        assert!(child_has_visible_style(status));
+
+        // §2.5：当焦点在单选框上时裸按 F，子类转发到父弹窗并触发 IDYES（循环）。
+        // SAFETY: ask_radio 为本对话框挂有按键子类的子控件，仅发送虚拟键码整数。
+        unsafe {
+            let _ = SendMessageW(
+                ask_radio,
+                WM_KEYDOWN,
+                Some(WPARAM(usize::from(VK_F.0))),
+                Some(LPARAM(0)),
+            );
+        }
+        assert_eq!(
+            context.borrow().chosen,
+            Some(IDYES.0),
+            "单选框聚焦时裸按 F 必须触发循环动作"
+        );
+        Ok(())
     }
 }

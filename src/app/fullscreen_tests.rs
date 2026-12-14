@@ -150,7 +150,7 @@ fn native_settings_menu_dispatches_preferences_and_restores_after_fullscreen() -
                     window::action_for_command(*id)
                         == Some(WindowAction::TogglePreference(Preference::Nearest))
                 })
-                .expect("设置子菜单里没有「默认用最近邻取样」");
+                .expect("设置子菜单里没有「放大时不平滑（保留像素格）」");
             assert_eq!(
                 GetMenuState(settings_menu, nearest, MF_BYCOMMAND) & MF_CHECKED.0,
                 0

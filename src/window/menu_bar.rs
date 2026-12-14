@@ -34,9 +34,7 @@ use crate::{
 const OPEN: u32 = super::OPEN_COMMAND;
 
 const ASSOCIATIONS: u32 = 100;
-/// 「设置」这条命令号让键盘路径与取证脚本都能直达同一个设置窗口：菜单条上的顶层项必须挂子菜单，
-/// 而 `WM_INITMENUPOPUP` 会在弹出前一刻把它换成 `WindowAction::OpenSettings`（见 `src/window.rs`）。
-/// 保留一个显式命令号是为了不依赖那条时序，也能被 `WM_COMMAND` 复现。
+/// 「设置」弹窗的显式命令号：位于「设置」下拉菜单首项，键盘路径与取证脚本都通过该命令号打开设置窗口。
 const OPEN_SETTINGS: u32 = 108;
 const INPUT_SETTINGS: u32 = 105;
 const ADD_EXPLORER_OPEN: u32 = 106;
@@ -151,7 +149,11 @@ const VIEW: &[&[MenuItem]] = &[
         ),
     ],
     &[
-        (263, TextKey::ActionSample, WindowAction::ToggleSampling),
+        (
+            263,
+            TextKey::MenuSampleNearest,
+            WindowAction::ToggleSampling,
+        ),
         (264, TextKey::ActionAnimation, WindowAction::ToggleAnimation),
         (
             265,
@@ -208,7 +210,7 @@ const READING: &[&[MenuItem]] = &[&[
 /// 设置分区（100 段）。偏好开关与直接命令共用一个条目类型：前者的动作是
 /// `TogglePreference`，`update_checks` 据此刷新勾选，不需要再知道 `Preference` 的存在。
 const SETTINGS: &[&[MenuItem]] = &[
-    // 「设置」整页由这个入口打开；菜单条上的同名顶层项在弹出前被换成同一条命令。
+    // 「设置」窗口由下拉菜单首项打开；鼠标划过顶层「设置」项时按原生菜单正常展开，不中途弹窗。
     &[(
         OPEN_SETTINGS,
         TextKey::SettingsTitle,
@@ -291,16 +293,19 @@ pub(super) struct MenuState {
     preferences: Preferences,
     view: ViewMode,
     lock_zoom: bool,
+    pub(crate) nearest: bool,
     reading: ReadingMode,
     slide_interval: Option<u32>,
 }
 
 impl From<&WindowContext> for MenuState {
     fn from(context: &WindowContext) -> Self {
+        let snapshot = context.shared.current_snapshot();
         Self {
             preferences: context.preferences,
-            view: context.shared.current_snapshot().view_mode,
+            view: snapshot.view_mode,
             lock_zoom: context.shared.zoom_locked(),
+            nearest: snapshot.nearest,
             reading: context.reader.mode,
             slide_interval: context.reader.interval,
         }
@@ -400,6 +405,7 @@ pub(super) fn update_checks(menu: HMENU, state: MenuState) {
             WindowAction::ReverseSort => state.preferences.sort.reverse,
             WindowAction::SetViewMode(mode) => state.view == mode,
             WindowAction::ToggleZoomLock => state.lock_zoom,
+            WindowAction::ToggleSampling => state.nearest,
             WindowAction::ReadingMode(mode) => state.reading == mode,
             WindowAction::Slideshow(Some(seconds)) => state.slide_interval == Some(seconds),
             _ => continue,
@@ -468,11 +474,11 @@ mod tests {
         );
     }
 
-    /// 顶层菜单的装填顺序是跨文件的契约：`window.rs` 用 `WM_INITMENUPOPUP` 的位置号把「设置」
-    /// 那一项拦成直接开窗（不走下拉），位置写死在 `SETTINGS_MENU_POSITION`。这里按同一份顺序源
-    /// 核对，改顺序时这边先红，而不是让点击静默落到别的分区上。
+    /// 顶层菜单顺序和「设置」下拉首项：「设置」走正常 Windows 下拉菜单，不再在
+    /// `WM_INITMENUPOPUP` 截胡开弹窗（避免从「文件」划向「浏览」时路过「设置」误弹设置窗），
+    /// 第一项固定为打开设置对话框。
     #[test]
-    fn settings_keeps_the_top_level_position_window_rs_expects() {
+    fn settings_menu_keeps_top_level_order_and_opens_settings_first() {
         let order: Vec<TextKey> = [TextKey::MenuFile, TextKey::MenuSettings]
             .into_iter()
             .chain(SECTIONS.iter().map(|(title, _)| *title))
@@ -488,14 +494,12 @@ mod tests {
             ],
             "顶层顺序必须是 文件、设置、浏览、查看、阅读"
         );
-        assert_eq!(
-            order
-                .iter()
-                .position(|title| *title == TextKey::MenuSettings)
-                .expect("菜单条没有设置项"),
-            super::super::SETTINGS_MENU_POSITION,
-            "「设置」的位置与 window.rs 的 SETTINGS_MENU_POSITION 不一致"
-        );
+        let first = SETTINGS
+            .first()
+            .and_then(|group| group.first())
+            .expect("设置菜单不能为空");
+        assert_eq!(first.0, OPEN_SETTINGS);
+        assert_eq!(first.2, WindowAction::OpenSettings);
     }
 
     /// 每条标签在中英两种语言下都取得到词，且同一分区内不重名——重名等于把菜单变成谜面。
@@ -571,5 +575,43 @@ mod tests {
         ] {
             assert!(covers(&action), "{action:?} 在菜单条上没有入口");
         }
+    }
+
+    /// 查看菜单里的「像素格显示（不平滑）」必须按 `MenuState.nearest` 显示和取消原生勾选。
+    #[test]
+    fn view_menu_checks_crisp_pixels_when_nearest_active() {
+        use windows::Win32::UI::WindowsAndMessaging::GetMenuState;
+
+        let (sample_id, sample_key) = items()
+            .find(|(_, _, cmd)| *cmd == WindowAction::ToggleSampling)
+            .map(|(id, key, _)| (*id, *key))
+            .expect("查看菜单里必须有像素格显示命令");
+        assert_eq!(sample_key, TextKey::MenuSampleNearest);
+        // SAFETY: 创建临时独立子菜单，OwnedMenu 在作用域结束时负责销毁。
+        let menu = OwnedMenu(unsafe { CreatePopupMenu() }.expect("创建查看子菜单失败"));
+        append_items(menu.0, VIEW).expect("装填查看子菜单失败");
+        let mut state = MenuState {
+            preferences: Preferences::default(),
+            view: ViewMode::Fit,
+            lock_zoom: false,
+            nearest: false,
+            reading: ReadingMode::Off,
+            slide_interval: None,
+        };
+        update_checks(menu.0, state);
+        // SAFETY: menu.0 归本测试持有，GetMenuState 只读取勾选位。
+        assert_eq!(
+            unsafe { GetMenuState(menu.0, sample_id, MF_BYCOMMAND) } & MF_CHECKED.0,
+            0,
+            "默认平滑模式下不应勾选像素格显示"
+        );
+        state.nearest = true;
+        update_checks(menu.0, state);
+        // SAFETY: 同上。
+        assert_eq!(
+            unsafe { GetMenuState(menu.0, sample_id, MF_BYCOMMAND) } & MF_CHECKED.0,
+            MF_CHECKED.0,
+            "开启像素格模式后查看菜单必须勾选对应项"
+        );
     }
 }

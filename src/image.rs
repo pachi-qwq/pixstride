@@ -455,12 +455,29 @@ pub(crate) fn wic_open_hint(code: windows::core::HRESULT) -> &'static str {
     const WINCODEC_ERR_BADIMAGE: i32 = 0x8898_2F60u32 as i32;
     const WINCODEC_ERR_BADHEADER: i32 = 0x8898_2F61u32 as i32;
     const REGDB_E_CLASSNOTREG: i32 = 0x8004_0154u32 as i32;
+    let en = crate::i18n::current_locale() == crate::i18n::Locale::En;
     match code.0 {
         WINCODEC_ERR_COMPONENTNOTFOUND | REGDB_E_CLASSNOTREG => {
-            "系统缺少解码该图片格式的组件，可在「设置 > 应用 > 可选功能」或 Microsoft Store 安装对应图像扩展"
+            if en {
+                "Missing system codec for this image format. Install the matching image extension in Settings > Apps > Optional features or Microsoft Store"
+            } else {
+                "系统缺少解码该图片格式的组件，可在「设置 > 应用 > 可选功能」或 Microsoft Store 安装对应图像扩展"
+            }
         }
-        WINCODEC_ERR_BADIMAGE | WINCODEC_ERR_BADHEADER => "图片文件头或数据损坏，无法按该格式解析",
-        _ => "WIC 无法打开图片",
+        WINCODEC_ERR_BADIMAGE | WINCODEC_ERR_BADHEADER => {
+            if en {
+                "Image header or pixel data is corrupted and cannot be decoded"
+            } else {
+                "图片文件头或数据损坏，无法按该格式解析"
+            }
+        }
+        _ => {
+            if en {
+                "WIC could not open the image"
+            } else {
+                "WIC 无法打开图片"
+            }
+        }
     }
 }
 
@@ -1555,6 +1572,15 @@ mod tests {
             "WIC 无法打开图片",
             "尺寸越界不该被归因成文件损坏"
         );
+        crate::i18n::with_locale(crate::i18n::Locale::En, || {
+            for code in [0x8898_2F50u32, 0x8004_0154, 0x8898_2F60, 0x8898_2F51] {
+                let text = wic_open_hint(windows::core::HRESULT(code as i32));
+                assert!(
+                    text.is_ascii() && !text.is_empty(),
+                    "英文界面下 WIC 提示不应混入中文：{text:?}"
+                );
+            }
+        });
     }
 
     #[test]

@@ -689,7 +689,6 @@ fn real_key_presses_rotate_and_flip_through_the_production_path() -> Result<()> 
         preferences: Default::default(),
         reader: Default::default(),
         input: Default::default(),
-        appearance: crate::theme::ResolvedAppearance::default(),
         info_window: None,
         notices: Default::default(),
         alert: None,

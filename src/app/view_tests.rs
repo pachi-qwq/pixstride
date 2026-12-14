@@ -135,7 +135,6 @@ fn release_view_transform_input_and_playback() -> Result<()> {
         preferences: Default::default(),
         reader: Default::default(),
         input: Default::default(),
-        appearance: crate::theme::ResolvedAppearance::default(),
         info_window: None,
         notices: Default::default(),
         alert: None,

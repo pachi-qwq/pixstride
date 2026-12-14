@@ -188,6 +188,7 @@ mod tests {
             pan: (0.0, 0.0),
             orientation: ViewOrientation::IDENTITY,
             nearest: false,
+            checker_cell_px: crate::checker::CHECKER_CELL_SCREEN_PX,
         };
         let fit = pieces(&plan, &s, preview);
         assert!(!fit.is_empty() && fit.len() <= MAX_VISIBLE);
@@ -227,6 +228,7 @@ mod tests {
             pan: (0.0, 0.0),
             orientation: ViewOrientation::IDENTITY,
             nearest: false,
+            checker_cell_px: crate::checker::CHECKER_CELL_SCREEN_PX,
         };
         // NativePixels 的独立公式：offset=(-824,-362)+pan；四角分别对齐客户区边缘。
         for (pan, corner) in [
@@ -292,6 +294,7 @@ mod tests {
             pan: (0.0, 0.0),
             orientation: ViewOrientation::IDENTITY,
             nearest: false,
+            checker_cell_px: crate::checker::CHECKER_CELL_SCREEN_PX,
         };
         let parts = pieces(&plan, &s, preview);
         assert_eq!(parts.len(), 2);
@@ -395,6 +398,7 @@ mod tests {
             pan: (0.0, 0.0),
             orientation: ViewOrientation::IDENTITY,
             nearest: false,
+            checker_cell_px: crate::checker::CHECKER_CELL_SCREEN_PX,
         };
         snapshot.orientation = ViewOrientation::from_exif(6).unwrap();
         let preview = plan
@@ -476,6 +480,7 @@ mod tests {
             pan: (0.0, 0.0),
             orientation: ViewOrientation::from_exif(6).unwrap(),
             nearest: false,
+            checker_cell_px: crate::checker::CHECKER_CELL_SCREEN_PX,
         };
         let parts = pieces(&plan, &snapshot, preview);
         assert!(!parts.is_empty());

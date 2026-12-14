@@ -59,12 +59,18 @@ pub(super) fn set_slideshow(context: &mut WindowContext, hwnd: HWND, interval: O
     context.reader.observed = None;
     let Some(seconds) = interval else { return };
     if context.navigation.current_path.is_none() {
-        show_non_modal_error(hwnd, "请先打开图片或漫画压缩包，再启动幻灯片");
+        show_non_modal_error(
+            hwnd,
+            crate::page_text::p(crate::page_text::PageKey::SlideshowNeedImage),
+        );
         return;
     }
     // SAFETY: 窗口属于当前 UI 线程，使用消息式计时器，无回调和额外指针。
     if unsafe { SetTimer(Some(hwnd), SLIDESHOW_TIMER, 200, None) } == 0 {
-        show_error(hwnd, "无法启动幻灯片计时器");
+        show_error(
+            hwnd,
+            crate::page_text::p(crate::page_text::PageKey::SlideshowTimerFailed),
+        );
         return;
     }
     context.reader.interval = Some(seconds);
@@ -139,9 +145,17 @@ pub(super) fn info_target(context: &WindowContext) -> Option<crate::window::info
         .unwrap_or_else(|| path.display().to_string());
     if let Some(archive) = &context.navigation.archive {
         let entry = &archive.reader.entries()[archive.index];
+        // 压缩包成员的展示名取包内条目文件名，避免露出暂存序号文件（如 0.png）。
+        let archive_file_name = entry
+            .name
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|part| !part.is_empty())
+            .unwrap_or(&entry.name)
+            .to_owned();
         return Some(crate::window::info::InfoTarget {
             generation: context.navigation.generation,
-            file_name,
+            file_name: archive_file_name,
             location: archive.reader.source().display().to_string(),
             archive_member: Some(entry.name.clone()),
             source_path: path.clone(),
@@ -176,22 +190,38 @@ pub(super) fn show_info(context: &mut WindowContext, hwnd: HWND) {
         return;
     };
     context.shared.animation_dialog(true);
-    let opened = crate::window::info::show(hwnd, context.info_window, &target);
+    let opened = crate::window::info::show(
+        hwnd,
+        context.info_window,
+        &target,
+        context.preferences.info_file_default,
+    );
     super::end_dialog(context, hwnd);
     match opened {
         Ok(handle) => context.info_window = handle,
-        Err(error) => show_error(hwnd, &format!("无法打开图片信息：{error:#}")),
+        Err(error) => show_error(
+            hwnd,
+            &crate::page_text::formatted(
+                crate::page_text::PageKey::ErrorInfoOpen,
+                &[&format!("{error:#}")],
+            ),
+        ),
     }
 }
 
-/// 图片换了（或标题刷新了）之后，把新的代际与数据交给已打开的信息窗口。
-/// 没打开时是空操作，因此调用点可以无条件挂在"图片已呈现"这条路径上。
+/// 图片换了（或标题刷新了）之后，把新的代际与数据交给已打开的信息窗口；
+/// 删空目录导致无图时明确清空信息窗口，避免旧信息和在途 EXIF 残留。
 pub(super) fn sync_info(context: &WindowContext) {
     if context.info_window.is_none() {
         return;
     }
-    if let Some(target) = info_target(context) {
-        crate::window::info::update(context.info_window, &target);
+    match info_target(context) {
+        Some(target) => crate::window::info::update(
+            context.info_window,
+            &target,
+            context.preferences.info_file_default,
+        ),
+        None => crate::window::info::clear(context.info_window, context.navigation.generation),
     }
 }
 

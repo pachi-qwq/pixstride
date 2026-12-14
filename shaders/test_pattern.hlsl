@@ -108,27 +108,34 @@ float4 PSTile(TileArrayOutput input) : SV_Target
 }
 
 // ---- 透明棋盘背景 ----
-// 全屏三角形 + 逐像素取模：格子恒为 CHECKER_CELL_SCREEN_PX 屏幕像素，原点是客户区左上角，
-// 既不随缩放变大小，也不随平移改相位 —— 棋盘只回答"这块是透明的"，不跟着视图跑、不喧宾夺主。
-// 因此这里没有任何视图入参：不需要常量缓冲、不需要仿射、也不需要"几何非法"的兜底分支。
-// 三个常量与 src/checker.rs 双向断言（checker::tests::hlsl_constants_match_rust），改一边即红。
+// 全屏三角形 + 逐像素取模：格子恒为屏幕空间的 checker_cell_px 物理像素（按显示器分辨率与 DPI
+// 自动选档，1080p@100% 为 32 px、4K@175% 为 60 px），原点钉在客户区左上角，既不随图片缩放改大小，
+// 也不随平移改相位——棋盘只回答"这块是透明的"，不跟着视图跑、不喧宾夺主。
+// 常量缓冲仅携带一个标量 checker_cell_px，不含任何视图偏移/缩放/仿射；默认常量与 src/checker.rs
+// 双向断言（checker::tests::hlsl_constants_match_rust），改一边即红。
 // 不用纹理、不用 SRV/Sampler，也不写 t0：图像与瓦片照常在其上混合，绑定顺序不变。
 
-#define CHECKER_CELL_SCREEN_PX 32
+#define CHECKER_DEFAULT_CELL_PX 32
 #define CHECKER_DARK_LEVEL 0.14901961
 #define CHECKER_LIGHT_LEVEL 0.18039216
+
+cbuffer CheckerParams : register(b0)
+{
+    float checker_cell_px;
+    float3 checker_pad;
+};
 
 struct CheckerInput
 {
     float4 position : SV_Position;
 };
 
-// SV_Position 是像素中心（x+0.5, y+0.5），因此这里不需要插值出来的坐标：逐像素自己算格号，
-// 结果与 CPU 参考可逐位复现，插值精度不参与判定。屏幕像素中心恒为非负且格宽是 2 的幂，
-// 所以除法与 floor 都不引入舍入；写成 floor 而不是截断，是为了让公式对任何坐标都完备。
+// SV_Position 是像素中心（x+0.5, y+0.5），逐像素直接按屏幕坐标除以格宽取 floor，
+// 与 CPU 参考实现逐位一致，插值精度不参与判定。
 float4 PSChecker(CheckerInput input) : SV_Target
 {
-    const float cell = (float)CHECKER_CELL_SCREEN_PX;
+    // 未绑定常量缓冲时（例如离线单元回读探针）checker_cell_px 读出 0，自动回退默认 32 像素格宽。
+    const float cell = checker_cell_px >= 1.0 ? checker_cell_px : CHECKER_DEFAULT_CELL_PX;
     // 两轴格号相加后取模 2：负余数与 0 同样判为亮格，公式不依赖坐标符号。
     float phase = fmod(floor(input.position.x / cell) + floor(input.position.y / cell), 2.0);
     float level = phase != 0.0 ? CHECKER_LIGHT_LEVEL : CHECKER_DARK_LEVEL;

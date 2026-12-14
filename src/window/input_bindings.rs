@@ -507,23 +507,63 @@ pub(crate) fn edit(owner: HWND, input: InputBindings) -> Result<Option<InputBind
     let Some(configuration) = dialog::show(owner, input.configuration)? else {
         return Ok(None);
     };
-    if let Some(path) = preferences_path() {
-        let directory = path.parent().context("无法定位输入设置目录")?;
-        fs::create_dir_all(directory).context("无法创建输入设置目录")?;
-        let temporary = directory.join(format!("input-{}.tmp", std::process::id()));
-        let result = fs::write(&temporary, configuration.encode())
-            .and_then(|()| fs::rename(&temporary, &path));
-        if result.is_err() {
-            let _ = fs::remove_file(temporary);
-        }
-        result.context("无法保存键鼠设置")?;
-    } else if !cfg!(test) {
-        anyhow::bail!("无法定位当前用户的 Pixstride 设置目录");
-    }
+    save_configuration(configuration)?;
     Ok(Some(InputBindings {
         configuration,
         ..InputBindings::default()
     }))
+}
+
+fn save_configuration(configuration: Configuration) -> Result<()> {
+    let english = crate::i18n::current_locale() == crate::i18n::Locale::En;
+    let Some(path) = preferences_path() else {
+        if cfg!(test) {
+            return Ok(());
+        }
+        anyhow::bail!(
+            "{}",
+            if english {
+                "Could not locate the Pixstride settings folder for the current user."
+            } else {
+                "无法定位当前用户的 Pixstride 设置目录"
+            }
+        );
+    };
+    save_configuration_to(&path, configuration, english)
+}
+
+fn save_configuration_to(
+    path: &std::path::Path,
+    configuration: Configuration,
+    english: bool,
+) -> Result<()> {
+    let directory = path.parent().with_context(|| {
+        if english {
+            "Could not locate the input settings folder"
+        } else {
+            "无法定位输入设置目录"
+        }
+    })?;
+    fs::create_dir_all(directory).with_context(|| {
+        if english {
+            "Could not create the input settings folder"
+        } else {
+            "无法创建输入设置目录"
+        }
+    })?;
+    let temporary = directory.join(format!("input-{}.tmp", std::process::id()));
+    let result =
+        fs::write(&temporary, configuration.encode()).and_then(|()| fs::rename(&temporary, path));
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result.with_context(|| {
+        if english {
+            "Could not save keyboard and mouse settings"
+        } else {
+            "无法保存键鼠设置"
+        }
+    })
 }
 
 #[cfg(test)]
@@ -686,5 +726,20 @@ mod tests {
                 assert_eq!(input.binding_text(&WindowAction::JumpToImage), None);
             });
         }
+    }
+
+    /// §2.6：英文界面下保存键鼠设置失败时错误上下文不得混入中文。
+    #[test]
+    fn english_save_failure_context_contains_no_chinese() {
+        let missing_parent = std::path::Path::new("");
+        let err = save_configuration_to(missing_parent, Configuration::default(), true)
+            .expect_err("空路径应返回错误");
+        let text = format!("{err:#}");
+        assert!(
+            !text
+                .chars()
+                .any(|ch| ('\u{4E00}'..='\u{9FFF}').contains(&ch)),
+            "英文界面保存错误混入中文：{text:?}"
+        );
     }
 }

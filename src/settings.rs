@@ -14,8 +14,8 @@ use windows::Win32::{
 };
 
 use crate::{
+    i18n::LanguageChoice,
     image::navigation::{SortKey, SortOrder},
-    theme::{LanguageChoice, ThemeMode},
     view_transform::ViewMode,
 };
 
@@ -26,12 +26,47 @@ pub(crate) struct Preferences {
     pub(crate) nearest: bool,
     pub(crate) confirm_recycle: bool,
     pub(crate) sort: SortOrder,
-    /// 外观模式。默认跟随系统，绝不拿自造配色盖掉用户的 Windows 选择。
-    pub(crate) theme: ThemeMode,
     /// 界面语言。默认跟随系统首选语言。
     pub(crate) language: LanguageChoice,
     /// 翻到目录首尾时怎么做。默认每次都问，见 `src/window/boundary.rs`。
     pub(crate) boundary: BoundaryMode,
+    /// 图片信息窗口「文件信息」分段默认展开方式，落盘键 `info_file_default`。
+    pub(crate) info_file_default: InfoFileDefault,
+}
+
+/// 图片信息窗口「文件信息」分段的默认展开策略，落盘键 `info_file_default`。
+///
+/// 键名与枚举值写进 `settings.ini`，只能新增不能重命名。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InfoFileDefault {
+    /// 自动：拍摄信息为空或较少时默认展开文件信息，拍摄信息较长时默认收起。
+    Auto,
+    /// 始终默认收起文件信息。
+    Collapsed,
+    /// 始终默认展开文件信息。
+    Expanded,
+}
+
+impl InfoFileDefault {
+    pub(crate) const VALUES: [(InfoFileDefault, &'static str); 3] = [
+        (InfoFileDefault::Auto, "auto"),
+        (InfoFileDefault::Collapsed, "collapsed"),
+        (InfoFileDefault::Expanded, "expanded"),
+    ];
+
+    pub(crate) fn key(self) -> &'static str {
+        Self::VALUES
+            .iter()
+            .find(|(mode, _)| *mode == self)
+            .map_or("auto", |(_, key)| *key)
+    }
+
+    pub(crate) fn from_key(key: &str) -> Option<Self> {
+        Self::VALUES
+            .iter()
+            .find(|(_, value)| *value == key)
+            .map(|(mode, _)| *mode)
+    }
 }
 
 /// 到目录首尾时的做法，落盘键 `boundary`。三档都是"以后怎么办"，不改变这一次的按键契约：
@@ -81,7 +116,7 @@ pub(crate) enum Preference {
 /// `Preferences` 的一个字段。设置窗口页脚那颗「恢复默认」按这一张表决定自己动哪些值。
 ///
 /// 变体与结构体字段**一一对应**，`name()` 给的就是源码里那个字段名——用例
-/// [`every_preference_field_belongs_to_exactly_one_restore_scope`] 拿源码里的
+/// `every_preference_field_belongs_to_exactly_one_restore_scope` 拿源码里的
 /// `struct Preferences` 定义当唯一真值比对这一列（写法照 `src/i18n.rs` 的
 /// `every_variant_is_registered_in_all_keys`）。以后谁加了新字段而忘了登记进恢复范围，
 /// 那条用例当场红，不会像「静默漏一项」那样等到用户发现恢复完还剩个改不掉的值。
@@ -93,23 +128,19 @@ pub(crate) enum Preference {
 pub(crate) enum PrefField {
     Language,
     RememberWindow,
-    Theme,
     Nearest,
     StartupView,
     ConfirmRecycle,
     Boundary,
-    /// 没有恢复范围的字段：`sort` 不在任何一页上（改它走菜单与键位），恢复它等于趁用户不看
-    /// 时改掉他正在用的浏览顺序。这一支只在用例与 `copy`/`same_as` 的穷尽匹配里出现，
-    /// 生产路径永不构造它——留着它的唯一作用是让「字段表」与「范围表」的差集变成可断言的东西。
-    /// 与 `page_text::PageKey` 同一处理：这类「记录型」成员放过 dead_code，不要删掉判据。
-    /// （它出现在 `copy` / `same_as` / 界面侧「这一项没有页面文案」的匹配里，只是从不被构造。）
+    InfoFileDefault,
+    /// 没有恢复范围的字段：`sort` 不在设置窗口上（改它走菜单与键位），恢复它等于趁用户不看
+    /// 时改掉他正在用的浏览顺序。保留变体让「字段表」与「范围表」的差集可由单测穷举断言。
     #[allow(dead_code)]
     Sort,
 }
 
 impl PrefField {
     /// 源码里的字段名。顺序与 `struct Preferences` 的声明顺序一致（`ALL` 也按它排）。
-    /// 只有「拿源码当唯一真值比对」的那条用例读它，生产路径不拼字段名。
     #[cfg(test)]
     pub(crate) const fn name(self) -> &'static str {
         match self {
@@ -118,14 +149,13 @@ impl PrefField {
             PrefField::Nearest => "nearest",
             PrefField::ConfirmRecycle => "confirm_recycle",
             PrefField::Sort => "sort",
-            PrefField::Theme => "theme",
             PrefField::Language => "language",
             PrefField::Boundary => "boundary",
+            PrefField::InfoFileDefault => "info_file_default",
         }
     }
 
-    /// 把 `from` 里的这一个字段抄进 `target`。恢复动作**只有这一处**落地：范围表里列了它，
-    /// 恢复就真的会改到它，两边不可能走偏（分成「一张名单」+「三处赋值」是漏项的温床）。
+    /// 把 `from` 里的这一个字段抄进 `target`。
     fn copy(self, target: &mut Preferences, from: &Preferences) {
         match self {
             PrefField::RememberWindow => target.remember_window = from.remember_window,
@@ -133,13 +163,13 @@ impl PrefField {
             PrefField::Nearest => target.nearest = from.nearest,
             PrefField::ConfirmRecycle => target.confirm_recycle = from.confirm_recycle,
             PrefField::Sort => target.sort = from.sort,
-            PrefField::Theme => target.theme = from.theme,
             PrefField::Language => target.language = from.language,
             PrefField::Boundary => target.boundary = from.boundary,
+            PrefField::InfoFileDefault => target.info_file_default = from.info_file_default,
         }
     }
 
-    /// 这一个字段在两份偏好里是否同值。用例按字段逐条断言，不写八份 `match`。
+    /// 这一个字段在两份偏好里是否同值。
     #[cfg(test)]
     fn same_as(self, left: &Preferences, right: &Preferences) -> bool {
         match self {
@@ -148,9 +178,9 @@ impl PrefField {
             PrefField::Nearest => left.nearest == right.nearest,
             PrefField::ConfirmRecycle => left.confirm_recycle == right.confirm_recycle,
             PrefField::Sort => left.sort == right.sort,
-            PrefField::Theme => left.theme == right.theme,
             PrefField::Language => left.language == right.language,
             PrefField::Boundary => left.boundary == right.boundary,
+            PrefField::InfoFileDefault => left.info_file_default == right.info_file_default,
         }
     }
 
@@ -162,45 +192,36 @@ impl PrefField {
         PrefField::Nearest,
         PrefField::ConfirmRecycle,
         PrefField::Sort,
-        PrefField::Theme,
         PrefField::Language,
         PrefField::Boundary,
+        PrefField::InfoFileDefault,
     ];
 }
 
-/// 页脚那颗「恢复默认」的恢复范围，与设置窗口的三个标签一一对应。
-///
-/// **只有这三档**：「默认应用」页改的是注册表里的归属、不是 `Preferences` 的任何键，
-/// 「关于」页全是编译期事实，两页都没有可恢复的持久键，所以不给它们造一颗恢复按钮
-/// （宁缺不假——一颗点了什么都不恢复的按钮比没有更坏）。
+/// 页脚「恢复默认」的恢复范围，对应设置窗口「常规」页。
+/// 「默认应用」与「关于」两页没有可恢复的持久偏好键，因此不设恢复范围。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RestoreScope {
     General,
-    Interface,
-    Browsing,
 }
 
-/// 每个范围负责的字段名单。名单即行为：[`RestoreScope::apply`] 遍历它，
-/// 界面上的确认框也遍历它（逐项列出「只恢复这几项」），没有第二份需要同步的清单。
-const GENERAL_FIELDS: [PrefField; 2] = [PrefField::Language, PrefField::RememberWindow];
-const INTERFACE_FIELDS: [PrefField; 2] = [PrefField::Theme, PrefField::Nearest];
-const BROWSING_FIELDS: [PrefField; 3] = [
+const GENERAL_FIELDS: [PrefField; 7] = [
+    PrefField::Language,
+    PrefField::RememberWindow,
     PrefField::StartupView,
+    PrefField::Nearest,
     PrefField::ConfirmRecycle,
     PrefField::Boundary,
+    PrefField::InfoFileDefault,
 ];
 
 impl RestoreScope {
     pub(crate) fn fields(self) -> &'static [PrefField] {
         match self {
             RestoreScope::General => &GENERAL_FIELDS,
-            RestoreScope::Interface => &INTERFACE_FIELDS,
-            RestoreScope::Browsing => &BROWSING_FIELDS,
         }
     }
 
-    /// 把这一个范围负责的字段全部换成 `from` 里的值（调用侧一律传 `Preferences::default()`）。
-    /// 范围**外**的字段一个都不碰——这正是「恢复这一页」与「重置整个程序」的差别。
     fn apply(self, target: &mut Preferences, from: &Preferences) {
         for field in self.fields() {
             field.copy(target, from);
@@ -208,11 +229,7 @@ impl RestoreScope {
     }
 
     #[cfg(test)]
-    pub(crate) const ALL: [RestoreScope; 3] = [
-        RestoreScope::General,
-        RestoreScope::Interface,
-        RestoreScope::Browsing,
-    ];
+    pub(crate) const ALL: [RestoreScope; 1] = [RestoreScope::General];
 }
 
 /// 不属于任何恢复范围的字段。**加字段时要往这里或某个范围里登记一条**，
@@ -232,9 +249,9 @@ impl Default for Preferences {
             nearest: false,
             confirm_recycle: false,
             sort: SortOrder::default(),
-            theme: ThemeMode::System,
             language: LanguageChoice::System,
             boundary: BoundaryMode::Ask,
+            info_file_default: InfoFileDefault::Auto,
         }
     }
 }
@@ -265,7 +282,13 @@ impl Preferences {
                 self.set(preference, !self.enabled(preference));
                 return Ok(());
             }
-            anyhow::bail!("无法定位当前用户的 Pixstride 设置目录");
+            anyhow::bail!(
+                "{}",
+                localized(
+                    "无法定位当前用户的 Pixstride 设置目录",
+                    "Could not locate the Pixstride settings folder for the current user"
+                )
+            );
         };
         let enabled = !self.enabled(preference);
         Self::save_change(&dir, |next| next.set(preference, enabled))?;
@@ -281,18 +304,7 @@ impl Preferences {
         Ok(())
     }
 
-    /// 外观与语言各自独立落盘：设置窗口改一项就立即生效，不能等到关闭时统一提交，
-    /// 否则窗口被系统回收（比如进程异常退出）时这一项就丢了。
-    pub(crate) fn set_theme(&mut self, theme: ThemeMode) -> Result<()> {
-        if theme != self.theme {
-            if let Some(dir) = user_state_dir() {
-                Self::save_change(&dir, |next| next.theme = theme)?;
-            }
-            self.theme = theme;
-        }
-        Ok(())
-    }
-
+    /// 语言改动立即写盘，不等关闭设置窗口。
     pub(crate) fn set_language(&mut self, language: LanguageChoice) -> Result<()> {
         if language != self.language {
             if let Some(dir) = user_state_dir() {
@@ -315,6 +327,17 @@ impl Preferences {
         Ok(())
     }
 
+    /// 图片信息「文件信息」分段默认展开逻辑立即落盘。
+    pub(crate) fn set_info_file_default(&mut self, mode: InfoFileDefault) -> Result<()> {
+        if mode != self.info_file_default {
+            if let Some(dir) = user_state_dir() {
+                Self::save_change(&dir, |next| next.info_file_default = mode)?;
+            }
+            self.info_file_default = mode;
+        }
+        Ok(())
+    }
+
     /// 恢复某一页负责的几项到默认值：走既有的 `save_change` 读—改—写，**一次落盘**
     /// （不是逐字段各写一遍——三次写之间任何一次失败都会留下半套值），落盘成功后才改内存。
     /// 写盘失败时内存值保持不变并把错误交回调用侧：界面按内存值回读，用户看到的仍是旧值，
@@ -333,14 +356,26 @@ impl Preferences {
     }
 
     fn save_change(dir: &Path, change: impl FnOnce(&mut Self)) -> Result<()> {
-        fs::create_dir_all(dir).context("无法创建 Pixstride 设置目录")?;
+        fs::create_dir_all(dir).with_context(|| {
+            localized(
+                "无法创建 Pixstride 设置目录",
+                "Could not create the Pixstride settings folder",
+            )
+        })?;
         // 文件锁串行化同一目录的读改写；锁本身不随设置文件的原子替换而变化。
         let _lock = SettingsLock::acquire(dir)?;
         let path = dir.join("settings.ini");
         let mut next = match fs::read_to_string(&path) {
             Ok(text) => Self::decode(&text),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::default(),
-            Err(error) => return Err(error).context("无法读取 Pixstride 设置"),
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    localized(
+                        "无法读取 Pixstride 设置",
+                        "Could not read Pixstride settings",
+                    )
+                });
+            }
         };
         change(&mut next);
         let temporary = dir.join("settings.tmp");
@@ -349,7 +384,12 @@ impl Preferences {
         if saved.is_err() {
             let _ = fs::remove_file(&temporary);
         }
-        saved.context("无法保存 Pixstride 设置")?;
+        saved.with_context(|| {
+            localized(
+                "无法保存 Pixstride 设置",
+                "Could not save Pixstride settings",
+            )
+        })?;
         Ok(())
     }
 
@@ -391,18 +431,18 @@ impl Preferences {
                 ("sort", "extension") => preferences.sort.key = SortKey::Extension,
                 ("sort_reverse", "true") => preferences.sort.reverse = true,
                 ("sort_reverse", "false") => preferences.sort.reverse = false,
-                // 值不认识时回到默认而不是保留上一次的字面量：写坏的值多半来自手工编辑。
-                ("theme", value) => {
-                    preferences.theme = ThemeMode::from_key(value).unwrap_or(ThemeMode::System);
-                }
+                // 历史配置文件中的 theme 键已退役，静默忽略且不影响其余配置项。
                 ("language", value) => {
                     preferences.language =
                         LanguageChoice::from_key(value).unwrap_or(LanguageChoice::System);
                 }
-                // 与 theme/language 同一口径：值不认识就回默认，不保留手工写坏的字面量。
                 ("boundary", value) => {
                     preferences.boundary =
                         BoundaryMode::from_key(value).unwrap_or(BoundaryMode::Ask);
+                }
+                ("info_file_default", value) => {
+                    preferences.info_file_default =
+                        InfoFileDefault::from_key(value).unwrap_or(InfoFileDefault::Auto);
                 }
                 _ => {}
             }
@@ -429,17 +469,25 @@ impl Preferences {
             SortKey::Extension => "extension",
         };
         let mut output = format!(
-            "sort={sort}\nsort_reverse={}\ntheme={}\nlanguage={}\nboundary={}\n",
+            "sort={sort}\nsort_reverse={}\nlanguage={}\nboundary={}\ninfo_file_default={}\n",
             self.sort.reverse,
-            self.theme.key(),
             self.language.key(),
-            self.boundary.key()
+            self.boundary.key(),
+            self.info_file_default.key()
         );
         for (preference, key) in KEYS {
             use std::fmt::Write;
             let _ = writeln!(output, "{key}={}", self.enabled(*preference));
         }
         output
+    }
+}
+
+fn localized(zh: &'static str, en: &'static str) -> &'static str {
+    if crate::i18n::current_locale() == crate::i18n::Locale::En {
+        en
+    } else {
+        zh
     }
 }
 
@@ -453,7 +501,12 @@ impl SettingsLock {
             .create(true)
             .truncate(false)
             .open(dir.join("settings.lock"))
-            .context("无法打开 Pixstride 设置锁")?;
+            .with_context(|| {
+                localized(
+                    "无法打开 Pixstride 设置锁",
+                    "Could not open the Pixstride settings lock",
+                )
+            })?;
         let mut offset = OVERLAPPED::default();
         // SAFETY: file 保持同步句柄有效；offset 指向调用期间可写的结构，范围为 [0, 1)。
         unsafe {
@@ -466,7 +519,12 @@ impl SettingsLock {
                 &mut offset,
             )
         }
-        .context("无法锁定 Pixstride 设置")?;
+        .with_context(|| {
+            localized(
+                "无法锁定 Pixstride 设置",
+                "Could not lock Pixstride settings",
+            )
+        })?;
         Ok(Self(file))
     }
 }
@@ -511,23 +569,7 @@ mod tests {
     }
 
     #[test]
-    fn appearance_and_language_round_trip_through_the_file() {
-        for mode in [
-            ThemeMode::System,
-            ThemeMode::Light,
-            ThemeMode::Dark,
-            ThemeMode::HighContrast,
-        ] {
-            let preferences = Preferences {
-                theme: mode,
-                ..Preferences::default()
-            };
-            assert_eq!(
-                Preferences::decode(&preferences.encode()).theme,
-                mode,
-                "{mode:?} 落盘后再读回来变了，键名可能不一致"
-            );
-        }
+    fn language_round_trips_through_the_file() {
         for choice in [
             LanguageChoice::System,
             LanguageChoice::ZhCn,
@@ -541,10 +583,9 @@ mod tests {
         }
     }
 
-    /// 「保留旧配置」的字面判据：本分支之前那份 settings.ini 里没有 theme 与 language，
-    /// 老文件必须照原样读出来，新键落到跟随系统。
+    /// 历史 settings.ini 不含 language/boundary，或带有已退役的 theme=dark 时，仍须无损读取其余键。
     #[test]
-    fn settings_written_before_appearance_keys_existed_still_load() {
+    fn legacy_settings_files_load_without_losing_preferences() {
         let legacy = "sort=modified\nsort_reverse=true\nremember_window=false\n\
                       startup_native_pixels=true\nnearest_sampling=true\nconfirm_recycle=true\n";
         let preferences = Preferences::decode(legacy);
@@ -554,8 +595,8 @@ mod tests {
         assert_eq!(preferences.startup_view, ViewMode::NativePixels);
         assert!(preferences.nearest);
         assert!(preferences.confirm_recycle);
-        assert_eq!(preferences.theme, ThemeMode::System);
         assert_eq!(preferences.language, LanguageChoice::System);
+        assert_eq!(preferences.boundary, BoundaryMode::Ask);
     }
 
     /// 首尾做法三档都要能落盘再读回来，且默认是「每次都问」。
@@ -574,24 +615,23 @@ mod tests {
             );
             assert_eq!(BoundaryMode::from_key(key), Some(mode));
         }
-        // 写坏的值与手工改过的大小写都不算有效值：写入端只发小写规范形式。
         let broken = Preferences::decode("boundary=loop\n");
         assert_eq!(broken.boundary, BoundaryMode::Ask);
         assert_eq!(Preferences::decode("boundary=").boundary, BoundaryMode::Ask);
         assert_eq!(BoundaryMode::from_key("WRAP"), None);
     }
 
-    /// 老文件没有 boundary 这一行，必须照原样读出来并回落到「每次都问」。
+    /// 带旧 theme=dark 且缺少 boundary 的老配置必须静默跳过 theme，保留其余键并让 boundary 回默认。
     #[test]
-    fn settings_written_before_boundary_key_existed_still_load() {
+    fn settings_with_retired_theme_key_still_load() {
         let legacy = "sort=name\nsort_reverse=false\ntheme=dark\nlanguage=en\n\
                       remember_window=true\nstartup_native_pixels=false\n\
                       nearest_sampling=true\nconfirm_recycle=false\n";
         let preferences = Preferences::decode(legacy);
         assert_eq!(preferences.boundary, BoundaryMode::Ask);
-        assert_eq!(preferences.theme, ThemeMode::Dark);
         assert_eq!(preferences.language, LanguageChoice::En);
         assert!(preferences.nearest);
+        assert!(!preferences.encode().contains("theme="));
     }
 
     /// 取一段 `{` 之后到第一个独占一行的 `}` 之前的文本（同 `src/i18n.rs` 的那条助手）。
@@ -701,9 +741,9 @@ mod tests {
                 key: SortKey::Modified,
                 reverse: true,
             },
-            theme: ThemeMode::Dark,
             language: LanguageChoice::ZhCn,
             boundary: BoundaryMode::Wrap,
+            info_file_default: InfoFileDefault::Expanded,
         };
         // 替身值必须每一项都真的与默认不同，否则下面的断言是空过。
         for field in PrefField::ALL {
@@ -758,13 +798,34 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_appearance_values_fall_back_to_following_the_system() {
+    fn unreadable_language_values_fall_back_to_following_the_system() {
         let preferences = Preferences::decode("theme=neon\nlanguage=fr\n");
-        assert_eq!(preferences.theme, ThemeMode::System);
         assert_eq!(preferences.language, LanguageChoice::System);
-        // 空值与大小写不同都不算有效值：写入端只发小写规范形式。
         let blank = Preferences::decode("theme=\nlanguage=EN\n");
-        assert_eq!(blank.theme, ThemeMode::System);
         assert_eq!(blank.language, LanguageChoice::System);
+    }
+
+    #[test]
+    fn info_file_default_modes_round_trip_and_default_to_auto() {
+        assert_eq!(
+            Preferences::default().info_file_default,
+            InfoFileDefault::Auto
+        );
+        for (mode, key) in InfoFileDefault::VALUES {
+            let preferences = Preferences {
+                info_file_default: mode,
+                ..Preferences::default()
+            };
+            assert_eq!(
+                Preferences::decode(&preferences.encode()).info_file_default,
+                mode
+            );
+            assert_eq!(InfoFileDefault::from_key(key), Some(mode));
+        }
+        assert_eq!(
+            Preferences::decode("info_file_default=unknown\n").info_file_default,
+            InfoFileDefault::Auto
+        );
+        assert_eq!(InfoFileDefault::from_key("EXPANDED"), None);
     }
 }

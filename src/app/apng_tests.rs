@@ -77,7 +77,6 @@ fn release_apng_playback_viewer() -> Result<()> {
         preferences: Default::default(),
         reader: Default::default(),
         input: Default::default(),
-        appearance: crate::theme::ResolvedAppearance::default(),
         info_window: None,
         notices: Default::default(),
         alert: None,

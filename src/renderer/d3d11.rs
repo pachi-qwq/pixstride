@@ -127,6 +127,16 @@ pub(crate) fn render_thread_with_animation(
     result
 }
 
+/// 屏幕空间棋盘格宽的 16 字节常量缓冲布局，与 `shaders/test_pattern.hlsl` 的 `CheckerParams` 一致。
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CheckerParams {
+    cell_px: f32,
+    _pad: [f32; 3],
+}
+
+const _: () = assert!(std::mem::size_of::<CheckerParams>() == 16);
+
 struct Renderer {
     #[cfg(test)]
     batch_gate: Option<(
@@ -156,9 +166,11 @@ struct Renderer {
     vertex_shader: ID3D11VertexShader,
     quad_constants: ID3D11Buffer,
     pixel_shader: ID3D11PixelShader,
-    // 棋盘背景：一次全屏 Draw，无绑定、无常量、不碰 t0/s0，也不引入每帧分配。
+    // 棋盘背景：一次全屏 Draw，仅传屏幕级标量格宽，不含任何视图状态，也不碰 t0/s0。
     background_vertex_shader: ID3D11VertexShader,
     background_pixel_shader: ID3D11PixelShader,
+    checker_params_buffer: ID3D11Buffer,
+    uploaded_checker_cell_px: std::cell::Cell<u32>,
     /// 默认的双线性采样器，也是历史唯一的那张；`snapshot.nearest` 为假时只用它。
     sampler: ID3D11SamplerState,
     /// N 键专用的最近邻采样器。独立对象，因此切换取样模式不可能改动默认路径的描述或绑定。
@@ -338,6 +350,20 @@ impl Renderer {
         .context("创建棋盘 Pixel Shader 失败")?;
         let background_pixel_shader =
             background_pixel_shader.context("D3D11 未返回棋盘 Pixel Shader")?;
+        let mut checker_params_buffer = None;
+        let checker_params_desc = D3D11_BUFFER_DESC {
+            ByteWidth: std::mem::size_of::<CheckerParams>() as u32,
+            Usage: windows::Win32::Graphics::Direct3D11::D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+            ..Default::default()
+        };
+        // SAFETY: 16 字节（16 字节对齐）仅携带棋盘标量格宽，无初始裸指针。
+        unsafe {
+            device.CreateBuffer(&checker_params_desc, None, Some(&mut checker_params_buffer))
+        }
+        .context("创建棋盘参数常量缓冲失败")?;
+        let checker_params_buffer =
+            checker_params_buffer.context("D3D11 未返回棋盘参数常量缓冲")?;
         let sampler = create_sampler(&device)?;
         // 第二张采样器只为 N 键的最近邻模式存在：默认路径仍然只用上面那张，行为可证明没被动过。
         let point_sampler = create_point_sampler(&device)?;
@@ -369,6 +395,8 @@ impl Renderer {
             pixel_shader,
             background_vertex_shader,
             background_pixel_shader,
+            checker_params_buffer,
+            uploaded_checker_cell_px: std::cell::Cell::new(0),
             sampler,
             point_sampler,
             blend,
@@ -434,6 +462,20 @@ impl Renderer {
                 }
                 if work.cancel_preloads {
                     self.pending_preloads.clear();
+                }
+                if work.clear_image {
+                    // 删空目录等明确清空目标的场景：同步解除当前静态图、瓦片与动画展示引用，
+                    // 后续重绘、缩放或调尺寸一律只呈现空棋盘，不再从 GPU 缓存回落旧图。
+                    self.current_image = None;
+                    self.current_dimensions = (0, 0);
+                    self.selection_generation = None;
+                    self.pending_selection_present = None;
+                    self.poster_presented_at = None;
+                    self.pending_preloads.clear();
+                    if let Some(tiles) = self.tiles.as_mut() {
+                        tiles.clear(shared);
+                    }
+                    needs_render = true;
                 }
                 if let Some(request) = work.large_request {
                     if shared.is_image_generation_current(request.generation) {
@@ -797,11 +839,32 @@ impl Renderer {
             self.context.OMSetBlendState(&self.blend, None, u32::MAX);
             self.context
                 .IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            // 客户区铺满屏幕空间棋盘，空窗和图片透明区都可见。
+            // 客户区铺满屏幕空间棋盘，空窗和图片透明区都可见；仅在格宽变化时更新 16 字节标量缓冲。
+            let cell_px = snapshot.checker_cell_px.clamp(
+                crate::checker::CHECKER_MIN_CELL_PX,
+                crate::checker::CHECKER_MAX_CELL_PX,
+            );
+            if self.uploaded_checker_cell_px.get() != cell_px {
+                let params = CheckerParams {
+                    cell_px: cell_px as f32,
+                    _pad: [0.0; 3],
+                };
+                self.context.UpdateSubresource(
+                    &self.checker_params_buffer,
+                    0,
+                    None,
+                    (&raw const params).cast(),
+                    0,
+                    0,
+                );
+                self.uploaded_checker_cell_px.set(cell_px);
+            }
             self.context
                 .VSSetShader(&self.background_vertex_shader, None);
             self.context
                 .PSSetShader(&self.background_pixel_shader, None);
+            self.context
+                .PSSetConstantBuffers(0, Some(&[Some(self.checker_params_buffer.clone())]));
             self.context.Draw(3, 0);
         }
         if let Some(tiles) = tiles {

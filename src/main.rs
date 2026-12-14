@@ -11,7 +11,6 @@ mod large;
 mod page_text;
 mod renderer;
 mod settings;
-mod theme;
 mod view_transform;
 mod window;
 

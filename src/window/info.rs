@@ -25,7 +25,7 @@
 //! 复制成纯文本（见 [`copy_rows`]）。未选中行不铺任何自绘底色，只有当前行画系统高亮。
 //!
 //! 所有权：`Session` 由 `GWLP_USERDATA` 持有。`show` 用 `Box::into_raw` 把所有权交给窗口，
-//! `WM_DESTROY` 用 `Box::from_raw` 取回并释放（`Surface` 的画刷随 `Drop` 删除）。后台线程
+//! `WM_DESTROY` 用 `Box::from_raw` 取回并释放。后台线程
 //! 只拿 `Arc` 结果槽和 HWND 的**整数值**，从不持有裸指针：窗口已销毁时 `PostMessageW` 失败，
 //! 载荷留在槽里随 `Arc` 一起回收，因此不存在"发给死窗口"的悬垂路径。
 
@@ -37,13 +37,13 @@ use std::sync::{Arc, Mutex};
 use windows::Win32::{
     Foundation::{COLORREF, GlobalFree, HANDLE, HWND, LPARAM, RECT, SIZE, WPARAM},
     Graphics::Gdi::{
-        CreateFontIndirectW, CreateSolidBrush, DEFAULT_CHARSET, DRAW_TEXT_FORMAT, DT_CALCRECT,
-        DT_EDITCONTROL, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_RIGHT,
-        DT_SINGLELINE, DT_TOP, DT_WORDBREAK, DeleteObject, DrawTextW, ETO_OPAQUE, ExtTextOutW,
-        FillRect, GetDC, GetMonitorInfoW, GetObjectW, GetTextExtentPoint32W, HBRUSH, HDC, HFONT,
-        HGDIOBJ, InvalidateRect, LOGFONTW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-        MonitorFromWindow, ReleaseDC, SelectObject, SetBkColor, SetBkMode, SetTextColor,
-        TRANSPARENT,
+        COLOR_BTNFACE, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT,
+        CreateFontIndirectW, DRAW_TEXT_FORMAT, DT_CALCRECT, DT_EDITCONTROL, DT_END_ELLIPSIS,
+        DT_LEFT, DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_TOP, DT_WORDBREAK,
+        DeleteObject, DrawTextW, FillRect, GetDC, GetMonitorInfoW, GetObjectW, GetSysColor,
+        GetSysColorBrush, GetTextExtentPoint32W, HDC, HFONT, HGDIOBJ, InvalidateRect, LOGFONTW,
+        MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ReleaseDC, SelectObject,
+        SetBkMode, SetTextColor, TRANSPARENT,
     },
     System::{
         DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
@@ -52,7 +52,7 @@ use windows::Win32::{
     UI::{
         // `DRAWITEMSTRUCT` / `MEASUREITEMSTRUCT` / `ODS_*` 在 windows 0.62 归 Controls 模块。
         Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_SELECTED},
-        HiDpi::{GetDpiForWindow, SystemParametersInfoForDpi},
+        HiDpi::GetDpiForWindow,
         Input::KeyboardAndMouse::{
             GetKeyState, SetFocus, VIRTUAL_KEY, VK_C, VK_CONTROL, VK_ESCAPE, VK_SHIFT,
         },
@@ -60,27 +60,24 @@ use windows::Win32::{
             BN_CLICKED, DestroyWindow, GWLP_USERDATA, GetClientRect, GetDlgCtrlID, GetDlgItem,
             GetWindowLongPtrW, GetWindowRect, IDCANCEL, IsWindow, LB_ADDSTRING, LB_GETCURSEL,
             LB_GETITEMHEIGHT, LB_RESETCONTENT, LB_SETCURSEL, LBS_HASSTRINGS, LBS_NOINTEGRALHEIGHT,
-            LBS_NOTIFY, LBS_OWNERDRAWFIXED, NONCLIENTMETRICSW, PostMessageW,
-            SPI_GETNONCLIENTMETRICS, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
-            SendDlgItemMessageW, SendMessageW, SetDlgItemTextW, SetWindowLongPtrW, SetWindowPos,
-            SetWindowTextW, ShowWindow, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORDLG,
-            WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORMSGBOX, WM_CTLCOLORSTATIC, WM_DESTROY,
-            WM_DRAWITEM, WM_GETFONT, WM_INITDIALOG, WM_KEYDOWN, WM_MEASUREITEM, WM_SETFONT,
-            WM_SETTINGCHANGE, WM_THEMECHANGED, WM_USER, WS_BORDER, WS_TABSTOP, WS_VSCROLL,
+            LBS_NOTIFY, LBS_OWNERDRAWFIXED, PostMessageW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE,
+            SWP_NOMOVE, SWP_NOZORDER, SendDlgItemMessageW, SendMessageW, SetDlgItemTextW,
+            SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WM_CLOSE, WM_COMMAND,
+            WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_GETFONT, WM_INITDIALOG, WM_KEYDOWN,
+            WM_MEASUREITEM, WM_NCDESTROY, WM_SETFONT, WM_SETTINGCHANGE, WM_THEMECHANGED, WM_USER,
+            WS_BORDER, WS_TABSTOP, WS_VSCROLL,
         },
     },
 };
-use windows::core::PCWSTR;
 
 use crate::{
     i18n::{self, Locale, TextKey, WideString, t},
     image::exif::{Exif, ExifRead, Gps, read_exif},
     page_text::{PageKey, formatted, p},
-    settings::Preferences,
-    theme::{self, Palette, ResolvedAppearance, Rgb, ThemeMode, contrast_ratio, readable_text_on},
+    settings::InfoFileDefault,
     window::{
         dialog_template::{BUTTON, DialogTemplate, LISTBOX, STATIC},
-        surface::Surface,
+        font,
     },
 };
 
@@ -111,10 +108,12 @@ pub(crate) fn show(
     owner: HWND,
     current: Option<HWND>,
     target: &InfoTarget,
+    default_mode: InfoFileDefault,
 ) -> anyhow::Result<Option<HWND>> {
     if let Some(dialog) = current.filter(|dialog| live(*dialog)) {
         // SAFETY: 句柄刚过 `IsWindow`，且窗口由本线程创建。
         if let Some(session) = unsafe { session_of(dialog) } {
+            apply_default_mode(session, default_mode);
             apply_target(session, target.clone());
             render(dialog, session);
             start_read(dialog, session);
@@ -122,7 +121,7 @@ pub(crate) fn show(
         return Ok(current);
     }
 
-    let session = Box::new(Session::new(owner, target.clone()));
+    let session = Box::new(Session::new(owner, target.clone(), default_mode));
     let sheet = template(t(TextKey::InfoTitle));
     let init = LPARAM(Box::into_raw(session) as isize);
     // SAFETY: owner 属于当前 UI 线程；`init` 指向的 Box 在 `WM_INITDIALOG` 里被窗口接走，
@@ -139,8 +138,8 @@ pub(crate) fn show(
     Ok(Some(dialog))
 }
 
-/// 窗口在就刷新，不在就是空操作。主控在每次切图、每次缩放后都可以无条件调用。
-pub(crate) fn update(current: Option<HWND>, target: &InfoTarget) {
+/// 窗口在就刷新，不在就是空操作。主控在每次切图、每次缩放或修改设置后都可以无条件调用。
+pub(crate) fn update(current: Option<HWND>, target: &InfoTarget, default_mode: InfoFileDefault) {
     let Some(dialog) = current.filter(|dialog| live(*dialog)) else {
         return;
     };
@@ -148,9 +147,24 @@ pub(crate) fn update(current: Option<HWND>, target: &InfoTarget) {
     let Some(session) = (unsafe { session_of(dialog) }) else {
         return;
     };
+    apply_default_mode(session, default_mode);
     apply_target(session, target.clone());
     render(dialog, session);
     start_read(dialog, session);
+}
+
+/// 删空目录等没有当前图片的场景：清空已打开的信息窗口并推进代际，
+/// 同时丢弃旧图的在途 EXIF 结果，避免旧信息残留或迟到回写。
+pub(crate) fn clear(current: Option<HWND>, generation: u64) {
+    let Some(dialog) = current.filter(|dialog| live(*dialog)) else {
+        return;
+    };
+    // SAFETY: 句柄刚过 `IsWindow`，窗口归本 UI 线程所有。
+    let Some(session) = (unsafe { session_of(dialog) }) else {
+        return;
+    };
+    clear_target(session, generation);
+    render(dialog, session);
 }
 
 fn live(dialog: HWND) -> bool {
@@ -186,14 +200,16 @@ enum ReadState {
 
 struct Session {
     owner: HWND,
-    target: InfoTarget,
-    theme_mode: ThemeMode,
-    appearance: ResolvedAppearance,
+    /// 当前显示的图像目标。删空目录后置为 `None`，界面清空且不再发起新的 EXIF 读取。
+    target: Option<InfoTarget>,
+    /// 窗口承认的最新代际（与 `target.generation` 同步，清空时推进到空态代际以拦截在途 EXIF）。
+    generation: u64,
     /// 上一次渲染生效的语言。与 `current_locale()` 不同就要按新语言重写固定文案。
     locale: Locale,
-    surface: Surface,
-    /// 已经贴过子主题的深浅档。`Some` 且未变时跳过逐个控件的 `SetWindowTheme`。
-    themed_dark: Option<bool>,
+    /// 设置里选择的「文件信息」默认展开策略（自动 / 收起 / 展开）。
+    default_mode: InfoFileDefault,
+    /// 用户在当前图片上手动点击「展开/收起文件信息」后的覆写值；换图或改设置时清零。
+    basic_override: Option<bool>,
     basic_expanded: bool,
     gps_expanded: bool,
     state: ReadState,
@@ -210,26 +226,26 @@ struct Session {
     /// 列表正在使用的对话框字体。句柄归控件所有，这里只借来看，**不删除**。
     body_font: HFONT,
     /// 自建字体：文件名（大号半粗）与分区标题（正文字号半粗）。生命周期跟着窗口走，
-    /// `WM_DESTROY` 统一 `DeleteObject`——绘制路径里绝不创建字体。
+    /// `WM_NCDESTROY`（所有子控件销毁后）统一 `DeleteObject`——绘制路径里绝不创建字体。
     name_font: HFONT,
     heading_font: HFONT,
-    brushes: RowBrushes,
 }
 
 impl Session {
-    fn new(owner: HWND, target: InfoTarget) -> Self {
-        let theme_mode = Preferences::load().theme;
+    fn new(owner: HWND, target: InfoTarget, default_mode: InfoFileDefault) -> Self {
+        let generation = target.generation;
+        let state = ReadState::Idle;
+        let basic_expanded = resolve_basic_expanded(default_mode, &state, None);
         Self {
             owner,
-            target,
-            theme_mode,
-            appearance: ResolvedAppearance::current(theme_mode),
+            target: Some(target),
+            generation,
             locale: i18n::current_locale(),
-            surface: Surface::new(),
-            themed_dark: None,
-            basic_expanded: false,
+            default_mode,
+            basic_override: None,
+            basic_expanded,
             gps_expanded: false,
-            state: ReadState::Idle,
+            state,
             read_for: None,
             slot: Arc::new(Mutex::new(None)),
             rows: Vec::new(),
@@ -238,21 +254,75 @@ impl Session {
             body_font: HFONT::default(),
             name_font: HFONT::default(),
             heading_font: HFONT::default(),
-            brushes: RowBrushes::new(),
         }
+    }
+}
+
+/// 「自动」模式下当 EXIF 字段数不超过该阈值时默认展开「文件信息」，避免无 EXIF 或数据极少的
+/// 图片只显示两行空提示；EXIF 较长时默认收起「文件信息」，保持窗口精干。
+const AUTO_EXPAND_MAX_EXIF_FIELDS: usize = 4;
+
+fn resolve_basic_expanded(
+    mode: InfoFileDefault,
+    state: &ReadState,
+    manual_override: Option<bool>,
+) -> bool {
+    if let Some(forced) = manual_override {
+        return forced;
+    }
+    match mode {
+        InfoFileDefault::Expanded => true,
+        InfoFileDefault::Collapsed => false,
+        InfoFileDefault::Auto => match state {
+            // 读取未完成前先不急于撑高窗口，避免有丰富 EXIF 的 JPEG 闪一下再缩回。
+            ReadState::Idle | ReadState::Reading => false,
+            ReadState::Loaded(ExifRead::NoRecord)
+            | ReadState::Loaded(ExifRead::Invalid(_))
+            | ReadState::Failed(_) => true,
+            ReadState::Loaded(ExifRead::Present(exif)) => {
+                exif_fields(exif).len() <= AUTO_EXPAND_MAX_EXIF_FIELDS
+            }
+        },
+    }
+}
+
+/// 设置里改了「信息窗文件段」默认策略后，立刻清除当前图的手动覆写并按新策略重算展开态。
+fn apply_default_mode(session: &mut Session, mode: InfoFileDefault) {
+    if session.default_mode != mode {
+        session.default_mode = mode;
+        session.basic_override = None;
+        session.basic_expanded = resolve_basic_expanded(mode, &session.state, None);
     }
 }
 
 /// 换图（代际变化）时重置读取态；同一代的内容变化（例如缩放）保留读取结果，只重画数值。
 fn apply_target(session: &mut Session, target: InfoTarget) {
-    let changed = session.target.generation != target.generation;
-    session.target = target;
+    let changed = session.target.is_none() || session.generation != target.generation;
+    session.generation = target.generation;
+    session.target = Some(target);
     if changed {
         session.state = ReadState::Idle;
         session.read_for = None;
+        session.basic_override = None;
+        session.basic_expanded = resolve_basic_expanded(session.default_mode, &session.state, None);
         // 新图片未必有坐标，展开态不能带过去。
         session.gps_expanded = false;
     }
+}
+
+/// 删空目录时清空信息目标，推进代际并清掉结果槽里的未消费载荷，确保旧图在途 EXIF 无法回写。
+fn clear_target(session: &mut Session, generation: u64) {
+    let next_generation = generation.max(session.generation.wrapping_add(1)).max(1);
+    session.target = None;
+    session.generation = next_generation;
+    session.state = ReadState::Idle;
+    session.read_for = None;
+    session.gps_expanded = false;
+    session
+        .slot
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
 }
 
 /// 结果能否写进当前页面。纯函数，判据只有一条：代际必须相等。
@@ -278,16 +348,19 @@ fn write_result(slot: &Arc<Mutex<Option<Payload>>>, payload: Payload) {
     *guard = Some(payload);
 }
 
-/// 起一次后台读取。每个代际最多一次。
+/// 起一次后台读取。每个代际最多一次；无目标时不启动读取。
 fn start_read(dialog: HWND, session: &mut Session) {
-    let generation = session.target.generation;
+    let Some(target_info) = session.target.as_ref() else {
+        return;
+    };
+    let generation = target_info.generation;
     if session.read_for == Some(generation) {
         return;
     }
     session.read_for = Some(generation);
     session.state = ReadState::Reading;
 
-    let path = session.target.source_path.clone();
+    let path = target_info.source_path.clone();
     let slot = Arc::clone(&session.slot);
     // HWND 以整数交给线程：线程不持有任何指针，窗口销毁后 PostMessageW 自然失败。
     let target = dialog.0 as usize;
@@ -351,16 +424,11 @@ const SUMMARY_TEXT: u16 = 102;
 const BASIC_TOGGLE: u16 = 103;
 const ROWS_LIST: u16 = 104;
 const GPS_TOGGLE: u16 = 105;
-const FOOTER_TEXT: u16 = 106;
-/// 页脚里那句「Ctrl+C 复制当前行」的提示。与 `FOOTER_TEXT` 分两个控件而不是拼成一句长文案：
-/// 两句说的是不同的事（数据去向 vs 键盘操作），挤在一行会先被截掉后一句。
+/// 页脚的复制快捷键提示，与右侧「关闭」按钮同一行，不再堆多余解释文案。
 const COPY_HINT_TEXT: u16 = 107;
 /// 页脚的「关闭」按钮直接占用 `IDCANCEL`：点它、按 Esc、按 Alt+F4 三条路径都汇到同一条命令，
 /// 不需要在 [`command`] 里再开一个分支，也不会出现「按钮能点但 Esc 不管用」的两套真相。
 const CLOSE_BUTTON: u16 = IDCANCEL.0 as u16;
-
-/// 需要贴通用控件子主题的窗口控件（列表框 + 三个按钮）。
-const THEMED_CONTROLS: [u16; 4] = [ROWS_LIST, BASIC_TOGGLE, GPS_TOGGLE, CLOSE_BUTTON];
 
 /// 需要换成自建字体的静态控件（文件名用大号半粗）。
 const NAME_FONT_IDS: [u16; 1] = [NAME_TEXT];
@@ -375,18 +443,16 @@ const SHEET_DIP: i32 = 490;
 const MARGIN_DIP: i32 = 18;
 /// 表头 / 列表 / 页脚三段之间的距离。
 const BLOCK_DIP: i32 = 10;
-/// 页脚里「复制提示」与「文件只在本机读取 + 关闭按钮」两行之间的行距。
-const HINT_GAP_DIP: i32 = 6;
 /// 表头里文件名与摘要之间的小间距。
 const NAME_GAP_DIP: i32 = 4;
-/// 两个开关按钮之间的间距。
-const TOGGLE_GAP_DIP: i32 = 6;
+/// 两个开关按钮之间的水平间距。
+const TOGGLE_GAP_DIP: i32 = 8;
 /// 列表行内的左右留白。
 const PAD_X_DIP: i32 = 10;
-/// 标签列与值列之间的间隙（交接要求：最宽标签 + 4px）。
-const LABEL_GAP_DIP: i32 = 4;
-/// 行内上下留白。
-const ROW_PAD_DIP: i32 = 6;
+/// 标签列与值列之间的间隙（拉宽至 12 DIP，避免标签紧贴数值）。
+const LABEL_GAP_DIP: i32 = 12;
+/// 行内上下留白（4 DIP 保持信息表紧凑清晰）。
+const ROW_PAD_DIP: i32 = 4;
 /// 标题行比正文行多让出的顶部留白。固定行高下这是拉开分区感的唯一手段，
 /// 配合「标题行不画分隔线、标题行上方那条线也不画」使用。
 const HEADING_LEAD_DIP: i32 = 3;
@@ -470,8 +536,7 @@ fn template(title: &str) -> DialogTemplate {
             | WS_VSCROLL.0
             | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS) as u32,
     );
-    template.add(STATIC, FOOTER_TEXT, "", dlu_rect(sheet.note), 0);
-    // 复制提示单独一行，放在数据表与「文件只在本机读取」之间：键盘快捷键不写进界面就等于没有。
+    // 复制快捷键提示与关闭按钮排在单行页脚，不额外堆解释文案。
     template.add(STATIC, COPY_HINT_TEXT, "", dlu_rect(sheet.hint), 0);
     template.add(
         BUTTON,
@@ -508,7 +573,7 @@ struct Columns {
 /// 算列位置：标签列宽 = 全部标签里最宽的那条（实测），值列起点 = 右边界 + 间隙。
 ///
 /// `measure` 注入进来是为了让这条排版规则能脱离 GDI 单测；生产路径传
-/// `GetTextExtentPoint32W` 的包装（见 [`text_width`]）。
+/// `GetTextExtentPoint32W` 的包装（见 [`text_size`]）。
 fn column_geometry(
     labels: &[&str],
     list_width: i32,
@@ -542,6 +607,7 @@ fn column_geometry(
 ///
 /// 行数变化（展开/折叠、EXIF 到达）就重算一次，窗口跟着内容走。0 行时高度正好落在
 /// `表头 + 页脚 + 留白`，不会留出一屏死白；`limit` 由调用方按工作区 80% 给出。
+/// 触发滚动上限时把列表高度向下取整到 `row_height` 的整数倍，避免列表底边把最后一行切掉半截。
 fn content_height(
     rows: usize,
     header: i32,
@@ -551,10 +617,17 @@ fn content_height(
     limit: i32,
 ) -> i32 {
     let fixed = header + footer + gaps;
-    let wanted = rows
-        .saturating_mul(row_height.max(0) as usize)
-        .min(i32::MAX as usize) as i32;
-    fixed + wanted.min((limit - fixed).max(0))
+    let step = row_height.max(0);
+    let wanted = rows.saturating_mul(step as usize).min(i32::MAX as usize) as i32;
+    let available = (limit - fixed).max(0);
+    let list_area = if wanted <= available {
+        wanted
+    } else if step > 0 {
+        (available / step) * step
+    } else {
+        available
+    };
+    fixed + list_area
 }
 
 /// 行高 = 真实字高 + 上下内边距。`WM_MEASUREITEM` 与 [`relayout`] 都走这条式子；
@@ -600,7 +673,6 @@ struct Geometry {
     gps_toggle: [i32; 4],
     list: [i32; 4],
     hint: [i32; 4],
-    note: [i32; 4],
     close: [i32; 4],
 }
 
@@ -614,18 +686,12 @@ fn arrange(dpi: i32, rows: usize, metrics: &Metrics, row_height: i32, limit: i32
     let button_h = sc(dpi, BUTTON_H_DIP);
     let toggle_gap = sc(dpi, TOGGLE_GAP_DIP);
     let name_gap = sc(dpi, NAME_GAP_DIP);
-    let header = (metrics.name_height + name_gap + metrics.line).max(
-        button_h
-            + if metrics.gps_width > 0 {
-                button_h + toggle_gap
-            } else {
-                0
-            },
-    );
-    // 页脚现在是「复制提示」一行 + 「隐私说明与关闭按钮」一行，两行都要为总高让出位置，
-    // 否则提示行会被挤到窗口外面——`content_height` 的 `footer` 参数就是为这种分段准备的。
-    let hint_gap = sc(dpi, HINT_GAP_DIP);
-    let footer = metrics.line + hint_gap + button_h;
+    let summary_y = margin + metrics.name_height + name_gap;
+    let toggle_y = summary_y + metrics.line + toggle_gap;
+    // 文件名占满整宽，两个开关横向并排放在摘要下方，消除右上角纵向堆叠造成的失衡。
+    let header = metrics.name_height + name_gap + metrics.line + toggle_gap + button_h;
+    // 单行页脚：左侧复制快捷键提示与右侧「关闭」按钮垂直居中对齐，精干无废话。
+    let footer = button_h.max(metrics.line);
     let gaps = margin * 2 + block * 2;
     let height = content_height(rows, header, row_height, footer, gaps, limit);
     // `content_height` 算的是列表**客户区**能装几行；控件窗口还要再加上边框那一档，
@@ -635,12 +701,12 @@ fn arrange(dpi: i32, rows: usize, metrics: &Metrics, row_height: i32, limit: i32
     let list_frame = metrics.chrome[1].max(0);
     let list_top = margin + header + block;
     let list_bottom = list_top + list_height;
-    // 页脚两行的起点：提示行紧贴列表，按钮行（连同隐私说明）再往下走一行加一个行距。
-    let hint_top = list_bottom + block;
-    let footer_top = hint_top + metrics.line + hint_gap;
+    let footer_top = list_bottom + block;
     let right = width - margin;
     let text_room = metrics.text_room.min(inner).max(1);
-    let note_room = (inner - metrics.close_width - block).max(sc(dpi, 100));
+    let hint_room = (inner - metrics.close_width - block).max(sc(dpi, 120));
+    let gps_x =
+        (margin + metrics.basic_width + toggle_gap).min((right - metrics.gps_width).max(margin));
     Geometry {
         dpi,
         width,
@@ -651,35 +717,19 @@ fn arrange(dpi: i32, rows: usize, metrics: &Metrics, row_height: i32, limit: i32
         pad_x: metrics.columns.left,
         columns: metrics.columns,
         name: [margin, margin, text_room, metrics.name_height],
-        summary: [
-            margin,
-            margin + metrics.name_height + name_gap,
-            text_room,
-            metrics.line,
-        ],
-        basic_toggle: [
-            right - metrics.basic_width,
-            margin,
-            metrics.basic_width,
-            button_h,
-        ],
-        gps_toggle: [
-            right - metrics.gps_width,
-            margin + button_h + toggle_gap,
-            metrics.gps_width,
-            button_h,
-        ],
+        summary: [margin, summary_y, text_room, metrics.line],
+        basic_toggle: [margin, toggle_y, metrics.basic_width, button_h],
+        gps_toggle: [gps_x, toggle_y, metrics.gps_width, button_h],
         list: [margin, list_top, inner, list_height + list_frame],
-        hint: [margin, hint_top, note_room, metrics.line],
-        note: [
+        hint: [
             margin,
-            footer_top + (button_h - metrics.line) / 2,
-            note_room,
+            footer_top + (footer - metrics.line) / 2,
+            hint_room,
             metrics.line,
         ],
         close: [
             right - metrics.close_width,
-            footer_top,
+            footer_top + (footer - button_h) / 2,
             metrics.close_width,
             button_h,
         ],
@@ -698,11 +748,8 @@ fn estimated_metrics(dpi: i32) -> Metrics {
             |_| sc(dpi, 96),
         ),
         line: sc(dpi, 16),
-        name_height: sc(dpi, 20),
-        text_room: sc(dpi, SHEET_DIP)
-            - sc(dpi, MARGIN_DIP) * 2
-            - (sc(dpi, BUTTON_MIN_DIP) + sc(dpi, 24))
-            - sc(dpi, BLOCK_DIP),
+        name_height: sc(dpi, 18),
+        text_room: sc(dpi, SHEET_DIP) - sc(dpi, MARGIN_DIP) * 2,
         chrome: [sc(dpi, LIST_FRAME_DIP), sc(dpi, LIST_FRAME_DIP)],
         basic_width: sc(dpi, BUTTON_MIN_DIP) + sc(dpi, 24),
         gps_width: sc(dpi, BUTTON_MIN_DIP) + sc(dpi, 24),
@@ -718,8 +765,7 @@ struct Labels {
     basic: &'static str,
     gps: &'static str,
     close: &'static str,
-    note: &'static str,
-    /// 页脚那句复制快捷键提示。
+    /// 页脚复制快捷键提示。
     hint: &'static str,
 }
 
@@ -801,7 +847,19 @@ unsafe extern "system" fn handle(
         return 1;
     }
     if message == WM_DESTROY {
-        // SAFETY: 槽位由本回调装填，`destroy` 取回所有权并释放。
+        // 先解除子控件对自建字体的引用并把焦点交回主窗口；真正的 `Session` 释放推迟到
+        // `WM_NCDESTROY`（所有子控件销毁完毕之后），避免销毁期子控件触碰已删 `HFONT`。
+        // SAFETY: WM_DESTROY 期间 dialog 仍持有 WM_INITDIALOG 装填的 Session 指针，释放延后至 WM_NCDESTROY。
+        if let Some(session) = unsafe { session_of(dialog) } {
+            detach_fonts(dialog);
+            let owner = session.owner;
+            // SAFETY: owner 是创建本对话框的主窗口；焦点不交还就会掉进「没有焦点窗口」的空档。
+            let _ = unsafe { SetFocus(Some(owner)) };
+        }
+        return 1;
+    }
+    if message == WM_NCDESTROY {
+        // SAFETY: 槽位由本回调装填，此时所有子控件已经销毁，`destroy` 取回所有权并释放。
         return unsafe { destroy(dialog) };
     }
     // SAFETY: 槽位在 `WM_INITDIALOG` 装填、`WM_DESTROY` 清空，这里两个分支都已排除。
@@ -827,54 +885,52 @@ unsafe extern "system" fn handle(
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
         if let Some(payload) = payload
-            && accepts_result(session.target.generation, payload.generation)
+            && session.target.is_some()
+            && accepts_result(session.generation, payload.generation)
         {
             session.state = payload.state;
+            session.basic_expanded = resolve_basic_expanded(
+                session.default_mode,
+                &session.state,
+                session.basic_override,
+            );
             render(dialog, session);
         }
         // 代际不符：这是上一张图的迟到结果，页面一个字都不改。
         return 1;
     }
     match message {
-        // 六类着色消息先问 `Surface`，三套外观因此走同一条分发（见 `src/window/surface.rs`）。
-        // 静态文本再单独降一档：摘要与页脚说明是次要文字，用 `hint` 才分得出层次。
-        // 高对比度下 `hint == text`（`src/theme.rs` 保证），所以那里不会变淡。
+        // 摘要与页脚提示用可读次级文字色区分层级（高对比度下自动退回系统前景色）。
         WM_CTLCOLORSTATIC => {
-            let answer =
-                session
-                    .surface
-                    .paint_message(message, wparam, &session.appearance.palette);
             // SAFETY: `WM_CTLCOLORSTATIC` 的 wparam 是系统交来的子控件 DC，lparam 是子控件句柄，
-            // 两者只在本条消息处理期间有效；这里只改这个 DC 的文字色。
+            // 两者只在本条消息处理期间有效；系统画刷由 Windows 持有，无需释放。
             let child_is_hint = (lparam.0 != 0)
                 && matches!(
                     unsafe { GetDlgCtrlID(HWND(lparam.0 as *mut c_void)) } as u16,
-                    SUMMARY_TEXT | FOOTER_TEXT | COPY_HINT_TEXT
+                    SUMMARY_TEXT | COPY_HINT_TEXT
                 );
             if child_is_hint {
+                let color = font::secondary_text_color(false);
+                // SAFETY: dc 来自本条 WM_CTLCOLORSTATIC 的 wparam，只在本消息内设置绘制属性。
                 unsafe {
-                    SetTextColor(
-                        HDC(wparam.0 as *mut _),
-                        COLORREF(session.appearance.palette.hint.to_colorref()),
-                    );
+                    let dc = HDC(wparam.0 as *mut _);
+                    SetTextColor(dc, color);
+                    SetBkMode(dc, TRANSPARENT);
+                    GetSysColorBrush(COLOR_BTNFACE).0 as isize
                 }
+            } else {
+                0
             }
-            answer.map_or(0, |answer| answer.0)
         }
-        WM_CTLCOLORDLG | WM_CTLCOLORLISTBOX | WM_CTLCOLOREDIT | WM_CTLCOLORBTN
-        | WM_CTLCOLORMSGBOX => session
-            .surface
-            .paint_message(message, wparam, &session.appearance.palette)
-            .map_or(0, |answer| answer.0),
         WM_COMMAND => command(dialog, session, wparam),
         WM_KEYDOWN => key_down(dialog, session, wparam),
         WM_CLOSE => {
             close(dialog);
             1
         }
-        // 用户在 Windows 里换主题/强调色，或在设置页改了主题与语言：本窗口自己接广播。
+        // 系统外观切换或设置页修改语言时刷新文案并重绘。
         WM_SETTINGCHANGE | WM_THEMECHANGED => {
-            refresh_appearance(dialog, session);
+            refresh_window(dialog, session);
             1
         }
         _ => 0,
@@ -890,6 +946,7 @@ fn command(dialog: HWND, session: &mut Session, wparam: WPARAM) -> isize {
     match control {
         BASIC_TOGGLE if notification == CLICKED => {
             session.basic_expanded = !session.basic_expanded;
+            session.basic_override = Some(session.basic_expanded);
             trace(&format!("  basic -> {}", session.basic_expanded));
             render(dialog, session);
             1
@@ -1033,7 +1090,17 @@ fn close(dialog: HWND) {
     let _ = unsafe { DestroyWindow(dialog) };
 }
 
-/// 释放窗口状态并把焦点交还主窗口。
+/// 销毁前把使用自建字体的控件切回系统默认字体，确保子控件不再借用 `name_font`。
+fn detach_fonts(dialog: HWND) {
+    for id in NAME_FONT_IDS {
+        // SAFETY: id 来自本对话框模板；传 0 让静态文本退回系统默认字体，防止悬挂字体引用。
+        unsafe {
+            SendDlgItemMessageW(dialog, i32::from(id), WM_SETFONT, WPARAM(0), LPARAM(0));
+        };
+    }
+}
+
+/// 在 `WM_NCDESTROY` 释放窗口状态与自建字体（此时所有子控件均已销毁）。
 unsafe fn destroy(dialog: HWND) -> isize {
     // SAFETY: 槽位由本回调装填，这里取回所有权并立刻清零，之后不会再有第二条路径碰它。
     let pointer = unsafe { GetWindowLongPtrW(dialog, GWLP_USERDATA) } as *mut Session;
@@ -1042,20 +1109,15 @@ unsafe fn destroy(dialog: HWND) -> isize {
         return 1;
     }
     let session = unsafe { *Box::from_raw(pointer) };
-    let owner = session.owner;
-    // `Surface::drop` 负责删除缓存画刷，GDI 对象不会跟着窗口一起漏掉。
+    // `Session::drop` 负责释放自建字体。
     drop(session);
-    // SAFETY: owner 是创建本对话框的主窗口；焦点不交还就会掉进「没有焦点窗口」的空档。
-    let _ = unsafe { SetFocus(Some(owner)) };
     1
 }
 
-fn refresh_appearance(dialog: HWND, session: &mut Session) {
-    session.theme_mode = Preferences::load().theme;
-    session.appearance = ResolvedAppearance::current(session.theme_mode);
-    // 语言也可能在设置页里改过，`render` 会比较 `locale` 并重写固定文案。
+fn refresh_window(dialog: HWND, session: &mut Session) {
+    // 语言可能在设置页里改过，`render` 会比较 `locale` 并重写固定文案。
     render(dialog, session);
-    // SAFETY: dialog 属于当前线程；整窗重绘让新的底色与文字色立即生效。
+    // SAFETY: dialog 属于当前线程；整窗重绘让系统主题色与新文案立即生效。
     let _ = unsafe { InvalidateRect(Some(dialog), None, true) };
 }
 
@@ -1065,8 +1127,7 @@ fn refresh_appearance(dialog: HWND, session: &mut Session) {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        // 自建字体与行画刷跟着窗口一起走。`Surface` 只负责它自己那批着色画刷，
-        // `body_font` 归列表控件所有，这里绝不删除。
+        // 自建字体跟着窗口一起走；`body_font` 归列表控件所有，这里绝不删除。
         for font in [self.heading_font, self.name_font] {
             if !font.is_invalid() {
                 // SAFETY: 这两个句柄由本文件的 `CreateFontIndirectW` 创建，窗口已不再绘制。
@@ -1075,11 +1136,10 @@ impl Drop for Session {
         }
         self.heading_font = HFONT::default();
         self.name_font = HFONT::default();
-        self.brushes.release();
     }
 }
 
-/// 建自建字体。只在 `WM_INITDIALOG` 跑一次：绘制路径每次 `CreateFont` 是 GDI 泄漏的常见写法。
+/// 建自建字体。只在 `WM_INITDIALOG`（或语言热切换）跑一次：绘制路径每次 `CreateFont` 是 GDI 泄漏的常见写法。
 fn initialize(dialog: HWND, session: &mut Session) {
     let Some(list) = control(dialog, ROWS_LIST) else {
         return;
@@ -1090,11 +1150,27 @@ fn initialize(dialog: HWND, session: &mut Session) {
     session.dpi = dpi;
     session.body_font =
         HFONT(unsafe { SendMessageW(list, WM_GETFONT, None, None) }.0 as *mut c_void);
-    // 分区标题：同族同尺寸，字重提到半粗（稿子 `.metadata h3` = 600）。
-    session.heading_font = unsafe { variant_of(session.body_font, font_pixels(dpi), 600) };
-    // 文件名：稿子 `.info-name` = 16px/700，原生取 16 DIP / 600，避免与正文字号差得太远。
-    session.name_font = unsafe { variant_of(session.body_font, sc(dpi, 16), 600) };
+    rebuild_custom_fonts(dialog, session);
+}
+
+fn rebuild_custom_fonts(dialog: HWND, session: &mut Session) {
+    let dpi = session.dpi.max(96);
+    // 先创建新字体并挂到控件，再删除旧字体句柄，防止子控件短暂持有失效字体。
+    // SAFETY: `session.body_font` 归列表控件持有且本窗口尚未销毁，`variant_of` 只读其定义并新建句柄。
+    let new_heading =
+        unsafe { variant_of(session.body_font, font_pixels(dpi), font::WEIGHT_SEMIBOLD) };
+    // 文件名取 14 DIP / 半粗，与正文字号拉开清晰层级而不显厚重。
+    // SAFETY: 同上，`variant_of` 只借用 `body_font` 定义并新建独立的自建字体句柄。
+    let new_name = unsafe { variant_of(session.body_font, sc(dpi, 14), font::WEIGHT_SEMIBOLD) };
+    let old_heading = std::mem::replace(&mut session.heading_font, new_heading);
+    let old_name = std::mem::replace(&mut session.name_font, new_name);
     apply_fonts(dialog, session);
+    for old in [old_heading, old_name] {
+        if !old.is_invalid() {
+            // SAFETY: 新字体已通过 apply_fonts 替换到控件，旧句柄不再被任何控件或 DC 引用。
+            let _ = unsafe { DeleteObject(HGDIOBJ(old.0)) };
+        }
+    }
 }
 
 /// 文件名换成自建的大号半粗字体，其余控件继续用模板里的对话框字体。
@@ -1122,21 +1198,41 @@ fn render(dialog: HWND, session: &mut Session) {
     let relabeled = locale != session.locale;
     session.locale = locale;
 
-    let rows = panel_rows(
-        &session.target,
-        &session.state,
-        session.basic_expanded,
-        session.gps_expanded,
-    );
-    // 没有有效经纬度就不给按钮：一个点开什么都没有的开关比没有开关更糟。
-    let has_location = location_available(&session.state);
-    if !has_location {
-        session.gps_expanded = false;
-    }
+    let (rows, has_target, has_location, name, summary) = match session.target.as_ref() {
+        Some(target) => {
+            let rows = panel_rows(
+                target,
+                &session.state,
+                session.basic_expanded,
+                session.gps_expanded,
+            );
+            let has_location = location_available(&session.state);
+            if !has_location {
+                session.gps_expanded = false;
+            }
+            (
+                rows,
+                true,
+                has_location,
+                target.file_name.clone(),
+                summary_line(target),
+            )
+        }
+        None => {
+            session.gps_expanded = false;
+            (
+                vec![Row::Note(p(PageKey::InfoNoImage).to_owned())],
+                false,
+                false,
+                p(PageKey::InfoNoImage).to_owned(),
+                String::new(),
+            )
+        }
+    };
     // 两个开关的文案永远非空，且随展开态改字——按钮上不会出现空框，也不会「写着展开、内容已展开」。
     let labels = Labels {
-        name: session.target.file_name.clone(),
-        summary: summary_line(&session.target),
+        name,
+        summary,
         basic: if session.basic_expanded {
             p(PageKey::InfoBasicCollapse)
         } else {
@@ -1148,7 +1244,6 @@ fn render(dialog: HWND, session: &mut Session) {
             t(TextKey::InfoGpsExpand)
         },
         close: t(TextKey::DialogClose),
-        note: p(PageKey::InfoPrivacyNote),
         hint: p(PageKey::InfoCopyHint),
     };
     set_text(dialog, NAME_TEXT, &labels.name);
@@ -1156,9 +1251,9 @@ fn render(dialog: HWND, session: &mut Session) {
     set_text(dialog, BASIC_TOGGLE, labels.basic);
     set_text(dialog, GPS_TOGGLE, labels.gps);
     set_text(dialog, CLOSE_BUTTON, labels.close);
-    set_text(dialog, FOOTER_TEXT, labels.note);
     set_text(dialog, COPY_HINT_TEXT, labels.hint);
-    set_visible(dialog, GPS_TOGGLE, has_location);
+    set_visible(dialog, BASIC_TOGGLE, has_target);
+    set_visible(dialog, GPS_TOGGLE, has_target && has_location);
     if relabeled {
         set_title(dialog, t(TextKey::InfoTitle));
     }
@@ -1171,7 +1266,6 @@ fn render(dialog: HWND, session: &mut Session) {
         session.rows.len(),
         std::mem::discriminant(&session.state)
     ));
-    session.brushes.ensure(&session.appearance.palette);
     // `LB_RESETCONTENT` 会把当前行一起清掉：先记下重填前的行光标，填完再放回去。
     // 换语言、改缩放、展开收起分段都不该让用户正在读的那一行跳没；行集变短就把光标钳回
     // 第一个字段行，本来没有当前行（刚建窗口）也同样落在那里，方向键与 Ctrl+C 于是总有落点。
@@ -1191,7 +1285,6 @@ fn render(dialog: HWND, session: &mut Session) {
             geometry.width, geometry.height
         ));
     }
-    apply_theme(dialog, session);
     // 行高与列宽都变了，列表必须整体重画，否则会留着上一版的分隔线与省略号位置。
     // SAFETY: dialog 属于当前线程。
     let _ = unsafe { InvalidateRect(Some(dialog), None, false) };
@@ -1293,7 +1386,6 @@ fn measure_metrics(
 ) -> Metrics {
     let dpi = meter.dpi;
     let margin = sc(dpi, MARGIN_DIP);
-    let block = sc(dpi, BLOCK_DIP);
     let inner = (sc(dpi, SHEET_DIP) - margin * 2).max(1);
     let line = meter.body_line();
     let field_labels: Vec<&str> = rows.iter().filter_map(Row::label).collect();
@@ -1311,7 +1403,8 @@ fn measure_metrics(
         0
     };
     let close_width = button_width(meter.dc, meter.body, labels.close, dpi);
-    let text_room = (inner - basic_width.max(gps_width) - block).max(sc(dpi, 120));
+    // 文件名与摘要占满整宽，不再被右侧开关按钮挤窄。
+    let text_room = inner.max(sc(dpi, 120));
     let name_line = meter.name_line(line);
     // 文件名可以折两行（稿子 `overflow-wrap:anywhere`）；再长就交给 STATIC 裁掉。
     let wrapped = meter.wrapped(&labels.name, text_room);
@@ -1342,7 +1435,6 @@ fn apply_geometry(dialog: HWND, owner: HWND, geometry: &Geometry, placement: Pla
         (GPS_TOGGLE, geometry.gps_toggle),
         (ROWS_LIST, geometry.list),
         (COPY_HINT_TEXT, geometry.hint),
-        (FOOTER_TEXT, geometry.note),
         (CLOSE_BUTTON, geometry.close),
     ];
     let (extra_w, extra_h) = non_client(dialog);
@@ -1366,10 +1458,11 @@ fn apply_geometry(dialog: HWND, owner: HWND, geometry: &Geometry, placement: Pla
             );
         }
         match placement {
-            // 首帧：`DS_CENTER` 是按整块工作区摆的，尺寸一改就会偏，这里按主窗口重新居中。
+            // 首帧按主窗口居中并夹进所在显示器工作区。
             Placement::Initial => {
                 let flags = SWP_NOZORDER | SWP_NOACTIVATE;
-                match centered_over(owner, width, height) {
+                let work = work_rect(dialog).or_else(|| work_rect(owner));
+                match centered_over(owner, work, width, height) {
                     Some((x, y)) => {
                         let _ = SetWindowPos(dialog, None, x, y, width, height, flags);
                     }
@@ -1378,30 +1471,70 @@ fn apply_geometry(dialog: HWND, owner: HWND, geometry: &Geometry, placement: Pla
                     }
                 }
             }
-            // 之后：只改高度，保留用户拖过去的位置。
+            // 展开/收起：仍在工作区内则保留用户位置不动；否则平移回工作区内防止按钮掉出屏幕。
             Placement::Keep => {
-                let _ = SetWindowPos(
-                    dialog,
-                    None,
-                    0,
-                    0,
-                    width,
-                    height,
-                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-                );
+                let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+                let mut current = RECT::default();
+                let work = work_rect(dialog).or_else(|| work_rect(owner));
+                if GetWindowRect(dialog, &mut current).is_ok() {
+                    let (x, y, moved) = clamp_window_to_work(current, width, height, work);
+                    if moved {
+                        let _ = SetWindowPos(dialog, None, x, y, width, height, flags);
+                    } else {
+                        let _ = SetWindowPos(dialog, None, 0, 0, width, height, flags | SWP_NOMOVE);
+                    }
+                } else {
+                    let _ = SetWindowPos(dialog, None, 0, 0, width, height, flags | SWP_NOMOVE);
+                }
             }
         }
     }
 }
 
-/// 按主窗口居中后的左上角。主窗口问不到时返回 `None`，调用方保持原位。
-fn centered_over(owner: HWND, width: i32, height: i32) -> Option<(i32, i32)> {
+/// 按主窗口居中并夹进工作区。主窗口问不到时退回工作区居中，工作区也问不到则返回 `None`。
+fn centered_over(owner: HWND, work: Option<RECT>, width: i32, height: i32) -> Option<(i32, i32)> {
     let mut rect = RECT::default();
     // SAFETY: rect 是本函数的可写局部量；owner 是创建本对话框的主窗口。
-    unsafe { GetWindowRect(owner, &mut rect) }.ok()?;
-    let left = rect.left + ((rect.right - rect.left) - width) / 2;
-    let top = rect.top + ((rect.bottom - rect.top) - height) / 2;
-    Some((left.max(0), top.max(0)))
+    let (mut left, mut top) = if unsafe { GetWindowRect(owner, &mut rect) }.is_ok() {
+        (
+            rect.left + ((rect.right - rect.left) - width) / 2,
+            rect.top + ((rect.bottom - rect.top) - height) / 2,
+        )
+    } else if let Some(rc) = work {
+        (
+            rc.left + ((rc.right - rc.left) - width) / 2,
+            rc.top + ((rc.bottom - rc.top) - height) / 2,
+        )
+    } else {
+        return None;
+    };
+    if let Some(rc) = work {
+        let max_x = (rc.right - width).max(rc.left);
+        let max_y = (rc.bottom - height).max(rc.top);
+        left = left.clamp(rc.left, max_x);
+        top = top.clamp(rc.top, max_y);
+    } else {
+        left = left.max(0);
+        top = top.max(0);
+    }
+    Some((left, top))
+}
+
+fn clamp_window_to_work(
+    current: RECT,
+    width: i32,
+    height: i32,
+    work: Option<RECT>,
+) -> (i32, i32, bool) {
+    let mut x = current.left;
+    let mut y = current.top;
+    if let Some(rc) = work {
+        let max_x = (rc.right - width).max(rc.left);
+        let max_y = (rc.bottom - height).max(rc.top);
+        x = x.clamp(rc.left, max_x);
+        y = y.clamp(rc.top, max_y);
+    }
+    (x, y, x != current.left || y != current.top)
 }
 
 /// 标题栏 + 边框占掉的像素：窗口尺寸与客户区尺寸之差（实测，不用常量猜）。
@@ -1442,8 +1575,11 @@ fn height_cap(base: i32) -> i32 {
     (if base <= 0 { 600 } else { base }) * HEIGHT_CAP / 100
 }
 
-/// 窗口所在显示器的工作区高度（物理像素）。多显示器时按"窗口所在的那块"算，不按主屏猜。
-fn work_height(window: HWND) -> Option<i32> {
+/// 窗口所在显示器的工作区矩形（物理像素）。多显示器时按窗口所在显示器计算。
+fn work_rect(window: HWND) -> Option<RECT> {
+    if window.is_invalid() {
+        return None;
+    }
     // SAFETY: `MONITOR_DEFAULTTONEAREST` 保证窗口完全屏外时也会返回一块显示器；
     // 句柄只在本函数内用于下一次查询，不被持有。
     let monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) };
@@ -1459,8 +1595,12 @@ fn work_height(window: HWND) -> Option<i32> {
     if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
         return None;
     }
-    let height = info.rcWork.bottom - info.rcWork.top;
-    (height > 0).then_some(height)
+    (info.rcWork.bottom > info.rcWork.top).then_some(info.rcWork)
+}
+
+/// 窗口所在显示器的工作区高度（物理像素）。
+fn work_height(window: HWND) -> Option<i32> {
+    work_rect(window).map(|rc| rc.bottom - rc.top)
 }
 
 /// 窗口自身的高度（物理像素），含标题栏与边框。
@@ -1497,7 +1637,7 @@ unsafe fn row_height_for(window: HWND) -> i32 {
     // SAFETY: 查询本线程窗口的 DPI，只读。
     let dpi = unsafe { GetDpiForWindow(window) }.max(96) as i32;
     let pixels = font_pixels(dpi);
-    let font = unsafe { create_font(pixels, 400) };
+    let font = font::create_message_font(dpi as u32, font::WEIGHT_REGULAR);
     // SAFETY: 取本窗口的 DC 只为量字，同函数内 `ReleaseDC` 配对归还。
     let dc = unsafe { GetDC(Some(window)) };
     let line = if font.is_invalid() || dc.0.is_null() {
@@ -1525,41 +1665,32 @@ fn draw_row(session: &Session, item: &DRAWITEMSTRUCT) {
     if dc.0.is_null() {
         return;
     }
-    let palette = &session.appearance.palette;
     let rect = item.rcItem;
-    // 单选语义：整张表只有一行是「当前行」，也只有它铺底色。未选中行**不铺任何自绘底色**——
-    // 每行都填一遍 `palette.control` 正是「整列看着像被 Ctrl 多选」的来源。
+    // 单选语义：只有当前行画系统高亮底色，未选中行直接用原生列表底色 `COLOR_WINDOW` 擦净。
     let selected = item.itemState.0 & ODS_SELECTED.0 != 0;
-    if selected {
-        // 原生单行选中：系统高亮底 + 成对的选中文字色（对比度不够时按底色重挑，见 `readable_ink`）。
-        if !session.brushes.selected.is_invalid() {
-            // SAFETY: dc 与 rect 只在本条 `WM_DRAWITEM` 内有效；画刷由 `RowBrushes` 按当前调色板创建。
-            unsafe { FillRect(dc, &rect, session.brushes.selected) };
-        }
-    } else {
-        // 不铺底色不等于不擦：列表滚动时系统只把新暴露的行交给我们画，行内残留的上一行文字与
-        // 分隔线会留在原位。这里用 `ExtTextOut` 的 `ETO_OPAQUE` 把本行擦回列表自己的背景色
-        // （就是 `WM_CTLCOLORLISTBOX` 交回去的那把画刷的颜色），既不引入第二种底色，也不留影。
-        // SAFETY: dc 只在本条绘制消息内有效；rect 是系统给的行矩形；空串加 ETO_OPAQUE 只擦不画字。
-        unsafe {
-            SetBkColor(dc, COLORREF(palette.control.to_colorref()));
-            let _ = ExtTextOutW(dc, 0, 0, ETO_OPAQUE, Some(&rect), PCWSTR::null(), 0, None);
-        }
-    }
-    let back = if selected {
-        palette.selection
-    } else {
-        palette.control
-    };
-    let ink = readable_ink(
-        if selected {
-            palette.selection_text
+    // SAFETY: dc 与 rect 只在本条 `WM_DRAWITEM` 内有效；系统画刷由 Windows 持有，无需释放。
+    unsafe {
+        let brush = GetSysColorBrush(if selected {
+            COLOR_HIGHLIGHT
         } else {
-            palette.text
-        },
-        back,
-    );
-    let secondary = readable_ink(palette.hint, back);
+            COLOR_WINDOW
+        });
+        FillRect(dc, &rect, brush);
+    }
+    // SAFETY: GetSysColor 只读取当前桌面主题颜色表，无指针与副作用。
+    let ink = COLORREF(unsafe {
+        GetSysColor(if selected {
+            COLOR_HIGHLIGHTTEXT
+        } else {
+            COLOR_WINDOWTEXT
+        })
+    });
+    let secondary = if selected {
+        // SAFETY: 同上，选中行统一采用系统高亮前景色。
+        COLORREF(unsafe { GetSysColor(COLOR_HIGHLIGHTTEXT) })
+    } else {
+        font::secondary_text_color(true)
+    };
     let (label, value, style) = row.parts();
     let row_height = (rect.bottom - rect.top).max(1);
     let Some(geometry) = session.geometry else {
@@ -1586,7 +1717,11 @@ fn draw_row(session: &Session, item: &DRAWITEMSTRUCT) {
     let columns = geometry.columns;
     let line = geometry.line;
     let heading = style == Style::Heading;
-    let font = if heading {
+    // 仅顶层分区标题（「文件」/「EXIF」）使用半粗；次级分组（「相机与镜头」等）用常规字重与次级文字色，
+    // 避免整张表被多组加粗标题切碎。
+    let major_heading =
+        heading && (value == t(TextKey::InfoFileSection) || value == p(PageKey::InfoExifHeading));
+    let font = if major_heading {
         session.heading_font
     } else {
         session.body_font
@@ -1597,7 +1732,7 @@ fn draw_row(session: &Session, item: &DRAWITEMSTRUCT) {
             dc,
             [columns.left, top, columns.value_right, top + line],
             value,
-            ink,
+            if major_heading { ink } else { secondary },
             font,
             DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
@@ -1640,32 +1775,20 @@ fn draw_row(session: &Session, item: &DRAWITEMSTRUCT) {
     }
     // 每行底部一条 1px 分隔线；标题行自己不画，它上面那条也不画——固定行高下这就是
     // 「分区上下留白更大」的实现方式，读起来才像分段而不是一堵线墙。
-    // 当前行也不画：高亮条本身就是一条边界，再压一条深色线上去会让选中行像被切掉一截。
+    // 当前行也不画：高亮条本身就是一条边界，再压一条线会让选中行像被切掉一截。
     let next_is_heading = session
         .rows
         .get(item.itemID as usize + 1)
         .is_some_and(Row::is_heading);
-    if !heading && !next_is_heading && !selected && !session.brushes.divider.is_invalid() {
+    if !heading && !next_is_heading && !selected {
         let rule = RECT {
             left: rect.left,
             top: rect.bottom - 1,
             right: rect.right,
             bottom: rect.bottom,
         };
-        // SAFETY: 同上一次 `FillRect`；画刷由 `RowBrushes` 按当前调色板创建。
-        unsafe { FillRect(dc, &rule, session.brushes.divider) };
-    }
-    // 焦点框不在这里画：单选列表里带焦点的那一行就是被高亮的那一行，再叠一圈虚线只会让
-    // 高亮条看起来脏。原生列表框（以及本项目的跳转列表 `src/window/choice.rs`）同样只靠
-    // 高亮表示落点，键盘用户要看的「当前行」由上面那一档选中底色给足。
-}
-
-/// 文字色兜底：对比度不够 4.5 就按底色重挑（高对比度下系统给的成对颜色实测只有 3.19:1）。
-fn readable_ink(wanted: Rgb, back: Rgb) -> Rgb {
-    if contrast_ratio(wanted, back) >= 4.5 {
-        wanted
-    } else {
-        readable_text_on(back)
+        // SAFETY: 同上一次 `FillRect`；系统画刷由 Windows 持有。
+        unsafe { FillRect(dc, &rule, GetSysColorBrush(COLOR_BTNFACE)) };
     }
 }
 
@@ -1674,7 +1797,7 @@ fn draw_text(
     dc: HDC,
     bounds: [i32; 4],
     text: &str,
-    ink: Rgb,
+    ink: COLORREF,
     font: HFONT,
     format: DRAW_TEXT_FORMAT,
 ) {
@@ -1692,7 +1815,7 @@ fn draw_text(
     // 「Camera _lens」。这里的文字是数据，不是菜单项，没有助记符可言。
     unsafe {
         let previous = SelectObject(dc, HGDIOBJ(font.0));
-        SetTextColor(dc, COLORREF(ink.to_colorref()));
+        SetTextColor(dc, ink);
         SetBkMode(dc, TRANSPARENT);
         DrawTextW(dc, &mut units, &mut rect, DT_TOP | DT_NOPREFIX | format);
         SelectObject(dc, previous);
@@ -1711,49 +1834,18 @@ const PROBE: &str = "Agp|中文";
 /// 所以按 Winuser.h 的原值就地定义（`DRAW_TEXT_FORMAT` 的字段是公开的）。
 const DT_END_PUNCTUATION: DRAW_TEXT_FORMAT = DRAW_TEXT_FORMAT(0x0004);
 
-/// 系统消息字体的磅值（96 DPI 基准），与 `dialog_template` 装进模板的是同一份字体。
-fn message_font_points() -> i32 {
-    let mut metrics = NONCLIENTMETRICSW {
-        cbSize: size_of::<NONCLIENTMETRICSW>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: metrics 是本函数的可写局部量，cbSize 与其大小一致；问 96 DPI 的基准磅值，
-    // 像素高度再由窗口 DPI 放大一次，避免两处各缩放一遍。
-    let available = unsafe {
-        SystemParametersInfoForDpi(
-            SPI_GETNONCLIENTMETRICS.0,
-            metrics.cbSize,
-            Some(&mut metrics as *mut NONCLIENTMETRICSW as *mut c_void),
-            0,
-            96,
-        )
-    };
-    let height = available
-        .map(|()| metrics.lfMessageFont.lfHeight)
-        .unwrap_or(-12);
-    let height = if height == 0 { 12 } else { height.abs() };
-    ((height * 72) + 48) / 96
-}
-
-/// 系统消息字体在给定 DPI 下的像素字号（磅 → 像素，只换算这一次）。
+/// 系统消息字体在给定 DPI 下的像素字号（统一走 `window::font::message_font`）。
 fn font_pixels(dpi: i32) -> i32 {
-    (message_font_points() * dpi + 36) / 72
+    let height = font::message_font(dpi.max(96) as u32).lfHeight.abs();
+    height.max(12)
 }
 
-/// 建一份指定像素字号与字重的字体。`pixels` 由调用方按窗口 DPI 换算好传进来。
-/// 负 `lfHeight` 按 em 高度匹配，与系统消息字体同一取法，中文字形才不会挑到衬线体。
+/// 建一份指定像素字号与字重的字体。与 `window::font::message_font` 同源，
+/// 保持当前语言字体族与 `DEFAULT_QUALITY` 平滑设置。
 unsafe fn create_font(pixels: i32, weight: i32) -> HFONT {
-    let mut face = [0u16; 32];
-    for (slot, unit) in face.iter_mut().zip("Segoe UI".encode_utf16()) {
-        *slot = unit;
-    }
-    let descriptor = LOGFONTW {
-        lfHeight: -pixels.max(1),
-        lfWeight: weight,
-        lfCharSet: DEFAULT_CHARSET,
-        lfFaceName: face,
-        ..Default::default()
-    };
+    let mut descriptor = font::message_font(96);
+    descriptor.lfHeight = -pixels.max(1);
+    descriptor.lfWeight = weight;
     // SAFETY: descriptor 是本次调用期间有效的栈结构，`CreateFontIndirectW` 会把定义复制进新对象。
     unsafe { CreateFontIndirectW(&descriptor) }
 }
@@ -1827,59 +1919,6 @@ fn value_is_path(value: &str) -> bool {
     value.contains(['\\', '/'])
 }
 
-/// 行绘制要用的两把画刷：当前行的选中底色、分隔线。
-///
-/// 没有「行底色」那一把：未选中行不铺自绘底色，要擦干净时用的是 DC 自带的背景色
-/// （`ExtTextOut` 的 `ETO_OPAQUE`），再建一把与列表背景同色的画刷只会让每行看起来都一样。
-///
-/// 按调色板取值复用，换主题（`WM_SETTINGCHANGE`）才重建。每条 `WM_DRAWITEM` 都
-/// `CreateSolidBrush` 是 GDI 对象泄漏最常见的一种写法；`Surface` 虽然也缓存画刷，
-/// 但它不对外借句柄，`FillRect` 需要真句柄，所以这里自己持有一份。
-struct RowBrushes {
-    colors: Option<[Rgb; 2]>,
-    selected: HBRUSH,
-    divider: HBRUSH,
-}
-
-impl RowBrushes {
-    fn new() -> Self {
-        Self {
-            colors: None,
-            selected: HBRUSH::default(),
-            divider: HBRUSH::default(),
-        }
-    }
-
-    /// 让两把画刷对上当前调色板。颜色没变就一个 GDI 对象也不建。
-    fn ensure(&mut self, palette: &Palette) {
-        let wanted = [palette.selection, palette.divider];
-        if self.colors == Some(wanted) {
-            return;
-        }
-        self.release();
-        for (slot, color) in [
-            (&mut self.selected, wanted[0]),
-            (&mut self.divider, wanted[1]),
-        ] {
-            // SAFETY: COLORREF 由本项目的 `Rgb` 打包，失败只会得到空句柄，
-            // 调用方按「不画这一层」处理，不会越界写。
-            *slot = unsafe { CreateSolidBrush(COLORREF(color.to_colorref())) };
-        }
-        self.colors = Some(wanted);
-    }
-
-    fn release(&mut self) {
-        for brush in [&mut self.selected, &mut self.divider] {
-            if !brush.is_invalid() {
-                // SAFETY: 这三把画刷全部由本结构 `CreateSolidBrush` 产生，且已不再选入任何 DC。
-                let _ = unsafe { DeleteObject(HGDIOBJ(brush.0)) };
-            }
-            *brush = HBRUSH::default();
-        }
-        self.colors = None;
-    }
-}
-
 /// 重填列表之后，行光标应当落在哪一行。纯函数，可脱离窗口单测。
 ///
 /// `previous` 是重填前 `LB_GETCURSEL` 的返回值：`-1` 表示当时没有当前行（刚建好窗口）。
@@ -1914,23 +1953,6 @@ fn fill_list(dialog: HWND, rows: &[Row]) {
             )
         };
     }
-}
-
-/// 三套外观落到窗口上：标题栏深浅 + 通用控件子主题 + `Surface` 调色板（着色消息里）。
-fn apply_theme(dialog: HWND, session: &mut Session) {
-    let dark = session.appearance.dark;
-    if session.themed_dark == Some(dark) {
-        return;
-    }
-    session.themed_dark = Some(dark);
-    theme::apply_title_bar(dialog, dark);
-    // 子控件的子主题要逐个贴：父窗口上的主题名不会自动作用到已经存在的子窗口。
-    for id in THEMED_CONTROLS {
-        if let Some(control) = control(dialog, id) {
-            theme::apply_control_theme(control, dark);
-        }
-    }
-    theme::apply_control_theme(dialog, dark);
 }
 
 fn control(dialog: HWND, id: u16) -> Option<HWND> {
@@ -2985,16 +3007,50 @@ mod tests {
         );
         assert_eq!(five - zero, 5 * row_height, "每行没有按行高计入");
         assert_eq!(sixty - five, 55 * row_height);
-        // 钳制：行数再多也不超过上限（调用方按工作区 80% 给），列表自己滚动。
+        // 钳制：行数再多也不超过上限（调用方按工作区 80% 给），并向下取整到整行高度，
+        // 避免列表底边把最后一行切掉半截。
+        let fixed = header + footer + gaps;
+        let capped = content_height(600, header, row_height, footer, gaps, 400);
+        assert!(capped <= 400, "超过上限：{capped}");
         assert_eq!(
-            content_height(600, header, row_height, footer, gaps, 400),
-            400
+            (capped - fixed) % row_height,
+            0,
+            "触发滚动上限时列表高度必须是行高整数倍：list={} row_height={row_height}",
+            capped - fixed
+        );
+        assert_eq!(
+            capped,
+            fixed + ((400 - fixed) / row_height) * row_height,
+            "应向下取整到能容纳的最大整行数"
         );
         // 上限比表头加页脚还小也不会算出负高度。
         assert_eq!(
             content_height(600, header, row_height, footer, gaps, 100),
-            header + footer + gaps
+            fixed
         );
+    }
+
+    /// 触发滚动上限时，整张布局的列表客户区高度必须是行高的整数倍（杜绝底边半行裁切）。
+    #[test]
+    fn capped_list_height_stays_on_whole_row_boundary() {
+        for dpi in [96, 144, 192] {
+            let metrics = estimated_metrics(dpi);
+            let row_height = row_height_of(&metrics, dpi);
+            let tight_limit = sc(dpi, 320);
+            let geometry = arrange(dpi, 80, &metrics, row_height, tight_limit);
+            let list_client_h = geometry.list[3] - metrics.chrome[1];
+            assert!(
+                geometry.height <= tight_limit,
+                "dpi={dpi} 窗口高度超过上限：{} > {tight_limit}",
+                geometry.height
+            );
+            assert_eq!(
+                list_client_h % row_height,
+                0,
+                "dpi={dpi} 列表客户区高度 {list_client_h} 不是行高 {row_height} 的整数倍，会裁掉半行"
+            );
+            assert!(list_client_h > 0, "dpi={dpi} 列表客户区高度退化成 0");
+        }
     }
 
     /// 布局换算只做一次，各控件都落在客户区内，且列表底部紧贴页脚（中间不许有空档）。
@@ -3014,26 +3070,27 @@ mod tests {
                 5 * row_height + sc(dpi, LIST_FRAME_DIP),
                 "列表高度不等于行数 × 行高（加边框那 2px）"
             );
+            let footer_h = geometry.close[3].max(geometry.hint[3]);
             assert_eq!(
                 geometry.list[1] + geometry.list[3] - sc(dpi, LIST_FRAME_DIP)
                     + sc(dpi, BLOCK_DIP)
-                    + geometry.hint[3]
-                    + sc(dpi, HINT_GAP_DIP)
-                    + geometry.close[3]
+                    + footer_h
                     + sc(dpi, MARGIN_DIP),
                 geometry.height,
                 "列表底部到窗口底之间有空档或重叠"
             );
-            // 快捷键提示紧贴列表下方，且整行落在客户区里——放不下就等于没写。
-            assert_eq!(
-                geometry.hint[1],
-                geometry.list[1] + geometry.list[3] - sc(dpi, LIST_FRAME_DIP) + sc(dpi, BLOCK_DIP),
-                "提示行没有紧贴列表下方：{dpi}"
-            );
+            // 复制快捷键提示与关闭按钮共处单行页脚，不叠多余解释文字。
+            let footer_top =
+                geometry.list[1] + geometry.list[3] - sc(dpi, LIST_FRAME_DIP) + sc(dpi, BLOCK_DIP);
             assert!(
-                geometry.hint[1] + geometry.hint[3] <= geometry.height
+                geometry.hint[1] >= footer_top
+                    && geometry.hint[1] + geometry.hint[3] <= geometry.height
                     && geometry.hint[2] >= sc(dpi, 120),
                 "提示行伸出客户区或窄到写不下一个字：{dpi}"
+            );
+            assert!(
+                geometry.hint[0] + geometry.hint[2] <= geometry.close[0],
+                "提示行与关闭按钮发生重叠：{dpi}"
             );
             for button in [geometry.basic_toggle, geometry.gps_toggle, geometry.close] {
                 assert!(
@@ -3322,5 +3379,103 @@ mod tests {
                 assert_ne!(hint, p(PageKey::InfoPrivacyNote));
             });
         }
+    }
+
+    /// B3 与布局复核：清空目标会推进代际、清空在途 EXIF 槽并拒绝旧图迟到结果；
+    /// 两个开关横向并排在文件名与摘要下方；展开窗口靠近底边时会夹回工作区。
+    #[test]
+    fn clear_target_rejects_stale_exif_and_layout_clamps_to_work_area() {
+        let mut session = Session::new(HWND::default(), target(), InfoFileDefault::Auto);
+        write_result(
+            &session.slot,
+            Payload {
+                generation: 7,
+                state: ReadState::Loaded(ExifRead::Present(full_exif())),
+            },
+        );
+        clear_target(&mut session, 8);
+        assert!(session.target.is_none());
+        assert!(session.generation >= 8);
+        assert!(!accepts_result(session.generation, 7));
+        assert!(session.slot.lock().unwrap().is_none());
+
+        // 两个开关在同一水平行，且在摘要行下方、列表上方。
+        let metrics = estimated_metrics(96);
+        let row_height = row_height_of(&metrics, 96);
+        let geometry = arrange(96, 4, &metrics, row_height, i32::MAX);
+        assert_eq!(geometry.basic_toggle[1], geometry.gps_toggle[1]);
+        assert!(geometry.basic_toggle[0] + geometry.basic_toggle[2] < geometry.gps_toggle[0]);
+        assert!(geometry.name[2] >= geometry.list[2]);
+        assert!(geometry.basic_toggle[1] > geometry.summary[1]);
+        assert!(geometry.basic_toggle[1] + geometry.basic_toggle[3] < geometry.list[1]);
+
+        // 展开窗口贴近底边时自动平移回工作区内。
+        let work = Some(RECT {
+            left: 0,
+            top: 0,
+            right: 1280,
+            bottom: 720,
+        });
+        let near_bottom = RECT {
+            left: 100,
+            top: 400,
+            right: 600,
+            bottom: 650,
+        };
+        let (x, y, moved) = clamp_window_to_work(near_bottom, 500, 520, work);
+        assert!(moved);
+        assert_eq!(x, 100);
+        assert_eq!(y, 200);
+        assert!(y + 520 <= 720);
+    }
+
+    /// 文件信息默认展开逻辑：自动模式下无 EXIF 或字段较少时默认展开、丰富 EXIF 时默认收起，
+    /// 显式配置（收起/展开）与当前图手动点击覆写严格生效。
+    #[test]
+    fn basic_section_auto_expand_follows_exif_density_and_user_preference() {
+        let no_exif = ReadState::Loaded(ExifRead::NoRecord);
+        let sparse_exif = ReadState::Loaded(ExifRead::Present(Exif {
+            model: Some("PocketCam".to_owned()),
+            orientation: Some(1),
+            ..Exif::default()
+        }));
+        let rich_exif = ReadState::Loaded(ExifRead::Present(full_exif()));
+
+        assert!(resolve_basic_expanded(
+            InfoFileDefault::Auto,
+            &no_exif,
+            None
+        ));
+        assert!(resolve_basic_expanded(
+            InfoFileDefault::Auto,
+            &sparse_exif,
+            None
+        ));
+        assert!(!resolve_basic_expanded(
+            InfoFileDefault::Auto,
+            &rich_exif,
+            None
+        ));
+        assert!(!resolve_basic_expanded(
+            InfoFileDefault::Collapsed,
+            &no_exif,
+            None
+        ));
+        assert!(resolve_basic_expanded(
+            InfoFileDefault::Expanded,
+            &rich_exif,
+            None
+        ));
+        // 手动点击按钮在当前图片上优先生效。
+        assert!(resolve_basic_expanded(
+            InfoFileDefault::Auto,
+            &rich_exif,
+            Some(true)
+        ));
+        assert!(!resolve_basic_expanded(
+            InfoFileDefault::Expanded,
+            &no_exif,
+            Some(false)
+        ));
     }
 }

@@ -1,5 +1,7 @@
 //! 键鼠设置对话框。取消时舍弃草稿，确定时检查组合键冲突。
 
+use std::cell::RefCell;
+
 use anyhow::Result;
 use windows::{
     Win32::{
@@ -9,7 +11,8 @@ use windows::{
             BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, CB_ADDSTRING,
             CB_GETCURSEL, CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST, EndDialog, GWLP_USERDATA,
             GetDlgItem, GetWindowLongPtrW, IDCANCEL, IDOK, SendDlgItemMessageW, SetDlgItemTextW,
-            SetWindowLongPtrW, WM_COMMAND, WM_INITDIALOG, WS_TABSTOP, WS_VSCROLL,
+            SetWindowLongPtrW, WM_CLOSE, WM_COMMAND, WM_INITDIALOG, WM_NCDESTROY, WS_TABSTOP,
+            WS_VSCROLL,
         },
     },
     core::PCWSTR,
@@ -18,29 +21,15 @@ use windows::{
 use super::{ACTIONS, Assignment, Configuration, DoubleClick, KeyChord, PanButton, Wheel};
 use crate::{
     i18n::{TextKey, formatted, t},
-    window::dialog_template::{BUTTON, COMBOBOX, DialogTemplate, STATIC},
+    window::{
+        choice::Ruler,
+        dialog_template::{BUTTON, COMBOBOX, DialogTemplate, STATIC},
+    },
 };
 
-// 下面八条选项文案在 `src/i18n.rs` 里还没有对应键（回执按「键名 + 中英建议文案」列了一份），
-// 先留中文常量：英文界面在这几处会显示中文，补键后逐项换成 `t(...)`。已有键能覆盖的不在此列 ——
-// 「上一张 / 下一张」直接复用 `ActionPrevious` / `ActionNext`，与菜单同字，避免同一动作换地方改名。
-/// 按键下拉的第二项：把动作的键彻底去掉。（申请键名 `BindingsUnassign`）
-const UNASSIGN: &str = "取消绑定";
-/// 滚轮选项。（申请键名 `BindingsWheelZoom`）
-const WHEEL_ZOOM: &str = "以鼠标为中心缩放";
-/// 滚轮选项。（申请键名 `BindingsWheelScroll`）
-const WHEEL_SCROLL: &str = "垂直滚动";
-/// 三组鼠标选项共用的「不做任何事」。（申请键名 `BindingsDisabled`；`DialogClose` 的英文是
-/// Close，用在这里会被读成「关闭窗口」，所以不复用）
-const MOUSE_DISABLED: &str = "关闭";
-/// 双击选项。（申请键名 `BindingsDoubleClickFit`）
-const DOUBLE_CLICK_FIT: &str = "切换适应窗口 / 原始像素";
-/// 双击选项。（申请键名 `BindingsDoubleClickMaximize`）
-const DOUBLE_CLICK_MAXIMIZE: &str = "最大化 / 还原窗口";
-/// 拖动选项。（申请键名 `BindingsPanLeft`）
-const PAN_LEFT: &str = "按住左键";
-/// 拖动选项。（申请键名 `BindingsPanMiddle`）
-const PAN_MIDDLE: &str = "按住中键";
+/// Winuser.h 静态控件样式常量（垂直居中对齐下拉框基线；分隔横线）。
+const SS_ETCHEDHORZ: u32 = 0x0010;
+const SS_CENTERIMAGE: u32 = 0x0200;
 
 const ACTION: u16 = 200;
 const KEY: u16 = 201;
@@ -218,152 +207,268 @@ struct Draft {
 }
 
 pub(super) fn show(owner: HWND, configuration: Configuration) -> Result<Option<Configuration>> {
-    let mut draft = Draft {
+    let draft = RefCell::new(Draft {
         value: configuration,
         action: 0,
-    };
-    // SAFETY: owner 由调用者的 UI 线程持有，draft 在同步模态调用期间不会离开栈。
+    });
+    // SAFETY: owner 由调用者的 UI 线程持有，draft 在同步模态调用期间存活在栈上，
+    // 仅由当前 UI 线程经 `RefCell::try_borrow_mut` 访问。
     let outcome = unsafe {
         template().run(
             owner,
             Some(handle),
-            LPARAM((&mut draft as *mut Draft) as isize),
+            LPARAM(std::ptr::from_ref(&draft) as isize),
         )
     }?;
-    Ok((outcome == SAVE as isize).then_some(draft.value))
+    Ok((outcome == SAVE as isize).then_some(draft.into_inner().value))
 }
 
-/// 按打开时的语言搭控件：文案全部来自 `TextKey`，与右键菜单同源，切换语言后重新打开即生效。
+/// 按打开时的语言与系统字体实测尺寸搭控件：标签与下拉框同高并通过 `SS_CENTERIMAGE` 垂直居中，
+/// 按钮与修饰键复选框按实测宽度留足内边距，消除中英文宽度差与底部多余留白。
 fn template() -> DialogTemplate {
-    let mut dialog = DialogTemplate::new(t(TextKey::BindingsTitle), 286, 165);
-    let label = |dialog: &mut DialogTemplate, text, y| {
-        dialog.add(STATIC, u16::MAX, text, [10, y, 61, 11], 0)
+    let ruler = Ruler::new();
+    let width = 444;
+    let margin = 16;
+    let inner = width - margin * 2;
+    let combo_h = 24;
+    let combo_drop_h = 180;
+    let row_step = 32;
+    let btn_h = 24;
+
+    let label_texts = [
+        t(TextKey::BindingsActionColumn),
+        t(TextKey::BindingsKeyColumn),
+        t(TextKey::BindingsWheel),
+        t(TextKey::BindingsDoubleClick),
+        t(TextKey::BindingsPan),
+    ];
+    let label_w = label_texts
+        .iter()
+        .map(|text| ruler.width(text))
+        .max()
+        .unwrap_or(64)
+        .clamp(60, 128)
+        + 8;
+    let combo_x = margin + label_w + 10;
+    let combo_w = (inner - label_w - 10).max(200);
+
+    let ctrl_w = (ruler.width("Ctrl") + 24).max(48);
+    let shift_w = (ruler.width("Shift") + 24).max(52);
+    let key_combo_w = (combo_w - ctrl_w - shift_w - 16).max(120);
+    let ctrl_x = combo_x + key_combo_w + 10;
+    let shift_x = ctrl_x + ctrl_w + 6;
+
+    let y_action = 14;
+    let y_key = y_action + row_step;
+    let y_sep = y_key + combo_h + 10;
+    let y_wheel = y_sep + 12;
+    let y_dbl = y_wheel + row_step;
+    let y_pan = y_dbl + row_step;
+    let y_details = y_pan + combo_h + 8;
+    let details_h = 18;
+    let y_footer = y_details + details_h + 10;
+    let height = y_footer + btn_h + 14;
+
+    let reset_w = (ruler.width(t(TextKey::BindingsReset)) + 24).max(84);
+    let ok_cancel_w = ruler
+        .width(t(TextKey::DialogOk))
+        .max(ruler.width(t(TextKey::DialogCancel)))
+        .max(48)
+        + 28;
+    let cancel_x = width - margin - ok_cancel_w;
+    let save_x = cancel_x - 8 - ok_cancel_w;
+
+    let mut dialog = DialogTemplate::new(
+        t(TextKey::BindingsTitle),
+        ruler.dlu_x(width),
+        ruler.dlu_y(height),
+    );
+    let add_label = |dialog: &mut DialogTemplate, text, y| {
+        dialog.add(
+            STATIC,
+            u16::MAX,
+            text,
+            ruler.rect([margin, y, label_w, combo_h]),
+            SS_CENTERIMAGE,
+        );
     };
-    let combo = |dialog: &mut DialogTemplate, id, y, w| {
+    let add_combo = |dialog: &mut DialogTemplate, id, y, w| {
         dialog.add(
             COMBOBOX,
             id,
             "",
-            [73, y, w, 110],
+            ruler.rect([combo_x, y, w, combo_drop_h]),
             WS_TABSTOP.0 | WS_VSCROLL.0 | CBS_DROPDOWNLIST as u32,
         );
     };
-    label(&mut dialog, t(TextKey::BindingsActionColumn), 13);
-    combo(&mut dialog, ACTION, 10, 203);
-    label(&mut dialog, t(TextKey::BindingsKeyColumn), 34);
-    combo(&mut dialog, KEY, 31, 126);
-    for (id, text, x, w) in [(CONTROL, "Ctrl", 207, 31), (SHIFT, "Shift", 241, 34)] {
+
+    add_label(&mut dialog, t(TextKey::BindingsActionColumn), y_action);
+    add_combo(&mut dialog, ACTION, y_action, combo_w);
+    add_label(&mut dialog, t(TextKey::BindingsKeyColumn), y_key);
+    add_combo(&mut dialog, KEY, y_key, key_combo_w);
+    for (id, text, x, w) in [
+        (CONTROL, "Ctrl", ctrl_x, ctrl_w),
+        (SHIFT, "Shift", shift_x, shift_w),
+    ] {
         dialog.add(
             BUTTON,
             id,
             text,
-            [x, 33, w, 13],
+            ruler.rect([x, y_key, w, combo_h]),
             WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
         );
     }
-    label(&mut dialog, t(TextKey::BindingsWheel), 59);
-    combo(&mut dialog, WHEEL, 56, 203);
-    label(&mut dialog, t(TextKey::BindingsDoubleClick), 80);
-    combo(&mut dialog, DOUBLE_CLICK, 77, 203);
-    label(&mut dialog, t(TextKey::BindingsPan), 101);
-    combo(&mut dialog, PAN, 98, 203);
-    dialog.add(STATIC, DETAILS, "", [10, 120, 266, 16], 0);
+    dialog.add(
+        STATIC,
+        u16::MAX,
+        "",
+        ruler.rect([margin, y_sep, inner, 2]),
+        SS_ETCHEDHORZ,
+    );
+    add_label(&mut dialog, t(TextKey::BindingsWheel), y_wheel);
+    add_combo(&mut dialog, WHEEL, y_wheel, combo_w);
+    add_label(&mut dialog, t(TextKey::BindingsDoubleClick), y_dbl);
+    add_combo(&mut dialog, DOUBLE_CLICK, y_dbl, combo_w);
+    add_label(&mut dialog, t(TextKey::BindingsPan), y_pan);
+    add_combo(&mut dialog, PAN, y_pan, combo_w);
+    dialog.add(
+        STATIC,
+        DETAILS,
+        "",
+        ruler.rect([margin, y_details, inner, details_h]),
+        0,
+    );
     dialog.add(
         BUTTON,
         RESET,
         t(TextKey::BindingsReset),
-        [10, 141, 61, 15],
+        ruler.rect([margin, y_footer, reset_w, btn_h]),
         WS_TABSTOP.0,
     );
     dialog.add(
         BUTTON,
         SAVE,
         t(TextKey::DialogOk),
-        [164, 141, 53, 15],
+        ruler.rect([save_x, y_footer, ok_cancel_w, btn_h]),
         WS_TABSTOP.0 | BS_DEFPUSHBUTTON as u32,
     );
     dialog.add(
         BUTTON,
         CANCEL,
         t(TextKey::DialogCancel),
-        [222, 141, 54, 15],
+        ruler.rect([cancel_x, y_footer, ok_cancel_w, btn_h]),
         WS_TABSTOP.0,
     );
     dialog
 }
 
+fn with_draft<R>(dialog: HWND, action: impl FnOnce(&mut Draft) -> R) -> Option<R> {
+    // SAFETY: GWLP_USERDATA 仅由本对话框 WM_INITDIALOG 写入并在 WM_NCDESTROY 清零，
+    // 指向 `show`（或测试）栈帧上的 `RefCell<Draft>`，仅当前 UI 线程访问。
+    let raw = unsafe { GetWindowLongPtrW(dialog, GWLP_USERDATA) } as *const RefCell<Draft>;
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: 非空指针在模态调用结束前保持存活；`try_borrow_mut` 防止重入别名。
+    let cell = unsafe { &*raw };
+    let Ok(mut guard) = cell.try_borrow_mut() else {
+        return None;
+    };
+    Some(action(&mut guard))
+}
+
 unsafe extern "system" fn handle(dialog: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> isize {
-    if msg == WM_INITDIALOG {
-        // SAFETY: 模态初始化参数指向调用者仍持有的 draft，仅由本 UI 线程使用。
-        unsafe { SetWindowLongPtrW(dialog, GWLP_USERDATA, lparam.0) };
-        // SAFETY: 模态创建时的 lparam 是 show 传入的草稿指针。
-        let draft = unsafe { &*(lparam.0 as *const Draft) };
-        initialize(dialog, draft);
-        return 1;
-    }
-    if msg != WM_COMMAND {
-        return 0;
-    }
-    // SAFETY: 对话框只在当前 UI 线程使用，窗口槽位在 WM_INITDIALOG 由本回调安装。
-    let state = unsafe { GetWindowLongPtrW(dialog, GWLP_USERDATA) } as *mut Draft;
-    if state.is_null() {
-        return 0;
-    }
-    // SAFETY: 模态调用还未返回，state 指向调用前创建的草稿。下列控件消息不发送新的 WM_COMMAND。
-    let draft = unsafe { &mut *state };
-    match (wparam.0 as u16, (wparam.0 >> 16) as u32) {
-        (ACTION, CBN_SELCHANGE) => {
-            let Some(selection) = selected(dialog, ACTION).filter(|&index| index < ACTIONS.len())
-            else {
-                return 0;
-            };
-            draft.value.keyboard[draft.action] = read_key(dialog);
-            draft.action = selection;
-            show_key(dialog, draft.value.keyboard[selection]);
-            details(dialog, "");
+    match msg {
+        WM_INITDIALOG => {
+            // SAFETY: 模态初始化参数指向调用者仍持有的 `RefCell<Draft>`，仅由本 UI 线程使用。
+            unsafe { SetWindowLongPtrW(dialog, GWLP_USERDATA, lparam.0) };
+            with_draft(dialog, |draft| initialize(dialog, draft));
+            1
         }
-        (KEY, CBN_SELCHANGE) => {
-            enable_modifiers(
-                dialog,
-                selected(dialog, KEY).is_some_and(|index| index >= 2),
-            );
-            details(dialog, "");
+        WM_CLOSE => {
+            // SAFETY: 无借用持有；关闭按钮按取消结束模态对话框。
+            let _ = unsafe { EndDialog(dialog, CANCEL as isize) };
+            1
         }
-        (RESET, 0) => {
-            draft.value = Configuration::default();
-            refresh(dialog, draft);
-            details(dialog, "");
+        WM_NCDESTROY => {
+            // SAFETY: 子控件均已销毁，清零槽位避免极晚期消息再解引用。
+            unsafe { SetWindowLongPtrW(dialog, GWLP_USERDATA, 0) };
+            0
         }
-        (SAVE, 0) => {
-            draft.value.keyboard[draft.action] = read_key(dialog);
-            if let Some((first, second)) = draft.value.conflicting_actions() {
-                details(
-                    dialog,
-                    &formatted(TextKey::BindingsConflict, &[t(first), t(second)]),
-                );
+        WM_COMMAND => {
+            let id = wparam.0 as u16;
+            let code = (wparam.0 >> 16) as u32;
+            if id == CANCEL && code == 0 {
+                // SAFETY: dialog 为本回调的活动模态对话框，不提交草稿。
+                let _ = unsafe { EndDialog(dialog, CANCEL as isize) };
                 return 1;
             }
-            if let Some(choice) = selected(dialog, WHEEL).and_then(|i| Wheel::VALUES.get(i)) {
-                draft.value.wheel = *choice;
+            let outcome = with_draft(dialog, |draft| match (id, code) {
+                (ACTION, CBN_SELCHANGE) => {
+                    let Some(selection) =
+                        selected(dialog, ACTION).filter(|&index| index < ACTIONS.len())
+                    else {
+                        return Some(false);
+                    };
+                    draft.value.keyboard[draft.action] = read_key(dialog);
+                    draft.action = selection;
+                    show_key(dialog, draft.value.keyboard[selection]);
+                    details(dialog, "");
+                    Some(true)
+                }
+                (KEY, CBN_SELCHANGE) => {
+                    enable_modifiers(
+                        dialog,
+                        selected(dialog, KEY).is_some_and(|index| index >= 2),
+                    );
+                    details(dialog, "");
+                    Some(true)
+                }
+                (RESET, 0) => {
+                    draft.value = Configuration::default();
+                    refresh(dialog, draft);
+                    details(dialog, "");
+                    Some(true)
+                }
+                (SAVE, 0) => {
+                    draft.value.keyboard[draft.action] = read_key(dialog);
+                    if let Some((first, second)) = draft.value.conflicting_actions() {
+                        details(
+                            dialog,
+                            &formatted(TextKey::BindingsConflict, &[t(first), t(second)]),
+                        );
+                        return Some(true);
+                    }
+                    if let Some(choice) = selected(dialog, WHEEL).and_then(|i| Wheel::VALUES.get(i))
+                    {
+                        draft.value.wheel = *choice;
+                    }
+                    if let Some(choice) =
+                        selected(dialog, DOUBLE_CLICK).and_then(|i| DoubleClick::VALUES.get(i))
+                    {
+                        draft.value.double_click = *choice;
+                    }
+                    if let Some(choice) =
+                        selected(dialog, PAN).and_then(|i| PanButton::VALUES.get(i))
+                    {
+                        draft.value.pan = *choice;
+                    }
+                    None
+                }
+                _ => Some(false),
+            });
+            match outcome {
+                None => 0,
+                Some(None) => {
+                    // SAFETY: RefCell 借用已释放；保存通过，提交草稿并关闭模态对话框。
+                    let _ = unsafe { EndDialog(dialog, SAVE as isize) };
+                    1
+                }
+                Some(Some(handled)) => isize::from(handled),
             }
-            if let Some(choice) =
-                selected(dialog, DOUBLE_CLICK).and_then(|i| DoubleClick::VALUES.get(i))
-            {
-                draft.value.double_click = *choice;
-            }
-            if let Some(choice) = selected(dialog, PAN).and_then(|i| PanButton::VALUES.get(i)) {
-                draft.value.pan = *choice;
-            }
-            // SAFETY: dialog 为本回调的活动模态对话框，Win32 在回调结束后析构它。
-            let _ = unsafe { EndDialog(dialog, SAVE as isize) };
         }
-        (CANCEL, 0) => {
-            // SAFETY: dialog 为本回调的活动模态对话框，不提交草稿。
-            let _ = unsafe { EndDialog(dialog, CANCEL as isize) };
-        }
-        _ => return 0,
+        _ => 0,
     }
-    1
 }
 
 fn initialize(dialog: HWND, draft: &Draft) {
@@ -377,17 +482,21 @@ fn initialize(dialog: HWND, draft: &Draft) {
                 .default_chord()
                 .and_then(chord_to_label)
                 .unwrap_or_else(|| spec.default_key.to_owned());
-            // 没有「{0}（默认 {1}）」这类模板键（回执里申请为 BindingsActionDefault），
-            // 这里只用不含词形的中性拼接，两种语言都读得通，也不在界面里留中文字面量。
-            format!("{} ({})", t(spec.label), key)
+            formatted(TextKey::BindingsActionDefault, &[t(spec.label), &key])
         }),
     );
     populate(
         dialog,
         KEY,
-        [t(TextKey::BindingsDefaultHint), UNASSIGN]
-            .into_iter()
-            .chain(KEYS.iter().map(|&(_, label)| label)),
+        [
+            t(TextKey::BindingsDefaultHint),
+            t(TextKey::BindingsUnassign),
+        ]
+        .into_iter()
+        .chain(
+            KEYS.iter()
+                .map(|&(code, label)| key_label(code).unwrap_or(label)),
+        ),
     );
     let prev_next = format!(
         "{} / {}",
@@ -397,20 +506,33 @@ fn initialize(dialog: HWND, draft: &Draft) {
     populate(
         dialog,
         WHEEL,
-        [WHEEL_ZOOM, prev_next.as_str(), WHEEL_SCROLL, MOUSE_DISABLED],
+        [
+            t(TextKey::BindingsWheelZoom),
+            prev_next.as_str(),
+            t(TextKey::BindingsWheelScroll),
+            t(TextKey::BindingsOff),
+        ],
     );
     populate(
         dialog,
         DOUBLE_CLICK,
         [
-            DOUBLE_CLICK_FIT,
+            t(TextKey::BindingsDoubleClickFit),
             t(TextKey::ActionPrevious),
             t(TextKey::ActionNext),
-            MOUSE_DISABLED,
-            DOUBLE_CLICK_MAXIMIZE,
+            t(TextKey::BindingsOff),
+            t(TextKey::BindingsDoubleClickMaximize),
         ],
     );
-    populate(dialog, PAN, [PAN_LEFT, PAN_MIDDLE, MOUSE_DISABLED]);
+    populate(
+        dialog,
+        PAN,
+        [
+            t(TextKey::BindingsPanLeft),
+            t(TextKey::BindingsPanMiddle),
+            t(TextKey::BindingsOff),
+        ],
+    );
     refresh(dialog, draft);
 }
 
@@ -544,13 +666,13 @@ mod tests {
             }
         }
 
-        let mut draft = Draft {
+        let draft = RefCell::new(Draft {
             value: Configuration::default(),
             action: 0,
-        };
+        });
         // SAFETY: draft 在隐藏对话框被当前线程销毁前有效，模板不设置 WS_VISIBLE。
         let dialog = HiddenDialog(unsafe {
-            template().create_hidden(Some(handle), LPARAM((&mut draft as *mut Draft) as isize))
+            template().create_hidden(Some(handle), LPARAM(std::ptr::from_ref(&draft) as isize))
         }?);
         // SAFETY: HWND 由本测试线程持有，检查创建结果不改变窗口可见性。
         assert!(!unsafe { IsWindowVisible(dialog.0) }.as_bool());
@@ -588,12 +710,40 @@ mod tests {
             shift: false,
         };
         assert_eq!(
-            draft.value.key_action(chord, true),
+            draft.borrow().value.key_action(chord, true),
             Some(WindowAction::Next)
         );
         assert_eq!(selected(dialog.0, KEY), Some(0));
         select_action(next);
         assert_eq!(read_key(dialog.0), Assignment::Key(chord));
         Ok(())
+    }
+
+    #[test]
+    fn english_locale_dropdown_options_contain_no_chinese_labels() {
+        with_locale(Locale::En, || {
+            for key in [
+                TextKey::BindingsDefaultHint,
+                TextKey::BindingsUnassign,
+                TextKey::BindingsWheelZoom,
+                TextKey::BindingsWheelScroll,
+                TextKey::BindingsOff,
+                TextKey::BindingsDoubleClickFit,
+                TextKey::BindingsDoubleClickMaximize,
+                TextKey::BindingsPanLeft,
+                TextKey::BindingsPanMiddle,
+            ] {
+                let text = t(key);
+                assert!(
+                    text.is_ascii(),
+                    "英文界面下 {key:?} 出现非 ASCII 文案：{text:?}"
+                );
+            }
+            let sample = formatted(TextKey::BindingsActionDefault, &["Next", "Right Arrow"]);
+            assert!(
+                sample.is_ascii(),
+                "英文界面下动作默认模板出现非 ASCII 文案：{sample:?}"
+            );
+        });
     }
 }

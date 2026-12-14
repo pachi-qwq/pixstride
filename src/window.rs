@@ -11,7 +11,6 @@ pub(crate) mod input_bindings;
 mod menu_bar;
 pub(crate) mod notice;
 pub(crate) mod settings;
-pub(crate) mod surface;
 
 /// 按当前语言与状态重建整条菜单。语言切换之后必须走这里，因为标签在装填时就被拷成
 /// UTF-16 写进 `HMENU`，改 `TextKey` 表不会自动传到一个已经建好的菜单上。
@@ -45,7 +44,10 @@ use windows::{
             ERROR_CLASS_ALREADY_EXISTS, GetLastError, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT,
             POINT, RECT, WPARAM,
         },
-        Graphics::Gdi::{BeginPaint, EndPaint, HBRUSH, PAINTSTRUCT, ScreenToClient},
+        Graphics::Gdi::{
+            BeginPaint, EndPaint, GetMonitorInfoW, HBRUSH, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+            MonitorFromWindow, PAINTSTRUCT, ScreenToClient,
+        },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             HiDpi::GetDpiForWindow,
@@ -53,21 +55,22 @@ use windows::{
                 GetKeyState, ReleaseCapture, SetCapture, VK_0, VK_1, VK_C, VK_CONTROL, VK_DELETE,
                 VK_END, VK_F, VK_F4, VK_H, VK_HOME, VK_LEFT, VK_N, VK_NEXT, VK_O, VK_OEM_COMMA,
                 VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PRIOR, VK_R, VK_RIGHT, VK_SHIFT,
+                VK_TAB,
             },
             Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP},
             WindowsAndMessaging::{
                 CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW,
-                DefWindowProcW, EndMenu, FindWindowExW, GWLP_USERDATA, GetClientRect, GetCursorPos,
-                GetWindowLongPtrW, IDC_ARROW, IsZoomed, LoadCursorW, MINMAXINFO, PostMessageW,
-                RegisterClassW, SC_MAXIMIZE, SC_RESTORE, SIZE_MINIMIZED, SWP_NOACTIVATE,
-                SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CANCELMODE,
-                WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED,
+                DefWindowProcW, GWLP_USERDATA, GetClientRect, GetCursorPos, GetWindowLongPtrW,
+                IDC_ARROW, IsZoomed, LoadCursorW, MINMAXINFO, PostMessageW, RegisterClassW,
+                SC_MAXIMIZE, SC_RESTORE, SIZE_MINIMIZED, SWP_NOACTIVATE, SWP_NOZORDER,
+                SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CANCELMODE, WM_CAPTURECHANGED,
+                WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
                 WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_INITMENUPOPUP, WM_KEYDOWN,
                 WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
                 WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-                WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOMMAND,
-                WM_SYSKEYDOWN, WM_THEMECHANGED, WM_TIMER, WNDCLASSW, WS_CLIPCHILDREN,
-                WS_OVERLAPPEDWINDOW,
+                WM_MOVE, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SETTINGCHANGE, WM_SIZE,
+                WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_THEMECHANGED, WM_TIMER, WNDCLASSW,
+                WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
             },
         },
     },
@@ -79,8 +82,34 @@ use crate::{
     diagnostics::Metric,
     i18n::{self, TextKey, t},
     settings::user_state_dir,
-    theme,
 };
+
+/// 根据主窗口所在显示器的物理分辨率与当前 DPI 更新棋盘格宽。
+pub(crate) fn sync_checker_cell_px(hwnd: HWND, shared: &crate::app::Shared) {
+    let dpi = window_dpi(hwnd);
+    let (mon_w, mon_h) = monitor_physical_size(hwnd).unwrap_or((0, 0));
+    let cell_px = crate::checker::cell_px_for_screen(mon_w, mon_h, dpi);
+    shared.set_checker_cell_px(cell_px);
+}
+
+fn monitor_physical_size(hwnd: HWND) -> Option<(u32, u32)> {
+    // SAFETY: MonitorFromWindow 与 GetMonitorInfoW 仅查询窗口所在显示器的几何信息。
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    if monitor.0.is_null() {
+        return None;
+    }
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: cbSize 已按结构尺寸填好，系统只在同步调用期间写入栈上的 info。
+    if !unsafe { GetMonitorInfoW(monitor, &raw mut info) }.as_bool() {
+        return None;
+    }
+    let width = (info.rcMonitor.right - info.rcMonitor.left).max(0) as u32;
+    let height = (info.rcMonitor.bottom - info.rcMonitor.top).max(0) as u32;
+    (width > 0 && height > 0).then_some((width, height))
+}
 
 const WINDOW_WIDTH: i32 = 1100;
 const WINDOW_HEIGHT: i32 = 760;
@@ -302,13 +331,6 @@ pub(crate) fn create_main_window(context: &mut Box<WindowContext>) -> Result<HWN
     // 因此忽略返回值：不让拖放可用性变成启动失败条件。
     // SAFETY: hwnd 刚由本线程创建且仍然有效，DragAcceptFiles 只设置窗口状态位。
     unsafe { DragAcceptFiles(hwnd, true) };
-
-    // 标题栏深浅要在窗口可见前贴好，否则会先闪一帧与设置不符的亮色标题栏。
-    // 画布本身不上色：棋盘两档灰与照片像素按设计稿保持原色，换肤只影响窗口外壳。
-    theme::apply_title_bar(hwnd, context.appearance.dark);
-    // 菜单条要在装填之前先定档：AppMode 是进程级开关，装填之后再改，已经画出来的菜单条
-    // 不一定会重画，用户会看到"正文深色、菜单白底"的半吊子状态。
-    theme::apply_menu_dark(context.appearance.dark);
 
     if let Err(error) = menu_bar::install(hwnd, menu_bar::MenuState::from(&**context)) {
         // SAFETY: hwnd 属于当前 UI 线程。先解除上下文绑定，再销毁创建失败的窗口。
@@ -640,6 +662,9 @@ unsafe extern "system" fn window_proc(
             // SAFETY: 同上，Shift 也只读当前线程的键盘状态。
             let shift_down = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
             let key = wparam.0 as u32;
+            if key == VK_TAB.0 as u32 && !control_down && context.notices.focus_first_button() {
+                return LRESULT(0);
+            }
             let action = context
                 .input
                 .key_action(
@@ -708,22 +733,11 @@ unsafe extern "system" fn window_proc(
             }
             LRESULT(0)
         }
-        // 定稿把「设置」做成**直接开窗**而不是下拉：鼠标点、Alt+S、在菜单条上按 Enter 三条入口
-        // 都必须落到同一个设置窗口。菜单条的顶层项只能挂子菜单，所以在系统即将弹出它的那一刻
-        // 用 `EndMenu()` 取消这次弹出，改发一个开窗动作。
-        // 位置取自 `menu_bar::install` 的安装顺序：文件 0、设置 1、浏览 2、查看 3、阅读 4。
+        // 各顶层菜单按正常 Windows 下拉展开（包括「设置」下拉首项打开设置对话框），
+        // 避免鼠标从「文件」划向「浏览」时路过「设置」误弹模态设置窗。
         WM_INITMENUPOPUP if !context.close_started => {
-            let position = ((lparam.0 >> 16) & 0xFFFF) as usize;
-            if position == SETTINGS_MENU_POSITION {
-                // SAFETY: 在 WM_INITMENUPOPUP 内取消本次待弹出的菜单是 EndMenu 的设计用法。
-                let _ = unsafe { EndMenu() };
-                context.action = Some(WindowAction::OpenSettings);
-                return LRESULT(0);
-            }
             let menu = windows::Win32::UI::WindowsAndMessaging::HMENU(wparam.0 as *mut c_void);
             menu_bar::update_checks(menu, menu_bar::MenuState::from(&*context));
-            // 弹出菜单的窗口由系统在本次弹出时创建，此时才存在，只能在这里找到它并贴外观。
-            theme_open_menu(context.appearance.dark);
             LRESULT(0)
         }
         WM_TIMER if !context.close_started && wparam.0 == crate::app::reading::SLIDESHOW_TIMER => {
@@ -751,8 +765,11 @@ unsafe extern "system" fn window_proc(
                     notice::NoticeIntent::TogglePlay => WindowAction::ToggleAnimation,
                     notice::NoticeIntent::FrameBack => WindowAction::FrameStepBackward,
                     notice::NoticeIntent::FrameForward => WindowAction::FrameStepForward,
-                    // 收起卡片只是让反馈层重画，不产生任何浏览动作。
-                    notice::NoticeIntent::Dismiss => return LRESULT(0),
+                    // 收起失败卡时同步清掉主控的 `context.alert`，避免它继续霸占最高优先级挡住后续反馈。
+                    notice::NoticeIntent::Dismiss => {
+                        context.alert = None;
+                        return LRESULT(0);
+                    }
                 };
                 if context.action.is_none() {
                     context.action = Some(action);
@@ -800,11 +817,9 @@ unsafe extern "system" fn window_proc(
             info.ptMinTrackSize.y = scale(MIN_TRACK_HEIGHT_DIP);
             LRESULT(0)
         }
-        // 用户在 Windows 设置里换主题、强调色或高对比度方案时，系统会广播这两个消息。
-        // 设计稿要求"实时变化"，所以不能等下次启动：这里重查一次外观并贴回标题栏，
-        // 菜单在下次弹出时自然取到新值，非模态窗口各自处理自己收到的同一条广播。
+        // 系统高对比度方案或字体设置变化时，重排一次画布反馈层以跟上最新的系统色与字体度量。
         WM_SETTINGCHANGE | WM_THEMECHANGED if !context.close_started => {
-            crate::app::refresh_appearance(context, hwnd);
+            context.notices.relayout(hwnd);
             LRESULT(0)
         }
         WM_DPICHANGED if !context.close_started => {
@@ -829,7 +844,13 @@ unsafe extern "system" fn window_proc(
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 )
             };
+            sync_checker_cell_px(hwnd, &context.shared);
             LRESULT(0)
+        }
+        WM_DISPLAYCHANGE | WM_MOVE if !context.close_started => {
+            sync_checker_cell_px(hwnd, &context.shared);
+            // SAFETY: 交由系统继续完成默认的移动/显示变更处理。
+            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
         }
         WM_PAINT => {
             let mut paint = PAINTSTRUCT::default();
@@ -1220,10 +1241,6 @@ pub(crate) fn key_action(
     }
 }
 
-/// 菜单条上「设置」的位置。`menu_bar::install` 按 文件 0、设置 1、浏览 2、查看 3、阅读 4 装填，
-/// 这里要与之同序；`menu_bar::install` 里有断言核对位置，装填顺序改了那边就会红。
-const SETTINGS_MENU_POSITION: usize = 1;
-
 /// 文件菜单里"打开图片或压缩包"的命令 ID。它不属于画布右键那九项，但和它们共用
 /// `action_for_command` 这一条解释路径，所以单独留个常量而不是混进 `CONTEXT_BASE`。
 const OPEN_COMMAND: u32 = 1;
@@ -1278,28 +1295,6 @@ pub(crate) fn menu_action(key: TextKey) -> Option<WindowAction> {
         .into_iter()
         .find(|(_, known, _)| *known == key)
         .map(|(_, _, action)| action)
-}
-
-/// 给正在弹出的菜单贴外观。菜单窗口（类名 `#32768`）由系统在本次弹出时创建，
-/// `WM_INITMENUPOPUP` 是唯一"它已存在但还没画第一帧"的时机。两处都要设：DWM 属性决定
-/// Windows 11 那层深色圆角弹层底，子主题名决定条目文字与高亮。只碰本线程的菜单窗口，
-/// 免得把别的程序的同类窗口一起改了。失败只会退回系统配色，不影响可读性判据。
-fn theme_open_menu(dark: bool) {
-    use windows::Win32::{
-        System::Threading::GetCurrentThreadId, UI::WindowsAndMessaging::GetWindowThreadProcessId,
-    };
-    let own_thread = unsafe { GetCurrentThreadId() };
-    // FindWindowExW 在 windows 0.62 里把"没找到"返回成 Err，枚举到这里就该收束。
-    let mut found = unsafe { FindWindowExW(None, None, w!("#32768"), None) };
-    while let Ok(popup) = found {
-        // SAFETY: popup 来自刚才的枚举结果且仍在同一轮消息处理内；不关心进程，只比线程。
-        let thread = unsafe { GetWindowThreadProcessId(popup, None) };
-        if thread == own_thread {
-            theme::apply_title_bar(popup, dark);
-            theme::apply_control_theme(popup, dark);
-        }
-        found = unsafe { FindWindowExW(None, Some(popup), w!("#32768"), None) };
-    }
 }
 
 /// 菜单项标签 + 当前绑定。Win32 会把 `\t` 之后的文字右对齐成 accelerator 列，

@@ -1,19 +1,38 @@
-//! 屏幕空间棋盘背景的常量与 CPU 参考公式。
+//! 屏幕空间棋盘背景的常量、屏幕自适应格宽与 CPU 参考公式。
 //!
-//! 正式绘制只有一条路径：`shaders/test_pattern.hlsl` 的 `PSChecker`。它只看 `SV_Position`，因此格子
-//! 恒为 `CHECKER_CELL_SCREEN_PX` 屏幕像素、原点钉在客户区左上角：平移不改相位、缩放不改格宽。棋盘只
-//! 回答"这块像素是透明的"——跟着视图跑的格子会和图片本身争夺注意力。本模块给出与该 shader 同公式、
-//! 同量化的 CPU 参考，供 GPU 回读探针与 GIF 透明区断言复用，避免测试各自再抄一份公式形成第二真相源；
-//! 格宽常量由双向断言（`hlsl_constants_match_rust`）钉住。
-//!
-//! 视图既然完全不进公式，这个模块就没有任何东西要构造：没有仿射类型、没有 `Option`、没有需要精确
-//! 对齐的锚点。棋盘背景用一次 Draw 铺满客户区，启动时即使没有图片也会显示。
-//! 代价照实说明：棋盘同时放弃了平移与缩放这两种视觉反馈（裁定见 docs 的 stage-d3a1 一节）。
+//! 正式绘制只有一条路径：`shaders/test_pattern.hlsl` 的 `PSChecker`。它只看 `SV_Position`
+//! 与按当前显示器分辨率/DPI 选定的标量格宽 `checker_cell_px`，原点钉在客户区左上角：
+//! 平移不改相位、图片缩放不改格宽。棋盘只回答"这块像素是透明的"——跟着视图跑的格子会和图片本身
+//! 争夺注意力；在 1080p/1440p/4K/5K 等不同分辨率与缩放下通过 [`cell_px_for_screen`] 保持
+//! 舒适的视觉疏密，既不密集刺眼也不宽松抢戏。本模块给出与该 shader 同公式、同量化的 CPU 参考，
+//! 供 GPU 回读探针与 GIF 透明区断言共用。
 
-/// 棋盘格宽，单位是屏幕物理像素，与视图倍率、平移量都无关。必须与 `shaders/test_pattern.hlsl` 的
-/// `CHECKER_CELL_SCREEN_PX` 一致。
+/// 基准棋盘格宽（1080p @ 100% DPI 下的屏幕物理像素），也是无显示器信息时的回退值。
+/// 必须与 `shaders/test_pattern.hlsl` 的 `CHECKER_DEFAULT_CELL_PX` 一致。
 pub(crate) const CHECKER_CELL_SCREEN_PX: u32 = 32;
 const _: () = assert!(CHECKER_CELL_SCREEN_PX == 32);
+
+/// 自适应棋盘格宽的上下限（屏幕物理像素），确保低分辨率不过碎、超高分辨率不过宽。
+pub(crate) const CHECKER_MIN_CELL_PX: u32 = 24;
+pub(crate) const CHECKER_MAX_CELL_PX: u32 = 96;
+
+/// 按当前所在显示器的物理分辨率与窗口 DPI 计算屏幕空间棋盘格宽（物理像素，4 的倍数）。
+///
+/// 兼顾分辨率与系统缩放：以 1080p @ 96 DPI → 32 px 为基准，取按 DPI 折算与按显示器短边折算
+/// 的中点并圆整到 4 px 步进，使 1080p@100% 得 32 px、1440p@125% 得 44 px、4K@150% 得 56 px、
+/// 4K@175% 得 60 px、4K@200% 得 64 px，所有常见屏幕下都保持舒展克制的视觉密度。
+pub(crate) fn cell_px_for_screen(monitor_width: u32, monitor_height: u32, dpi: u32) -> u32 {
+    let dpi_px = (CHECKER_CELL_SCREEN_PX * dpi.max(96) + 48) / 96;
+    let short_edge = monitor_width.min(monitor_height);
+    let target = if short_edge > 0 {
+        let res_px = (short_edge.saturating_mul(CHECKER_CELL_SCREEN_PX) + 540) / 1080;
+        (dpi_px + res_px).div_ceil(2)
+    } else {
+        dpi_px
+    };
+    let quantized = ((target + 2) / 4) * 4;
+    quantized.clamp(CHECKER_MIN_CELL_PX, CHECKER_MAX_CELL_PX)
+}
 
 /// 暗格灰阶 `#262626`，写成写入 UNORM 之前的 0-1 f32。
 pub(crate) const CHECKER_DARK_LEVEL: f32 = 0x26 as f32 / 255.0;
@@ -33,33 +52,40 @@ pub(crate) const CHECKER_CLEAR: [f32; 4] = [
 
 /// 两档灰回读后的 8-bit 值：CPU 参考与断言共用同一份量化结果，`hlsl_constants_match_rust`
 /// 负责证明它们确实是对应 f32 常量落到 UNORM 的结果。
-///
-/// 这两个值不再只在测试里可见：设置窗口「界面 → 透明背景」那一组的预览块要用同一组灰阶画棋盘，
-/// 免得界面自己再抄一份 `0x26/0x2e`（那会变成第二个真相源，改一档就漏一档）。
+#[cfg(test)]
 pub(crate) const CHECKER_DARK_BYTE: u8 = 0x26;
+#[cfg(test)]
 pub(crate) const CHECKER_LIGHT_BYTE: u8 = 0x2e;
 
-/// 屏幕像素中心（客户区物理像素，中心为 `x + 0.5`）是否落在亮格上。
+/// 屏幕像素中心（客户区物理像素，中心为 `x + 0.5`）在给定格宽下是否落在亮格上。
 ///
-/// 表达式顺序与 HLSL 完全一致：先除以格宽、再 `floor`、两轴格号相加后取模 2。除数是 2 的幂，
-/// f32 除法不产生舍入，因此 CPU 与 GPU 逐位一致；`SV_Position` 恒为非负，写成 `floor` 只是为了让
-/// 公式对任何入参都完备（截断取整在负坐标上会差一格，见 `negative_coordinates_keep_floor_semantics`）。
-///
-/// 设置窗口的棋盘预览也调它（`src/window/settings.rs` 的 `checker_preview_is_light`）：预览块要把
-/// 「哪一格亮」判得和画布一模一样，另写一份取模公式就是第二个真相源。
-pub(crate) fn is_light_at(px: f32, py: f32) -> bool {
-    let cell = CHECKER_CELL_SCREEN_PX as f32;
+/// 表达式顺序与 HLSL 完全一致：先除以格宽、再 `floor`、两轴格号相加后取模 2。
+#[cfg(test)]
+pub(crate) fn is_light_at_cell(px: f32, py: f32, cell_px: u32) -> bool {
+    let cell = cell_px.max(1) as f32;
     ((px / cell).floor() + (py / cell).floor()) % 2.0 != 0.0
 }
 
-/// 该屏幕像素回读后的 8-bit 灰阶值。背景不透明且自身不参与混合，所以回读就是这个数。
+/// 基准格宽（32 px）下的亮格判定。
 #[cfg(test)]
-pub(crate) fn byte_at(px: f32, py: f32) -> u8 {
-    if is_light_at(px, py) {
+pub(crate) fn is_light_at(px: f32, py: f32) -> bool {
+    is_light_at_cell(px, py, CHECKER_CELL_SCREEN_PX)
+}
+
+/// 给定格宽下该屏幕像素回读后的 8-bit 灰阶值。
+#[cfg(test)]
+pub(crate) fn byte_at_cell(px: f32, py: f32, cell_px: u32) -> u8 {
+    if is_light_at_cell(px, py, cell_px) {
         CHECKER_LIGHT_BYTE
     } else {
         CHECKER_DARK_BYTE
     }
+}
+
+/// 基准格宽（32 px）下该屏幕像素回读后的 8-bit 灰阶值。
+#[cfg(test)]
+pub(crate) fn byte_at(px: f32, py: f32) -> u8 {
+    byte_at_cell(px, py, CHECKER_CELL_SCREEN_PX)
 }
 
 /// f64 版的同一公式，只在测试里做交叉校验；生产绘制没有第二条路径。
@@ -88,7 +114,7 @@ mod tests {
                 .and_then(|head| head.parse::<f32>().ok())
         };
         assert_eq!(
-            declared("CHECKER_CELL_SCREEN_PX"),
+            declared("CHECKER_DEFAULT_CELL_PX"),
             Some(CHECKER_CELL_SCREEN_PX as f32)
         );
         assert_eq!(declared("CHECKER_DARK_LEVEL"), Some(CHECKER_DARK_LEVEL));
@@ -110,13 +136,13 @@ mod tests {
             );
         }
 
-        // 棋盘段落到文件末尾必须自成一体：不再有 `cbuffer CheckerView`，也不再占任何寄存器槽。
+        // 棋盘段落只允许标量格宽缓冲 `CheckerParams`，严禁复活视图偏移/仿射绑定。
         let section = source
             .split("// ---- 透明棋盘背景 ----")
             .nth(1)
             .expect("缺少透明棋盘背景一节");
+        assert!(section.contains("cbuffer CheckerParams : register(b0)"));
         for forbidden in [
-            "cbuffer",
             "checker_offset",
             "checker_reserved",
             "CheckerView",
@@ -331,6 +357,47 @@ mod tests {
                 lit > 0 && lit < (width * height) as usize,
                 "{width}x{height} 退化成一档灰: {lit}",
             );
+        }
+    }
+
+    /// 常见分辨率与 DPI 下棋盘格宽平滑递增且保持 4 px 步进与上下限约束。
+    #[test]
+    fn screen_cell_px_scales_smoothly_across_common_resolutions_and_dpis() {
+        assert_eq!(cell_px_for_screen(1920, 1080, 96), 32);
+        assert_eq!(cell_px_for_screen(1920, 1080, 120), 36);
+        assert_eq!(cell_px_for_screen(2560, 1440, 96), 40);
+        assert_eq!(cell_px_for_screen(2560, 1440, 120), 44);
+        assert_eq!(cell_px_for_screen(3840, 2160, 96), 48);
+        assert_eq!(cell_px_for_screen(3840, 2160, 144), 56);
+        assert_eq!(cell_px_for_screen(3840, 2160, 168), 60);
+        assert_eq!(cell_px_for_screen(3840, 2160, 192), 64);
+        assert_eq!(cell_px_for_screen(5120, 2880, 192), 76);
+        // 竖屏 4K 与横屏 4K 短边相同，格宽一致。
+        assert_eq!(
+            cell_px_for_screen(2160, 3840, 168),
+            cell_px_for_screen(3840, 2160, 168)
+        );
+        // 极小与极大屏夹在安全区间内。
+        assert_eq!(cell_px_for_screen(800, 600, 96), 24);
+        assert_eq!(cell_px_for_screen(7680, 4320, 288), 96);
+        // 问不到显示器尺寸时退回按 DPI 换算。
+        assert_eq!(cell_px_for_screen(0, 0, 168), 56);
+    }
+
+    /// 所有自适应格宽（含非 2 的幂如 36、44、56、60）在像素中心 `x + 0.5` 上与整数网格逐点一致。
+    #[test]
+    fn integer_grid_parity_holds_for_all_adaptive_cell_sizes() {
+        for cell in [24u32, 32, 36, 40, 44, 48, 56, 60, 64, 76, 96] {
+            for y in 0..160u32 {
+                for x in 0..200u32 {
+                    let expected = ((x / cell) + (y / cell)) % 2 != 0;
+                    assert_eq!(
+                        is_light_at_cell(x as f32 + 0.5, y as f32 + 0.5, cell),
+                        expected,
+                        "cell={cell} pixel=({x},{y})"
+                    );
+                }
+            }
         }
     }
 }

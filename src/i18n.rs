@@ -16,7 +16,37 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use windows::core::PCWSTR;
 
-/// 实际生效的语言。`LanguageChoice`（用户选项，含「跟随系统」）在 `src/theme.rs`。
+/// 界面语言选择。`System` 表示跟随系统首选语言，另两项为强制指定。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LanguageChoice {
+    System,
+    ZhCn,
+    En,
+}
+
+impl LanguageChoice {
+    pub(crate) const VALUES: [(LanguageChoice, &'static str); 3] = [
+        (LanguageChoice::System, "system"),
+        (LanguageChoice::ZhCn, "zh-CN"),
+        (LanguageChoice::En, "en"),
+    ];
+
+    pub(crate) fn key(self) -> &'static str {
+        Self::VALUES
+            .iter()
+            .find(|(choice, _)| *choice == self)
+            .map_or("system", |(_, key)| *key)
+    }
+
+    pub(crate) fn from_key(key: &str) -> Option<Self> {
+        Self::VALUES
+            .iter()
+            .find(|(_, value)| *value == key)
+            .map(|(choice, _)| *choice)
+    }
+}
+
+/// 实际生效的语言。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum Locale {
@@ -35,7 +65,17 @@ impl Locale {
 
 static CURRENT_LOCALE: AtomicU8 = AtomicU8::new(Locale::ZhCn as u8);
 
+#[cfg(test)]
+thread_local! {
+    /// 单测期间的线程局部语言覆盖，使并发用例互不干扰全局语言状态。
+    static TEST_LOCALE: std::cell::Cell<Option<Locale>> = const { std::cell::Cell::new(None) };
+}
+
 pub(crate) fn current_locale() -> Locale {
+    #[cfg(test)]
+    if let Some(locale) = TEST_LOCALE.with(std::cell::Cell::get) {
+        return locale;
+    }
     Locale::from_raw(CURRENT_LOCALE.load(Ordering::Relaxed))
 }
 
@@ -43,22 +83,19 @@ pub(crate) fn set_locale(locale: Locale) {
     CURRENT_LOCALE.store(locale as u8, Ordering::Relaxed);
 }
 
-/// 测试专用：临时切换语言，作用域结束恢复原值，并用一把锁串行化所有会读语言断言的用例。
-/// 没有这把锁，`cargo test` 的并发线程会互相把对方的语言改掉——本项目今天刚被同类偶发红教育过，
-/// 断「当前语言」的用例必须走这里，不要直接调 `set_locale`。
+/// 测试专用：在当前测试线程内临时切换语言，作用域结束（含 panic 展开）自动恢复，
+/// 避免并发 `cargo test` 线程互相改写全局语言导致偶发失败。
 #[cfg(test)]
 pub(crate) fn with_locale<R>(locale: Locale, body: impl FnOnce() -> R) -> R {
-    use std::sync::{Mutex, MutexGuard};
-    static GUARD: Mutex<()> = Mutex::new(());
-    // 锁中毒只说明有用例在断言里 panic 过，语言值本身总会恢复，不必让整个测试套挂掉。
-    let _serial: MutexGuard<'_, ()> = GUARD
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let previous = current_locale();
-    set_locale(locale);
-    let result = body();
-    set_locale(previous);
-    result
+    struct Restore(Option<Locale>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_LOCALE.with(|slot| slot.set(self.0));
+        }
+    }
+    let previous = TEST_LOCALE.with(|slot| slot.replace(Some(locale)));
+    let _guard = Restore(previous);
+    body()
 }
 
 /// 所有面向用户的文案键。命名规则：`<界面>.<元素>`，同一动作在不同入口共用一个键，
@@ -173,7 +210,6 @@ pub(crate) enum TextKey {
     StatusScanningFolder,
     StatusPaused,
     StatusNearest,
-    StatusBilinear,
     StatusLargeCache,
     // 边界选项
     BoundaryLastTitle,
@@ -389,7 +425,6 @@ pub(crate) const ALL_KEYS: &[TextKey] = &[
     TextKey::StatusScanningFolder,
     TextKey::StatusPaused,
     TextKey::StatusNearest,
-    TextKey::StatusBilinear,
     TextKey::StatusLargeCache,
     TextKey::BoundaryLastTitle,
     TextKey::BoundaryFirstTitle,
@@ -532,7 +567,7 @@ fn text(key: TextKey) -> (&'static str, &'static str) {
         K::MenuZoomOut => ("缩小", "Zoom Out"),
         K::MenuResetView => ("重置视图", "Reset View"),
         // 与「键盘和鼠标」设置页里的动作名同字，否则用户按菜单名去设置里找不到那一项。
-        K::MenuSampleNearest => ("切换取样", "Toggle sampling"),
+        K::MenuSampleNearest => ("像素格显示（不平滑）", "Crisp pixels (no smoothing)"),
         K::MenuMirror => ("水平镜像", "Flip Horizontal"),
         K::MenuRotateCw => ("顺时针旋转 90°", "Rotate right 90°"),
         K::MenuRotateCcw => ("逆时针旋转 90°", "Rotate left 90°"),
@@ -571,7 +606,7 @@ fn text(key: TextKey) -> (&'static str, &'static str) {
         K::SettingsLanguageEn => ("English", "English"),
         K::SettingsRememberWindow => ("记住窗口位置和大小", "Remember window position and size"),
         K::SettingsStartupNative => ("默认用原始像素 1:1", "Start at actual pixels 1:1"),
-        K::SettingsDefaultNearest => ("默认用最近邻取样", "Use nearest-neighbor sampling"),
+        K::SettingsDefaultNearest => ("放大时不平滑（保留像素格）", "Crisp pixels when zoomed in"),
         K::SettingsConfirmRecycle => ("移入回收站前确认", "Ask before moving to Recycle Bin"),
         K::SettingsInputButton => ("键盘和鼠标…", "Keyboard and mouse…"),
         K::SettingsAssociationsIntro => (
@@ -584,8 +619,10 @@ fn text(key: TextKey) -> (&'static str, &'static str) {
         K::SettingsAssociationUnknown => ("未知", "Unknown"),
         K::SettingsAssociationOther => ("其他应用", "Another app"),
         K::SettingsAssociationUs => ("Pixstride", "Pixstride"),
-        K::SettingsAssociationOpenWindows => ("在 Windows 设置中…", "Open Windows settings…"),
-        K::SettingsAssociationRefresh => ("重新查询", "Check again"),
+        K::SettingsAssociationOpenWindows => {
+            ("前往 Windows 设置设为默认…", "Open Windows Default apps…")
+        }
+        K::SettingsAssociationRefresh => ("刷新状态", "Refresh"),
         K::SettingsExplorerEntry => ("资源管理器右键「打开」", "Explorer right-click Open entry"),
         K::SettingsExplorerAdd => ("添加入口", "Add entry"),
         K::SettingsExplorerRemove => ("移除入口", "Remove entry"),
@@ -610,8 +647,7 @@ fn text(key: TextKey) -> (&'static str, &'static str) {
         K::StatusOpeningArchive => ("正在读取压缩包", "Reading archive"),
         K::StatusScanningFolder => ("正在读取文件夹", "Reading folder"),
         K::StatusPaused => ("已暂停", "Paused"),
-        K::StatusNearest => ("最近邻", "Nearest"),
-        K::StatusBilinear => ("双线性", "Bilinear"),
+        K::StatusNearest => ("像素格", "Crisp pixels"),
         K::StatusLargeCache => (
             "大图缓存：{0}；已用 {1}s；可切换图片或关闭窗口",
             "Large-image cache: {0}; {1}s elapsed; you can still switch images or close the window",
@@ -726,7 +762,7 @@ fn text(key: TextKey) -> (&'static str, &'static str) {
         K::ActionAnimation => ("暂停 / 继续播放", "Pause / resume playback"),
         K::ActionFramePrevious => ("上一帧", "Previous frame"),
         K::ActionFrameNext => ("下一帧", "Next frame"),
-        K::ActionSample => ("切换取样", "Toggle sampling"),
+        K::ActionSample => ("像素格显示（不平滑）", "Crisp pixels (no smoothing)"),
         K::BindingsFixedKey => ("固定快捷键", "a fixed shortcut"),
         K::BindingsTitle => ("快捷键与鼠标", "Keyboard shortcuts and mouse"),
         K::BindingsActionColumn => ("快捷键命令", "Action"),

@@ -3,15 +3,11 @@
 use anyhow::{Context, Result};
 use windows::Win32::{
     Foundation::{HINSTANCE, HWND, LPARAM},
-    Graphics::Gdi::{DEFAULT_CHARSET, LOGFONTW},
+    Graphics::Gdi::LOGFONTW,
     System::LibraryLoader::GetModuleHandleW,
-    UI::{
-        HiDpi::SystemParametersInfoForDpi,
-        WindowsAndMessaging::{
-            DLGPROC, DS_CENTER, DS_MODALFRAME, DS_SETFONT, DialogBoxIndirectParamW,
-            NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
-            WS_POPUP, WS_SYSMENU, WS_VISIBLE,
-        },
+    UI::WindowsAndMessaging::{
+        DLGPROC, DS_CENTER, DS_MODALFRAME, DS_SETFONT, DialogBoxIndirectParamW, WS_CAPTION,
+        WS_CHILD, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
     },
 };
 
@@ -52,21 +48,6 @@ impl DialogTemplate {
                 .chain([0]),
         );
         Self(words)
-    }
-
-    /// 给对话框本身补上 `WS_CLIPCHILDREN`。
-    ///
-    /// 为什么要有这一条：容器窗口整窗重画时（`InvalidateRect(dialog, None, TRUE)`）会用类背景刷
-    /// 擦一遍客户区。不带这一位，擦除范围**包含子窗口所占的那块**，而子窗口只有自己被标脏时
-    /// 才会重画——于是自绘的标签条先画好、再被父窗口的擦除刷掉，屏幕上只剩一片与底色相同的空白
-    /// （设置窗口实拍：五个标签一个字都不见，但控件矩形与命中都正常）。
-    /// 主窗口的画布反馈层此前是同一个病（提交 23f69cf），这条是那一处的对话框版本。
-    pub(super) fn clip_children(mut self) -> Self {
-        let bits = WS_CLIPCHILDREN.0;
-        // 模板头里 style 占第 7、8 个字（低 16 位、高 16 位），与 `with_font` 写入的顺序一致。
-        self.0[6] |= (bits & 0xFFFF) as u16;
-        self.0[7] |= ((bits >> 16) & 0xFFFF) as u16;
-        self
     }
 
     pub(super) fn add(&mut self, class: u16, id: u16, label: &str, rect: [u16; 4], style: u32) {
@@ -180,41 +161,9 @@ fn points_at_96_dpi(height: i32) -> u16 {
 }
 
 fn system_message_font() -> LOGFONTW {
-    let mut metrics = NONCLIENTMETRICSW {
-        cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: metrics 是同步调用的可写结构，大小与 cbSize 一致。取 96 DPI 逻辑字体，
-    // 由 User32 把模板中的点数换成目标窗口实际 DPI 下的像素，避免重复缩放。
-    let available = unsafe {
-        SystemParametersInfoForDpi(
-            SPI_GETNONCLIENTMETRICS.0,
-            metrics.cbSize,
-            Some(&mut metrics as *mut NONCLIENTMETRICSW as *mut std::ffi::c_void),
-            0,
-            96,
-        )
-    };
-    if available.is_ok()
-        && metrics.lfMessageFont.lfHeight != 0
-        && metrics.lfMessageFont.lfFaceName[0] != 0
-    {
-        return metrics.lfMessageFont;
-    }
-    let mut fallback = LOGFONTW {
-        lfHeight: -12,
-        lfWeight: 400,
-        lfCharSet: DEFAULT_CHARSET,
-        ..Default::default()
-    };
-    for (destination, unit) in fallback
-        .lfFaceName
-        .iter_mut()
-        .zip("Segoe UI".encode_utf16())
-    {
-        *destination = unit;
-    }
-    fallback
+    // 与自绘控件共用 `window::font::message_font(96)`，保证原生对话框模板和自绘文字字体面一致，
+    // 且由 User32 按窗口 DPI 换算点数，只缩放一次。
+    super::font::message_font(96)
 }
 
 #[cfg(test)]

@@ -1,192 +1,171 @@
 [English](settings.md) | [简体中文](../zh-CN/settings.md)
 
-<!-- doc-id: settings; revision: 1; status: active -->
+<!-- doc-id: settings; revision: 5; status: active -->
 
-# Settings window and canvas notice card
+# Settings window and canvas feedback layer
 
-This page describes the three surfaces rebuilt on 2026-12-13 to follow Snipaste's design: the settings
-window's shape and apply contract, the two forms a hint can take, and the card that sits on the canvas
-before an image is open. Palette choices, the text tables and the default-app lookup chain are in
-[the native viewer interface](viewer-ui.md). This page covers the shell only, and states the three
-things that were either not achievable or deliberately not done.
+This page describes Pixstride's native Settings dialog (three standard Win32 tabs) and the
+non-intrusive canvas feedback layer (clean empty launch, delayed loading progress bar, pause-only
+animation bar, and recoverable failure notices). Text tables, the manifest, unified system fonts,
+and the read-only default-app query chain are in [the native viewer interface](viewer-ui.md).
 
-## One window, one entry point
+## Entry point and dialog structure
 
-The 设置 item in the menu bar no longer carries a submenu. Clicking it, pressing `Alt+S`, or selecting
-it and pressing Enter all collapse into a single `WindowAction::OpenSettings` in `src/app.rs`; the
-project has no second settings window and no second shape of it. The window is a modal dialog titled
-Settings with only ✕ in its caption and no resize border.
+The Settings item in the menu bar opens a standard Win32 dropdown menu. Its first item opens the
+modal Settings dialog (`WindowAction::OpenSettings` in `src/app.rs`); hovering across the menu bar
+from File to Browse never triggers a modal popup. The dialog carries only ✕ in its caption and has
+no resize border.
 
-## What each of the five tabs owns
+The tab strip is a native `SysTabControl32`, so Windows draws the tab strip directly and screen
+readers receive standard `ROLE_SYSTEM_PAGETAB` semantics. Inside the tab display rectangle
+(`TCM_ADJUSTRECT`), a borderless `DS_CONTROL` child dialog (`page_host`) hosts the controls of the
+active tab and calls `EnableThemeDialogTexture(ETDT_ENABLE | ETDT_USETABTEXTURE)` so static labels,
+checkboxes, combo boxes, and etched horizontal dividers inherit the tab surface without grey
+rectangles.
+
+## What each of the three tabs owns
 
 | Tab | What it owns | Footer |
 | --- | --- | --- |
-| General 常规 | display language (system / 简体中文 / English), remember window position and size, settings file location | none |
-| Interface 界面 | app theme (system / light / dark / high contrast), accent swatch, nearest-neighbour sampling, checkerboard preview for transparency | none |
-| Browsing 浏览习惯 | start at actual pixels 1:1, ask before moving to the Recycle Bin, folder-edge behaviour as three radios (ask / loop / stay) | left: Keyboard and mouse… |
-| Default apps 默认应用 | which app opens each of the eleven supported extensions, other-or-unknown filter, confirm in Windows, add/remove the Explorer right-click Open entry | left: Confirm in Windows…; right: Check again |
-| About 关于 | version, build target and Windows internal build, repository, license | left: Open repository, Open-source license |
+| General 常规 | display language (`system` / 简体中文 / English), folder-edge behaviour (`ask` / `wrap` / `stay`) and Image info file-section default (`auto` / `collapsed` / `expanded`) as native `CBS_DROPDOWNLIST` comboboxes, four preference checkboxes (remember window position and size, open at actual pixels 1:1, crisp pixels when zoomed in without smoothing, ask before moving to the Recycle Bin), settings file path with inner horizontal padding and tail visible (`...\Pixstride\settings.ini`) and Open folder | left: Keyboard and mouse…; right: Restore defaults |
+| Default apps 默认应用 | concise Windows 11 system-settings guidance line, two-column native `SysListView32` (`Format` / `Opens with`, filling full client width) for all 11 supported extensions (cleaning raw legacy ProgIDs such as `jpegfile` to localized fallback names), other-or-unknown filter checkbox with right-aligned summary count, Explorer right-click Open entry (Add / Remove) | left: Open Windows Default apps…; right: Refresh |
+| About 关于 | version, license (`MIT OR Apache-2.0`), runtime environment (architecture and Windows internal build) | left: Open repository, Open-source license |
 
-One rule drives the layout: one decision per row, rows grouped, each group title sitting on its frame
-line. Label and value columns each form one vertical line, and the label column width comes from
-measuring that page's own labels. Browsing and Default apps have no label column because every row
-carries its own text; their values start at the group frame's inner edge. Switching tabs changes the
-window's size but not its position, so the top-left corner stays put.
+All controls are standard comctl32 v6 buttons, checkboxes, combo boxes, etched dividers, and list
+views with no `BS_OWNERDRAW` skinning, no nested group boxes, and no custom `ⓘ` tooltip buttons.
 
 ## Changes apply at once; there is no OK button
 
-The dialog has neither 确定 nor Apply. Theme, language, the four preference checkboxes and the three
-folder-edge radios write `settings.ini` the moment they change and repaint this window; closing it
-rolls nothing back. When a write fails the in-memory value stays unchanged too, so the screen never
-shows a setting that was never stored. Switching language is process-wide: the locale flips first,
-then every control is re-labelled in place — destroying and rebuilding the window would drop the tab
-order and the list scroll position.
+The dialog has neither OK nor Apply. Changing language, any preference checkbox, or either
+combobox (folder-edge behaviour or Image info file-section default) writes `settings.ini`
+immediately. Closing the dialog via Esc or the caption ✕
+(`IDCANCEL`) keeps every change already saved. If saving to disk fails, the in-memory preference
+remains unchanged, the control reverts to the persisted value, and a warning dialog (`MessageBoxW`)
+explains why the change was not saved. Switching language updates the process locale immediately,
+rebuilds DPI/locale fonts in place, and relabels every control, status line, and ListView column
+without destroying the dialog.
 
-Two ways out: Esc and the caption ✕. Both arrive as `IDCANCEL` and both keep everything already written.
+Clicking Open-source license opens a local license file when present near the executable; if none
+is found, a warning dialog informs the user of the `MIT OR Apache-2.0` license and repository
+location instead of silently doing nothing.
 
-Keyboard and mouse… is the one exception. It closes this dialog and lets the main loop open the input
-bindings dialog afterwards, because two nested modal layers would block the viewing itself.
+Keyboard and mouse… closes Settings first and lets the main loop open the separate input bindings
+dialog so two modal dialogs never stack on top of each other.
 
-## Window height follows the page
+## Window height follows the active tab
 
-Each tab lays out its own content, so height = natural content height plus the footer band. The five
-pages differ in height and the window grows and shrinks as you switch. Two limits apply and the
-smaller one wins:
+Each tab lays out its own controls at a fixed `SHEET_W` (452 DIP) and computes its natural height
+plus the footer band. Two upper bounds apply and the smaller one wins:
 
 1. The work area of the monitor holding the window: `MonitorFromWindow` with
    `MONITOR_DEFAULTTONEAREST`, then `GetMonitorInfoW` for `rcWork`, converted to DIP, minus the
-   measured caption and border, minus `MARGIN_DIP` (24 DIP).
-2. The absolute cap `MAX_SHEET_H_DIP` (720 DIP). Width works the same way, clamped between 480 and
-   720 DIP.
+   measured caption and border, minus `WORK_MARGIN` (20 DIP), floored at `MIN_CLIENT_H` (180 DIP)
+   so short work areas never fall back to the full cap.
+2. The absolute cap `MAX_SHEET_H` (640 DIP).
 
-The work area does not come from `SystemParametersInfoForDpi(SPI_GETWORKAREA)`. Measured on this
-machine (Windows 11 25H2) on 2026-12-13, that call returns FALSE with `GetLastError` 87, and
-`SystemParametersInfoW` fails the same way. A cap built on it would fall into the fallback branch on
-every pass, and the resizing would only look real.
+The work area does not come from `SystemParametersInfoForDpi(SPI_GETWORKAREA)`. Measured on
+Windows 11 25H2 on 2026-12-13, that call returns FALSE with `GetLastError` 87. When switching tabs:
 
-When no monitor can be resolved (invalid handle, or `GetMonitorInfoW` returning FALSE), or the work
-area converts to fewer than 200 DIP (untrustworthy values, swallowed by the non-client area), the
-absolute cap is used. Never full screen height: that produces a window whose bottom edge you cannot
-reach.
+* If the new height still fits inside `rcWork`, the top-left corner stays fixed (`SWP_NOMOVE`).
+* If the taller tab would extend past `rcWork`, the window shifts cleanly back inside `rcWork` so
+  footer buttons never leave the screen.
+* Under a tight work area, `Default apps` first shrinks its `SysListView32` down to `LIST_MIN_H`
+  (110 DIP). If any tab's content still exceeds the work-area budget, `page_host` enables vertical
+  scrolling (`WS_VSCROLL`, scrollbar and mouse wheel) while keeping the tab strip and footer pinned.
 
-On a small display or at high scaling, the work area converted to DIP is often below 720 to begin
-with, so the work area becomes the effective cap. Only one page gives ground when it overflows: the
-ownership list on Default apps shrinks, down to 96 DIP, and gains a scrollbar. The other four pages
-have no designated shrinkable control and keep their natural height rather than cutting text, and an
-overflow flag is recorded for the capture harness instead of a silent clip. Scaling is applied once,
-`px = dip * dpi / 96`, with `dpi` from `GetDpiForWindow`; the window first appears centred over the
-main window, and tab switches pass `SWP_NOMOVE`.
+Scaling is applied once (`px = dip * dpi / 96` using `GetDpiForWindow`).
 
-## Two forms of a hint
+## Settings file location and schema
 
-Body text says only what to do. The sentence that explains why moves into the hover hint on the `ⓘ`
-at the end of that row. The test is strict: a sentence moves only when it explains a reason (why the
-accent cannot be set here, why photos look coarse once the box is ticked); what a control governs
-stays in the body. Moved sentences keep their original wording and their existing i18n keys.
+The General tab displays `%LOCALAPPDATA%\Pixstride\settings.ini` in a read-only edit field next to
+Open folder, scrolling the view to the end so `...\Pixstride\settings.ini` stays visible while the
+full path remains selectable and copyable. If `LOCALAPPDATA` cannot be resolved, the entire
+settings-file section (divider, label, path box, and button) is hidden.
 
-Four rows carry an `ⓘ`: display language, settings file location, accent colour, and
-nearest-neighbour sampling.
-
-The mouse is not required. Tabbing to an `ⓘ`, or to any tab in the strip, fires `BN_SETFOCUS`, which
-calls `TTM_POPUP` and opens the hint. One tooltip control serves the whole window; `TTM_ADDTOOLW`
-registers with `TTF_IDISHWND | TTF_SUBCLASS` against each child's own handle, tip width is clamped
-between 360 DIP and the work area minus 40, and background and text use the system tooltip colours
-rather than an invented overlay palette. Each `ⓘ` is a 16 DIP owner-drawn button: a 1px ring and the
-letter `i`, drawn with `Ellipse` and `DrawTextW`, never an emoji or a symbol glyph.
-
-## Settings file location
-
-The field on the General tab shows the full path: `%LOCALAPPDATA%\Pixstride\settings.ini`. When
-`LOCALAPPDATA` cannot be resolved the field is left empty and Open containing folder is hidden with
-it; the program will not invent a path to show you. The button opens the folder that contains the
-file, not the file.
-
-Manual editing has one pitfall that was measured, not theorised: **boolean values must be lowercase
-`true` / `false`**. `True` and `False` match no read branch, so that setting silently falls back to its
-default, and neither the window nor the file tells you it was dropped. This was hit on 2026-12-12, and
-the `ⓘ` on that row says exactly this.
+Manual editing requires lowercase `true` / `false` for boolean keys; `True` or `False` does not
+match and silently falls back to the default. Legacy `theme=` keys written by older builds are
+silently ignored on read and omitted on save.
 
 | Key | Accepted values | Default |
 | --- | --- | --- |
 | `remember_window`, `startup_native_pixels`, `nearest_sampling`, `confirm_recycle`, `sort_reverse` | `true` / `false` | `true`, then `false` for the other four |
-| `theme` | `system`, `light`, `dark`, `contrast` | `system` |
 | `language` | `system`, `zh-CN`, `en` | `system` |
 | `boundary` | `ask`, `wrap`, `stay` | `ask` |
+| `info_file_default` | `auto`, `collapsed`, `expanded` | `auto` |
 | `sort` | `name`, `modified`, `size`, `extension` | `name` |
 
-An unrecognised value falls back to its default instead of keeping the broken literal. Saving rewrites
-the whole table: comment lines and extra keys you added by hand do not survive, so keep annotated notes
-in a separate copy.
+Unrecognised values fall back to their defaults. Saving rewrites the whole file, so manual comment
+lines or extra keys do not persist.
 
 ## Restore defaults
 
-The Restore defaults button exists on the General, Interface and Browsing tabs only. Pressing it asks
-for confirmation first, then writes this program's preference keys back to their defaults and applies
-them at once. Default apps and About have no such button: the first is decided by Windows and this
-window only ever queries it, and the second is a list of build-time and system facts. Neither page has
-a persisted key that could be restored.
+Restore defaults appears on the General tab only. Clicking it opens a native `TaskDialogIndirect`
+confirmation with `No` as the default button and lists the seven keys it resets (`language`,
+`remember_window`, `startup_native_pixels`, `nearest_sampling`, `confirm_recycle`, `boundary`,
+`info_file_default`).
+Confirmed resets write to disk first and then update the UI; sort order stays untouched. Default
+apps and About have no persisted application preferences to reset.
 
-## The card on the canvas when nothing is open
+## Background default-app probe lifecycle
 
-An empty canvas is not a white field and not a bare "no image" label. The card answers two questions:
-why there is no picture now, and where to click next.
+Opening Settings or re-activating the Default apps tab runs the read-only association query on a
+worker thread carrying a monotonic generation number. Results are delivered through a lock-guarded
+mailbox that rejects stale generations (so an older slow probe can never overwrite a newer probe)
+and detaches before `WM_DESTROY`. If thread creation fails, the status updates immediately to an
+error notice instead of staying on Checking…. While a probe is in flight, a 500 ms fallback timer
+drains the mailbox in case `PostMessageW` fails and stops as soon as results arrive or the dialog
+closes.
 
-* Nothing opened yet: heading 打开一张图片 (Open an image), body "You can also open ZIP or CBZ comic
-  archives."
-* The current folder has nothing browsable: heading changes to "No browsable images in this folder."
-  and the primary button becomes Open another file…
-* Heading and body share one font size; the hierarchy comes from weight 600, not from a larger title,
-  and all text is left aligned.
-* Both buttons are measured from their own text and sit in the bottom-right corner, the primary one
-  (`BS_DEFPUSHBUTTON`) farthest right, with Recent folders… to its left.
-* Card width is the measured natural width of the content, clamped between 240 and 420 DIP. The
-  available space comes from the main window's client area minus 18 DIP at the sides and 17 DIP
-  top and bottom, not from the monitor.
+## Canvas feedback layer
 
-**The card does not take keyboard focus.** This layer calls neither `SetForegroundWindow` nor
-`SetFocus`: the card is created invisible, shown with `ShowWindow(SW_SHOWNA)` once its children exist,
-and every move passes `SWP_NOACTIVATE`. Its buttons carry `WS_TABSTOP` so they are reachable, but focus
-stays where it was when the card appears — viewing a picture from another application does not pull the
-foreground back. The other hard rule is that an empty-state card may never appear over a picture:
-`desired_kind` checks both whether the canvas already has pixels and the notice kind, so a main-loop
-miscount cannot put "Open an image" on top of the user's photo, and
-`empty_state_never_shows_with_image` pins that.
+The canvas feedback layer (`src/window/notice.rs`, driven by `src/app.rs::desired_feedback`) uses
+native child windows (`STATIC`, `BUTTON`, `msctls_progress32`) placed in the bottom-left corner.
+Under standard themes, the floating overlay uses a darkroom charcoal HUD surface calibrated to the
+`#262626`/`#2E2E2E` checkerboard (rounded charcoal backing, high-contrast light ink, a single calm
+primary accent action, and a 3 DIP semantic left accent strip on alerts) rather than a bright grey
+box over the dark viewport; under Windows High Contrast it reverts completely to system colours,
+square borders, and standard native buttons. The layer follows four strict rules:
 
-## What was not achievable, and what was not attempted
+1. **Clean empty launch**: Opening Pixstride with no image shows only the dark-grey checkerboard
+   canvas (`src/checker.rs`). There is no centred white panel or empty-state notice card.
+2. **Delayed non-blocking loading progress (`400 ms` / `LOADING_NOTICE_DELAY`)**: Fast image decodes
+   and cache hits produce no popup. Only when an image decode, archive open, folder scan, or
+   large-image cache build remains in flight for at least `400 ms` does a compact bottom-left
+   progress notice appear (`PBS_MARQUEE` while indeterminate, determinate range when row/tile counts
+   are known). Switching images is never blocked during loading: requesting another image cancels the
+   older generation, keeps the previous presented frame visible while waiting, updates the window
+   title, and updates the progress notice in place (preserving the card `HWND` across width and
+   marquee/counted transitions) if already visible. Archive pages after the first show the archive
+   page status and real member name rather than temporary extracted filenames. Any failure clears
+   the loading wait immediately so the progress bar never appears after an error.
+3. **Pause-only animation bar**: Animated GIF, WebP, and APNG playback displays no persistent
+   control bar while playing. When the user pauses playback (via Space or frame stepping), both the
+   title bar and a compact native bar (`Previous frame` / `Resume` / `Next frame`) reflect the
+   paused state and disappear immediately upon resuming. Mouse-clicking a playback-bar button returns
+   keyboard focus to the canvas so Space resumes immediately, while Tab still lets keyboard users
+   focus and operate notice buttons.
+4. **Recoverable failure notices and zero focus stealing**: Recoverable load, scan, and archive
+   failures show a dismissible bottom-left notice carrying a monotonic occurrence token, so
+   dismissing one failure never hides a later independent occurrence of the same error. Notices
+   clear automatically when the user switches images, opens another file, or presents a new image.
+   (Clipboard copy errors continue to report through modal `show_error`.) Every notice window is
+   created hidden, revealed with `ShowWindow(SW_SHOWNA)`, and moved with `SWP_NOACTIVATE`; it never
+   calls `SetForegroundWindow` or steals focus when appearing.
 
-**The keyboard and mouse editor is still a separate dialog.** Snipaste gives it a sixth tab; this
-window does not. `src/window/input_bindings.rs` captures its own keystrokes and carries its own
-button that writes the factory key set back, so folding it in means rewriting it as a child dialog —
-a second refactor, unrelated to the three surfaces named for this round. Its entry is the
-Keyboard and mouse… button in the Browsing footer. For the same reason there are no nested second-level
-tabs: each page holds three or four groups, and inventing a deeper tab strip would be decoration.
+## Intentional boundaries
 
-**Two surfaces stay light in the dark theme**: a combo box in its closed state, and the main window's
-menu bar. This is a native limit, measured on this machine (Windows 11 25H2) on 2026-12-13. A
-`CBS_DROPDOWNLIST` combo box draws its display area through the UxTheme ComboBox class, which has no
-dark variant; `SetWindowTheme("DarkMode_Explorer")` reaches the opened list only. For the menu, all
-three routes failed: `SetPreferredAppMode` (a private uxtheme export taken by ordinal 135, with no
-public name) returns success and the trace shows the previous mode being replaced, yet the menu bar and
-popups stay white on dark text; applying `DarkMode_Explorer` to the `#32768` popup window produces no
-visible change; applying `DarkMode_Apps` to the top-level window lightens only the menu text while the
-background stays white, which reads worse, and that call was reverted. The remaining option is to own
-the drawing of the whole menu bar and every combo box, which moves theme response, DPI, screen-reader
-behaviour and high contrast onto this project. Both surfaces are dark text on a light field, so they
-stay legible, and this round keeps the native appearance.
+**Keyboard and mouse remains a separate modal dialog.** `src/window/input_bindings.rs` manages its
+own key-capture flow and conflict checks; it opens from the General tab footer (and the Settings
+dropdown) rather than nesting inside a tab page.
 
-**The tab strip is owner-drawn buttons, not a property sheet tab control.** Each tab is a `BUTTON`
-with `BS_OWNERDRAW`. It sends `BN_CLICKED` on click, and the system button still provides Tab, Enter,
-Space and the focus rectangle, so a screen reader can read each tab name out loud — but it announces
-five buttons, not tabs, because they are not `ROLE_SYSTEM_PAGETAB`. Left and right arrows and
-Home/End are handled by this window in `WM_KEYDOWN`, and they stop at the ends instead of wrapping: in
-a modal dialog, wrapping makes the user think the key did nothing. `SysTabControl32` was not chosen
-because it cannot draw a dark strip in a dark dialog — the same class of limit this repository already
-measured for combo boxes — and because the probe run for it returned an all-black `PrintWindow` capture
-in three of four theme and style combinations, which cannot separate "actually light" from "not drawn
-at all"; the decision does not rest on data that was never obtained. Owner draw buys a strip that is
-controllable and pixel-verifiable in both themes, and the accessibility wording above is its price.
+**No custom Win32 dark mode.** Measurements on Windows 11 25H2 (2026-12-13) showed that standard
+Win32 controls (`CBS_DROPDOWNLIST` closed face, top-level `HMENU` menu bar, and `SysTabControl32`)
+have no public dark-mode rendering path in UxTheme. Partial owner-draw skinning leaves mixed light
+and dark seams across dialogs, dropdowns, and scrollbars. Keeping the UI on standard native
+comctl32 v6 controls avoids mixed seams, preserves native screen-reader roles and keyboard cues, and
+lets Windows High Contrast schemes work directly.
 
 ## Related documents
 
-* [Native viewer interface](viewer-ui.md): palette, text tables, default-app query chain, capture path.
+* [Native viewer interface](viewer-ui.md): manifest, system colours, text tables, default-app query chain, capture path.
 * [Terminology](../TERMINOLOGY.md): the names these documents use consistently.
