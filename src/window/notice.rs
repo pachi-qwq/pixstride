@@ -155,7 +155,7 @@ pub(crate) struct Notices {
     card: HWND,
     items: Vec<(u32, HWND, Role, bool)>,
     plan: Option<Plan>,
-    painted: Option<(u32, u32, u32, bool)>,
+    painted: Option<(u32, u32, u32, bool, Option<String>)>,
     fonts: Fonts,
     dismissed: Option<DismissKey>,
     details_open: bool,
@@ -1821,8 +1821,11 @@ impl Notices {
             return;
         };
         let fingerprint = self.appearance_fingerprint();
+        // 指纹里带面名字符串，整体不再 `Copy`：原地更新分支只要那个高对比度位，
+        // 先取出来，别把整个指纹移动掉。
+        let high_contrast = fingerprint.3;
         let full_rebuild_needed = self.card.is_invalid()
-            || self.painted != Some(fingerprint)
+            || self.painted.as_ref() != Some(&fingerprint)
             || fonts_stale
             || self.plan.as_ref().map(|old| old.kind) != Some(plan.kind);
         if full_rebuild_needed {
@@ -1830,7 +1833,7 @@ impl Notices {
                 eprintln!("画布反馈层重建失败：{error:#}");
                 self.teardown();
             }
-        } else if let Err(error) = self.update_in_place(&plan, dpi, fingerprint.3) {
+        } else if let Err(error) = self.update_in_place(&plan, dpi, high_contrast) {
             eprintln!("画布反馈层原地更新失败：{error:#}");
             if let Err(rebuild_error) = self.rebuild(owner, &plan, dpi, fingerprint) {
                 eprintln!("画布反馈层回退重建失败：{rebuild_error:#}");
@@ -1839,7 +1842,12 @@ impl Notices {
         }
     }
 
-    fn appearance_fingerprint(&self) -> (u32, u32, u32, bool) {
+    /// 卡片「长什么样」的指纹。任一项变了就整体重建，而不是试图原地换字体。
+    ///
+    /// 界面字体面名也在里面：卡片的宽高、按钮文案宽度和行高都是按当时的字体量出来的，
+    /// 换面之后只改文字不改几何，就会出现字被裁或留一大块空白。把它放进指纹，
+    /// 「设置里换了字体」与「系统改了字体」就共用同一条重建通路，不需要另设通知。
+    fn appearance_fingerprint(&self) -> (u32, u32, u32, bool, Option<String>) {
         // SAFETY: 读取当前系统配色表与高对比度开关，切换高对比度或主题色时触发卡片重建。
         unsafe {
             (
@@ -1847,6 +1855,7 @@ impl Notices {
                 GetSysColor(COLOR_WINDOWTEXT),
                 GetSysColor(COLOR_3DSHADOW),
                 font::high_contrast_active(),
+                font::ui_face(),
             )
         }
     }
@@ -1878,7 +1887,7 @@ impl Notices {
         owner: HWND,
         plan: &Plan,
         dpi: u32,
-        fingerprint: (u32, u32, u32, bool),
+        fingerprint: (u32, u32, u32, bool, Option<String>),
     ) -> Result<()> {
         self.teardown();
         ensure_card_class()?;
@@ -2174,6 +2183,10 @@ fn apply_counts(hwnd: HWND, placed: &Placed, high_contrast: bool) {
 struct Fonts {
     dpi: u32,
     locale: Option<crate::i18n::Locale>,
+    /// 建这批字体时生效的界面字体面名（`None` = 系统消息字体）。
+    /// 必须进缓存键：只比 dpi 与 locale 的话，用户在设置里换字体后这里会判定「不用重建」，
+    /// 卡片继续用旧面画，而 `body_line`/`heading_line` 两个行高也停留在旧字体的度量上。
+    face: Option<String>,
     message: Option<FontSet>,
     body_line: i32,
     heading_line: i32,
@@ -2183,7 +2196,12 @@ impl Fonts {
     fn ensure(&mut self, dpi: u32) {
         let dpi = dpi.max(96);
         let locale = crate::i18n::current_locale();
-        if self.dpi == dpi && self.locale == Some(locale) && self.message.is_some() {
+        let face = font::ui_face();
+        if self.dpi == dpi
+            && self.locale == Some(locale)
+            && self.face == face
+            && self.message.is_some()
+        {
             return;
         }
         self.clear();
@@ -2193,6 +2211,7 @@ impl Fonts {
         self.message = Some(set);
         self.dpi = dpi;
         self.locale = Some(locale);
+        self.face = face;
     }
 
     fn font_for(&self, role: Role) -> HFONT {

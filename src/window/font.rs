@@ -11,26 +11,40 @@
 //!   由 User32 按窗口 DPI 缩放一次；其余窗口与自绘代码直接按窗口 DPI 调用 [`create_message_font`]
 //!   或 [`FontSet`]，两边同源且各自只缩放一次。
 //!
+//! # 界面字体面名
+//!
+//! 用户可以不用系统消息字体，改用本机装着的任意字体（含只登记在 `HKCU` 的每用户字体，
+//! 如 `LXGW WenKai Screen`）。偏好落盘为 `settings.ini` 的 `ui_font`，运行期收在本文件的
+//! [`UI_FACE`] 一处，由 [`message_font`] 在生成字体定义时替换面名——字高、字重、字符集仍取
+//! 系统值，所以换面不会把字号换掉。字体被卸载时 [`ui_face_for`] 判不过，无声回落系统字体。
+//!
 //! # 字体平滑
 //!
-//! 当 Windows 系统开启字体平滑（`SPI_GETFONTSMOOTHING`）时，完整保留 `lfMessageFont.lfQuality`；
-//! 仅当系统关闭平滑或系统度量读取失败走兜底字体时，回落到 `DEFAULT_QUALITY`。
+//! 系统关闭字体平滑（`SPI_GETFONTSMOOTHING`）时一律回落 `DEFAULT_QUALITY`，不擅自替用户开启；
+//! 其余情况原样保留系统报的 `lfMessageFont.lfQuality`。
+//!
+//! 这里**刻意不去动质量档**。曾按「经典 ClearType 的整像素吸附是锯齿主因」这一判断试过
+//! `CLEARTYPE_NATURAL_QUALITY`，本机（4K 175%）实测把它与经典档各画一遍逐像素对比：
+//! `Segoe UI` 与 `LXGW WenKai Screen` 两支字体下，过渡灰像素数与墨量**完全相同**，
+//! 只有拉丁串宽多了 2 像素；暗底白字那组也一样（彩边像素 899 对 898）。
+//! 也就是说换档没有取消任何锯齿，反而让自绘文字与原生对话框模板量到的字宽不再一致。
+//! 结论与原始证据记在决策台账 `UIF-QUALITY-NATURAL`，别照抄「换自然字距能治锯齿」这个说法。
 //!
 //! # 线程归属
 //!
 //! 只查询系统度量与本线程创建的字体对象。返回的 `HFONT` 由调用方（或 [`FontSet`]）删除，
 //! 与本仓库既有惯例一致。
 
-use std::ffi::c_void;
+use std::{ffi::c_void, sync::Mutex};
 
 use windows::{
     Win32::{
         Foundation::{COLORREF, HWND, LPARAM, RECT, SIZE, WPARAM},
         Graphics::Gdi::{
             COLOR_BTNFACE, COLOR_WINDOW, COLOR_WINDOWTEXT, CreateFontIndirectW, DEFAULT_CHARSET,
-            DEFAULT_QUALITY, DeleteObject, GetDC, GetSysColor, GetTextExtentPoint32W,
-            GetTextMetricsW, HDC, HFONT, HGDIOBJ, InvalidateRect, LOGFONTW, ReleaseDC,
-            SelectObject, TEXTMETRICW,
+            DEFAULT_QUALITY, DeleteObject, EnumFontFamiliesExW, GetDC, GetSysColor,
+            GetTextExtentPoint32W, GetTextMetricsW, HDC, HFONT, HGDIOBJ, InvalidateRect, LOGFONTW,
+            ReleaseDC, SYMBOL_CHARSET, SelectObject, TEXTMETRICW,
         },
         UI::{
             Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
@@ -46,26 +60,234 @@ use windows::{
     core::BOOL,
 };
 
+/// `lfPitchAndFamily` 高半字节的「符号族」标记。`windows` 0.62 没有导出 `FF_SYMBOL`
+/// （只给了 `FF_DONTCARE`），这里按 Win32 文档的值写成具名常量，不参与别处计算。
+const FF_SYMBOL_FAMILY: u8 = 0xC0;
+
+/// 界面字体面名偏好本身。`None` 表示跟随系统消息字体。
+///
+/// 归一化规则（哪些写法算「没有偏好」）收在这一个类型里，而不是散在读写两头：进程级存储
+/// [`UI_FACE`] 只是拿着它，规则可以脱离全局量在单测里逐条判，用例不必去动那个别的线程也要读的全局量。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FacePreference(Option<String>);
+
+impl FacePreference {
+    /// 把一种写法收成内部值。`None`、空白串与 `settings::SYSTEM_FACE` 都算「跟随系统」。
+    /// 这里也 trim 一次：正常来源是 `settings::sanitize_face`（已经裁过），但这个类型的契约是
+    /// 「任何说法都归同一档」，不该靠调用侧守。面名本身的大小写保留——界面要回显用户那一份写法，
+    /// 比较时再按不区分大小写走 `face_in_catalog`。
+    pub(crate) fn from_setting(face: Option<&str>) -> Self {
+        let Some(face) = face.map(str::trim) else {
+            return Self(None);
+        };
+        if face.is_empty() || face == crate::settings::SYSTEM_FACE {
+            Self(None)
+        } else {
+            Self(Some(face.to_string()))
+        }
+    }
+
+    pub(crate) fn get(&self) -> Option<String> {
+        self.0.clone()
+    }
+}
+
+/// 界面字体面名的进程级偏好。
+///
+/// 形状照 `i18n::CURRENT_LOCALE`：启动读盘与设置页改动都落到这一处，避免「设置里选了某个面、
+/// 另一处又按盘上的原始值解释」这种两套口径。字体定义只能从 [`message_font`] 出，
+/// 所以这一个静态量就足以让全部窗口（含原生对话框模板）一起跟上。
+/// 单测不许直接写它——见 [`FacePreference`] 的分工，与本文件 `with_ui_face` 提供的本线程覆盖。
+static UI_FACE: Mutex<FacePreference> = Mutex::new(FacePreference(None));
+
 /// 半粗字重（主要标题）。注意 `Segoe UI` 与 `Microsoft YaHei UI` 在 GDI 下会把 600 映射到 700
 /// 粗体，因此只用于顶层标题，不要大面积套在次级分组和正文字段上。
 pub(crate) const WEIGHT_SEMIBOLD: i32 = 600;
 /// 常规字重。
 pub(crate) const WEIGHT_REGULAR: i32 = 400;
 
-/// 该 DPI 下的系统消息字体定义。
+/// 该 DPI 下的界面字体定义：系统消息字体的度量，加上本进程选定的字体面名。
 ///
-/// 忠实沿用 `SPI_GETNONCLIENTMETRICS.lfMessageFont` 的面名、字高、字重、斜体与字符集；
-/// 系统开启字体平滑时保留其真实 `lfQuality`，仅在系统关闭平滑或取不到系统度量时回落为
-/// `DEFAULT_QUALITY`。`dpi` 以 96 为下限，取不到系统度量时走 [`fallback_font`]。
+/// 字高、字重、斜体、字符集一律忠实沿用 `SPI_GETNONCLIENTMETRICS.lfMessageFont`；只有面名
+/// 允许被用户偏好替换（[`set_ui_face`]，未设置时与改动前逐字节相同）。
+/// 质量档同样跟随系统：关掉平滑时回落 `DEFAULT_QUALITY`，绝不擅自开启。
 pub(crate) fn message_font(dpi: u32) -> LOGFONTW {
     let dpi = dpi.max(96);
-    let Some(mut font) = metrics_font_at(dpi) else {
-        return fallback_font(dpi);
+    let Some(system) = metrics_font_at(dpi) else {
+        let mut font = fallback_font(dpi);
+        if let Some(face) = ui_face() {
+            font = with_face(&font, &face);
+        }
+        return font;
     };
+    let mut font = system;
     if !font_smoothing_enabled() {
         font.lfQuality = DEFAULT_QUALITY;
     }
+    if let Some(face) = ui_face() {
+        font = with_face(&font, &face);
+    }
     font
+}
+
+/// 纯函数：换掉面名，其余字段一个都不动。
+///
+/// 面名按 `lfFaceName` 的容量（`[u16; 32]`，含结尾 NUL 即 31 个码元）裁断；裁断处落在代理对
+/// 中间时丢掉那个高位代理，免得塞进一个 `U+FFFD` 变成谁也匹配不上的假面名。
+pub(crate) fn with_face(base: &LOGFONTW, face: &str) -> LOGFONTW {
+    let units: Vec<u16> = face.encode_utf16().take(31).collect();
+    let mut end = units.len();
+    if end > 0 && (units[end - 1] & 0xFC00) == 0xD800 {
+        end -= 1;
+    }
+    let mut font = *base;
+    font.lfFaceName = [0; 32];
+    font.lfFaceName[..end].copy_from_slice(&units[..end]);
+    font
+}
+
+/// 设定界面字体面名偏好。传 `None`、空串或 `settings::SYSTEM_FACE` 都是「跟随系统」。
+///
+/// 这里**不判可用性**：可用性由 [`ui_face_for`] 在生效前对着系统枚举表判一次。设置窗口改动后
+/// 调用本函数，已建好的窗口靠各自的字体重建通路（`rebuild_fonts` / `WM_SETTINGCHANGE`）跟上。
+pub(crate) fn set_ui_face(face: Option<&str>) {
+    set_ui_face_from(FacePreference::from_setting(face));
+}
+
+fn set_ui_face_from(preference: FacePreference) {
+    if let Ok(mut slot) = UI_FACE.lock() {
+        *slot = preference;
+    }
+}
+
+/// 当前进程的面名偏好（`None` = 跟随系统）。锁被毒化时按「没有偏好」处理，绝不在画字路径上崩。
+///
+/// 先查本线程的用例覆盖值：`UI_FACE` 是进程级全局量，用例是多线程跑的，
+/// 谁在里面改一次就会污染同一批里断言系统面名的其它用例。形状照 `i18n::current_locale`。
+pub(crate) fn ui_face() -> Option<String> {
+    if let Some(override_value) = test_face_override() {
+        return override_value;
+    }
+    // 锁被毒化时按「跟随系统」处理：画字路径上宁可退回系统字体，也不 panic。
+    match UI_FACE.lock() {
+        Ok(slot) => slot.get(),
+        Err(_) => None,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// 外层 `Option` 区分两件事：`None` = 这条线程没设覆盖，`Some(None)` = 覆盖成「跟随系统」。
+    /// 用 `RefCell` 而不是 `Cell`：里面装着 `String`，不是 `Copy`。
+    static TEST_UI_FACE: std::cell::RefCell<Option<Option<String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// 用例侧的本线程覆盖值。生产构建里恒为 `None`，因此这条分支不参与发布路径。
+#[cfg(test)]
+fn test_face_override() -> Option<Option<String>> {
+    TEST_UI_FACE.with(|slot| slot.borrow().clone())
+}
+
+#[cfg(not(test))]
+fn test_face_override() -> Option<Option<String>> {
+    None
+}
+
+/// 在本线程临时把面名偏好换成 `face`（`None` = 跟随系统），闭包返回后原样恢复。仅用例使用。
+#[cfg(test)]
+pub(crate) fn with_ui_face<R>(face: Option<&str>, run: impl FnOnce() -> R) -> R {
+    let outer = TEST_UI_FACE.with(|slot| slot.replace(Some(face.map(str::to_string))));
+    let value = run();
+    TEST_UI_FACE.with(|slot| slot.replace(outer));
+    value
+}
+
+/// 把盘上的 `ui_font` 收成能直接生效的面名：跟随系统或本机确实装着这个字体时回 `Some`，
+/// 字体已被卸载时回 `None`（于是 [`message_font`] 沿用系统消息字体）。
+/// 用户卸载字体之后程序不该弹窗、不该报错、更不该起不来。
+pub(crate) fn ui_face_for(preferred: &str) -> Option<String> {
+    face_in_catalog(&installed_ui_faces(), preferred)
+}
+
+/// 纯函数版本：在给定的一份字体族表里找 `preferred`，按不区分大小写比（Windows 的面名本就
+/// 不区分大小写，`Segoe UI` 与 `segoe ui` 是同一支）。跟随系统或表里没有都回 `None`。
+/// 设置窗口用开框时枚举好的那份表判，避免每改一次就重跑整张表。
+pub(crate) fn face_in_catalog(catalog: &[String], preferred: &str) -> Option<String> {
+    if preferred == crate::settings::SYSTEM_FACE {
+        return None;
+    }
+    let wanted = preferred.to_lowercase();
+    catalog
+        .iter()
+        .find(|face| face.to_lowercase() == wanted)
+        .cloned()
+}
+
+/// 本机可枚举的字体族名，取自 `EnumFontFamiliesExW`。系统级与**每用户安装的字体都会出现**
+/// （本机 `LXGW WenKai Screen` 等 8 支就登记在 `HKCU\...\Fonts`）。
+///
+/// 过滤掉两类不该进「界面字体」下拉的：`@` 前缀的竖排专用面，以及符号族（`Wingdings` 那一类）。
+/// 返回顺序按不区分大小写的面名排，同一面名的多种大小写写法收成一条。
+pub(crate) fn installed_ui_faces() -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    // SAFETY: GetDC(None) 取屏幕 DC 只用于枚举，随即归还；found 是本函数的局部量，
+    // 其可变指针作为 LPARAM 传给回调，回调在 EnumFontFamiliesExW 返回前不再被别处引用。
+    unsafe {
+        let dc = GetDC(None);
+        if dc.0.is_null() {
+            return Vec::new();
+        }
+        let base = LOGFONTW {
+            lfCharSet: DEFAULT_CHARSET,
+            ..Default::default()
+        };
+        EnumFontFamiliesExW(
+            dc,
+            &raw const base,
+            Some(collect_face),
+            LPARAM(&raw mut found as *mut c_void as isize),
+            0,
+        );
+        ReleaseDC(None, dc);
+    }
+    let mut seen: Vec<String> = Vec::with_capacity(found.len());
+    for face in found {
+        if !seen.iter().any(|kept| kept.eq_ignore_ascii_case(&face)) {
+            seen.push(face);
+        }
+    }
+    seen.sort_by_key(|face| face.to_lowercase());
+    seen
+}
+
+/// `EnumFontFamiliesExW` 的回调。第一个参数指向 `ENUMLOGFONTEXDW` 的开头，而该结构的第一个
+/// 字段就是 `LOGFONTW`，所以按 `LOGFONTW` 读 `lfFaceName` 是合法偏移，不是猜内存布局。
+/// 返回 1 表示继续枚举，返回 0 会让 GDI 提前停下——这里永远继续，收不收这一支由过滤决定。
+unsafe extern "system" fn collect_face(
+    logfont: *const LOGFONTW,
+    _metrics: *const TEXTMETRICW,
+    _font_type: u32,
+    lparam: LPARAM,
+) -> i32 {
+    if logfont.is_null() {
+        return 1;
+    }
+    // SAFETY: 调用方保证 logfont 在本次回调期间有效，lparam 由 installed_ui_faces 传入
+    // 且指向它自己持有的 Vec。
+    unsafe {
+        let descriptor = &*logfont;
+        let face = face_name(descriptor);
+        let vertical = face.starts_with('@');
+        let symbol = descriptor.lfCharSet == SYMBOL_CHARSET
+            || (descriptor.lfPitchAndFamily & 0xF0) == FF_SYMBOL_FAMILY;
+        if !face.is_empty() && !vertical && !symbol {
+            if let Some(sink) = (lparam.0 as *mut Vec<String>).as_mut() {
+                sink.push(face);
+            }
+        }
+    }
+    1
 }
 
 /// 查询 Windows 是否启用了系统字体平滑（`SPI_GETFONTSMOOTHING`）。
@@ -370,8 +592,7 @@ pub(crate) fn font_descriptor(font: HFONT) -> Option<LOGFONTW> {
     (read == std::mem::size_of::<LOGFONTW>() as i32).then_some(descriptor)
 }
 
-/// 把 LOGFONTW 的面名取出来（截到第一个 0）。
-#[cfg(test)]
+/// 把 LOGFONTW 的面名取出来（截到第一个 0）。字体枚举回调与用例都走这一条，不留两套读法。
 pub(crate) fn face_name(descriptor: &LOGFONTW) -> String {
     let end = descriptor
         .lfFaceName
@@ -721,5 +942,230 @@ mod tests {
             before.bottom,
             after.bottom
         );
+    }
+
+    /// 枚举必须给出**能直接填进 `lfFaceName` 的那一套名字**，并且把两类不该出现在界面字体里的
+    /// 条目挡掉：竖排专用面（`@` 前缀）与符号族。判据只用必然成立的性质，不依赖本机装了哪
+    /// 几支第三方字体——那会让换机就跑红。
+    #[test]
+    fn installed_faces_are_filtered_and_sorted() {
+        let faces = installed_ui_faces();
+        assert!(
+            faces.len() > 10,
+            "枚举几乎不可能只回 {} 条，怀疑调用失败被吞了",
+            faces.len()
+        );
+        assert!(
+            faces
+                .iter()
+                .any(|face| face.eq_ignore_ascii_case("Segoe UI")),
+            "系统必然装着 Segoe UI，枚举里却没有它"
+        );
+        for face in &faces {
+            assert!(!face.starts_with('@'), "竖排面 {face:?} 不该进界面字体列表");
+            assert!(!face.is_empty(), "枚举不该交回空面名");
+            assert!(
+                face.encode_utf16().count() <= 31,
+                "面名 {face:?} 超过 lfFaceName 容量，填回去会被截断"
+            );
+        }
+        let lowered: Vec<String> = faces.iter().map(|face| face.to_lowercase()).collect();
+        let mut pairs = lowered.windows(2);
+        assert!(
+            pairs.all(|pair| pair[0] <= pair[1]),
+            "列表没有按不区分大小写排好，下拉里会乱序"
+        );
+        let mut deduped = lowered.clone();
+        deduped.dedup();
+        assert_eq!(
+            deduped.len(),
+            lowered.len(),
+            "同一面名出现了两次以上，下拉里会有重复条目"
+        );
+    }
+
+    /// 面名比对必须不区分大小写（Windows 的面名本就如此），且 `system` 必须被当成「没有偏好」。
+    #[test]
+    fn catalog_lookup_is_case_insensitive_and_system_means_none() {
+        let catalog = vec!["Segoe UI".to_string(), "LXGW WenKai Screen".to_string()];
+        assert_eq!(
+            face_in_catalog(&catalog, crate::settings::SYSTEM_FACE).as_deref(),
+            None,
+            "跟随系统不该被当成一个真实面名"
+        );
+        assert_eq!(
+            face_in_catalog(&catalog, "segoe ui").as_deref(),
+            Some("Segoe UI"),
+            "小写写法应当命中同一支字体"
+        );
+        assert_eq!(
+            face_in_catalog(&catalog, "LXGW WenKai GB Screen").as_deref(),
+            None,
+            "表里没有的面名必须判为不可用，而不是原样返回"
+        );
+    }
+
+    /// 换面只许动面名：字高、字重、字符集、质量档全部保持系统值——否则用户在设置里换字体
+    /// 会连带把字号也换掉。
+    #[test]
+    fn with_face_replaces_only_the_face_name() {
+        let base = message_font(144);
+        let swapped = with_face(&base, "LXGW WenKai Screen");
+        assert_eq!(face_name(&swapped), "LXGW WenKai Screen");
+        assert_eq!(swapped.lfHeight, base.lfHeight, "换面不该改字高");
+        assert_eq!(swapped.lfWeight, base.lfWeight, "换面不该改字重");
+        assert_eq!(swapped.lfCharSet, base.lfCharSet, "换面不该改字符集");
+        assert_eq!(swapped.lfQuality, base.lfQuality, "换面不该改质量档");
+        assert_eq!(
+            face_name(&base),
+            face_name(&message_font(144)),
+            "原定义不该被改到"
+        );
+    }
+
+    /// 面名超过 `lfFaceName` 容量时按 UTF-16 码元裁断，且不得留下半个代理对。
+    #[test]
+    fn with_face_truncates_a_name_that_does_not_fit() {
+        let base = message_font(96);
+        let long = format!("{}尾", "面".repeat(40));
+        let cut = with_face(&base, &long);
+        let got = face_name(&cut);
+        assert_eq!(got.encode_utf16().count(), 31, "裁断没有落在 31 个码元上");
+        let units: Vec<u16> = got.encode_utf16().collect();
+        assert!(
+            String::from_utf16(&units).is_ok(),
+            "裁断把代理对切开了，面名里会出现替换字符"
+        );
+        assert!(!got.ends_with(char::REPLACEMENT_CHARACTER));
+    }
+
+    /// 生效通路：设了面名之后 `message_font` 与 `FontSet` 都跟着换，且度量不变。
+    /// 用 `with_ui_face` 而不是直接改全局量——用例是多线程跑的，改全局会污染同批其它断言。
+    #[test]
+    fn message_font_adopts_the_selected_face_end_to_end() {
+        let system_face = face_name(&message_font(144));
+        let chosen = "Microsoft YaHei UI";
+        with_ui_face(Some(chosen), || {
+            let descriptor = message_font(144);
+            assert_eq!(face_name(&descriptor), chosen);
+            let set = FontSet::new(144);
+            assert_eq!(
+                face_name(&font_descriptor(set.regular()).expect("常规定义")),
+                chosen,
+                "FontSet 没跟上面名偏好，自绘文字仍是系统字体"
+            );
+            assert_eq!(descriptor.lfHeight, message_font(144).lfHeight);
+        });
+        assert_eq!(
+            face_name(&message_font(144)),
+            system_face,
+            "闭包结束后没有恢复成系统面名"
+        );
+    }
+
+    /// 归一化规则本身：哪些写法算「跟随系统」。刻意不经过进程级槽位——`UI_FACE` 是别的线程
+    /// 也要读的全局量，用例写它就会引入跨线程串值；生产那一环由 `message_font` 那两条覆盖。
+    #[test]
+    fn face_preference_normalizes_every_way_of_saying_system() {
+        for not_a_choice in [
+            None,
+            Some(""),
+            Some("   "),
+            Some(crate::settings::SYSTEM_FACE),
+        ] {
+            assert_eq!(
+                FacePreference::from_setting(not_a_choice).get(),
+                None,
+                "写法 {not_a_choice:?} 应当被收成「没有偏好」"
+            );
+        }
+        assert_eq!(
+            FacePreference::from_setting(Some("LXGW WenKai Screen"))
+                .get()
+                .as_deref(),
+            Some("LXGW WenKai Screen"),
+            "真实面名不该被归一化掉"
+        );
+        // 大小写敏感的存储：Windows 找字体不区分大小写，但界面要回显用户那一份写法，
+        // 所以这里归一化的只有「是不是 system」，不是面名本身。
+        assert_eq!(
+            FacePreference::from_setting(Some("SYSTEM"))
+                .get()
+                .as_deref(),
+            Some("SYSTEM"),
+            "非 `system` 原样大小写不该被当成跟随系统——它更可能是一支真叫这名的字体"
+        );
+    }
+
+    /// 换面不能只是「我们把面名写进了 `LOGFONTW`」——必须证 GDI 真的解析到了那一支字体。
+    /// 判据取 `GetTextFaceW`：它返回的是这个字体对象**实际选用**的面名，GDI 找不到时会
+    /// 悄悄换成别的面并把那个名字交回来，所以这一条能抓住「枚举表里有、但建不出来」的情况。
+    #[test]
+    fn selected_face_is_the_one_gdi_actually_resolves() {
+        // 只在本用例里引：它是「证 GDI 真解析到了那一支」这一步的专用 API，
+        // 放进文件顶部会在非 test 构建里成为未使用导入。
+        use windows::Win32::Graphics::Gdi::GetTextFaceW;
+        // 取整个字母表的抽样而不是前 12 条：按排序取前 N 条只会测到 A 打头的那几支，
+        // 而用户真正想用的（本机是 `LXGW WenKai Screen`）在中间。每隔 20 支取一支，
+        // 首尾各保一条，样本量固定在二十上下，换机器也不会跑爆。
+        let all = installed_ui_faces();
+        assert!(!all.is_empty(), "枚举不该交回空表");
+        let mut sample: Vec<&String> = Vec::new();
+        for (index, face) in all.iter().enumerate() {
+            if index % 20 == 0 || index + 1 == all.len() {
+                sample.push(face);
+            }
+        }
+        for face in sample {
+            let mut descriptor = message_font(144);
+            descriptor.lfFaceName = [0; 32];
+            for (index, unit) in face.encode_utf16().enumerate() {
+                descriptor.lfFaceName[index] = unit;
+            }
+            let font = unsafe { CreateFontIndirectW(&raw const descriptor) };
+            assert!(
+                !font.is_invalid(),
+                "枚举报出的面 {face:?} 竟然建不出字体对象"
+            );
+            // SAFETY: 屏幕 DC 只用于查这个字体的实际面名，同函数内配对 SelectObject 还原、
+            // ReleaseDC 归还；buffer 是本用例的可写局部量。
+            let resolved = unsafe {
+                let dc = GetDC(None);
+                let previous = SelectObject(dc, HGDIOBJ(font.0));
+                let mut buffer = [0u16; 64];
+                let written = GetTextFaceW(dc, Some(&mut buffer)).max(0) as usize;
+                SelectObject(dc, previous);
+                ReleaseDC(None, dc);
+                let end = buffer
+                    .iter()
+                    .position(|unit| *unit == 0)
+                    .unwrap_or_else(|| written.min(buffer.len()));
+                String::from_utf16_lossy(&buffer[..end])
+            };
+            // GDI 可能在面名尾巴带上风格后缀（如 `Bold`），所以比前缀而不是比全等。
+            assert!(
+                resolved.eq_ignore_ascii_case(face.as_str())
+                    || resolved.to_lowercase().starts_with(&face.to_lowercase()),
+                "请求 {face:?}，GDI 实际用的是 {resolved:?}"
+            );
+            // SAFETY: 该句柄由本用例创建，此刻没有 DC 还选着它。
+            let _ = unsafe { DeleteObject(HGDIOBJ(font.0)) };
+        }
+    }
+
+    /// 字体被卸载：判不过枚举表 → 回落系统字体，不报错。这是设置里存着旧面名、下次启动时
+    /// 字体已经不在的唯一通路。
+    #[test]
+    fn uninstalled_face_falls_back_to_system_font() {
+        let resolved = face_in_catalog(&installed_ui_faces(), "NoSuchFace Anyone Would Install");
+        assert_eq!(resolved, None, "没装着的字体不该被当成可用面名");
+        let system_face = face_name(&message_font(144));
+        with_ui_face(resolved.as_deref(), || {
+            assert_eq!(
+                face_name(&message_font(144)),
+                system_face,
+                "回落之后又换了别的面名，与系统值不一致"
+            );
+        });
     }
 }

@@ -19,7 +19,12 @@ use crate::{
     view_transform::ViewMode,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// 用户偏好的一份快照。
+///
+/// 原先它是 `Copy`。加了 `ui_font`（字体族名，长度不定）之后只能按值移动或借用——
+/// 与其为保住 `Copy` 再造一个定长字符缓冲类型，不如让调用侧显式 `clone()`：
+/// 谁在复制整份偏好，代码里就该看得见。
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Preferences {
     pub(crate) remember_window: bool,
     pub(crate) startup_view: ViewMode,
@@ -32,6 +37,39 @@ pub(crate) struct Preferences {
     pub(crate) boundary: BoundaryMode,
     /// 图片信息窗口「文件信息」分段默认展开方式，落盘键 `info_file_default`。
     pub(crate) info_file_default: InfoFileDefault,
+    /// 界面字体族名，落盘键 `ui_font`。`SYSTEM_FACE`（默认）表示跟随系统消息字体；
+    /// 其余值是用户在设置里挑的字体族名，取自 `EnumFontFamiliesExW` 报出的 `lfFaceName`。
+    /// 该字体后来被卸载时运行时静默回落系统字体，不报错（见 `window::font::ui_face_for`）。
+    pub(crate) ui_font: String,
+}
+
+/// `ui_font` 的默认值：跟随系统消息字体。这个值会写进用户的 settings.ini，只能新增不能改名。
+pub(crate) const SYSTEM_FACE: &str = "system";
+
+/// `LOGFONTW.lfFaceName` 能装下的最长面名（含结尾 NUL 之外的部分）。面名超过它就没法交回
+/// `CreateFontIndirectW`，因此落盘与读盘都按这个上限裁。
+pub(crate) const MAX_FACE_CHARS: usize = 31;
+
+/// 把盘上或界面传来的面名收成可用形状：去掉控制字符与首尾空白，再按 `lfFaceName` 的
+/// **UTF-16 码元**上限裁断。上限按码元而不是字符数算，因为 `lfFaceName` 是 `[u16; 32]`——
+/// 一个增补平面字符占两个码元，按字符数裁会把面名切成半个代理对。
+/// 空串一律收成 `SYSTEM_FACE`，让「没填」和「填了个空」落到同一档。
+pub(crate) fn sanitize_face(raw: &str) -> String {
+    let cleaned: String = raw.chars().filter(|ch| !ch.is_control()).collect();
+    let trimmed = cleaned.trim();
+    let units: Vec<u16> = trimmed.encode_utf16().take(MAX_FACE_CHARS).collect();
+    // 裁断处若正好落在代理对中间，丢掉这个高位代理（`0xD800..=0xDBFF`），
+    // 否则 `from_utf16_lossy` 会替我们塞一个 U+FFFD 进面名。
+    let mut end = units.len();
+    if end > 0 && (units[end - 1] & 0xFC00) == 0xD800 {
+        end -= 1;
+    }
+    let face = String::from_utf16_lossy(&units[..end]);
+    if face.is_empty() {
+        SYSTEM_FACE.to_string()
+    } else {
+        face
+    }
 }
 
 /// 图片信息窗口「文件信息」分段的默认展开策略，落盘键 `info_file_default`。
@@ -133,6 +171,7 @@ pub(crate) enum PrefField {
     ConfirmRecycle,
     Boundary,
     InfoFileDefault,
+    UiFont,
     /// 没有恢复范围的字段：`sort` 不在设置窗口上（改它走菜单与键位），恢复它等于趁用户不看
     /// 时改掉他正在用的浏览顺序。保留变体让「字段表」与「范围表」的差集可由单测穷举断言。
     #[allow(dead_code)]
@@ -152,6 +191,7 @@ impl PrefField {
             PrefField::Language => "language",
             PrefField::Boundary => "boundary",
             PrefField::InfoFileDefault => "info_file_default",
+            PrefField::UiFont => "ui_font",
         }
     }
 
@@ -166,6 +206,7 @@ impl PrefField {
             PrefField::Language => target.language = from.language,
             PrefField::Boundary => target.boundary = from.boundary,
             PrefField::InfoFileDefault => target.info_file_default = from.info_file_default,
+            PrefField::UiFont => target.ui_font = from.ui_font.clone(),
         }
     }
 
@@ -181,12 +222,13 @@ impl PrefField {
             PrefField::Language => left.language == right.language,
             PrefField::Boundary => left.boundary == right.boundary,
             PrefField::InfoFileDefault => left.info_file_default == right.info_file_default,
+            PrefField::UiFont => left.ui_font == right.ui_font,
         }
     }
 
     /// 全部字段。加了变体没加到这里，源码比对那条用例立刻红。
     #[cfg(test)]
-    pub(crate) const ALL: [PrefField; 8] = [
+    pub(crate) const ALL: [PrefField; 9] = [
         PrefField::RememberWindow,
         PrefField::StartupView,
         PrefField::Nearest,
@@ -195,6 +237,7 @@ impl PrefField {
         PrefField::Language,
         PrefField::Boundary,
         PrefField::InfoFileDefault,
+        PrefField::UiFont,
     ];
 }
 
@@ -205,7 +248,7 @@ pub(crate) enum RestoreScope {
     General,
 }
 
-const GENERAL_FIELDS: [PrefField; 7] = [
+const GENERAL_FIELDS: [PrefField; 8] = [
     PrefField::Language,
     PrefField::RememberWindow,
     PrefField::StartupView,
@@ -213,6 +256,7 @@ const GENERAL_FIELDS: [PrefField; 7] = [
     PrefField::ConfirmRecycle,
     PrefField::Boundary,
     PrefField::InfoFileDefault,
+    PrefField::UiFont,
 ];
 
 impl RestoreScope {
@@ -252,6 +296,7 @@ impl Default for Preferences {
             language: LanguageChoice::System,
             boundary: BoundaryMode::Ask,
             info_file_default: InfoFileDefault::Auto,
+            ui_font: SYSTEM_FACE.to_string(),
         }
     }
 }
@@ -338,6 +383,21 @@ impl Preferences {
         Ok(())
     }
 
+    /// 界面字体立即落盘（与语言、首尾做法同一档：改完就写，不等窗口关闭）。
+    /// 传入的面名先过 `sanitize_face`，因此「设置里选了个已被卸载的字体」这条不会写进来一个
+    /// 畸形值——它写的是合法面名，能不能用由运行期回落处理。
+    pub(crate) fn set_ui_font(&mut self, face: &str) -> Result<()> {
+        let face = sanitize_face(face);
+        if face != self.ui_font {
+            if let Some(dir) = user_state_dir() {
+                let next = face.clone();
+                Self::save_change(&dir, move |prefs| prefs.ui_font = next)?;
+            }
+            self.ui_font = face;
+        }
+        Ok(())
+    }
+
     /// 恢复某一页负责的几项到默认值：走既有的 `save_change` 读—改—写，**一次落盘**
     /// （不是逐字段各写一遍——三次写之间任何一次失败都会留下半套值），落盘成功后才改内存。
     /// 写盘失败时内存值保持不变并把错误交回调用侧：界面按内存值回读，用户看到的仍是旧值，
@@ -393,7 +453,7 @@ impl Preferences {
         Ok(())
     }
 
-    pub(crate) fn enabled(self, preference: Preference) -> bool {
+    pub(crate) fn enabled(&self, preference: Preference) -> bool {
         match preference {
             Preference::RememberWindow => self.remember_window,
             Preference::NativePixels => self.startup_view == ViewMode::NativePixels,
@@ -444,6 +504,9 @@ impl Preferences {
                     preferences.info_file_default =
                         InfoFileDefault::from_key(value).unwrap_or(InfoFileDefault::Auto);
                 }
+                // 面名不做「不认识就报错」：这里只收成合法形状，**是否真装着这个字体**由
+                // `window::font::ui_face_for` 在运行期对着系统枚举表判，判不过就回落系统字体。
+                ("ui_font", value) => preferences.ui_font = sanitize_face(value),
                 _ => {}
             }
             let Some((preference, _)) = KEYS.iter().find(|(_, name)| *name == key.trim()) else {
@@ -461,7 +524,7 @@ impl Preferences {
     /// 键名与顺序都是用户的既有配置格式，**不许改名**（见本文件顶部注释）。
     /// `pub(crate)` 只为一件事：让设置窗口的用例能直接比对「将要写进 settings.ini 的那份字节」，
     /// 从而断言「答否时一份都没变」。生产调用点仍然只有 `save_change`。
-    pub(crate) fn encode(self) -> String {
+    pub(crate) fn encode(&self) -> String {
         let sort = match self.sort.key {
             SortKey::Name => "name",
             SortKey::Modified => "modified",
@@ -469,11 +532,12 @@ impl Preferences {
             SortKey::Extension => "extension",
         };
         let mut output = format!(
-            "sort={sort}\nsort_reverse={}\nlanguage={}\nboundary={}\ninfo_file_default={}\n",
+            "sort={sort}\nsort_reverse={}\nlanguage={}\nboundary={}\ninfo_file_default={}\nui_font={}\n",
             self.sort.reverse,
             self.language.key(),
             self.boundary.key(),
-            self.info_file_default.key()
+            self.info_file_default.key(),
+            self.ui_font
         );
         for (preference, key) in KEYS {
             use std::fmt::Write;
@@ -720,6 +784,38 @@ mod tests {
         );
     }
 
+    /// 面名必须能原样往返。字体族名几乎都含空格与大小写混排（`LXGW WenKai Screen`），
+    /// 读盘时不能把空格吃掉、不能改大小写；控制字符（有人手改 settings.ini）要清掉，
+    /// 否则一条值能把后面的键吞进同一个面名里。
+    #[test]
+    fn ui_font_round_trips_and_is_clamped_to_the_field_capacity() {
+        assert_eq!(Preferences::default().ui_font, SYSTEM_FACE);
+        for face in ["LXGW WenKai Screen", "霞鹜文楷 GB 屏幕阅读版", "Segoe UI"] {
+            let preferences = Preferences {
+                ui_font: face.to_string(),
+                ..Preferences::default()
+            };
+            assert_eq!(
+                Preferences::decode(&preferences.encode()).ui_font,
+                face,
+                "面名没有原样往返：{face:?}"
+            );
+        }
+        // 超过 lfFaceName 容量的值按 UTF-16 码元裁到 31，且不切开代理对。
+        let too_long = "面".repeat(40);
+        let clamped = sanitize_face(&too_long);
+        assert_eq!(clamped.encode_utf16().count(), 31);
+        // 空值与纯空白都收成 `system`，让「没填」和「填了个空」落到同一档。
+        for raw in ["", "   ", "\u{1}\u{2}", "system"] {
+            assert_eq!(sanitize_face(raw), SYSTEM_FACE, "值 {raw:?} 没落到跟随系统");
+        }
+        // 未知面名不在 decode 阶段判：那里只收成合法形状，可用与否由运行期对着枚举表判。
+        assert_eq!(
+            Preferences::decode("ui_font=NoSuchFace Anyone\n").ui_font,
+            "NoSuchFace Anyone"
+        );
+    }
+
     /// 三个范围各自先改脏再恢复：落盘再读回来等于默认值，**且别的范围的键没被冲掉**。
     /// 后半句是这条用例的主要牙齿——`save_change` 的读—改—写只要漏了「读」（有人图省事
     /// 写成一整份 `Preferences::default()` 盖回去），另一页的配置就没了，而只看本范围的
@@ -744,6 +840,9 @@ mod tests {
             language: LanguageChoice::ZhCn,
             boundary: BoundaryMode::Wrap,
             info_file_default: InfoFileDefault::Expanded,
+            // 带内部空格是故意的：面名几乎都含空格，落盘与读盘必须原样带回。
+            // 用假面名而不是本机真装着的字体，这条用例不该依赖宿主装了什么。
+            ui_font: "Test Face Dirty".to_string(),
         };
         // 替身值必须每一项都真的与默认不同，否则下面的断言是空过。
         for field in PrefField::ALL {
@@ -776,7 +875,9 @@ mod tests {
             }
 
             // 生产入口 `restore()`：没有可写目录时只动内存，动的也只有本范围。
-            let mut live = dirtied;
+            // 这里必须显式 clone：`Preferences` 带了面名字符串后不再是 `Copy`，
+            // 而在循环里按值取一份会把 `dirtied` 用掉，下一轮再读它就是借用已移动的值。
+            let mut live = dirtied.clone();
             live.restore(scope).expect("恢复默认不该失败");
             for field in scope.fields() {
                 assert!(

@@ -232,6 +232,8 @@ pub(crate) enum PageKey {
     SettingsInfoFileAuto,
     SettingsInfoFileCollapsed,
     SettingsInfoFileExpanded,
+    // 界面字体（2026-12-14）。下拉第一项的文案走 i18n 的 SettingsFontSystem。
+    SettingsUiFont,
     // 默认应用指引与双模式跳转（当前文件夹 / 按路径打开）
     DefaultsGuide,
     JumpTabCurrent,
@@ -438,6 +440,7 @@ pub(crate) const ALL: &[PageKey] = &[
     PageKey::SettingsInfoFileAuto,
     PageKey::SettingsInfoFileCollapsed,
     PageKey::SettingsInfoFileExpanded,
+    PageKey::SettingsUiFont,
     PageKey::DefaultsGuide,
     PageKey::JumpTabCurrent,
     PageKey::JumpTabPath,
@@ -827,6 +830,7 @@ impl PageKey {
             P::JumpFilterCompact => ("筛选", "Filter"),
             P::JumpFilterPlaceholder => ("输入文件名…", "Type a filename…"),
             P::SettingsInfoFileDefault => ("信息窗文件段", "Info file section"),
+            P::SettingsUiFont => ("界面字体", "Interface font"),
             P::SettingsInfoFileAuto => ("自动（内容少时展开）", "Auto (expand when brief)"),
             P::SettingsInfoFileCollapsed => ("默认收起", "Collapsed"),
             P::SettingsInfoFileExpanded => ("默认展开", "Expanded"),
