@@ -73,7 +73,9 @@ use crate::{
     checker::CHECKER_CLEAR,
     diagnostics::Metric,
     image::{DecodedImage, ImageBudget, PixelFormat, SourceIdentity},
-    view_transform::{ViewOrientation, ViewTransform},
+    view_transform::{
+        SPREAD_GPU_BYTES, ViewOrientation, ViewTransform, spread_page_width, spread_size,
+    },
 };
 
 const VERTEX_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tile_vs.cso"));
@@ -181,6 +183,7 @@ struct Renderer {
     image_lru: VecDeque<SourceIdentity>,
     pending_preloads: VecDeque<Arc<DecodedImage>>,
     current_image: Option<SourceIdentity>,
+    current_companion: Option<SourceIdentity>,
     selection_generation: Option<u64>,
     presented_generation: Option<u64>,
     current_dimensions: (u32, u32),
@@ -405,6 +408,7 @@ impl Renderer {
             image_lru: VecDeque::new(),
             pending_preloads: VecDeque::new(),
             current_image: None,
+            current_companion: None,
             selection_generation: None,
             presented_generation: None,
             current_dimensions: (0, 0),
@@ -420,6 +424,7 @@ impl Renderer {
         };
 
         let snapshot = shared.current_snapshot();
+        renderer.sync_spread_cache(&snapshot, shared);
         if snapshot.width > 0 && snapshot.height > 0 {
             renderer.resize_resources(snapshot.width, snapshot.height, false, shared)?;
         }
@@ -452,6 +457,7 @@ impl Renderer {
                 if work.shutdown {
                     break;
                 }
+                self.sync_spread_cache(&work.snapshot, shared);
                 #[cfg(test)]
                 if work.clear_gpu_cache {
                     let budget = self.gpu_cache_budget;
@@ -467,6 +473,7 @@ impl Renderer {
                     // 删空目录等明确清空目标的场景：同步解除当前静态图、瓦片与动画展示引用，
                     // 后续重绘、缩放或调尺寸一律只呈现空棋盘，不再从 GPU 缓存回落旧图。
                     self.current_image = None;
+                    self.current_companion = None;
                     self.current_dimensions = (0, 0);
                     self.selection_generation = None;
                     self.pending_selection_present = None;
@@ -577,6 +584,7 @@ impl Renderer {
                                 tiles.clear(shared);
                             }
                             self.current_image = Some(selection.identity.clone());
+                            self.current_companion = None;
                             self.current_dimensions = dimensions;
                             self.touch_gpu(&selection.identity);
                             shared.increment(crate::diagnostics::Counter::GpuCacheHit);
@@ -624,6 +632,7 @@ impl Renderer {
                         tiles.pump(&self.device, &self.context, shared, &snapshot)?
                     {
                         self.current_image = None;
+                        self.current_companion = None;
                         self.selection_generation = Some(generation);
                         self.pending_selection_present = None;
                         snapshot = shared.current_snapshot();
@@ -632,6 +641,10 @@ impl Renderer {
                     // 构建期粗览新增行：本帧重绘，但不进入上面的激活分支——
                     // 预览帧不代表选择被接受，presented_generation 与门禁语义保持与今天一致。
                     needs_render |= tiles.take_preview_grown();
+                }
+                if let Some((generation, image)) = work.companion {
+                    self.upload_companion(generation, image, &snapshot, shared)?;
+                    needs_render = true;
                 }
                 needs_render = snapshot.width > 0
                     && snapshot.height > 0
@@ -663,10 +676,12 @@ impl Renderer {
             if needs_render {
                 // 上传或等待帧就绪期间 UI 可能发布新选择；不为已经过期、尚未提交的选择 Present。
                 // 已经提交给 DXGI 的帧无法撤回，最终最新选择仍由同一渲染线程顺序提交。
-                let stale_candidate = self.pending_selection_present.is_some()
-                    && self
-                        .selection_generation
-                        .is_some_and(|generation| !shared.can_present_image_generation(generation));
+                let stale_candidate = self.selection_generation.is_some_and(|generation| {
+                    (self.pending_selection_present.is_some()
+                        && !shared.can_present_image_generation(generation))
+                        || (self.current_companion.is_some()
+                            && !shared.is_image_generation_current(generation))
+                });
                 if !stale_candidate
                     && self
                         .playback
@@ -878,51 +893,86 @@ impl Renderer {
                 .animation_gpu
                 .view(key, self.selection_generation)
                 .unwrap_or_else(|| srv.clone());
-            let view = ViewTransform::oriented(
-                self.current_dimensions,
+            let companion = self
+                .current_companion
+                .as_ref()
+                .filter(|key| snapshot.companion_image.as_ref() == Some(*key))
+                .and_then(|key| self.image_cache.get(key));
+            let dimensions = companion.map_or(self.current_dimensions, |(_, _, w, h)| {
+                spread_size(self.current_dimensions, (*w, *h), snapshot.spread_gap_px)
+            });
+            let Some(view) = ViewTransform::oriented(
+                dimensions,
                 (snapshot.width, snapshot.height),
                 snapshot.view_mode,
                 snapshot.zoom,
                 snapshot.pan,
                 snapshot.orientation,
-            );
-            let Some([destination, tile_uv]) = view.as_ref().and_then(|view| view.quad()) else {
+            ) else {
                 return Ok(());
             };
-            // 90°/270° 时 uv.x 随屏幕 y 变化，shader 对调 UV 轴，屏幕坐标仍用原轴序。
-            let constants = QuadConstants {
-                destination,
-                tile_uv,
-                swap_uv: [u32::from(snapshot.orientation.swaps_axes()), 0, 0, 0],
-            };
-            // SAFETY: Renderer 持有所有绑定的 COM 接口；SRV/Sampler 切片覆盖调用期间。
-            // QuadConstants 是 48 字节的 repr(C) 结构，和缓冲大小同源，UpdateSubresource 返回前完成复制。
-            unsafe {
-                self.context.VSSetShader(&self.vertex_shader, None);
-                self.context.PSSetShader(&self.pixel_shader, None);
-                self.context.PSSetShaderResources(0, Some(&[Some(srv)]));
-                self.context.PSSetSamplers(
-                    0,
-                    Some(&[Some(if snapshot.nearest {
-                        self.point_sampler.clone()
-                    } else {
-                        self.sampler.clone()
-                    })]),
+            if let Some((second, _, w, h)) = companion {
+                let first_width = spread_page_width(self.current_dimensions, dimensions.1);
+                let second_width = spread_page_width((*w, *h), dimensions.1);
+                self.draw_page(
+                    snapshot,
+                    srv,
+                    view.page_quad(first_width, snapshot.spread_rtl),
                 );
-                self.context.UpdateSubresource(
-                    &self.quad_constants,
-                    0,
-                    None,
-                    (&constants as *const QuadConstants).cast(),
-                    0,
-                    0,
+                self.draw_page(
+                    snapshot,
+                    second.clone(),
+                    view.page_quad(second_width, !snapshot.spread_rtl),
                 );
-                self.context
-                    .VSSetConstantBuffers(0, Some(&[Some(self.quad_constants.clone())]));
-                self.context.Draw(6, 0);
+            } else {
+                self.draw_page(snapshot, srv, view.quad());
             }
         }
         Ok(())
+    }
+
+    fn draw_page(
+        &self,
+        snapshot: &RenderSnapshot,
+        srv: ID3D11ShaderResourceView,
+        quad: Option<[[f32; 4]; 2]>,
+    ) {
+        // 平移后任意一页都可能完全在视口外，另一页仍要独立提交。
+        let Some([destination, tile_uv]) = quad else {
+            return;
+        };
+        // 90°/270° 时 uv.x 随屏幕 y 变化，shader 对调 UV 轴，屏幕坐标仍用原轴序。
+        let constants = QuadConstants {
+            destination,
+            tile_uv,
+            swap_uv: [u32::from(snapshot.orientation.swaps_axes()), 0, 0, 0],
+        };
+        // SAFETY: Renderer 持有所有绑定的 COM 接口；SRV/Sampler 切片覆盖调用期间。
+        // QuadConstants 是 48 字节的 repr(C) 结构，和缓冲大小同源，UpdateSubresource 返回前完成复制。
+        unsafe {
+            self.context.VSSetShader(&self.vertex_shader, None);
+            self.context.PSSetShader(&self.pixel_shader, None);
+            self.context.PSSetShaderResources(0, Some(&[Some(srv)]));
+            self.context.PSSetSamplers(
+                0,
+                Some(&[Some(if snapshot.nearest {
+                    self.point_sampler.clone()
+                } else {
+                    self.sampler.clone()
+                })]),
+            );
+            self.context.UpdateSubresource(
+                &self.quad_constants,
+                0,
+                None,
+                (&constants as *const QuadConstants).cast(),
+                0,
+                0,
+            );
+            self.context
+                .VSSetConstantBuffers(0, Some(&[Some(self.quad_constants.clone())]));
+            self.context.Draw(6, 0);
+        }
     }
 
     /// 回读当前 Render Target 的可见像素。探针用它验证“画上去的到底是什么”，而不是 Present 是否成功。
@@ -1076,12 +1126,74 @@ impl Renderer {
         Ok(())
     }
 
+    /// 进入对开时立即收回旧的预载额度。封面和宽跨页也受此限制，不能等副页上传才收回。
+    fn sync_spread_cache(&mut self, snapshot: &RenderSnapshot, shared: &Shared) {
+        if self.current_companion.is_some()
+            && (!snapshot.spread_enabled || self.current_companion != snapshot.companion_image)
+        {
+            // SAFETY: 仅渲染线程使用 Immediate Context。撤掉上一帧的 SRV，避免副页已被缓存
+            // 淘汰后仍由像素着色器槽 0 持有。下一次绘制会按当前页重新绑定。
+            unsafe { self.context.PSSetShaderResources(0, Some(&[None])) };
+            self.current_companion = None;
+        }
+        let budget = if snapshot.spread_enabled {
+            SPREAD_GPU_BYTES
+        } else {
+            ImageBudget::default().gpu_cache_bytes
+        };
+        if self.gpu_cache_budget != budget {
+            self.gpu_cache_budget = budget;
+            self.evict_gpu_cache();
+            shared.set_gpu_cache_bytes(self.gpu_cache_bytes + self.animation_gpu.bytes());
+        }
+    }
+
+    fn upload_companion(
+        &mut self,
+        generation: u64,
+        image: Arc<DecodedImage>,
+        snapshot: &RenderSnapshot,
+        shared: &Shared,
+    ) -> Result<()> {
+        if !snapshot.spread_enabled
+            || self.selection_generation != Some(generation)
+            || !shared.is_image_generation_current(generation)
+            || self.current_image.is_none()
+            || snapshot.companion_image.as_ref() != Some(&image.source)
+        {
+            return Ok(());
+        }
+        // 上传和淘汰共用预载路径，但先固定副页。命中现有纹理时也要检查两页合计的开销。
+        let key = image.source.clone();
+        self.current_companion = Some(key.clone());
+        let result = self.upload_image(image, false, shared);
+        if let Err(error) = &result {
+            // SAFETY: 当前渲染线程仍持有 Device，设备移除交回外层错误处理。
+            if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+                return result;
+            }
+            eprintln!("Skipping GPU companion: {error:#}");
+        }
+        if result.is_err()
+            || self.gpu_cache_bytes + self.animation_gpu.bytes() > self.gpu_cache_budget
+        {
+            self.current_companion = None;
+            self.evict_gpu_cache();
+            shared.set_gpu_cache_bytes(self.gpu_cache_bytes + self.animation_gpu.bytes());
+            shared.reject_companion(generation, &key);
+        }
+        Ok(())
+    }
+
     fn upload_image(
         &mut self,
         image: Arc<DecodedImage>,
         current: bool,
         shared: &Shared,
     ) -> Result<()> {
+        if current {
+            self.current_companion = None;
+        }
         if self.image_cache.contains_key(&image.source) {
             shared.increment(crate::diagnostics::Counter::GpuCacheHit);
             shared.increment(if current {
@@ -1111,6 +1223,22 @@ impl Renderer {
         let byte_cost = u64::from(image.stride) * u64::from(image.height);
         self.animation_gpu.collect(&self.context)?;
         self.evict_gpu_cache_for(byte_cost);
+        let needed = byte_cost.saturating_add(self.animation_gpu.bytes());
+        if current
+            && self.gpu_cache_budget <= SPREAD_GPU_BYTES
+            && needed <= self.gpu_cache_budget
+            && needed.saturating_add(self.gpu_cache_bytes) > self.gpu_cache_budget
+        {
+            // 两张大页可能各自能单独显示，却不能让新旧主图同时常驻。
+            // 此时前一帧已在交换链里，先解除旧图引用再上传。副页和预载均不能走此分支。
+            self.current_image = None;
+            self.current_dimensions = (0, 0);
+            self.selection_generation = None;
+            // SAFETY: 渲染线程独占 Context，槽 0 对应上次绘制的纹理，空引用切片只在调用时使用。
+            unsafe { self.context.PSSetShaderResources(0, Some(&[None])) };
+            self.evict_gpu_cache_for(byte_cost);
+            shared.set_gpu_cache_bytes(self.gpu_cache_bytes + self.animation_gpu.bytes());
+        }
         anyhow::ensure!(
             byte_cost
                 .saturating_add(self.gpu_cache_bytes)
@@ -1201,25 +1329,25 @@ impl Renderer {
     }
 
     fn evict_gpu_cache_for(&mut self, additional: u64) {
-        let mut skipped_current = false;
-        while self
-            .gpu_cache_bytes
-            .saturating_add(self.animation_gpu.bytes())
-            .saturating_add(additional)
-            > self.gpu_cache_budget
-        {
+        // 主图和副页都可能固定在队列里。最多检查一圈，无法满足的申请由上传方拒绝。
+        for _ in 0..self.image_lru.len() {
+            if self
+                .gpu_cache_bytes
+                .saturating_add(self.animation_gpu.bytes())
+                .saturating_add(additional)
+                <= self.gpu_cache_budget
+            {
+                break;
+            }
             let Some(key) = self.image_lru.pop_front() else {
                 break;
             };
-            if self.current_image.as_ref() == Some(&key) {
+            if self.current_image.as_ref() == Some(&key)
+                || self.current_companion.as_ref() == Some(&key)
+            {
                 self.image_lru.push_back(key);
-                if skipped_current {
-                    break;
-                }
-                skipped_current = true;
                 continue;
             }
-            skipped_current = false;
             if let Some((_, cost, _, _)) = self.image_cache.remove(&key) {
                 self.animation_posters.remove(&key);
                 self.gpu_cache_bytes = self.gpu_cache_bytes.saturating_sub(cost);

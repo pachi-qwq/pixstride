@@ -566,7 +566,7 @@ unsafe extern "system" fn window_proc(
                     if context.reader.mode != crate::app::reading::ReadingMode::Off
                         && wparam.0 & 0x0008 == 0 =>
                 {
-                    context.shared.scroll_reading(f64::from(delta) * 0.8);
+                    context.scroll_reading(delta);
                 }
                 Wheel::Zoom => {
                     let (x, y) = mouse_position(lparam);
@@ -1196,6 +1196,9 @@ pub(crate) fn key_action(
     key_repeat: bool,
 ) -> Option<WindowAction> {
     match (vkey, control_down, shift_down, key_repeat) {
+        (0x44, false, false, false) => Some(WindowAction::ToggleSpread),
+        (0x44, false, true, false) => Some(WindowAction::ToggleSpreadOffset),
+        (0x44, true, true, false) => Some(WindowAction::ToggleSpreadGap),
         (0x20, false, _, false) => Some(WindowAction::ToggleAnimation),
         (key, true, _, _) if key == VK_O.0 as u32 => Some(WindowAction::Open),
         (key, _, _, _) if key == VK_LEFT.0 as u32 => Some(WindowAction::Previous),

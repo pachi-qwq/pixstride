@@ -10,6 +10,7 @@ mod image;
 mod large;
 mod page_text;
 mod renderer;
+mod search;
 mod settings;
 mod view_transform;
 mod window;

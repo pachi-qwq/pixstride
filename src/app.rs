@@ -1,6 +1,7 @@
 //! 创建应用状态、启动渲染线程并运行 Win32 消息循环。
 
 pub(crate) mod reading;
+mod spreads;
 
 #[cfg(test)]
 #[path = "app/apng_tests.rs"]
@@ -80,8 +81,13 @@ use crate::{
     window,
 };
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct RenderSnapshot {
+    /// 双页仍由两个纹理组成。只有主图已经显示、副页也解码成功时才发布副页键。
+    pub(crate) companion_image: Option<SourceIdentity>,
+    pub(crate) spread_enabled: bool,
+    pub(crate) spread_rtl: bool,
+    pub(crate) spread_gap_px: f32,
     pub(crate) sequence: u64,
     pub(crate) width: u32,
     pub(crate) height: u32,
@@ -151,6 +157,10 @@ struct PendingState {
     snapshot: RenderSnapshot,
     lock_zoom: bool,
     reading_page: bool,
+    // 保留主图的原始尺寸给信息窗口，视图操作则使用拼合后的逻辑尺寸。
+    spread_size: Option<(u32, u32)>,
+    companion: Option<(u64, Arc<DecodedImage>)>,
+    companion_rejected: bool,
     // 只描述已接受图片的像素源（尺寸与原生方向），不是目标选择；GIF 换帧不改变它。
     view_image: Option<Viewed>,
     // Ctrl+C 的取源。这里**只存 Weak**：CPU 缓存与渲染线程才是像素的持有者，
@@ -188,6 +198,7 @@ pub(crate) struct AnimationControl {
 
 /// 一次从 UI 状态中取出的有界渲染工作批次。
 pub(crate) struct PendingRenderWork {
+    pub(crate) companion: Option<(u64, Arc<DecodedImage>)>,
     pub(crate) snapshot: RenderSnapshot,
     pub(crate) redraw: bool,
     pub(crate) shutdown: bool,
@@ -433,7 +444,8 @@ impl Shared {
         let mut pending = self.pending();
         let redraw = std::mem::take(&mut pending.redraw);
         PendingRenderWork {
-            snapshot: pending.snapshot,
+            snapshot: pending.snapshot.clone(),
+            companion: pending.companion.take(),
             redraw,
             shutdown: pending.shutdown,
             image: pending.image_update.take(),
@@ -448,7 +460,7 @@ impl Shared {
     }
 
     pub(crate) fn current_snapshot(&self) -> RenderSnapshot {
-        self.pending().snapshot
+        self.pending().snapshot.clone()
     }
 
     /// 发布 UI 的最新选择代际，并清除尚未消费的旧像素和缓存探测。
@@ -460,6 +472,7 @@ impl Shared {
     pub(crate) fn set_navigation_generation(&self, generation: u64, progress_floor: Option<u64>) {
         let mut pending = self.pending();
         pending.image_generation = generation;
+        pending.clear_companion();
         pending.animation_control.user_paused = false;
         pending.animation_control.available = false;
         pending.animation_step = None;
@@ -531,6 +544,7 @@ impl Shared {
                 return;
             }
             pending.view_image = None;
+            pending.clear_companion();
             pending.displayed = None;
             pending.image_update = None;
             pending.large_request = None;
@@ -626,7 +640,7 @@ impl Shared {
                 align_reading_page(&mut p);
             }
         }
-        Some(p.snapshot)
+        Some(p.snapshot.clone())
     }
 
     /// 记录成功返回的图片 Present 所对应的选择，不代表该帧已经显示。
@@ -737,7 +751,7 @@ impl Shared {
         self.publish(RequestOrigin::Paint, |p| {
             if let Some(viewed) = p.view_image {
                 let geometry = crate::view_transform::ViewGeometry::new(
-                    viewed.source,
+                    p.spread_size.unwrap_or(viewed.source),
                     (p.snapshot.width, p.snapshot.height),
                     p.snapshot.view_mode,
                     p.snapshot.orientation,
@@ -900,6 +914,10 @@ impl Shared {
             .gpu_probe_reply
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(reply);
+        self.wake_ui();
+    }
+
+    fn wake_ui(&self) {
         let event = *self
             .ui_ready_event
             .lock()
@@ -971,7 +989,7 @@ impl Shared {
             if width > 0 && height > 0 {
                 if let Some(viewed) = pending.view_image {
                     if let Some(pan) = crate::view_transform::resized_pan_oriented(
-                        viewed.source,
+                        pending.spread_size.unwrap_or(viewed.source),
                         pending.last_viewport,
                         (width, height),
                         pending.snapshot.view_mode,
@@ -1087,19 +1105,29 @@ impl Shared {
         )
     }
 
-    pub(crate) fn scroll_reading(&self, delta: f64) {
+    /// 返回滚动前是否已在目标边缘。刚好到达边缘的那一步不计入翻页阻尼。
+    pub(crate) fn scroll_reading(&self, delta: f64) -> bool {
+        let mut at_edge = false;
         self.publish(RequestOrigin::KeyInput, |pending| {
             let (Some(view), Some(image)) = (view_transform(pending), pending.view_image) else {
                 return;
             };
             let viewport = f64::from(pending.last_viewport.1);
+            let size = pending.spread_size.unwrap_or(image.source);
             let image_height =
-                f64::from(pending.snapshot.orientation.display_size(image.source).1) * view.scale;
+                f64::from(pending.snapshot.orientation.display_size(size).1) * view.scale;
+            at_edge = image_height <= viewport
+                || if delta > 0.0 {
+                    view.offset.1 >= -0.01
+                } else {
+                    view.offset.1 <= viewport - image_height + 0.01
+                };
             if image_height > viewport {
                 let top = (view.offset.1 + delta).clamp(viewport - image_height, 0.0);
                 pending.snapshot.pan.1 += top - view.offset.1;
             }
         });
+        at_edge
     }
 
     pub(crate) fn zoom_locked(&self) -> bool {
@@ -1247,6 +1275,10 @@ pub(crate) enum WindowAction {
     Slideshow(Option<u32>),
     SlideshowTick,
     ReadingMode(reading::ReadingMode),
+    ToggleSpread,
+    ToggleSpreadOffset,
+    ToggleSpreadGap,
+    TurnAtEdge(isize),
     NavigateOnce(isize),
     ContinueNavigation(isize),
     /// 拖放进来的单个路径：目录直接浏览，图片直接打开。
@@ -1289,9 +1321,9 @@ pub(crate) enum WindowAction {
 }
 
 fn view_transform(pending: &PendingState) -> Option<ViewTransform> {
-    let snapshot = pending.snapshot;
+    let snapshot = &pending.snapshot;
     ViewTransform::oriented(
-        pending.view_image?.source,
+        pending.spread_size.unwrap_or(pending.view_image?.source),
         pending.last_viewport,
         snapshot.view_mode,
         snapshot.zoom,
@@ -1706,6 +1738,10 @@ pub(crate) fn run() -> Result<()> {
     let completion_event = CompletionEvent::new()?;
 
     let initial_snapshot = RenderSnapshot {
+        companion_image: None,
+        spread_enabled: false,
+        spread_rtl: false,
+        spread_gap_px: 0.0,
         sequence: 0,
         width: 0,
         height: 0,
@@ -1725,6 +1761,9 @@ pub(crate) fn run() -> Result<()> {
             snapshot: initial_snapshot,
             lock_zoom: false,
             reading_page: false,
+            spread_size: None,
+            companion: None,
+            companion_rejected: false,
             view_image: None,
             displayed: None,
             last_viewport: (0, 0),
@@ -1930,6 +1969,7 @@ pub(crate) fn run() -> Result<()> {
             Some(WaitTarget::LoaderReady) => {
                 process_loader_messages(&mut context, &loader, hwnd);
                 process_gpu_probe_reply(&mut context, &loader, hwnd);
+                spreads::sync(&mut context, &loader, hwnd);
                 refresh_presented_title(&mut context, hwnd);
                 // 读取结果落地之后统一刷一次画布反馈（进度卡该出现还是该消失）。
                 sync_feedback(&mut context, hwnd);
@@ -2086,6 +2126,7 @@ fn request_open(
         );
     }
     let path = absolute_path(&path)?;
+    spreads::reset_book(context);
     window::cancel_drag(context);
     stop_navigation(context, loader);
     context.navigation.generation = context.navigation.generation.wrapping_add(1).max(1);
@@ -2217,7 +2258,17 @@ fn process_window_action(
         WindowAction::ImageInfo => reading::show_info(context, hwnd),
         WindowAction::Slideshow(interval) => reading::set_slideshow(context, hwnd, interval),
         WindowAction::SlideshowTick => reading::tick(context, loader, hwnd),
-        WindowAction::ReadingMode(mode) => reading::set_mode(context, mode),
+        WindowAction::ReadingMode(_)
+        | WindowAction::ToggleSpread
+        | WindowAction::ToggleSpreadOffset
+        | WindowAction::ToggleSpreadGap => {
+            spreads::configure(context, loader, hwnd, action);
+        }
+        WindowAction::TurnAtEdge(delta) => {
+            let generation = context.navigation.generation;
+            navigate_once(context, loader, delta);
+            context.reader.bottom = delta < 0 && generation != context.navigation.generation;
+        }
         WindowAction::NavigateOnce(delta) => navigate_manually(context, loader, hwnd, delta, true),
         WindowAction::ContinueNavigation(delta) => {
             if delta.unsigned_abs() == 1 {
@@ -2458,6 +2509,8 @@ fn locate_image(
             LoadingKind::Folder
         }
     };
+    context.reader.bottom = false;
+    context.reader.edge.reset();
     let navigation = &mut context.navigation;
     navigation.generation = navigation.generation.wrapping_add(1).max(1);
     navigation.loading_kind = loading_kind;
@@ -2813,6 +2866,7 @@ fn window_title(
     zoom: f64,
     position: Option<(usize, usize)>,
     state: Option<&str>,
+    paired_rtl: Option<bool>,
 ) -> String {
     let mut parts = vec![file_name.to_string()];
     // 还没上图（尺寸为 0）时不写假数据，只保留文件名与缩放。
@@ -2822,7 +2876,11 @@ fn window_title(
     parts.push(format!("{:.0}%", zoom * 100.0));
     if let Some((index, total)) = position {
         // 斜杠两侧留空格并按定稿用等宽数字排版，快速翻图时序号不会左右跳动。
-        parts.push(format!("{index} / {total}"));
+        parts.push(match paired_rtl {
+            Some(true) => format!("{}–{index} / {total}", index + 1),
+            Some(false) => format!("{index}–{} / {total}", index + 1),
+            None => format!("{index} / {total}"),
+        });
     }
     if let Some(state) = state.filter(|text| !text.is_empty()) {
         parts.push(state.to_string());
@@ -3016,9 +3074,14 @@ fn refresh_image_title(
     let zoom = zoom.unwrap_or(1.0);
     let size = size.unwrap_or((0, 0));
     let state = title_state(context);
+    let snapshot = context.shared.current_snapshot();
+    let paired = snapshot
+        .companion_image
+        .is_some()
+        .then_some(snapshot.spread_rtl);
     set_window_title(
         hwnd,
-        &window_title(&file_name, size, zoom, position, state.as_deref()),
+        &window_title(&file_name, size, zoom, position, state.as_deref(), paired),
     );
     // 信息窗口是非模态的，翻图时它必须跟着换页：同一处收口，标题与信息不会各走各的时机。
     reading::sync_info(context);
@@ -3175,6 +3238,7 @@ fn delete_current_image_with(
     );
     match outcome {
         Ok(_attempts) => {
+            spreads::reset_book(context);
             // 目标已经换了，长按进度与旧目标的待办必须一并作废。
             stop_navigation(context, loader);
             context.navigation.pending_steps = 0;
@@ -3225,6 +3289,10 @@ fn delete_current_image_with(
 }
 
 fn navigate(context: &mut WindowContext, loader: &ImageLoader, delta: isize) {
+    if let Some(index) = spreads::target(context, delta) {
+        navigate_to(context, loader, index);
+        return;
+    }
     if let Some(archive) = context.navigation.archive.as_ref() {
         let target = context.navigation.archive_target.unwrap_or(archive.index);
         select_archive_page(context, loader, target.saturating_add_signed(delta));
@@ -3279,7 +3347,7 @@ fn navigate_manually(
     };
     let at_edge = count != 0
         && if forward {
-            index == count - 1
+            spreads::page(context, index, count).last() == count - 1
         } else {
             index == 0
         };
@@ -3343,6 +3411,12 @@ fn schedule_selection_with_kind(
     loading_kind: LoadingKind,
     subject: Option<String>,
 ) {
+    if loading_kind != LoadingKind::ArchivePage {
+        context.reader.bottom = false;
+    }
+    context.reader.edge.reset();
+    context.reader.companion = None;
+    context.reader.requested_companion = None;
     window::cancel_drag(context);
     context.alert = None;
     if context.navigation.current_path.as_ref() != Some(&path) {
@@ -3366,6 +3440,7 @@ fn schedule_selection_with_kind(
         .navigation
         .directory
         .as_ref()
+        .filter(|_| !spreads::enabled(context))
         .map(ImageDirectory::neighbors)
         .unwrap_or_default();
     loader.request_identity(
@@ -3375,6 +3450,7 @@ fn schedule_selection_with_kind(
         preloads,
         context.navigation.progress_floor,
     );
+    spreads::request(context, loader);
     if context.navigation.directory.is_some() {
         rescan_if_order_changed(context, loader);
     }
@@ -3471,6 +3547,7 @@ fn process_gpu_probe_reply(
                         .navigation
                         .directory
                         .as_ref()
+                        .filter(|_| !spreads::enabled(context))
                         .map(ImageDirectory::neighbors)
                         .unwrap_or_default(),
                 );
@@ -3621,6 +3698,7 @@ fn process_loader_messages(
             } => {
                 if context.shared.is_image_generation_current(generation) {
                     diagnostics::cold_start_mark("large_route");
+                    spreads::single(context);
                     context.navigation.fallback = None;
                     begin_loading_wait(&mut context.navigation, requested_at);
                     context.shared.request_large(crate::large::worker::Request {
@@ -3647,13 +3725,17 @@ fn process_loader_messages(
                 }
                 match result {
                     Ok(directory) => {
+                        let reordered =
+                            spreads::enabled(context) && context.navigation.directory.is_some();
+                        spreads::reset_book(context);
                         if let Some(parent) = directory.current().parent() {
                             let _ = context.navigation.recent.record(parent);
                         }
                         context.navigation.directory_order = Some(order);
                         context.navigation.directory = Some(directory);
                         let steps = std::mem::take(&mut context.navigation.pending_steps);
-                        if steps != 0 {
+                        // 排序改变后，同一页码可能指向另一文件。重新选择以隔离旧顺序的副页回执。
+                        if steps != 0 || reordered {
                             let Some(directory) = context.navigation.directory.as_mut() else {
                                 continue;
                             };
@@ -3663,15 +3745,14 @@ fn process_loader_messages(
                                 }
                             }
                             let path = directory.current().to_owned();
-                            if context.navigation.current_path.as_deref() != Some(path.as_path()) {
-                                schedule_selection(context, loader, path);
-                                continue;
-                            }
                             schedule_selection(context, loader, path);
                             continue;
                         }
+                        spreads::request(context, loader);
                         if let Some(directory) = context.navigation.directory.as_ref() {
-                            loader.request_preloads(generation, directory.neighbors());
+                            if !spreads::enabled(context) {
+                                loader.request_preloads(generation, directory.neighbors());
+                            }
                             if context.navigation.titled_generation == generation {
                                 refresh_image_title(context, hwnd, directory.current());
                             }
@@ -3688,6 +3769,16 @@ fn process_loader_messages(
                             Some(error),
                         );
                     }
+                }
+            }
+            LoaderMessage::SpreadPage {
+                generation,
+                index,
+                companion,
+                image,
+            } => {
+                if generation == context.navigation.generation && spreads::enabled(context) {
+                    spreads::receive(context, index, companion, image);
                 }
             }
             LoaderMessage::Preloaded { generation, image } => {
@@ -3740,6 +3831,9 @@ fn accept_location(
             index,
             page,
         }) => {
+            if loading_kind == LoadingKind::ArchiveFirstPage {
+                spreads::reset_book(context);
+            }
             if let Some(folder) = reader.source().parent() {
                 let _ = context.navigation.recent.record(folder);
             }
@@ -3934,27 +4028,33 @@ pub(crate) mod tests {
     /// 尺寸与序号两侧留空格按定稿 §10 的实测串（`764 × 508`、`1 / 5`）来，不是随手加的装饰。
     #[test]
     fn window_title_composes_the_daily_useful_fields() {
+        for (rtl, expected) in [(false, "2–3 / 180"), (true, "3–2 / 180")] {
+            assert_eq!(
+                window_title("page.png", (0, 0), 1.0, Some((2, 180)), None, Some(rtl)),
+                format!("page.png | 100% | {expected}")
+            );
+        }
         assert_eq!(
-            window_title("cat.png", (2400, 1600), 1.0, Some((3, 42)), None),
+            window_title("cat.png", (2400, 1600), 1.0, Some((3, 42)), None, None),
             "cat.png | 2400 × 1600 | 100% | 3 / 42"
         );
         // 非整倍缩放取整显示，不出现 33.33333% 这种噪声。
         assert_eq!(
-            window_title("a.bmp", (800, 600), 0.3333, Some((1, 9)), None),
+            window_title("a.bmp", (800, 600), 0.3333, Some((1, 9)), None, None),
             "a.bmp | 800 × 600 | 33% | 1 / 9"
         );
         // 状态段用于 GIF 暂停与大图构建进度。
         assert_eq!(
-            window_title("x.gif", (10, 10), 2.0, None, Some("已暂停")),
+            window_title("x.gif", (10, 10), 2.0, None, Some("已暂停"), None),
             "x.gif | 10 × 10 | 200% | 已暂停"
         );
         // 还没上图时不写假尺寸；空状态也不留孤立分隔符。
         assert_eq!(
-            window_title(" loading.png", (0, 0), 1.0, None, Some("")),
+            window_title(" loading.png", (0, 0), 1.0, None, Some(""), None),
             " loading.png | 100%"
         );
         assert_eq!(
-            window_title("build.png", (0, 0), 1.0, None, Some("构建 42%")),
+            window_title("build.png", (0, 0), 1.0, None, Some("构建 42%"), None),
             "build.png | 100% | 构建 42%"
         );
     }
@@ -4033,6 +4133,10 @@ pub(crate) mod tests {
                 animation_control: super::AnimationControl::default(),
                 animation_step: None,
                 snapshot: RenderSnapshot {
+                    companion_image: None,
+                    spread_enabled: false,
+                    spread_rtl: false,
+                    spread_gap_px: 0.0,
                     sequence: 0,
                     width: 0,
                     height: 0,
@@ -4047,6 +4151,9 @@ pub(crate) mod tests {
                 },
                 lock_zoom: false,
                 reading_page: false,
+                spread_size: None,
+                companion: None,
+                companion_rejected: false,
                 view_image: None,
                 displayed: None,
                 last_viewport: (0, 0),

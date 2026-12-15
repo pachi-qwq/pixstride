@@ -229,6 +229,217 @@ impl CheckerStats {
 }
 
 #[test]
+#[ignore = "Windows Release：双页对开逐像素回读与共享纹理预算"]
+fn release_spread_gpu_pixels() -> Result<()> {
+    let _com = ComMta::initialize()?;
+    let dir = Directory::new()?;
+    let image = |id: u8, width: u32, height: u32| -> Result<Arc<DecodedImage>> {
+        let path = dir.0.join(format!("spread-{id}.bmp"));
+        std::fs::write(&path, [id])?;
+        let mut pixels = vec![0; (width * height * 4) as usize];
+        if id < 2 {
+            for (index, pixel) in pixels.chunks_exact_mut(4).enumerate() {
+                let x = index as u32 % width;
+                let y = index as u32 / width;
+                let check = if (x / 3 + y / 2).is_multiple_of(2) {
+                    64
+                } else {
+                    192
+                };
+                pixel.copy_from_slice(&[check, x as u8 + id * 100, y as u8 + 70, 255]);
+            }
+        }
+        Ok(Arc::new(DecodedImage {
+            source: SourceIdentity::read(&path)?,
+            width,
+            height,
+            stride: width * 4,
+            pixels,
+            format: PixelFormat::Bgra8Premultiplied,
+            animation_poster: None,
+            _charge: None,
+        }))
+    };
+    let first = image(0, 24, 48)?;
+    let second = image(1, 16, 24)?;
+    let (shared, _wake) = crate::app::tests::test_shared()?;
+    shared.resize(240, 144);
+    shared.set_image_generation(1);
+    // SAFETY: 系统 STATIC 类不接收外部指针，本线程保持窗口隐藏，Renderer 在窗口之前析构。
+    let window = Window(unsafe {
+        CreateWindowExW(
+            Default::default(),
+            w!("STATIC"),
+            w!("spread"),
+            windows::Win32::UI::WindowsAndMessaging::WS_POPUP,
+            0,
+            0,
+            240,
+            144,
+            None,
+            None,
+            None,
+            None,
+        )
+    }?);
+    let mut r = Renderer::new(window.0, &shared, Instant::now())?;
+    // 单页模式先填满 256 MiB，再放入两页。切换模式时即使两页都命中缓存，也必须先淘汰。
+    for id in 2..6 {
+        r.upload_image(image(id, 4096, 4096)?, false, &shared)?;
+    }
+    r.upload_image(first.clone(), true, &shared)?;
+    r.selection_generation = Some(1);
+    r.upload_image(second.clone(), false, &shared)?;
+    let primary_srv = r.image_cache[&first.source].0.as_raw();
+    let companion_srv = r.image_cache[&second.source].0.as_raw();
+    const LIMIT: u64 = 256 * 1024 * 1024;
+    assert!(r.gpu_cache_bytes > LIMIT);
+    let mut s = shared.current_snapshot();
+    s.nearest = true;
+    s.spread_enabled = true;
+    r.sync_spread_cache(&s, &shared);
+    let mut peak = r.gpu_cache_bytes;
+    assert!(peak <= LIMIT);
+    s.companion_image = Some(second.source.clone());
+    r.selection_generation = Some(0);
+    r.upload_companion(1, second.clone(), &s, &shared)?;
+    assert!(
+        r.current_companion.is_none(),
+        "主图仍属上一代时不能绑定副页"
+    );
+    r.upload_companion(0, second.clone(), &s, &shared)?;
+    assert!(r.current_companion.is_none(), "过期副页不能绑定");
+    r.selection_generation = Some(1);
+    r.upload_companion(1, first.clone(), &s, &shared)?;
+    assert!(r.current_companion.is_none(), "键与快照不符时不能绑定");
+    r.upload_companion(1, second.clone(), &s, &shared)?;
+    // 一轮以上的预载让主副页排到最旧的两个位置，两者都不得被淘汰。
+    for id in 6..11 {
+        r.upload_image(image(id, 4096, 4096)?, false, &shared)?;
+        let actual_bytes: u64 = r
+            .image_cache
+            .values()
+            .map(|(_, _, w, h)| u64::from(*w) * u64::from(*h) * 4)
+            .sum();
+        assert_eq!(r.gpu_cache_bytes, actual_bytes);
+        peak = peak.max(actual_bytes);
+        assert!(peak <= LIMIT);
+        assert_eq!(r.image_cache[&first.source].0.as_raw(), primary_srv);
+        assert_eq!(r.image_cache[&second.source].0.as_raw(), companion_srv);
+    }
+    let mut checked = 0usize;
+    for rtl in [false, true] {
+        s.spread_rtl = rtl;
+        // 独立给定显示倍率与左上角，不从 ViewTransform 或着色器常量反推期望。
+        // 逻辑高度 48，第一页宽 24，第二页放大一倍后宽 32。最后一组只显示右页。
+        for (mode, zoom, pan, gap, rotate, scale, origin) in [
+            (ViewMode::Fit, 1.0, (0.0, 0.0), 4, false, 3.0, (30.0, 0.0)),
+            (
+                ViewMode::FitWidth,
+                1.0,
+                (0.0, 0.0),
+                4,
+                false,
+                4.0,
+                (0.0, -24.0),
+            ),
+            (
+                ViewMode::NativePixels,
+                2.0,
+                (17.0, -13.0),
+                0,
+                false,
+                2.0,
+                (81.0, 11.0),
+            ),
+            (
+                ViewMode::NativePixels,
+                2.0,
+                (-7.0, 11.0),
+                4,
+                true,
+                2.0,
+                (65.0, 23.0),
+            ),
+            (
+                ViewMode::FitWidth,
+                2.0,
+                (-180.0, 16.0),
+                4,
+                false,
+                8.0,
+                (-300.0, -104.0),
+            ),
+        ] {
+            (s.view_mode, s.zoom, s.pan) = (mode, zoom, pan);
+            s.spread_gap_px = gap as f32;
+            s.orientation = if rotate {
+                ViewOrientation::ROTATE_90
+            } else {
+                ViewOrientation::IDENTITY
+            };
+            r.draw_content(&s)?;
+            let pixels = r.target_pixels()?;
+            assert_eq!(pixels.len(), 240 * 144 * 4);
+            for (index, pixel) in pixels.chunks_exact(4).enumerate() {
+                let x = (index % 240) as f64 + 0.5;
+                let y = (index / 240) as f64 + 0.5;
+                let u = (x - origin.0) / scale;
+                let v = (y - origin.1) / scale;
+                let (u, v) = if rotate { (v, 48.0 - u) } else { (u, v) };
+                let first_x = if rtl { 32.0 + f64::from(gap) } else { 0.0 };
+                let second_x = if rtl { 0.0 } else { 24.0 + f64::from(gap) };
+                let page = if (first_x..first_x + 24.0).contains(&u) {
+                    Some((&first, u - first_x, v))
+                } else if (second_x..second_x + 32.0).contains(&u) {
+                    Some((&second, (u - second_x) / 2.0, v / 2.0))
+                } else {
+                    None
+                };
+                let expected =
+                    if let Some((page, tx, ty)) = page.filter(|_| (0.0..48.0).contains(&v)) {
+                        let start = (ty as usize * page.width as usize + tx as usize) * 4;
+                        let p = &page.pixels[start..start + 4];
+                        [p[2], p[1], p[0], p[3]]
+                    } else {
+                        let b = crate::checker::byte_at_cell(x as f32, y as f32, s.checker_cell_px);
+                        [b, b, b, 255]
+                    };
+                assert_eq!(
+                    pixel, expected,
+                    "({x},{y}) {mode:?} zoom={zoom} rtl={rtl} rotate={rotate}"
+                );
+                checked += 1;
+            }
+        }
+    }
+    r.evict_gpu_cache_for(LIMIT);
+    assert_eq!(r.image_cache.len(), 2);
+    s.companion_image = None;
+    r.sync_spread_cache(&s, &shared);
+    r.evict_gpu_cache_for(LIMIT);
+    assert_eq!(r.image_cache.len(), 1);
+    assert_eq!(r.image_cache[&first.source].0.as_raw(), primary_srv);
+    // 用仅够容纳主图的额度重现两张大图不能共存的边界。相同的纹理作为副页应被拒，
+    // 作为下一页主图却必须成功替换原图，否则用户无法翻过这一页。
+    r.gpu_cache_budget = first.pixels.len() as u64;
+    s.companion_image = Some(second.source.clone());
+    r.upload_companion(1, second.clone(), &s, &shared)?;
+    assert!(r.current_companion.is_none());
+    assert_eq!(r.current_image.as_ref(), Some(&first.source));
+    assert!(!r.image_cache.contains_key(&second.source));
+    r.upload_image(second.clone(), true, &shared)?;
+    assert_eq!(r.current_image.as_ref(), Some(&second.source));
+    assert!(!r.image_cache.contains_key(&first.source));
+    s.companion_image = None;
+    s.spread_enabled = false;
+    r.sync_spread_cache(&s, &shared);
+    assert_eq!(r.gpu_cache_budget, ImageBudget::default().gpu_cache_bytes);
+    println!("SPREAD pixels={checked} cache_peak_bytes={peak} limit_bytes={LIMIT}");
+    Ok(())
+}
+
+#[test]
 #[ignore = "Windows Release：普通/动画实际 Quad 几何、透明混合与缓存回读"]
 fn release_view_transform_gpu_pixels() -> Result<()> {
     let _com = ComMta::initialize()?;
