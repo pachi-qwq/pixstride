@@ -252,6 +252,8 @@ pub(crate) enum PageKey {
     JumpPathTotal,
     JumpPathFolderTag,
     JumpPathDriveTag,
+    /// 「恢复默认」确认框里代表 `jump_window` 这一项的行名（设置页上没有对应的行）。
+    SettingsJumpWindowSize,
 }
 
 /// 页面键的全部成员，供文案自检遍历。
@@ -465,6 +467,7 @@ pub(crate) const ALL: &[PageKey] = &[
     PageKey::JumpPathTotal,
     PageKey::JumpPathFolderTag,
     PageKey::JumpPathDriveTag,
+    PageKey::SettingsJumpWindowSize,
 ];
 
 impl PageKey {
@@ -894,6 +897,7 @@ impl PageKey {
             P::JumpPathTotal => ("共 {0} 项", "{0} items"),
             P::JumpPathFolderTag => ("文件夹", "Folder"),
             P::JumpPathDriveTag => ("磁盘", "Drive"),
+            P::SettingsJumpWindowSize => ("跳转窗口尺寸", "Jump window size"),
         }
     }
 }

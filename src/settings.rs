@@ -32,6 +32,47 @@ pub(crate) struct Preferences {
     pub(crate) boundary: BoundaryMode,
     /// 图片信息窗口「文件信息」分段默认展开方式，落盘键 `info_file_default`。
     pub(crate) info_file_default: InfoFileDefault,
+    /// 跳转对话框上一次用完时的尺寸（DIP），落盘键 `jump_window`。
+    /// `None` = 没记住过（或存的是坏值），跳转框按默认尺寸打开。
+    pub(crate) jump_window: Option<JumpWindow>,
+}
+
+/// 跳转对话框的记住尺寸，单位是 DIP（96 DPI 设计像素），不是物理像素：
+/// 换了显示器或改了系统缩放，同一份值仍然开出同样大小的窗口。
+///
+/// 落盘成 `jump_window=宽x高`（例：`jump_window=560x434`）。键名与格式一旦发布只能新增不能改，
+/// 坏值（缺字段、非数字、非正数、超过 [`JUMP_WINDOW_LIMIT`]）一律当「没记住」处理。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct JumpWindow {
+    pub(crate) width: i32,
+    pub(crate) height: i32,
+}
+
+/// 记住尺寸的合法上限（DIP）。超过它就认定这一行是坏值 —— 既挡住手抖多打一位数，
+/// 也挡住被写坏的配置文件把窗口撑到显示器外面去。
+pub(crate) const JUMP_WINDOW_LIMIT: i32 = 8192;
+
+impl JumpWindow {
+    /// 写进 `settings.ini` 的那一段文本（`宽x高`）。
+    pub(crate) fn value(self) -> String {
+        format!("{}x{}", self.width, self.height)
+    }
+
+    /// 解析 `settings.ini` 里的值。任何读不懂、越界、非正数的写法都回 `None`，
+    /// 由调用方退回默认尺寸；这里不许 panic（`str::parse` 本身也不 panic）。
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        let (head, tail) = value.split_once('x')?;
+        // 第二段之后不许再有 `x`：`560x434x2` 属于坏值，不能只取前两段就当合法。
+        if tail.contains('x') {
+            return None;
+        }
+        let width = head.trim().parse::<i32>().ok()?;
+        let height = tail.trim().parse::<i32>().ok()?;
+        if width <= 0 || height <= 0 || width > JUMP_WINDOW_LIMIT || height > JUMP_WINDOW_LIMIT {
+            return None;
+        }
+        Some(Self { width, height })
+    }
 }
 
 /// 图片信息窗口「文件信息」分段的默认展开策略，落盘键 `info_file_default`。
@@ -133,6 +174,9 @@ pub(crate) enum PrefField {
     ConfirmRecycle,
     Boundary,
     InfoFileDefault,
+    /// 跳转框记住的尺寸（落盘键 `jump_window`）。它没有设置界面行，但「恢复默认」必须把它
+    /// 一起清掉——否则用户把窗口拖到屏幕外之后，恢复默认也救不回来。
+    JumpWindow,
     /// 没有恢复范围的字段：`sort` 不在设置窗口上（改它走菜单与键位），恢复它等于趁用户不看
     /// 时改掉他正在用的浏览顺序。保留变体让「字段表」与「范围表」的差集可由单测穷举断言。
     #[allow(dead_code)]
@@ -152,6 +196,7 @@ impl PrefField {
             PrefField::Language => "language",
             PrefField::Boundary => "boundary",
             PrefField::InfoFileDefault => "info_file_default",
+            PrefField::JumpWindow => "jump_window",
         }
     }
 
@@ -166,6 +211,7 @@ impl PrefField {
             PrefField::Language => target.language = from.language,
             PrefField::Boundary => target.boundary = from.boundary,
             PrefField::InfoFileDefault => target.info_file_default = from.info_file_default,
+            PrefField::JumpWindow => target.jump_window = from.jump_window,
         }
     }
 
@@ -181,12 +227,13 @@ impl PrefField {
             PrefField::Language => left.language == right.language,
             PrefField::Boundary => left.boundary == right.boundary,
             PrefField::InfoFileDefault => left.info_file_default == right.info_file_default,
+            PrefField::JumpWindow => left.jump_window == right.jump_window,
         }
     }
 
     /// 全部字段。加了变体没加到这里，源码比对那条用例立刻红。
     #[cfg(test)]
-    pub(crate) const ALL: [PrefField; 8] = [
+    pub(crate) const ALL: [PrefField; 9] = [
         PrefField::RememberWindow,
         PrefField::StartupView,
         PrefField::Nearest,
@@ -195,6 +242,7 @@ impl PrefField {
         PrefField::Language,
         PrefField::Boundary,
         PrefField::InfoFileDefault,
+        PrefField::JumpWindow,
     ];
 }
 
@@ -205,7 +253,7 @@ pub(crate) enum RestoreScope {
     General,
 }
 
-const GENERAL_FIELDS: [PrefField; 7] = [
+const GENERAL_FIELDS: [PrefField; 8] = [
     PrefField::Language,
     PrefField::RememberWindow,
     PrefField::StartupView,
@@ -213,6 +261,7 @@ const GENERAL_FIELDS: [PrefField; 7] = [
     PrefField::ConfirmRecycle,
     PrefField::Boundary,
     PrefField::InfoFileDefault,
+    PrefField::JumpWindow,
 ];
 
 impl RestoreScope {
@@ -252,6 +301,7 @@ impl Default for Preferences {
             language: LanguageChoice::System,
             boundary: BoundaryMode::Ask,
             info_file_default: InfoFileDefault::Auto,
+            jump_window: None,
         }
     }
 }
@@ -334,6 +384,19 @@ impl Preferences {
                 Self::save_change(&dir, |next| next.info_file_default = mode)?;
             }
             self.info_file_default = mode;
+        }
+        Ok(())
+    }
+
+    /// 只把 `jump_window` 这一个键写进 `settings.ini`（读—改—写），不需要调用方手上有 `Preferences`。
+    ///
+    /// 跳转对话框在**拖拽结束**那一刻（`WM_EXITSIZEMOVE`）用它落盘：消息处理里拿不到应用状态，
+    /// 而尺寸要在这一次拖动结束时就留下，不能等对话框关掉。内存里那份由 `choose_jump` 在
+    /// 对话框返回后同步（见 `window::choice::State::saved_size`），两条路都只在值真的变了时才写，
+    /// 避免每挪一像素就刷一遍配置文件。写失败把错误交回调用方，不静默吞掉。
+    pub(crate) fn store_jump_window(size: JumpWindow) -> Result<()> {
+        if let Some(dir) = user_state_dir() {
+            Self::save_change(&dir, |next| next.jump_window = Some(size))?;
         }
         Ok(())
     }
@@ -444,6 +507,8 @@ impl Preferences {
                     preferences.info_file_default =
                         InfoFileDefault::from_key(value).unwrap_or(InfoFileDefault::Auto);
                 }
+                // 读不懂的 jump_window（缺字段、非数字、负数、越界）当「没记住」，回默认尺寸。
+                ("jump_window", value) => preferences.jump_window = JumpWindow::parse(value),
                 _ => {}
             }
             let Some((preference, _)) = KEYS.iter().find(|(_, name)| *name == key.trim()) else {
@@ -475,6 +540,11 @@ impl Preferences {
             self.boundary.key(),
             self.info_file_default.key()
         );
+        // 没记住尺寸时整行不写（老配置文件本来就没有这一行），记住了才写 `宽x高`。
+        if let Some(size) = self.jump_window {
+            use std::fmt::Write;
+            let _ = writeln!(output, "jump_window={}", size.value());
+        }
         for (preference, key) in KEYS {
             use std::fmt::Write;
             let _ = writeln!(output, "{key}={}", self.enabled(*preference));
@@ -744,6 +814,10 @@ mod tests {
             language: LanguageChoice::ZhCn,
             boundary: BoundaryMode::Wrap,
             info_file_default: InfoFileDefault::Expanded,
+            jump_window: Some(JumpWindow {
+                width: 604,
+                height: 458,
+            }),
         };
         // 替身值必须每一项都真的与默认不同，否则下面的断言是空过。
         for field in PrefField::ALL {
@@ -827,5 +901,99 @@ mod tests {
             InfoFileDefault::Auto
         );
         assert_eq!(InfoFileDefault::from_key("EXPANDED"), None);
+    }
+
+    /// `jump_window` 的默认是「没记住」：默认值不写这一行，旧配置文件读回来也是 `None`。
+    #[test]
+    fn jump_window_defaults_to_nothing_and_writes_no_line() {
+        assert_eq!(Preferences::default().jump_window, None);
+        assert!(
+            !Preferences::default().encode().contains("jump_window"),
+            "没记住尺寸就不该往 settings.ini 写这一行：{:?}",
+            Preferences::default().encode()
+        );
+        assert_eq!(
+            Preferences::decode("sort=name\nremember_window=true\n").jump_window,
+            None
+        );
+    }
+
+    /// 记住的尺寸要能落盘再读回来，一个字都不差（单位是 DIP）。
+    #[test]
+    fn jump_window_round_trips_through_the_file() {
+        for size in [
+            JumpWindow {
+                width: 560,
+                height: 434,
+            },
+            JumpWindow {
+                width: 1920,
+                height: 1080,
+            },
+            JumpWindow {
+                width: 1,
+                height: 1,
+            },
+            JumpWindow {
+                width: JUMP_WINDOW_LIMIT,
+                height: JUMP_WINDOW_LIMIT,
+            },
+        ] {
+            let preferences = Preferences {
+                jump_window: Some(size),
+                ..Preferences::default()
+            };
+            let encoded = preferences.encode();
+            assert!(
+                encoded.contains(&format!("jump_window={}x{}\n", size.width, size.height)),
+                "落盘文本不是 `宽x高`：{encoded}"
+            );
+            assert_eq!(
+                Preferences::decode(&encoded).jump_window,
+                Some(size),
+                "读回来变了，键名或格式跟写出去的不是一套"
+            );
+        }
+    }
+
+    /// 坏值一律退回「没记住」，不许 panic：缺字段、非数字、负数、零、超过 8192、多余段。
+    #[test]
+    fn broken_jump_window_values_fall_back_to_the_default() {
+        for broken in [
+            "",
+            "560",
+            "x434",
+            "560x",
+            "abcxdef",
+            "560x434x2",
+            "-560x434",
+            "560x-434",
+            "0x0",
+            "560x0",
+            "561x8193",
+            "8193x434",
+            "999999999999999999999x434",
+            "560 x 434.",
+        ] {
+            let preferences = Preferences::decode(&format!("sort=name\njump_window={broken}\n"));
+            assert_eq!(
+                preferences.jump_window, None,
+                "坏值 {broken:?} 没退回默认，而是读成了 {:?}",
+                preferences.jump_window
+            );
+            // 坏值不能把别的键一起带崩。
+            assert_eq!(preferences.sort.key, SortKey::Name);
+        }
+        // 边界：正好等于上限算合法，超过一个像素就不合法。
+        assert!(JumpWindow::parse(&format!("{JUMP_WINDOW_LIMIT}x{JUMP_WINDOW_LIMIT}")).is_some());
+        assert_eq!(
+            JumpWindow::parse(&format!("{}x434", JUMP_WINDOW_LIMIT + 1)),
+            None
+        );
+        // 其余键不受坏值影响，仍然照常读出来。
+        let mixed =
+            Preferences::decode("jump_window=NaNxNaN\nboundary=wrap\nconfirm_recycle=true\n");
+        assert_eq!(mixed.boundary, BoundaryMode::Wrap);
+        assert!(mixed.confirm_recycle);
     }
 }

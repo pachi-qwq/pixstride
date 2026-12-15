@@ -1,6 +1,6 @@
 [English](viewer-ui.md) | [简体中文](../zh-CN/viewer-ui.md)
 
-<!-- doc-id: viewer-ui; revision: 9; status: active -->
+<!-- doc-id: viewer-ui; revision: 10; status: active -->
 
 # Native viewer interface
 
@@ -177,6 +177,21 @@ never clipped in half.
 Open Jump to image (`choose_jump`) with `Ctrl+G`. Its native `SysTabControl32` always offers
 **Current folder** (`Ctrl+1`) and **Open path** (`Ctrl+2`). Typing or pasting an absolute drive
 path in Current folder switches to Open path. With no image loaded, the dialog starts in Open path.
+
+Jump to image is the only choice dialog with a resizable frame: `WS_THICKFRAME` and `WS_MAXIMIZEBOX`
+replace `DS_MODALFRAME`, so it can be dragged to a new size and maximised. Its default client area is
+560 DIP wide with the list band capped at 360 DIP (about 12 visible rows, measured row height
+deciding the exact count); Recent folders and the other choice dialogs keep their 436 DIP width and
+240 DIP band unchanged. `WM_GETMINMAXINFO` clamps the window from below — width is the narrowest that
+still leaves the count line and both buttons unclipped, height is the top band plus the minimum list
+band plus the bottom band — and from above to the monitor work area. Every `WM_SIZE` and
+`WM_DPICHANGED` re-lays the controls out from those anchors: the list absorbs the vertical delta, the
+tab strip, filter label and filter box follow the width, the count line and the Cancel / Open buttons
+stay anchored to the bottom, and the empty-state block stays centred in the list band. The size in use
+when a drag or a maximise ends is written to `settings.ini` as `jump_window` (DIP `width x height`) and
+is read back on the next open; unreadable values silently fall back to the default size, and Restore
+defaults clears the key. `release_jump_resize_probe` drives a real dialog through several sizes and
+reports the measured control rectangles.
 
 If Everything is running when the dialog opens, **Search everywhere** (`Ctrl+3`) searches its local
 index for images and ZIP/CBZ archives. Start Everything and reopen the dialog if the tab is missing.

@@ -1,6 +1,6 @@
 [English](settings.md) | [简体中文](../zh-CN/settings.md)
 
-<!-- doc-id: settings; revision: 5; status: active -->
+<!-- doc-id: settings; revision: 6; status: active -->
 
 # Settings window and canvas feedback layer
 
@@ -93,6 +93,7 @@ silently ignored on read and omitted on save.
 | `boundary` | `ask`, `wrap`, `stay` | `ask` |
 | `info_file_default` | `auto`, `collapsed`, `expanded` | `auto` |
 | `sort` | `name`, `modified`, `size`, `extension` | `name` |
+| `jump_window` | Jump dialog size in DIP, `widthxheight` (for example `560x434`); a missing field, a non-number, a negative, or anything above `8192` is rejected | absent, so the dialog opens at its default size |
 
 Unrecognised values fall back to their defaults. Saving rewrites the whole file, so manual comment
 lines or extra keys do not persist.
@@ -100,9 +101,9 @@ lines or extra keys do not persist.
 ## Restore defaults
 
 Restore defaults appears on the General tab only. Clicking it opens a native `TaskDialogIndirect`
-confirmation with `No` as the default button and lists the seven keys it resets (`language`,
+confirmation with `No` as the default button and lists the eight keys it resets (`language`,
 `remember_window`, `startup_native_pixels`, `nearest_sampling`, `confirm_recycle`, `boundary`,
-`info_file_default`).
+`info_file_default`, `jump_window`).
 Confirmed resets write to disk first and then update the UI; sort order stays untouched. Default
 apps and About have no persisted application preferences to reset.
 

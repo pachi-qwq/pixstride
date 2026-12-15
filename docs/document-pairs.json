@@ -482,7 +482,7 @@
       "id": "viewer-ui",
       "en": "docs/en/viewer-ui.md",
       "zh-CN": "docs/zh-CN/viewer-ui.md",
-      "revision": 9,
+      "revision": 10,
       "shared_literals": [
         "release_spread_gpu_pixels",
         "256 MiB",
@@ -553,17 +553,29 @@
         "Pixstride-界面设计.html",
         "ANTIALIASED_QUALITY",
         "dark_surface_quality",
-        "dark_card_text_draws_without_subpixel_fringing"
+        "dark_card_text_draws_without_subpixel_fringing",
+        "WS_THICKFRAME",
+        "WS_MAXIMIZEBOX",
+        "DS_MODALFRAME",
+        "WM_GETMINMAXINFO",
+        "WM_SIZE",
+        "WM_DPICHANGED",
+        "jump_window",
+        "560",
+        "360",
+        "release_jump_resize_probe"
       ]
     },
     {
       "id": "settings",
       "en": "docs/en/settings.md",
       "zh-CN": "docs/zh-CN/settings.md",
-      "revision": 5,
+      "revision": 6,
       "shared_literals": [
         "%LOCALAPPDATA%\\Pixstride\\settings.ini",
         "info_file_default",
+        "jump_window",
+        "8192",
         "MonitorFromWindow",
         "GetMonitorInfoW",
         "SHEET_W",

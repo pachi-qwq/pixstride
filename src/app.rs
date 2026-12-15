@@ -2779,7 +2779,12 @@ fn choose_browse_target(
     };
     let initial_dir = jump_initial_dir(context);
     context.shared.animation_dialog(true);
-    let chosen = window::choice::choose_jump(hwnd, &request, initial_dir.as_deref());
+    let chosen = window::choice::choose_jump(
+        hwnd,
+        &request,
+        initial_dir.as_deref(),
+        &mut context.preferences,
+    );
     end_dialog(context, hwnd);
     match chosen {
         Ok(Some(window::choice::JumpSelection::CurrentEntry(index))) => {

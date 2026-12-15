@@ -2736,6 +2736,7 @@ fn field_label(field: PrefField) -> &'static str {
         PrefField::ConfirmRecycle => t(TextKey::SettingsConfirmRecycle),
         PrefField::Boundary => p(PageKey::SettingsGroupBoundary),
         PrefField::InfoFileDefault => p(PageKey::SettingsInfoFileDefault),
+        PrefField::JumpWindow => p(PageKey::SettingsJumpWindowSize),
         PrefField::Sort => "",
     }
 }
@@ -3090,6 +3091,7 @@ fn wide(text: &str) -> Vec<u16> {
 mod tests {
     use super::*;
     use crate::image::navigation::{SortKey, SortOrder};
+    use crate::settings::JumpWindow;
     use crate::view_transform::ViewMode;
 
     fn sample_inputs() -> LayoutInputs {
@@ -3441,6 +3443,10 @@ mod tests {
             language: LanguageChoice::En,
             boundary: BoundaryMode::Wrap,
             info_file_default: InfoFileDefault::Expanded,
+            jump_window: Some(JumpWindow {
+                width: 700,
+                height: 520,
+            }),
         };
         let snapshot = dirty.encode();
 
@@ -3468,6 +3474,13 @@ mod tests {
         assert!(!dirty.confirm_recycle);
         assert_eq!(dirty.boundary, BoundaryMode::Ask);
         assert_eq!(dirty.info_file_default, InfoFileDefault::Auto);
+        // 跳转框记住的尺寸归「常规」页管：恢复默认要把这条记录清掉，下次打开回默认尺寸。
+        assert_eq!(dirty.jump_window, None);
+        assert!(
+            !dirty.encode().contains("jump_window"),
+            "恢复默认之后 settings.ini 里不该还留着 jump_window：{}",
+            dirty.encode()
+        );
         // sort 不归设置页管，必须保持原样。
         assert_eq!(dirty.sort.key, SortKey::Size);
         assert!(dirty.sort.reverse);

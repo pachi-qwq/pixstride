@@ -1,6 +1,6 @@
 [English](../en/settings.md) | [简体中文](settings.md)
 
-<!-- doc-id: settings; revision: 5; status: active -->
+<!-- doc-id: settings; revision: 6; status: active -->
 
 # 设置窗口与画布反馈层
 
@@ -79,14 +79,15 @@
 | `boundary` | `ask`、`wrap`、`stay` | `ask` |
 | `info_file_default` | `auto`、`collapsed`、`expanded` | `auto` |
 | `sort` | `name`、`modified`、`size`、`extension` | `name` |
+| `jump_window` | 跳转框尺寸，DIP 的宽和高，形如 `560x434`；缺字段、非数字、负数或超过 `8192` 一律不认 | 不写这一行，跳转框按默认尺寸打开 |
 
 无法识别的值会回落到默认值。每次保存整表重写，手工添加的注释行和多余键不会保留。
 
 ## 恢复默认
 
 「恢复默认」仅出现在「常规」页。点击后弹出原生 `TaskDialogIndirect` 确认框（默认按钮为「否」），
-列出本次恢复的七项偏好（`language`、`remember_window`、`startup_native_pixels`、`nearest_sampling`、
-`confirm_recycle`、`boundary`、`info_file_default`）。用户确认后先写盘再刷新界面，排序设置不受影响。「默认应用」与
+列出本次恢复的八项偏好（`language`、`remember_window`、`startup_native_pixels`、`nearest_sampling`、
+`confirm_recycle`、`boundary`、`info_file_default`、`jump_window`）。用户确认后先写盘再刷新界面，排序设置不受影响。「默认应用」与
 「关于」页不持有可恢复的应用偏好，因此没有该按钮。
 
 ## 后台默认应用查询生命周期
