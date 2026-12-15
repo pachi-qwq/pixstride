@@ -1,6 +1,6 @@
 [English](../en/viewer-ui.md) | [简体中文](viewer-ui.md)
 
-<!-- doc-id: viewer-ui; revision: 7; status: active -->
+<!-- doc-id: viewer-ui; revision: 8; status: active -->
 
 # 原生查看器界面
 
@@ -127,9 +127,21 @@ EXIF 回写。四种状态在界面上互不相同：读取中、没有记录、
 
 ## 跳转与最近列表
 
-「跳转到图片」（`choose_jump`）在顶部提供原生 `SysTabControl32` 双标签，在**当前文件夹**与**按路径打开**之间切换
-（支持 `Ctrl+Tab`、`Ctrl+1`、`Ctrl+2`，或在筛选框键入/粘贴绝对磁盘路径时自动切换），无图启动时也可直接打开并进入
-路径模式。在当前文件夹模式下，输入框为 `EDIT` 并输入即筛选；条目数不超过 `ACCESSIBLE_ROW_LIMIT`（512 条，覆盖全部
+按 `Ctrl+G` 打开「跳转到图片」（`choose_jump`）。顶部的原生 `SysTabControl32` 始终提供
+**当前文件夹**（`Ctrl+1`）和**按路径打开**（`Ctrl+2`）。在当前文件夹中键入或粘贴带盘符的绝对路径，
+会自动切换到按路径打开。尚未加载图片时，对话框默认进入按路径打开。
+
+打开对话框时，如果 Everything 正在运行，还会显示**全盘搜图**（`Ctrl+3`），可以在本地索引中查找图片和
+ZIP/CBZ 压缩包。如果没有这个标签，启动 Everything 后重新打开对话框即可。`Ctrl+Tab` 循环切换现有标签。
+输入关键词后，可以通过所在文件夹区分同名文件。按回车或双击即可打开选中项。列表最多显示 200 条结果，
+输入框为空时不发起查询。
+
+搜索期间，后台线程持有一个仅接收消息的窗口。停止输入 80 ms 后，线程通过 `WM_COPYDATA` 向
+[本机 Everything 发送查询](https://www.voidtools.com/support/everything/sdk/ipc_c_example/)，发送超时为 300 ms。
+只有最后一次查询的结果可以更新列表。关闭对话框时，程序通知线程停止并等待它退出。
+Pixstride 以 `asInvoker` 权限使用已有索引，无需安装服务。
+
+在当前文件夹模式下，`EDIT` 输入框随输入筛选条目。条目数不超过 `ACCESSIBLE_ROW_LIMIT`（512 条，覆盖全部
 「最近文件夹」和常规目录）时保留 `LBS_HASSTRINGS` 使读屏逐行朗读，超过该上限才切换为虚拟化
 （`LBS_NODATA` 加自绘，配合 `LB_SETCOUNT`），从而避免两万张图的文件夹或压缩包在初始化时灌入两万次
 `LB_ADDSTRING`。在按路径打开模式下，按父目录缓存列出的子目录与受支持图片/ZIP/CBZ 压缩包（目录优先、前缀命中排在子串命中前），
