@@ -103,7 +103,7 @@
       "id": "development",
       "en": "docs/en/development.md",
       "zh-CN": "docs/zh-CN/development.md",
-      "revision": 49,
+      "revision": 50,
       "shared_literals": [
         "3.11",
         "1.96.0",
@@ -123,6 +123,7 @@
         "117c20e",
         "Draw(3)",
         "probe-checker-background-gpu-pixels",
+        "probe-jump-resize",
         "is_supported_path",
         "large::stream",
         "Tile Pyramid",

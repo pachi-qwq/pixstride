@@ -47,6 +47,7 @@ STEPS = [
     "probe-apng-gpu-frames",
     "probe-streaming-memory",
     "probe-wic-band-memory",
+    "probe-jump-resize",
 ]
 
 STEP_RE = re.compile(r"Invoke-GateStep\s+'([^']+)'")
@@ -75,6 +76,8 @@ EVIDENCE = {
     ],
     "probe-streaming-memory": ["owned_row_bytes=4161536", "owned_row_bytes=12615680"],
     "probe-wic-band-memory": ["full_frame_bytes=37748736", "peak_working_set="],
+    # 只钉与 DPI/系统字体无关的两件事实：四档都量到全部 10 个控件，且列表高度逐档递增。
+    "probe-jump-resize": ["控件数=10", "列表=", "计数行 y="],
 }
 
 
