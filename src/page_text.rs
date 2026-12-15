@@ -232,10 +232,18 @@ pub(crate) enum PageKey {
     SettingsInfoFileAuto,
     SettingsInfoFileCollapsed,
     SettingsInfoFileExpanded,
-    // 默认应用指引与双模式跳转（当前文件夹 / 按路径打开）
+    // 默认应用指引与跳转标签
     DefaultsGuide,
     JumpTabCurrent,
     JumpTabPath,
+    JumpTabEverything,
+    JumpEverythingLabel,
+    JumpEverythingInput,
+    JumpEverythingWaiting,
+    JumpEverythingStopped,
+    JumpEverythingTimeout,
+    JumpEverythingInvalid,
+    JumpEverythingCount,
     JumpFilterSwitchHint,
     JumpPathLabel,
     JumpPathPlaceholder,
@@ -441,6 +449,14 @@ pub(crate) const ALL: &[PageKey] = &[
     PageKey::DefaultsGuide,
     PageKey::JumpTabCurrent,
     PageKey::JumpTabPath,
+    PageKey::JumpTabEverything,
+    PageKey::JumpEverythingLabel,
+    PageKey::JumpEverythingInput,
+    PageKey::JumpEverythingWaiting,
+    PageKey::JumpEverythingStopped,
+    PageKey::JumpEverythingTimeout,
+    PageKey::JumpEverythingInvalid,
+    PageKey::JumpEverythingCount,
     PageKey::JumpFilterSwitchHint,
     PageKey::JumpPathLabel,
     PageKey::JumpPathPlaceholder,
@@ -836,13 +852,32 @@ impl PageKey {
             ),
             P::JumpTabCurrent => ("当前文件夹", "Current folder"),
             P::JumpTabPath => ("按路径打开", "Open path"),
+            P::JumpTabEverything => ("全盘搜图", "Search everywhere"),
+            P::JumpEverythingLabel => (
+                "用 Everything 搜索（Ctrl+3）",
+                "Search with Everything (Ctrl+3)",
+            ),
+            P::JumpEverythingInput => ("输入图片或压缩包名称", "Enter an image or archive name"),
+            P::JumpEverythingWaiting => ("正在搜索…", "Searching…"),
+            P::JumpEverythingStopped => {
+                ("请启动 Everything 后重试", "Start Everything and try again")
+            }
+            P::JumpEverythingTimeout => (
+                "Everything 响应超时，请重试",
+                "Everything timed out. Try again.",
+            ),
+            P::JumpEverythingInvalid => (
+                "无法读取 Everything 的结果",
+                "Could not read Everything results",
+            ),
+            P::JumpEverythingCount => ("显示 {0} / {1} 项", "Showing {0} of {1} items"),
             P::JumpFilterSwitchHint => (
                 "筛选（Ctrl+Tab 切到按路径打开）",
                 "Filter (Ctrl+Tab to open path)",
             ),
             P::JumpPathLabel => (
-                "路径（Ctrl+Tab 切回当前文件夹 · Tab 补全）",
-                "Path (Ctrl+Tab to current folder · Tab completes)",
+                "路径（Ctrl+Tab 切换标签 · Tab 补全）",
+                "Path (Ctrl+Tab switches tabs · Tab completes)",
             ),
             P::JumpPathPlaceholder => (
                 "输入或粘贴文件夹/图片路径，Tab 补全…",

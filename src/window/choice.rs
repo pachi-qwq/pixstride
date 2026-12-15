@@ -68,12 +68,12 @@ use windows::{
                 DRAWITEMSTRUCT, EM_GETCUEBANNER, EM_SCROLLCARET, EM_SETCUEBANNER, EM_SETSEL,
                 ICC_TAB_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, MEASUREITEMSTRUCT,
                 NMHDR, ODS_SELECTED, SetScrollInfo, TCIF_TEXT, TCITEMW, TCM_GETCURSEL,
-                TCM_INSERTITEMW, TCM_SETCURSEL, TCN_SELCHANGE, TCS_SINGLELINE, TCS_TABS,
-                WC_TABCONTROLW,
+                TCM_GETITEMRECT, TCM_INSERTITEMW, TCM_SETCURSEL, TCN_SELCHANGE, TCS_SINGLELINE,
+                TCS_TABS, WC_TABCONTROLW,
             },
             HiDpi::GetDpiForWindow,
             Input::KeyboardAndMouse::{
-                EnableWindow, GetKeyState, SetFocus, VIRTUAL_KEY, VK_1, VK_2, VK_CONTROL, VK_DOWN,
+                EnableWindow, GetKeyState, SetFocus, VIRTUAL_KEY, VK_1, VK_3, VK_CONTROL, VK_DOWN,
                 VK_END, VK_HOME, VK_NEXT, VK_PRIOR, VK_RETURN, VK_SHIFT, VK_TAB, VK_UP,
             },
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
@@ -107,6 +107,7 @@ use super::dialog_template::{BUTTON, DialogTemplate, EDIT, LISTBOX, STATIC};
 use super::font;
 use crate::i18n::{TextKey, t};
 use crate::page_text::{PageKey, formatted, p};
+use crate::search::everything::{EverythingEvent, EverythingSearch, WM_APP_EVERYTHING_RESULTS};
 
 const LIST: u16 = 100;
 const FILTER: u16 = 101;
@@ -214,7 +215,7 @@ pub(crate) struct ChoiceList<'a> {
     pub count_template: PageKey,
 }
 
-/// 双模式跳转对话框的确认结果：跳到当前目录/压缩包中的某一项，或按路径打开新的文件/文件夹。
+/// 跳转框的确认结果。全盘搜索与路径候选都将完整路径交给原有打开流程。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum JumpSelection {
     CurrentEntry(usize),
@@ -226,22 +227,47 @@ pub(crate) enum JumpSelection {
 enum SearchMode {
     CurrentFolder = 0,
     Path = 1,
+    Everything = 2,
 }
 
 impl SearchMode {
-    fn from_index(index: isize) -> Option<Self> {
+    fn from_index(index: isize, everything: bool) -> Option<Self> {
         match index {
             0 => Some(Self::CurrentFolder),
             1 => Some(Self::Path),
+            2 if everything => Some(Self::Everything),
             _ => None,
         }
     }
+}
 
-    fn toggled(self) -> Self {
-        match self {
-            Self::CurrentFolder => Self::Path,
-            Self::Path => Self::CurrentFolder,
+/// 全盘搜索的列表只保留最近一次提交对应的结果，切走或重新输入时立即清空。
+#[derive(Default)]
+struct EverythingPage {
+    search: Option<EverythingSearch>,
+    query: String,
+    reply: Option<EverythingEvent>,
+}
+
+impl EverythingPage {
+    fn submit(&mut self, query: &str) {
+        self.reply = None;
+        if let Some(search) = &self.search {
+            search.submit(query);
         }
+    }
+
+    fn hits(&self) -> &[crate::search::everything::EverythingHit] {
+        match &self.reply {
+            Some(EverythingEvent::Results { hits, .. }) => hits,
+            _ => &[],
+        }
+    }
+
+    fn selection(&self, view: usize) -> Option<JumpSelection> {
+        self.hits()
+            .get(view)
+            .map(|hit| JumpSelection::OpenPath(hit.full_path.clone()))
     }
 }
 
@@ -313,7 +339,7 @@ pub(crate) fn choose(owner: HWND, request: &ChoiceList<'_>) -> Result<Option<usi
         .filter(|&index| index < request.entries.len()))
 }
 
-/// 打开双模式跳转对话框（当前文件夹 / 按路径打开）。
+/// 打开跳转对话框。在本机运行 Everything 时提供全盘搜索。
 ///
 /// 即使 `request.entries` 为空也会打开对话框，并直接落到「按路径打开」标签预填 `initial_dir`，
 /// 使无图启动或空目录状态下按 `Ctrl+G` 仍可直接键入或补全本地路径。
@@ -369,7 +395,7 @@ struct State<'a> {
     /// 本对话框自身。`WM_INITDIALOG` 里装上，销毁阶段还要靠它找子控件归还 GDI 对象。
     dialog: HWND,
     request: &'a ChoiceList<'a>,
-    /// 是否启用双模式跳转（当前文件夹 / 按路径打开）。
+    /// 只有跳转框提供模式标签，最近文件夹仍用单一列表。
     path_jump: bool,
     /// 当前激活的模式标签；单模式列表固定为 `CurrentFolder`。
     mode: SearchMode,
@@ -377,9 +403,10 @@ struct State<'a> {
     initial_dir: Option<PathBuf>,
     /// 是否已为路径模式做过首次目录预填，避免用户主动清空后再切换回来被强行覆盖。
     path_initialized: bool,
-    /// 两个标签各自保留的查询串。
+    /// 切换标签时分别保留查询串。
     folder_query: String,
     path_query: String,
+    everything: EverythingPage,
     /// 路径模式下当前可见的候选列表。
     path_candidates: Vec<PathCandidate>,
     /// 当前父目录的目录项缓存。
@@ -930,6 +957,7 @@ impl<'a> State<'a> {
             path_initialized: start_in_path,
             folder_query: String::new(),
             path_query,
+            everything: EverythingPage::default(),
             path_candidates: Vec::new(),
             path_cache: PathDirCache::default(),
             suppress_en_change: false,
@@ -961,7 +989,24 @@ impl<'a> State<'a> {
         match self.mode {
             SearchMode::CurrentFolder => self.rows.len(),
             SearchMode::Path => self.path_candidates.len(),
+            SearchMode::Everything => self.everything.hits().len(),
         }
+    }
+
+    fn remember_query(&mut self) {
+        let slot = match self.mode {
+            SearchMode::CurrentFolder => &mut self.folder_query,
+            SearchMode::Path => &mut self.path_query,
+            SearchMode::Everything => &mut self.everything.query,
+        };
+        slot.clone_from(&self.query);
+    }
+
+    fn shortcut(&self, key: u32) -> Option<SearchMode> {
+        if !self.path_jump {
+            return None;
+        }
+        mode_shortcut_target(self.mode, key, self.everything.search.is_some())
     }
 
     /// 视图行对应的原始下标。越界返回 `None`，调用方据此放弃这次绘制或选择。
@@ -1125,7 +1170,7 @@ fn geometry(search: bool, detail: bool, rows: usize, row_height: i32, label_line
     geometry_for(search, false, detail, rows, row_height, label_line)
 }
 
-/// 支持双模式顶部标签条（`path_jump`）的对话框布局计算。
+/// 带顶部标签条（`path_jump`）的对话框布局计算。
 fn geometry_for(
     search: bool,
     path_jump: bool,
@@ -1539,7 +1584,7 @@ unsafe extern "system" fn dialog_proc(
                         // SAFETY: MODE_TABS 归本对话框所有，TCM_GETCURSEL 只读当前选中标签索引。
                         let selected =
                             unsafe { SendMessageW(header.hwndFrom, TCM_GETCURSEL, None, None) }.0;
-                        SearchMode::from_index(selected)
+                        SearchMode::from_index(selected, state.everything.search.is_some())
                     })
                     .flatten();
                     if let Some(mode) = next {
@@ -1599,10 +1644,7 @@ unsafe extern "system" fn dialog_proc(
                 // `EN_CHANGE` 与当前处理帧发生重入借用冲突。
                 let prepared = with_state(dialog, |state| {
                     state.query.clear();
-                    match state.mode {
-                        SearchMode::CurrentFolder => state.folder_query.clear(),
-                        SearchMode::Path => state.path_query.clear(),
-                    }
+                    state.remember_query();
                     state.suppress_en_change = true;
                     // 清除筛选是显式动作，不应把下一次 Enter 误判为输入法残留。
                     state.ime.allow_enter();
@@ -1660,10 +1702,7 @@ unsafe extern "system" fn dialog_proc(
                     {
                         return CommandOutcome::AutoSwitchPath(state.query.clone());
                     }
-                    match state.mode {
-                        SearchMode::CurrentFolder => state.folder_query = state.query.clone(),
-                        SearchMode::Path => state.path_query = state.query.clone(),
-                    }
+                    state.remember_query();
                     if let Err(error) = refresh_active_mode(dialog, state) {
                         state.error = Some(error);
                     }
@@ -1700,6 +1739,30 @@ unsafe extern "system" fn dialog_proc(
                 }
             }
         }
+        WM_APP_EVERYTHING_RESULTS => {
+            let failed = with_state(dialog, |state| {
+                if state.mode == SearchMode::Everything
+                    && let Some(reply) = state
+                        .everything
+                        .search
+                        .as_ref()
+                        .and_then(EverythingSearch::take)
+                {
+                    state.everything.reply = Some(reply);
+                    state.row_cache.clear();
+                    if let Err(error) = sync_rows(dialog, state) {
+                        state.error = Some(error);
+                        return true;
+                    }
+                }
+                false
+            });
+            if failed == Some(true) {
+                // SAFETY: 已释放状态借用，当前线程仍持有模态对话框。
+                let _ = unsafe { EndDialog(dialog, 0) };
+            }
+            1
+        }
         WM_MOUSEWHEEL => {
             // SAFETY: LIST 来自本对话框模板；窗口空白处滚动滚轮时转发到列表平滑滚屏。
             if let Ok(list) = unsafe { GetDlgItem(Some(dialog), i32::from(LIST)) }
@@ -1735,6 +1798,8 @@ unsafe extern "system" fn dialog_proc(
             1
         }
         WM_DESTROY => {
+            // 先结束消息窗线程，防止窗口句柄被系统重新分配后仍有搜索通知发来。
+            drop(with_state(dialog, |state| state.everything.search.take()));
             with_state(dialog, release_gdi);
             0
         }
@@ -1795,6 +1860,7 @@ fn initialize(dialog: HWND, state: &mut State<'_>) -> Result<()> {
     // SAFETY: list 与本对话框同属当前 UI 线程；回调只经父窗口 RefCell 借用状态并在 WM_NCDESTROY 解除。
     let _ = unsafe { SetWindowSubclass(list, Some(list_subclass), LIST_SUBCLASS_ID, 0) };
     if state.path_jump {
+        state.everything.search = EverythingSearch::start(dialog);
         create_mode_tabs(dialog, state)?;
     }
     if state.request.search {
@@ -1853,7 +1919,7 @@ fn initialize(dialog: HWND, state: &mut State<'_>) -> Result<()> {
     Ok(())
 }
 
-/// 在双模式跳转框顶部创建原生 `SysTabControl32`（当前文件夹 / 按路径打开）。
+/// 只有启动本地查询线程成功时才添加第三个标签。
 fn create_mode_tabs(dialog: HWND, state: &State<'_>) -> Result<()> {
     ensure_tab_control_class();
     // 以模板放好的筛选标签/输入框物理坐标作为对齐基准，保证标签条左右与下方控件逐像素齐平。
@@ -1921,8 +1987,14 @@ fn create_mode_tabs(dialog: HWND, state: &State<'_>) -> Result<()> {
             );
         }
     }
+    let extra = state
+        .everything
+        .search
+        .is_some()
+        .then_some(PageKey::JumpTabEverything);
     for (index, key) in [PageKey::JumpTabCurrent, PageKey::JumpTabPath]
         .into_iter()
+        .chain(extra)
         .enumerate()
     {
         let mut label = wide(p(key));
@@ -1941,9 +2013,83 @@ fn create_mode_tabs(dialog: HWND, state: &State<'_>) -> Result<()> {
             );
         }
     }
+    if extra.is_some() {
+        fit_search_tabs(dialog, tabs, fw, state.dpi)?;
+    }
     // SAFETY: tabs 归本对话框所有；TCM_SETCURSEL 不发送 TCN_SELCHANGE。
     unsafe {
         SendMessageW(tabs, TCM_SETCURSEL, Some(WPARAM(state.mode as usize)), None);
+    }
+    Ok(())
+}
+
+/// 宽字体下模板横向单位与标签实际字宽可能不同。按原生控件量出的三个标签宽度补齐窗口，
+/// 避免「全盘搜图」被标签条右侧的滚动箭头遮住。
+fn fit_search_tabs(dialog: HWND, tabs: HWND, available: i32, dpi: i32) -> Result<()> {
+    let mut required = dip(6, dpi);
+    for index in 0..3 {
+        let mut rect = RECT::default();
+        // SAFETY: tabs 刚插入三项，TCM_GETITEMRECT 同步写入本次循环的栈上矩形。
+        let measured = unsafe {
+            SendMessageW(
+                tabs,
+                TCM_GETITEMRECT,
+                Some(WPARAM(index)),
+                Some(LPARAM((&raw mut rect) as isize)),
+            )
+        };
+        if measured.0 == 0 {
+            return Ok(());
+        }
+        required += rect.right - rect.left;
+    }
+    let delta = required - available;
+    if delta <= 0 {
+        return Ok(());
+    }
+    let mut outer = RECT::default();
+    // SAFETY: dialog 由当前 UI 线程持有，outer 是可写的局部矩形，只在初始化时调整窗口。
+    unsafe {
+        GetWindowRect(dialog, &raw mut outer)?;
+        SetWindowPos(
+            dialog,
+            None,
+            outer.left - delta / 2,
+            outer.top,
+            outer.right - outer.left + delta,
+            outer.bottom - outer.top,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )?;
+    }
+    for id in [
+        MODE_TABS,
+        FILTER_LABEL,
+        FILTER,
+        LIST,
+        NOTICE_TITLE,
+        NOTICE_HINT,
+        DETAIL_VALUE,
+        COUNT,
+        CLEAR,
+        IDOK.0 as u16,
+        IDCANCEL.0 as u16,
+    ] {
+        // SAFETY: 只查询本对话框的子控件，短文件名布局可能没有详情框。
+        let Ok(child) = (unsafe { GetDlgItem(Some(dialog), i32::from(id)) }) else {
+            continue;
+        };
+        let Some([x, y, width, height]) = child_bounds(child) else {
+            continue;
+        };
+        let (shift, grow) = if id == CLEAR {
+            (delta / 2, 0)
+        } else if id == IDOK.0 as u16 || id == IDCANCEL.0 as u16 {
+            (delta, 0)
+        } else {
+            (0, delta)
+        };
+        // SAFETY: child 属于当前线程，坐标来自该控件的父窗口客户区。
+        unsafe { MoveWindow(child, x + shift, y, width + grow, height, false) }?;
     }
     Ok(())
 }
@@ -1965,10 +2111,12 @@ fn update_filter_chrome(dialog: HWND, mode: SearchMode, path_jump: bool) -> Resu
         SearchMode::CurrentFolder if path_jump => PageKey::JumpFilterSwitchHint,
         SearchMode::CurrentFolder => PageKey::JumpFilterCompact,
         SearchMode::Path => PageKey::JumpPathLabel,
+        SearchMode::Everything => PageKey::JumpEverythingLabel,
     };
     let placeholder_key = match mode {
         SearchMode::CurrentFolder => PageKey::JumpFilterPlaceholder,
         SearchMode::Path => PageKey::JumpPathPlaceholder,
+        SearchMode::Everything => PageKey::JumpEverythingInput,
     };
     set_text(dialog, FILTER_LABEL, p(label_key))?;
     // SAFETY: FILTER 来自本对话框模板且归当前 UI 线程所有。
@@ -1989,7 +2137,7 @@ fn update_filter_chrome(dialog: HWND, mode: SearchMode, path_jump: bool) -> Resu
 }
 
 /// 装筛选框的占位文案、单行内边距与子类过程。标签保留模板默认正文字体与正常文字色，
-/// 子类负责接管 IME、列表导航键与双模式快捷键。
+/// 子类负责接管 IME、列表导航键与标签快捷键。
 fn install_filter_box(dialog: HWND, state: &mut State<'_>) -> Result<()> {
     // SAFETY: FILTER 来自本对话框模板且归当前 UI 线程所有。
     let filter =
@@ -2439,12 +2587,29 @@ fn draw_row_into(
     selected: bool,
     fill_unselected_bg: bool,
 ) {
-    if state.mode == SearchMode::Path {
-        draw_path_row_into(dc, state, view, row_rect, selected, fill_unselected_bg);
-        return;
-    }
-    let Some(original) = state.original_of(view) else {
-        return;
+    let (original, main, hint, current) = match state.mode {
+        SearchMode::Path => {
+            draw_path_row_into(dc, state, view, row_rect, selected, fill_unselected_bg);
+            return;
+        }
+        SearchMode::CurrentFolder => {
+            let Some(original) = state.original_of(view) else {
+                return;
+            };
+            let entry = &state.request.entries[original];
+            (
+                original,
+                entry.main.as_str(),
+                entry.hint.as_deref(),
+                entry.current,
+            )
+        }
+        SearchMode::Everything => {
+            let Some(hit) = state.everything.hits().get(view) else {
+                return;
+            };
+            (view, hit.file_name.as_str(), hit.parent_dir.to_str(), false)
+        }
     };
     if selected {
         // SAFETY: dc 在当前绘制回调中有效，bg_highlight 为系统画刷。
@@ -2457,7 +2622,6 @@ fn draw_row_into(
             FillRect(dc, &raw const row_rect, state.palette.bg_window);
         }
     }
-    let entry = &state.request.entries[original];
     let text_color = if selected {
         state.palette.fg_highlight
     } else {
@@ -2472,14 +2636,14 @@ fn draw_row_into(
     let left = row_rect.left + pad;
     let right = row_rect.right - pad;
     let row_h = (row_rect.bottom - row_rect.top).max(0);
-    let has_hint = entry.hint.as_deref().is_some_and(|h| !h.is_empty());
+    let has_hint = hint.is_some_and(|h| !h.is_empty());
     let boxes = row_boxes(&state.metrics, row_rect.top, row_h, has_hint);
-    let marker_width = if entry.current {
+    let marker_width = if current {
         state.palette.marker_width
     } else {
         0
     };
-    let gap = if entry.current {
+    let gap = if current {
         dip(MARKER_GAP, state.dpi)
     } else {
         0
@@ -2493,10 +2657,8 @@ fn draw_row_into(
         state.row_cache.entries.clear();
     }
     let cached = state.row_cache.entries.entry(original).or_insert_with(|| {
-        let (main_folded, _) = fold_tail(&entry.main, room, &mut |text| {
-            text_width(dc, name_font, text)
-        });
-        let hint_utf16 = entry.hint.as_deref().filter(|h| !h.is_empty()).map(|h| {
+        let (main_folded, _) = fold_tail(main, room, &mut |text| text_width(dc, name_font, text));
+        let hint_utf16 = hint.filter(|h| !h.is_empty()).map(|h| {
             let (hint_folded, _) =
                 fold_tail(h, hint_room, &mut |text| text_width(dc, hint_font, text));
             hint_folded.encode_utf16().collect()
@@ -2518,7 +2680,7 @@ fn draw_row_into(
         text_color,
         name_font,
     );
-    if entry.current && !state.palette.marker_utf16.is_empty() {
+    if current && !state.palette.marker_utf16.is_empty() {
         // 与文件名同一基线、同一列右对齐，右边距就是行内留白 `pad`。
         draw_line_utf16(
             dc,
@@ -2818,6 +2980,11 @@ fn refresh_active_mode(dialog: HWND, state: &mut State<'_>) -> Result<()> {
     match state.mode {
         SearchMode::CurrentFolder => refilter(dialog, state),
         SearchMode::Path => refresh_path_candidates(dialog, state),
+        SearchMode::Everything => {
+            state.everything.submit(&state.query);
+            state.row_cache.clear();
+            sync_rows(dialog, state)
+        }
     }
 }
 
@@ -2868,43 +3035,30 @@ fn sync_rows(dialog: HWND, state: &mut State<'_>) -> Result<()> {
             // SAFETY: list 由本对话框持有，LB_RESETCONTENT 没有参数。
             unsafe { SendMessageW(list, LB_RESETCONTENT, None, None) };
             let mut buffer: Vec<u16> = Vec::new();
-            match state.mode {
-                SearchMode::CurrentFolder => {
-                    for &index in &state.rows {
-                        let entry = &state.request.entries[index as usize];
-                        buffer.clear();
-                        buffer.extend(row_text(entry).encode_utf16().chain([0]));
-                        // SAFETY: 带串列表会同步复制这份以 NUL 结尾的文本，缓冲区活到下一条消息之前。
-                        let added = unsafe {
-                            SendMessageW(
-                                list,
-                                LB_ADDSTRING,
-                                None,
-                                Some(LPARAM(buffer.as_ptr() as isize)),
-                            )
-                        };
-                        if added.0 < 0 {
-                            bail!("选择列表无法容纳全部项目（第 {} 行写入失败）", index);
-                        }
+            for view in 0..row_count {
+                let text = match state.mode {
+                    SearchMode::CurrentFolder => {
+                        row_text(&state.request.entries[state.rows[view] as usize])
                     }
-                }
-                SearchMode::Path => {
-                    for (index, candidate) in state.path_candidates.iter().enumerate() {
-                        buffer.clear();
-                        buffer.extend(path_row_text(candidate).encode_utf16().chain([0]));
-                        // SAFETY: 带串列表会同步复制这份以 NUL 结尾的文本，缓冲区活到下一条消息之前。
-                        let added = unsafe {
-                            SendMessageW(
-                                list,
-                                LB_ADDSTRING,
-                                None,
-                                Some(LPARAM(buffer.as_ptr() as isize)),
-                            )
-                        };
-                        if added.0 < 0 {
-                            bail!("选择列表无法容纳全部路径候选（第 {} 行写入失败）", index);
-                        }
+                    SearchMode::Path => path_row_text(&state.path_candidates[view]),
+                    SearchMode::Everything => {
+                        let hit = &state.everything.hits()[view];
+                        format!("{} {}", hit.file_name, hit.parent_dir.display())
                     }
+                };
+                buffer.clear();
+                buffer.extend(text.encode_utf16().chain([0]));
+                // SAFETY: 同步发送期间 buffer 保留以 NUL 结尾的文本，列表会复制它。
+                let added = unsafe {
+                    SendMessageW(
+                        list,
+                        LB_ADDSTRING,
+                        None,
+                        Some(LPARAM(buffer.as_ptr() as isize)),
+                    )
+                };
+                if added.0 < 0 {
+                    bail!("选择列表无法容纳全部项目（第 {view} 行写入失败）");
                 }
             }
         } else {
@@ -3015,14 +3169,47 @@ fn update_chrome(dialog: HWND, state: &mut State<'_>) -> Result<()> {
             let can_open = !nothing || existing_trimmed_path(&state.query).is_some();
             (counting, nothing, filtering, title, hint, can_open)
         }
+        SearchMode::Everything => {
+            let count = state.everything.hits().len();
+            let filtering = !state.query.trim().is_empty();
+            let mut counting = String::new();
+            let mut hint = "";
+            let title = match &state.everything.reply {
+                None if !filtering => "",
+                None => p(PageKey::JumpEverythingWaiting),
+                Some(EverythingEvent::NotRunning) => p(PageKey::JumpEverythingStopped),
+                Some(EverythingEvent::TimedOut) => p(PageKey::JumpEverythingTimeout),
+                Some(EverythingEvent::InvalidReply) => p(PageKey::JumpEverythingInvalid),
+                Some(EverythingEvent::Results { total_found, .. }) => {
+                    counting = formatted(
+                        PageKey::JumpEverythingCount,
+                        &[
+                            &group_thousands(count),
+                            &group_thousands(*total_found as usize),
+                        ],
+                    );
+                    hint = p(PageKey::JumpTryShorter);
+                    t(TextKey::JumpNoMatch)
+                }
+            };
+            (
+                counting,
+                count == 0,
+                filtering,
+                title.to_owned(),
+                hint.to_owned(),
+                count > 0,
+            )
+        }
     };
     set_text(dialog, COUNT, &counting)?;
     set_text(dialog, NOTICE_TITLE, &title)?;
     set_text(dialog, NOTICE_HINT, &hint)?;
     show(dialog, LIST, !nothing);
-    show(dialog, NOTICE_TITLE, nothing);
-    show(dialog, NOTICE_HINT, nothing);
+    show(dialog, NOTICE_TITLE, nothing && !title.is_empty());
+    show(dialog, NOTICE_HINT, nothing && !hint.is_empty());
     show(dialog, CLEAR, nothing && filtering);
+    // SAFETY: IDOK 是当前对话框的打开按钮，句柄由窗口持有。
     let open = unsafe { GetDlgItem(Some(dialog), IDOK.0) }.ok();
     if let Some(open) = open.filter(|hwnd| !hwnd.is_invalid()) {
         // SAFETY: 打开按钮是本对话框的子控件，EnableWindow 只改可用状态。
@@ -3059,8 +3246,15 @@ fn show_selection(dialog: HWND, state: &State<'_>) -> Result<()> {
             set_text(dialog, DETAIL_LABEL, p(key))?;
             set_text(dialog, DETAIL_VALUE, &entry.full)
         }
-        SearchMode::Path => {
-            let Some(candidate) = selected_path_candidate(dialog, state) else {
+        SearchMode::Path | SearchMode::Everything => {
+            let path = if state.mode == SearchMode::Path {
+                selected_path_candidate(dialog, state).map(|candidate| &candidate.full_path)
+            } else {
+                selected_view(dialog)
+                    .and_then(|view| state.everything.hits().get(view))
+                    .map(|hit| &hit.full_path)
+            };
+            let Some(path) = path else {
                 show(dialog, DETAIL_LABEL, false);
                 show(dialog, DETAIL_VALUE, false);
                 return Ok(());
@@ -3068,11 +3262,7 @@ fn show_selection(dialog: HWND, state: &State<'_>) -> Result<()> {
             show(dialog, DETAIL_LABEL, true);
             show(dialog, DETAIL_VALUE, true);
             set_text(dialog, DETAIL_LABEL, p(PageKey::JumpFullPath))?;
-            set_text(
-                dialog,
-                DETAIL_VALUE,
-                &candidate.full_path.display().to_string(),
-            )
+            set_text(dialog, DETAIL_VALUE, &path.display().to_string())
         }
     }
 }
@@ -3096,6 +3286,18 @@ fn selected_path_candidate<'a>(dialog: HWND, state: &'a State<'_>) -> Option<&'a
 /// 确认当前选择（Enter / 打开按钮 / 列表双击）。路径模式下对目录区分「进入目录」与「直接打开」。
 fn confirm_selection(dialog: HWND, state: &mut State<'_>, is_dblclk: bool) -> CommandOutcome {
     match state.mode {
+        SearchMode::Everything => {
+            state.selection =
+                selected_view(dialog).and_then(|view| state.everything.selection(view));
+            if state.selection.is_some() {
+                CommandOutcome::Close {
+                    owner: state.owner,
+                    value: 1,
+                }
+            } else {
+                CommandOutcome::Continue
+            }
+        }
         SearchMode::CurrentFolder => {
             if let Some(index) = selected_original(dialog, state) {
                 state.selection = Some(JumpSelection::CurrentEntry(index));
@@ -3145,16 +3347,40 @@ fn switch_mode(
     save_previous_query: bool,
 ) {
     let prepared = with_state(dialog, |state| {
-        if !state.path_jump {
+        if !state.path_jump
+            || (next_mode == SearchMode::Everything && state.everything.search.is_none())
+        {
             return None;
         }
         if state.mode == next_mode && override_text.is_none() {
             return None;
         }
         if save_previous_query {
-            match state.mode {
-                SearchMode::CurrentFolder => state.folder_query = state.query.clone(),
-                SearchMode::Path => state.path_query = state.query.clone(),
+            state.remember_query();
+        }
+        if state.mode == SearchMode::Everything {
+            state.everything.submit("");
+        }
+        // 全盘结果第二行显示父目录。切回普通目录时立即恢复原有行高，列表外框保持不动。
+        if !state.two_line
+            && (state.mode == SearchMode::Everything || next_mode == SearchMode::Everything)
+        {
+            state.metrics = measured_rows(
+                state.name_font,
+                state.hint_font,
+                next_mode == SearchMode::Everything,
+                state.dpi,
+            );
+            // SAFETY: LIST 来自当前对话框，LB_SETITEMHEIGHT 只接收新的像素高度。
+            unsafe {
+                if let Ok(list) = GetDlgItem(Some(dialog), i32::from(LIST)) {
+                    SendMessageW(
+                        list,
+                        LB_SETITEMHEIGHT,
+                        Some(WPARAM(0)),
+                        Some(LPARAM(state.metrics.height as isize)),
+                    );
+                }
             }
         }
         state.mode = next_mode;
@@ -3166,6 +3392,7 @@ fn switch_mode(
         } else {
             match next_mode {
                 SearchMode::CurrentFolder => state.folder_query.clone(),
+                SearchMode::Everything => state.everything.query.clone(),
                 SearchMode::Path => {
                     if !state.path_initialized {
                         state.path_initialized = true;
@@ -3180,10 +3407,7 @@ fn switch_mode(
             }
         };
         state.query = next_text.clone();
-        match next_mode {
-            SearchMode::CurrentFolder => state.folder_query = next_text.clone(),
-            SearchMode::Path => state.path_query = next_text.clone(),
-        }
+        state.remember_query();
         state.suppress_en_change = true;
         state.row_cache.clear();
         state.ime.allow_enter();
@@ -3362,16 +3586,11 @@ fn key_down(key: VIRTUAL_KEY) -> bool {
     (unsafe { GetKeyState(key.0 as i32) } as u16 & 0x8000) != 0
 }
 
-fn mode_shortcut_target(current: SearchMode, key: u32, ctrl: bool) -> Option<SearchMode> {
-    if !ctrl {
-        return None;
-    }
+fn mode_shortcut_target(current: SearchMode, key: u32, everything: bool) -> Option<SearchMode> {
     if key == VK_TAB.0 as u32 {
-        Some(current.toggled())
-    } else if key == VK_1.0 as u32 {
-        Some(SearchMode::CurrentFolder)
-    } else if key == VK_2.0 as u32 {
-        Some(SearchMode::Path)
+        SearchMode::from_index(current as isize + 1, everything).or(Some(SearchMode::CurrentFolder))
+    } else if (u32::from(VK_1.0)..=u32::from(VK_3.0)).contains(&key) {
+        SearchMode::from_index((key - u32::from(VK_1.0)) as isize, everything)
     } else {
         None
     }
@@ -3391,8 +3610,8 @@ fn dlgcode_key(wparam: WPARAM, lparam: LPARAM) -> u32 {
     0
 }
 
-fn is_mode_shortcut_key(key: u32) -> bool {
-    key == VK_TAB.0 as u32 || key == VK_1.0 as u32 || key == VK_2.0 as u32
+fn mode_shortcut(dialog: HWND, key: u32) -> Option<SearchMode> {
+    with_state(dialog, |state| state.shortcut(key)).flatten()
 }
 
 /// 列表子类过程：接管双缓冲绘制、像素级平滑滚轮、`DwmFlush` VSync 节拍、32 位滚动条拖动与点击命中。
@@ -3417,12 +3636,9 @@ unsafe extern "system" fn list_subclass(
     let dialog = unsafe { GetParent(list) }.unwrap_or_default();
     match message {
         WM_GETDLGCODE => {
-            // SAFETY: 先由默认列表过程给出基础 dlgcode，再按双模式快捷键补充接收位。
+            // SAFETY: 列表及参数均来自本次回调，先交原控件处理。
             let mut code = unsafe { DefSubclassProc(list, message, wparam, lparam) }.0 as u32;
-            let path_jump = with_state(dialog, |state| state.path_jump).unwrap_or(false);
-            if path_jump
-                && key_down(VK_CONTROL)
-                && is_mode_shortcut_key(dlgcode_key(wparam, lparam))
+            if key_down(VK_CONTROL) && mode_shortcut(dialog, dlgcode_key(wparam, lparam)).is_some()
             {
                 code |= DLGC_WANTMESSAGE;
             }
@@ -3574,18 +3790,11 @@ unsafe extern "system" fn list_subclass(
         }
         WM_KEYDOWN => {
             let key = wparam.0 as u32;
-            if key_down(VK_CONTROL) {
-                let next_mode = with_state(dialog, |state| {
-                    state
-                        .path_jump
-                        .then(|| mode_shortcut_target(state.mode, key, true))
-                        .flatten()
-                })
-                .flatten();
-                if let Some(target) = next_mode {
-                    switch_mode(dialog, target, None, true);
-                    return LRESULT(0);
-                }
+            if key_down(VK_CONTROL)
+                && let Some(target) = mode_shortcut(dialog, key)
+            {
+                switch_mode(dialog, target, None, true);
+                return LRESULT(0);
             }
             if NAV_KEYS.contains(&key) {
                 let handled = with_state(dialog, |state| {
@@ -3658,6 +3867,13 @@ unsafe extern "system" fn edit_subclass(
     // SAFETY: 子类只挂在编辑框活着的这段时间，GetParent 只读本控件父对话框句柄。
     let dialog = unsafe { GetParent(filter) }.unwrap_or_default();
     let key = wparam.0 as u32;
+    if message == WM_KEYDOWN
+        && key_down(VK_CONTROL)
+        && let Some(target) = mode_shortcut(dialog, key)
+    {
+        switch_mode(dialog, target, None, true);
+        return LRESULT(0);
+    }
     match message {
         WM_GETDLGCODE => {
             // SAFETY: 先向默认编辑框过程询问基础 dlgcode，再按当前模式补充按键接收位。
@@ -3670,7 +3886,7 @@ unsafe extern "system" fn edit_subclass(
                 let target_key = dlgcode_key(wparam, lparam);
                 let ctrl = key_down(VK_CONTROL);
                 let shift = key_down(VK_SHIFT);
-                if ctrl && is_mode_shortcut_key(target_key) {
+                if ctrl && mode_shortcut(dialog, target_key).is_some() {
                     code |= DLGC_WANTMESSAGE;
                 } else if is_path_mode && !ctrl && !shift && target_key == VK_TAB.0 as u32 {
                     code |= DLGC_WANTTAB;
@@ -3696,10 +3912,7 @@ unsafe extern "system" fn edit_subclass(
                     {
                         return ImeAction::AutoSwitchPath(state.query.clone());
                     }
-                    match state.mode {
-                        SearchMode::CurrentFolder => state.folder_query = state.query.clone(),
-                        SearchMode::Path => state.path_query = state.query.clone(),
-                    }
+                    state.remember_query();
                     if let Err(error) = refresh_active_mode(dialog, state) {
                         state.error = Some(error);
                         return ImeAction::Close(state.owner);
@@ -3714,19 +3927,6 @@ unsafe extern "system" fn edit_subclass(
                     switch_mode(dialog, SearchMode::Path, Some(typed), false);
                 }
                 ImeAction::Close(owner) => close_dialog(dialog, owner, 0),
-            }
-        }
-        WM_KEYDOWN if key_down(VK_CONTROL) && is_mode_shortcut_key(key) => {
-            let next_mode = with_state(dialog, |state| {
-                state
-                    .path_jump
-                    .then(|| mode_shortcut_target(state.mode, key, true))
-                    .flatten()
-            })
-            .flatten();
-            if let Some(target) = next_mode {
-                switch_mode(dialog, target, None, true);
-                return LRESULT(0);
             }
         }
         WM_KEYDOWN if key == VK_TAB.0 as u32 && !key_down(VK_CONTROL) && !key_down(VK_SHIFT) => {
@@ -5426,8 +5626,67 @@ mod tests {
         Ok(())
     }
 
-    /// 回归测试：双模式跳转框创建 `MODE_TABS`、`FILTER` 应用非零 `EM_GETMARGINS`、
-    /// `Ctrl+Tab` 在当前文件夹与按路径打开间切换，且在当前文件夹模式键入绝对路径时自动切到路径模式。
+    #[test]
+    fn jump_shortcuts_cycle_only_through_available_tabs() {
+        use SearchMode::{CurrentFolder, Everything, Path};
+        let tab = u32::from(VK_TAB.0);
+        for enabled in [false, true] {
+            assert_eq!(
+                mode_shortcut_target(CurrentFolder, tab, enabled),
+                Some(Path)
+            );
+            assert_eq!(
+                mode_shortcut_target(Path, tab, enabled),
+                Some(if enabled { Everything } else { CurrentFolder })
+            );
+            assert_eq!(
+                mode_shortcut_target(CurrentFolder, u32::from(VK_3.0), enabled),
+                enabled.then_some(Everything)
+            );
+        }
+        assert_eq!(
+            mode_shortcut_target(Everything, tab, true),
+            Some(CurrentFolder)
+        );
+        assert_eq!(
+            mode_shortcut_target(Everything, u32::from(VK_1.0), true),
+            Some(CurrentFolder)
+        );
+        assert_eq!(
+            mode_shortcut_target(Everything, u32::from(VK_1.0) + 1, true),
+            Some(Path)
+        );
+    }
+
+    #[test]
+    fn new_query_invalidates_the_selected_everything_path_immediately() {
+        use crate::search::everything::EverythingHit;
+        let mut page = EverythingPage {
+            reply: Some(EverythingEvent::Results {
+                total_found: 2,
+                hits: ["first", "second"]
+                    .map(|dir| EverythingHit {
+                        file_name: "page.png".into(),
+                        parent_dir: dir.into(),
+                        full_path: Path::new(dir).join("page.png"),
+                    })
+                    .into(),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            page.selection(1),
+            Some(JumpSelection::OpenPath(
+                Path::new("second").join("page.png")
+            ))
+        );
+        assert_eq!(page.selection(2), None);
+        page.submit("another");
+        assert_eq!(page.selection(1), None);
+        assert!(page.hits().is_empty());
+    }
+
+    /// 检查跳转框原生标签、输入框留白、快捷键及绝对路径自动切换。
     #[test]
     fn jump_dialog_switches_modes_with_ctrl_tab_and_pads_edit_margins() -> Result<()> {
         use windows::Win32::UI::{
@@ -5565,7 +5824,7 @@ mod tests {
             "当前文件夹模式下的裸 Tab 不应阻止焦点切换"
         );
 
-        // 2. 按 Ctrl+Tab 切到 Path 模式，再按一次切回 CurrentFolder 模式。
+        // 2. 按 Ctrl+Tab 遍历可用的标签。
         {
             let _ctrl = CtrlHoldGuard::press()?;
             // SAFETY: filter 归本测试线程所有，验证 Ctrl+Tab 请求 DLGC_WANTMESSAGE。
@@ -5595,8 +5854,16 @@ mod tests {
                 "切到路径模式后应列出临时目录中的 1 个子目录与 1 张图片"
             );
 
-            // 再按一次 Ctrl+Tab 切回当前文件夹模式。
-            // SAFETY: 向筛选框发送 Ctrl+Tab 切回当前文件夹模式。
+            if state.borrow().everything.search.is_some() {
+                // SAFETY: filter 与 tabs 均属于测试线程的隐藏窗口，切到空查询不发起搜索。
+                unsafe {
+                    SendMessageW(filter, WM_KEYDOWN, Some(WPARAM(VK_TAB.0 as usize)), None);
+                    assert_eq!(SendMessageW(tabs, TCM_GETCURSEL, None, None).0, 2);
+                }
+                assert_eq!(state.borrow().mode, SearchMode::Everything);
+                assert_eq!(state.borrow().active_row_count(), 0);
+            }
+            // SAFETY: 向本测试持有的筛选框发送 Ctrl+Tab 切回当前文件夹模式。
             unsafe {
                 let _ = SendMessageW(filter, WM_KEYDOWN, Some(WPARAM(VK_TAB.0 as usize)), None);
             }
