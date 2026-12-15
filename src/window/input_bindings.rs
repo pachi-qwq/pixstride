@@ -42,7 +42,7 @@ impl ActionSpec {
     }
 }
 
-const ACTIONS: &[ActionSpec; 20] = &[
+const ACTIONS: &[ActionSpec; 23] = &[
     ActionSpec {
         id: "open",
         label: TextKey::ActionOpen,
@@ -181,6 +181,27 @@ const ACTIONS: &[ActionSpec; 20] = &[
         label: TextKey::ActionFrameNext,
         default_key: ".",
         action: WindowAction::FrameStepForward,
+        repeats: false,
+    },
+    ActionSpec {
+        id: "spread",
+        label: TextKey::MenuSpread,
+        default_key: "D",
+        action: WindowAction::ToggleSpread,
+        repeats: false,
+    },
+    ActionSpec {
+        id: "spread_offset",
+        label: TextKey::MenuSpreadOffset,
+        default_key: "Shift+D",
+        action: WindowAction::ToggleSpreadOffset,
+        repeats: false,
+    },
+    ActionSpec {
+        id: "spread_gap",
+        label: TextKey::MenuSpreadGap,
+        default_key: "Ctrl+Shift+D",
+        action: WindowAction::ToggleSpreadGap,
         repeats: false,
     },
 ];
@@ -322,6 +343,21 @@ impl Configuration {
                         configuration.keyboard[index] = decode_assignment(value);
                     }
                 }
+            }
+        }
+        // 老配置可能已经把 D 等键分给了其他动作。只让新增的默认快捷键让位，保留用户的绑定。
+        for (index, spec) in ACTIONS.iter().enumerate() {
+            if matches!(
+                spec.action,
+                WindowAction::ToggleSpread
+                    | WindowAction::ToggleSpreadOffset
+                    | WindowAction::ToggleSpreadGap
+            ) && configuration.keyboard[index] == Assignment::Default
+                && spec
+                    .default_chord()
+                    .is_some_and(|key| configuration.keyboard.contains(&Assignment::Key(key)))
+            {
+                configuration.keyboard[index] = Assignment::Unassigned;
             }
         }
         if configuration.conflicting_actions().is_some() {
@@ -598,6 +634,38 @@ mod tests {
         assert_eq!(input.wheel_navigation_delta(40), 0);
         assert_eq!(input.wheel_navigation_delta(80), -1);
         assert_eq!(input.wheel_navigation_delta(-240), 2);
+    }
+
+    #[test]
+    fn spread_defaults_preserve_older_custom_bindings_and_can_be_remapped() {
+        let legacy = Configuration::decode("next=68,0,0\nprevious=68,0,1\n");
+        let key = |label| dialog::chord_from_label(label).expect("快捷键必须能从键名解析");
+        assert_eq!(legacy.key_action(key("D"), false), Some(WindowAction::Next));
+        assert_eq!(
+            legacy.key_action(key("Shift+D"), false),
+            Some(WindowAction::Previous)
+        );
+        assert_eq!(
+            legacy.effective_chord(index_of(WindowAction::ToggleSpread)),
+            None
+        );
+        assert_eq!(
+            legacy.effective_chord(index_of(WindowAction::ToggleSpreadOffset)),
+            None
+        );
+        assert_eq!(
+            legacy.key_action(key("Ctrl+Shift+D"), false),
+            Some(WindowAction::ToggleSpreadGap)
+        );
+        assert_eq!(Configuration::decode(&legacy.encode()), legacy);
+        let custom = Configuration::decode("spread=75,1,0\nspread_offset=none\n");
+        assert_eq!(custom.key_action(key("D"), false), None);
+        assert_eq!(custom.key_action(key("Shift+D"), false), None);
+        assert_eq!(
+            custom.key_action(key("Ctrl+K"), false),
+            Some(WindowAction::ToggleSpread)
+        );
+        assert_eq!(custom.key_action(key("Ctrl+K"), true), None);
     }
 
     #[test]

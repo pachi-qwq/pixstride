@@ -38,13 +38,10 @@ impl CpuCache {
     }
 
     /// 淘汰只撤销缓存成员资格；仍被 Renderer/消费者持有的 Arc 不提前归还共同额度。
-    pub(crate) fn allocate(
-        &mut self,
-        len: usize,
-    ) -> anyhow::Result<(Vec<u8>, super::memory::Charge)> {
+    pub(crate) fn reserve(&mut self, len: usize) -> anyhow::Result<super::memory::Charge> {
         loop {
             if let Ok(charge) = self.pool.reserve(len as u64, false) {
-                return super::memory::allocate(len, charge);
+                return Ok(charge);
             }
             let Some(oldest) = self.lru.pop_front() else {
                 anyhow::bail!("共同 CPU 像素额度不足，仍有被引用的静态像素或动画缓冲");
@@ -201,12 +198,12 @@ mod tests {
         Arc::get_mut(&mut pinned).unwrap()._charge = Some(pool.reserve(4, false)?);
         cache.insert(Arc::clone(&pinned));
         assert_eq!(pool.usage().total, 4);
-        assert!(cache.allocate(8).is_err()); // 缓存成员被淘汰，消费者仍持有同一像素分配。
+        assert!(cache.reserve(8).is_err()); // 缓存成员被淘汰，消费者仍持有同一像素分配。
         assert_eq!(cache.byte_cost(), 0);
         assert_eq!(pool.usage().total, 4);
         drop(pinned);
         assert_eq!(pool.usage().total, 0);
-        let allocation = cache.allocate(8)?;
+        let allocation = super::super::memory::allocate(8, cache.reserve(8)?)?;
         assert_eq!(pool.usage().total, 8);
         drop(allocation);
         assert_eq!(pool.usage().total, 0);

@@ -482,8 +482,10 @@
       "id": "viewer-ui",
       "en": "docs/en/viewer-ui.md",
       "zh-CN": "docs/zh-CN/viewer-ui.md",
-      "revision": 7,
+      "revision": 8,
       "shared_literals": [
+        "release_spread_gpu_pixels",
+        "256 MiB",
         "Ctrl+3",
         "WM_COPYDATA",
         "Everything",

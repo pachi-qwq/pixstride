@@ -1,4 +1,4 @@
-//! 用独立的轻量身份校验线程和单个有界 WIC MTA 线程处理图片选择、目录扫描与预加载。
+//! 主线程之外分别处理图片解码与文件身份校验。阅读双页时，身份线程还会并行解码副页。
 
 use std::{
     cell::RefCell,
@@ -66,6 +66,13 @@ pub(crate) enum LoaderMessage {
         generation: u64,
         image: Arc<DecodedImage>,
     },
+    /// 副页读取失败时仍通知 UI，由它保留主图单页并按一页翻动。
+    SpreadPage {
+        generation: u64,
+        index: usize,
+        companion: bool,
+        image: Option<Arc<DecodedImage>>,
+    },
     Fatal(String),
 }
 
@@ -128,10 +135,42 @@ struct IdentityJob {
     preloads: Vec<PathBuf>,
 }
 
+/// 压缩包成员只携带索引，直到后台线程实际取出任务才解压。
+pub(crate) enum PageSource {
+    File(PathBuf),
+    Archive(ArchiveReader, usize),
+}
+
+impl PageSource {
+    fn prepare(self, leases: &mut Vec<StagedPage>, current: impl Fn() -> bool) -> Result<PathBuf> {
+        match self {
+            Self::File(path) => Ok(path),
+            Self::Archive(reader, page) => {
+                let lease = reader.stage(page, current)?;
+                let path = lease.path().to_owned();
+                leases.push(lease);
+                Ok(path)
+            }
+        }
+    }
+}
+
+struct SpreadJob {
+    generation: u64,
+    companion: Option<(usize, PageSource)>,
+    preloads: Vec<(usize, PageSource)>,
+}
+
+enum IdentityWork {
+    Check(IdentityJob),
+    Spread(SpreadJob),
+}
+
 #[derive(Default)]
 struct IdentityState {
     generation: u64,
     current: Option<IdentityJob>,
+    spread: Option<SpreadJob>,
     stopping: bool,
 }
 
@@ -147,14 +186,17 @@ impl IdentityControl {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn next(&self) -> Option<IdentityJob> {
+    fn next(&self) -> Option<IdentityWork> {
         let mut state = self.lock();
         loop {
             if state.stopping {
                 return None;
             }
             if let Some(job) = state.current.take() {
-                return Some(job);
+                return Some(IdentityWork::Check(job));
+            }
+            if let Some(job) = state.spread.take() {
+                return Some(IdentityWork::Spread(job));
             }
             state = self
                 .changed
@@ -166,6 +208,22 @@ impl IdentityControl {
     fn is_current(&self, generation: u64) -> bool {
         let state = self.lock();
         !state.stopping && state.generation == generation
+    }
+
+    fn spread_is_current(&self, generation: u64) -> bool {
+        let state = self.lock();
+        // 此线程是唯一消费者。槽中另有请求表示当前批次已被替换，包括同页切换布局。
+        !state.stopping && state.generation == generation && state.spread.is_none()
+    }
+
+    fn queue_spread(&self, mut batch: SpreadJob) {
+        let mut state = self.lock();
+        if state.stopping || batch.generation != state.generation {
+            return;
+        }
+        batch.preloads.truncate(2);
+        state.spread = Some(batch);
+        self.changed.notify_one();
     }
 }
 
@@ -338,7 +396,12 @@ impl ImageLoader {
     }
     pub(crate) fn start(budget: ImageBudget, shared: Arc<Shared>) -> Result<Self> {
         let cpu = super::memory::CpuMemory::new(budget.cpu_cache_bytes);
-        let decode_cpu = cpu.clone();
+        // 两个 MTA 各用自己的 WIC Factory，只共享缓存和像素额度。持锁期间不读盘、不解码。
+        let cache = Arc::new(Mutex::new(CpuCache::with_pool(
+            budget.cpu_cache_bytes,
+            cpu.clone(),
+        )));
+        let decode_cache = Arc::clone(&cache);
         // SAFETY: 无名称 auto-reset event 仅由 UI 持有，worker 每次向 channel 写结果后置位。
         let ready_event = unsafe { CreateEventW(None, false, false, None) }
             .context("创建解码结果通知事件失败")?;
@@ -391,7 +454,7 @@ impl ImageLoader {
                         HANDLE(ready_value as _),
                         budget,
                         &decode_shared,
-                        decode_cpu,
+                        &decode_cache,
                     ),
                     Err(error) => send(
                         &decode_sender,
@@ -426,6 +489,8 @@ impl ImageLoader {
                     &identity_sender,
                     HANDLE(identity_ready_value as _),
                     &identity_shared,
+                    budget,
+                    &cache,
                 );
             }) {
             Ok(thread) => thread,
@@ -551,6 +616,7 @@ impl ImageLoader {
         let mut identity = self.identity_control.lock();
         identity.generation = generation;
         identity.current = None;
+        identity.spread = None;
     }
 
     /// 替换待处理身份校验和预加载；同方向长按中的活动解码可按进度下界完成，不在调用线程读文件。
@@ -589,6 +655,7 @@ impl ImageLoader {
         }
         let mut state = self.identity_control.lock();
         state.generation = generation;
+        state.spread = None;
         state.current = Some(IdentityJob {
             generation,
             path,
@@ -596,6 +663,20 @@ impl ImageLoader {
             preloads: preloads.into_iter().take(2).collect(),
         });
         self.identity_control.changed.notify_one();
+    }
+
+    /// 主图身份优先，随后并行载入副页和下一对开。空批次取消当前任务并释放后台页租约。
+    pub(crate) fn request_spread(
+        &self,
+        generation: u64,
+        companion: Option<(usize, PageSource)>,
+        preloads: Vec<(usize, PageSource)>,
+    ) {
+        self.identity_control.queue_spread(SpreadJob {
+            generation,
+            companion,
+            preloads,
+        });
     }
 
     /// 松键或反向后禁止旧任务作为进度帧完成，最新目标及其单槽请求不受影响。
@@ -698,6 +779,7 @@ impl ImageLoader {
         let mut identity = self.identity_control.lock();
         identity.stopping = true;
         identity.current = None;
+        identity.spread = None;
         self.identity_control.changed.notify_all();
     }
 
@@ -759,9 +841,8 @@ fn worker_loop(
     ready: HANDLE,
     budget: ImageBudget,
     shared: &Shared,
-    cpu: super::memory::CpuMemory,
+    cache: &Mutex<CpuCache>,
 ) {
-    let mut cache = CpuCache::with_pool(budget.cpu_cache_bytes, cpu);
     while let Some(work) = control.next() {
         match work {
             #[cfg(test)]
@@ -771,9 +852,9 @@ fn worker_loop(
             }
             Work::Current(job) => {
                 crate::diagnostics::cold_start_mark("decode_started");
-                let result = service_image_job(&mut cache, &job, control, budget, shared, true);
+                let result = service_image_job(cache, &job, control, budget, shared, true);
                 crate::diagnostics::cold_start_mark("decode_done");
-                shared.set_cpu_cache_bytes(cache.byte_cost());
+                shared.set_cpu_cache_bytes(lock_cache(cache).byte_cost());
                 shared.record(Metric::ImageRequestToWorker, job.requested_at.elapsed());
                 if control.can_finish_current(job.generation)
                     && shared.can_present_image_generation(job.generation)
@@ -838,7 +919,7 @@ fn worker_loop(
                     continue;
                 }
                 let preload_started = Instant::now();
-                match service_image_job(&mut cache, &job, control, budget, shared, false) {
+                match service_image_job(cache, &job, control, budget, shared, false) {
                     Ok((image, _)) if control.is_current(job.generation) => {
                         shared.increment(Counter::PreloadDecoded);
                         send(
@@ -853,7 +934,7 @@ fn worker_loop(
                     Ok(_) | Err(_) => {}
                 }
                 shared.record(Metric::PreloadDecode, preload_started.elapsed());
-                shared.set_cpu_cache_bytes(cache.byte_cost());
+                shared.set_cpu_cache_bytes(lock_cache(cache).byte_cost());
                 control.lock().preload_running = false;
             }
         }
@@ -863,7 +944,7 @@ fn worker_loop(
 
 /// 为同一个请求关联所有分项。队列来源使用同一选择 Generation，不增加新的版本域。
 fn service_image_job(
-    cache: &mut CpuCache,
+    cache: &Mutex<CpuCache>,
     job: &DecodeJob,
     control: &WorkerControl,
     budget: ImageBudget,
@@ -976,8 +1057,67 @@ fn identity_loop(
     sender: &mpsc::Sender<LoaderMessage>,
     ready: HANDLE,
     shared: &Shared,
+    budget: ImageBudget,
+    cache: &Mutex<CpuCache>,
 ) {
-    while let Some(job) = control.next() {
+    let mut apartment = None;
+    // 上次暂存的页文件留到下一批完成。主线程翻页时能拿到同一份租约和缓存键。
+    let mut leases = Vec::new();
+    while let Some(work) = control.next() {
+        let job = match work {
+            IdentityWork::Check(job) => job,
+            IdentityWork::Spread(batch) => {
+                let generation = batch.generation;
+                let current = || control.spread_is_current(generation);
+                let mut next_leases = Vec::new();
+                let pages = batch
+                    .companion
+                    .into_iter()
+                    .map(|page| (true, page))
+                    .chain(batch.preloads.into_iter().map(|page| (false, page)));
+                for (companion, (index, source)) in pages {
+                    if !current() {
+                        break;
+                    }
+                    let image = (|| -> Result<Arc<DecodedImage>> {
+                        if apartment.is_none() {
+                            apartment = Some(ComMta::initialize()?);
+                        }
+                        let path = source.prepare(&mut next_leases, current)?;
+                        let (image, _) = load_with_cache(
+                            cache,
+                            &path,
+                            budget,
+                            shared,
+                            false,
+                            current,
+                            |metric, elapsed| shared.record(metric, elapsed),
+                        )?;
+                        Ok(image)
+                    })()
+                    .ok();
+                    if !current() {
+                        break;
+                    }
+                    shared.set_cpu_cache_bytes(lock_cache(cache).byte_cost());
+                    send(
+                        sender,
+                        ready,
+                        LoaderMessage::SpreadPage {
+                            generation,
+                            index,
+                            companion,
+                            image,
+                        },
+                    );
+                }
+                // UI 可能收到最后一页就立即翻页。即使代际刚变化，也要让它能接手已发布的文件。
+                if current() || !next_leases.is_empty() {
+                    std::mem::swap(&mut leases, &mut next_leases);
+                }
+                continue;
+            }
+        };
         let queue_started = Instant::now();
         shared.record(
             Metric::IdentityQueueWait,
@@ -1026,8 +1166,14 @@ fn is_large_stream_candidate(path: &Path) -> bool {
         })
 }
 
+fn lock_cache(cache: &Mutex<CpuCache>) -> MutexGuard<'_, CpuCache> {
+    cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn load_with_cache(
-    cache: &mut CpuCache,
+    cache: &Mutex<CpuCache>,
     path: &Path,
     budget: ImageBudget,
     shared: &Shared,
@@ -1047,7 +1193,8 @@ fn load_with_cache(
     record(Metric::SourceIdentityRead, identity_started.elapsed());
     check_decode_current(&is_current)?;
     let lookup_started = Instant::now();
-    if let Some(image) = cache.get(&identity) {
+    let cached = lock_cache(cache).get(&identity);
+    if let Some(image) = cached {
         shared.increment(Counter::CpuCacheHit);
         shared.increment(if current {
             Counter::CpuCurrentHit
@@ -1064,7 +1211,7 @@ fn load_with_cache(
         Counter::CpuPreloadMiss
     });
     record(Metric::CpuCacheLookup, lookup_started.elapsed());
-    if let Some(error) = cache.rejection(&identity) {
+    if let Some(error) = lock_cache(cache).rejection(&identity) {
         shared.increment(Counter::BudgetRejectionHit);
         return Err(error.into());
     }
@@ -1085,7 +1232,7 @@ fn load_with_cache(
         if let Ok(size) = crate::large::stream::inspect(path) {
             if let Err(e) = super::checked_layout(size.width, size.height, budget) {
                 if let Some(rejection) = e.downcast_ref::<BudgetRejection>() {
-                    cache.remember_rejection(identity, rejection.clone());
+                    lock_cache(cache).remember_rejection(identity, rejection.clone());
                 }
                 return Err(e);
             }
@@ -1093,7 +1240,8 @@ fn load_with_cache(
     }
     let decode_started = Instant::now();
     let result = decode_wic_reserved(path, &identity, budget, &record, is_current, &mut |len| {
-        cache.allocate(len)
+        let charge = lock_cache(cache).reserve(len)?;
+        super::memory::allocate(len, charge)
     });
     record(
         if current {
@@ -1115,11 +1263,11 @@ fn load_with_cache(
         .err()
         .and_then(|error| error.downcast_ref::<BudgetRejection>())
     {
-        cache.remember_rejection(identity, error.clone());
+        lock_cache(cache).remember_rejection(identity, error.clone());
     }
     let decoded = result?;
     let image = Arc::new(decoded);
-    cache.insert(Arc::clone(&image));
+    lock_cache(cache).insert(Arc::clone(&image));
     Ok((image, false))
 }
 
@@ -1308,6 +1456,196 @@ mod tests {
     }
 
     #[test]
+    fn spread_decodes_while_primary_waits_and_shares_the_same_pixels() -> anyhow::Result<()> {
+        use super::{LoaderMessage, PageSource};
+        use std::sync::Arc;
+
+        let _com = super::ComMta::initialize()?;
+        let fixture = crate::image::orientation_tests::Fixture::new()?;
+        let path = fixture.write("page.jpg", None)?;
+        let (shared, _wake) = crate::app::tests::test_shared()?;
+        shared.set_image_generation(1);
+        let loader = super::ImageLoader::start(super::ImageBudget::default(), shared)?;
+        let (started, release) = loader.hold_decode_for_test();
+        let timeout = Duration::from_secs(5);
+        started.recv_timeout(timeout)?;
+        let requested_at = Instant::now();
+        loader.request_identity(1, path.clone(), requested_at, Vec::new(), None);
+        loader.request_spread(
+            1,
+            Some((1, PageSource::File(path.clone()))),
+            vec![
+                (2, PageSource::File(path.clone())),
+                (3, PageSource::File(path.with_extension("missing"))),
+            ],
+        );
+        let receive = || loader.messages.recv_timeout(timeout);
+        let LoaderMessage::IdentityResolved {
+            result: Ok(identity),
+            ..
+        } = receive()?
+        else {
+            panic!("主图身份应先返回");
+        };
+        let LoaderMessage::SpreadPage {
+            generation: 1,
+            index: 1,
+            companion: true,
+            image: Some(page),
+        } = receive()?
+        else {
+            panic!("主图解码暂停时，副页仍应先于预读载入");
+        };
+        let LoaderMessage::SpreadPage {
+            generation: 1,
+            index: 2,
+            companion: false,
+            image: Some(hit),
+        } = receive()?
+        else {
+            panic!("预读未返回像素");
+        };
+        assert!(Arc::ptr_eq(&page, &hit));
+        assert!(matches!(
+            receive()?,
+            LoaderMessage::SpreadPage {
+                index: 3,
+                image: None,
+                ..
+            }
+        ));
+        loader.request_decode(super::ResolvedSelection {
+            generation: 1,
+            path,
+            identity,
+            requested_at,
+            preloads: Vec::new(),
+        });
+        release.send(())?;
+        let LoaderMessage::Current {
+            result: Ok((image, true)),
+            ..
+        } = receive()?
+        else {
+            panic!("主图解码线程应命中副页缓存");
+        };
+        assert!(Arc::ptr_eq(&page, &image));
+        Ok(())
+    }
+
+    #[test]
+    fn spread_keeps_archive_preloads_until_reused_and_reports_missing_companions()
+    -> anyhow::Result<()> {
+        use super::{ArchiveReader, LoaderMessage, PageSource};
+        use std::{fs, io::Write, sync::Arc};
+
+        let _com = super::ComMta::initialize()?;
+        let fixture = crate::image::orientation_tests::Fixture::new()?;
+        let page = fixture.write("page.jpg", None)?;
+        let path = fixture.root.join("book.cbz");
+        let mut archive = rawzip::ZipArchiveWriter::new(fs::File::create(&path)?);
+        let (mut entry, config) = archive
+            .new_file("page.jpg")
+            .compression_method(rawzip::CompressionMethod::STORE)
+            .start()?;
+        let mut writer = config.wrap(&mut entry);
+        writer.write_all(&fs::read(page)?)?;
+        let (_, descriptor) = writer.finish()?;
+        entry.finish(descriptor)?;
+        archive.finish()?;
+        let reader = ArchiveReader::open(&path, || true)?;
+        let (shared, _wake) = crate::app::tests::test_shared()?;
+        let loader = super::ImageLoader::start(super::ImageBudget::default(), shared)?;
+        let receive = || loader.messages.recv_timeout(Duration::from_secs(5));
+        loader.request_spread(
+            0,
+            Some((1, PageSource::Archive(reader.clone(), 1))),
+            vec![(2, PageSource::Archive(reader.clone(), 0))],
+        );
+        assert!(matches!(
+            receive()?,
+            LoaderMessage::SpreadPage {
+                index: 1,
+                companion: true,
+                image: None,
+                ..
+            }
+        ));
+        let LoaderMessage::SpreadPage {
+            index: 2,
+            image: Some(preload),
+            ..
+        } = receive()?
+        else {
+            panic!("副页失败后仍应预读下一页");
+        };
+        loader.request_spread(0, Some((2, PageSource::Archive(reader, 0))), Vec::new());
+        let LoaderMessage::SpreadPage {
+            index: 2,
+            companion: true,
+            image: Some(companion),
+            ..
+        } = receive()?
+        else {
+            panic!("暂存的预读页未能作为副页返回");
+        };
+        assert!(Arc::ptr_eq(&preload, &companion));
+        assert!(preload.source.path.is_file());
+        drop(loader);
+        assert!(!preload.source.path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn spread_yields_to_primary_and_cancels_on_replacement_navigation_or_stop() {
+        use super::{IdentityWork, SpreadJob};
+        let batch = || SpreadJob {
+            generation: 8,
+            companion: None,
+            preloads: Vec::new(),
+        };
+        let control = super::IdentityControl {
+            state: Mutex::new(super::IdentityState {
+                generation: 8,
+                current: Some(super::IdentityJob {
+                    generation: 8,
+                    path: PathBuf::from("primary.jpg"),
+                    requested_at: Instant::now(),
+                    preloads: Vec::new(),
+                }),
+                spread: None,
+                stopping: false,
+            }),
+            changed: Condvar::new(),
+        };
+        control.queue_spread(SpreadJob {
+            preloads: (1..=4)
+                .map(|i| (i, super::PageSource::File(PathBuf::new())))
+                .collect(),
+            ..batch()
+        });
+        control.queue_spread(SpreadJob {
+            generation: 7,
+            ..batch()
+        });
+        assert!(matches!(control.next(), Some(IdentityWork::Check(_))));
+        let Some(IdentityWork::Spread(job)) = control.next() else {
+            panic!("主图身份之后应处理双页请求");
+        };
+        assert_eq!(job.preloads.iter().map(|p| p.0).collect::<Vec<_>>(), [1, 2]);
+        assert!(control.spread_is_current(8));
+        control.queue_spread(batch());
+        assert!(!control.spread_is_current(8));
+        assert!(matches!(control.next(), Some(IdentityWork::Spread(_))));
+        control.lock().generation = 9;
+        assert!(!control.spread_is_current(8));
+        assert!(control.spread_is_current(9));
+        control.lock().stopping = true;
+        assert!(!control.spread_is_current(9));
+        assert!(control.next().is_none());
+    }
+
+    #[test]
     fn identity_requests_coalesce_and_stop_wakes_a_waiter() {
         let control = std::sync::Arc::new(super::IdentityControl {
             state: Mutex::new(super::IdentityState::default()),
@@ -1323,7 +1661,9 @@ mod tests {
                 preloads: Vec::new(),
             });
         }
-        assert_eq!(control.next().unwrap().generation, 200);
+        assert!(
+            matches!(control.next(), Some(super::IdentityWork::Check(job)) if job.generation == 200)
+        );
         assert!(!control.is_current(199));
         let waiter = std::sync::Arc::clone(&control);
         let thread = std::thread::spawn(move || waiter.next().is_none());

@@ -6,6 +6,24 @@
 /// 用户附加倍率的范围；不限制 Fit 自身为适配客户区而采用的基础倍率。
 pub(crate) const MIN_ZOOM: f64 = 0.01;
 pub(crate) const MAX_ZOOM: f64 = 64.0;
+
+/// 对开模式的主图、邻页与预载纹理共用这份额度。
+pub(crate) const SPREAD_GPU_BYTES: u64 = 256 * 1024 * 1024;
+
+/// 逻辑画布以较高的一页为准。用整数像素表示页宽，让交互与绘制共用同一条页边。
+pub(crate) fn spread_page_width(page: (u32, u32), height: u32) -> u32 {
+    (f64::from(page.0) * f64::from(height) / f64::from(page.1.max(1))).round() as u32
+}
+
+/// 两张纹理保持各自的原始分辨率，只有视图采用拼排后的宽高。
+pub(crate) fn spread_size(primary: (u32, u32), companion: (u32, u32), gap: f32) -> (u32, u32) {
+    let height = primary.1.max(companion.1);
+    let width = spread_page_width(primary, height)
+        .saturating_add(gap.round() as u32)
+        .saturating_add(spread_page_width(companion, height));
+    (width, height)
+}
+
 // 足以覆盖 u32 尺寸在最大 Zoom 下的四角；只防止无限累加，不限制可见边缘。
 const MAX_PAN: f64 = 1e15;
 
@@ -399,6 +417,33 @@ impl ViewTransform {
     /// `swap_uv`（见 `renderer::d3d11::QuadConstants`）。
     pub(crate) fn quad(&self) -> Option<[[f32; 4]; 2]> {
         let rect = self.visible_display_rect()?;
+        self.quad_in_rect(rect, 0.0, self.source.0)
+    }
+
+    /// 在整幅对开的变换里裁出一页。先把两条页边映射到显示空间，再求客户区交集，
+    /// 这样旋转或镜像后仍按整幅画布移动，UV 则只覆盖该页自己的纹理。
+    pub(crate) fn page_quad(&self, width: u32, right: bool) -> Option<[[f32; 4]; 2]> {
+        let width = f64::from(width);
+        let x = if right { self.source.0 - width } else { 0.0 };
+        let a = self.source_to_view((x, 0.0));
+        let b = self.source_to_view((x + width, self.source.1));
+        let [left, top, right, bottom] = self.visible_display_rect()?;
+        self.quad_in_rect(
+            [
+                left.max(a.0.min(b.0)),
+                top.max(a.1.min(b.1)),
+                right.min(a.0.max(b.0)),
+                bottom.min(a.1.max(b.1)),
+            ],
+            x,
+            width,
+        )
+    }
+
+    fn quad_in_rect(&self, rect: [f64; 4], x: f64, width: f64) -> Option<[[f32; 4]; 2]> {
+        if rect[2] <= rect[0] || rect[3] <= rect[1] {
+            return None;
+        }
         let a = self.image_to_client((rect[0], rect[1]));
         let b = self.image_to_client((rect[2], rect[3]));
         let destination = [
@@ -412,9 +457,9 @@ impl ViewTransform {
         Some([
             destination,
             [
-                (a.0 / self.source.0) as f32,
+                ((a.0 - x) / width) as f32,
                 (a.1 / self.source.1) as f32,
-                (b.0 / self.source.0) as f32,
+                ((b.0 - x) / width) as f32,
                 (b.1 / self.source.1) as f32,
             ],
         ])
@@ -568,6 +613,34 @@ mod tests {
             "{a:?} != {b:?}"
         );
     }
+
+    #[test]
+    fn spread_uses_one_height_and_clips_uv_to_each_page() {
+        // 5 × 7 放大到 12 高后宽 8.57，取最近的 9。交换主副页不改变画布。
+        assert_eq!(spread_size((5, 7), (8, 12), 3.0), (20, 12));
+        assert_eq!(spread_size((8, 12), (5, 7), 3.0), (20, 12));
+        let view = ViewTransform::new((20, 12), (8, 12), ViewMode::NativePixels, 1.0, (-6.0, 0.0))
+            .unwrap();
+        assert!(view.page_quad(9, false).is_none());
+        assert_eq!(
+            view.page_quad(8, true),
+            Some([[-1.0, 1.0, 1.0, -1.0], [0.0, 0.0, 1.0, 1.0]])
+        );
+        let mirrored = ViewTransform::oriented(
+            (20, 12),
+            (8, 12),
+            ViewMode::NativePixels,
+            1.0,
+            (2.0, 0.0),
+            ViewOrientation::FLIP_HORIZONTAL,
+        )
+        .unwrap();
+        assert_eq!(
+            mirrored.page_quad(8, true),
+            Some([[-1.0, 1.0, 0.0, -1.0], [0.5, 0.0, 0.0, 1.0]])
+        );
+    }
+
     #[test]
     fn fit_large_only_preserves_small_pixels_and_fits_large_images() {
         let small = (41, 31);
