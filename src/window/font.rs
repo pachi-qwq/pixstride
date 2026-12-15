@@ -27,10 +27,10 @@ use windows::{
     Win32::{
         Foundation::{COLORREF, HWND, LPARAM, RECT, SIZE, WPARAM},
         Graphics::Gdi::{
-            COLOR_BTNFACE, COLOR_WINDOW, COLOR_WINDOWTEXT, CreateFontIndirectW, DEFAULT_CHARSET,
-            DEFAULT_QUALITY, DeleteObject, GetDC, GetSysColor, GetTextExtentPoint32W,
-            GetTextMetricsW, HDC, HFONT, HGDIOBJ, InvalidateRect, LOGFONTW, ReleaseDC,
-            SelectObject, TEXTMETRICW,
+            ANTIALIASED_QUALITY, COLOR_BTNFACE, COLOR_WINDOW, COLOR_WINDOWTEXT,
+            CreateFontIndirectW, DEFAULT_CHARSET, DEFAULT_QUALITY, DeleteObject, FONT_QUALITY,
+            GetDC, GetSysColor, GetTextExtentPoint32W, GetTextMetricsW, HDC, HFONT, HGDIOBJ,
+            InvalidateRect, LOGFONTW, ReleaseDC, SelectObject, TEXTMETRICW,
         },
         UI::{
             Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
@@ -69,7 +69,7 @@ pub(crate) fn message_font(dpi: u32) -> LOGFONTW {
 }
 
 /// 查询 Windows 是否启用了系统字体平滑（`SPI_GETFONTSMOOTHING`）。
-fn font_smoothing_enabled() -> bool {
+pub(crate) fn font_smoothing_enabled() -> bool {
     let mut enabled = BOOL(0);
     // SAFETY: enabled 是本函数的可写局部 BOOL；SystemParametersInfoW 只读系统字体平滑开关。
     let ok = unsafe {
@@ -236,6 +236,44 @@ pub(crate) fn create_message_font(dpi: u32, weight: i32) -> HFONT {
     unsafe { CreateFontIndirectW(&raw const descriptor) }
 }
 
+/// 深色底浮层上的文字该用哪一档抗锯齿。返回 `None` 表示沿用系统值，不改。
+///
+/// - 高对比度模式：不改。那一档是用户在辅助功能里为自己定的，程序替他改主意是越界。
+/// - 系统关闭字体平滑：不改。此时 [`message_font`] 已经是 `DEFAULT_QUALITY`，没有彩边可言。
+/// - 其余情况：改 `ANTIALIASED_QUALITY`（灰度）。ClearType 是把同一条灰度斜坡按红绿蓝三条
+///   子像素错开铺出来的，浅字配深底时这个错位就表现为字边缘的彩色毛边。判据落在
+///   `window::notice::tests::dark_card_text_draws_without_subpixel_fringing`：同一行白字画在
+///   卡片实际底色上，接管后彩边 0 个像素，不接管（走系统 ClearType）实测 1664 与 1876 个——
+///   对照组的绝对值随系统消息字体的字形覆盖变化，所以断言只要求它大于 0，不比数字。
+pub(crate) fn dark_surface_quality(high_contrast: bool, smoothing: bool) -> Option<FONT_QUALITY> {
+    if high_contrast || !smoothing {
+        None
+    } else {
+        Some(ANTIALIASED_QUALITY)
+    }
+}
+
+/// 带质量档覆盖的界面字体定义。覆盖只动 `lfQuality`，面名与全部度量仍走 [`message_font`]。
+pub(crate) fn message_font_with_quality(dpi: u32, quality: Option<FONT_QUALITY>) -> LOGFONTW {
+    let mut font = message_font(dpi);
+    if let Some(quality) = quality {
+        font.lfQuality = quality;
+    }
+    font
+}
+
+/// 同 [`create_message_font`]，但允许覆盖抗锯齿质量档（见 [`dark_surface_quality`]）。
+pub(crate) fn create_font_with_quality(
+    dpi: u32,
+    weight: i32,
+    quality: Option<FONT_QUALITY>,
+) -> HFONT {
+    let mut descriptor = message_font_with_quality(dpi, quality);
+    descriptor.lfWeight = weight;
+    // SAFETY: descriptor 是本次调用期间有效的栈结构，CreateFontIndirectW 会把定义复制进新对象。
+    unsafe { CreateFontIndirectW(&raw const descriptor) }
+}
+
 /// 一个 DPI 下成套的字体：常规 + 半粗。句柄在这里成对创建、成对删除，
 /// 免得调用侧漏掉某一句柄（`notice.rs` 的 `Fonts` 就是这个形状，这里收成公共件）。
 pub(crate) struct FontSet {
@@ -247,12 +285,18 @@ pub(crate) struct FontSet {
 
 impl FontSet {
     pub(crate) fn new(dpi: u32) -> Self {
+        Self::with_quality(dpi, None)
+    }
+
+    /// 建一套指定抗锯齿质量档的字体。`None` 与 [`FontSet::new`] 逐字节相同。
+    /// 深色底浮层走这里拿灰度档，见 [`dark_surface_quality`]。
+    pub(crate) fn with_quality(dpi: u32, quality: Option<FONT_QUALITY>) -> Self {
         let dpi = dpi.max(96);
         Self {
             #[cfg(test)]
             dpi,
-            regular: create_message_font(dpi, WEIGHT_REGULAR),
-            semibold: create_message_font(dpi, WEIGHT_SEMIBOLD),
+            regular: create_font_with_quality(dpi, WEIGHT_REGULAR, quality),
+            semibold: create_font_with_quality(dpi, WEIGHT_SEMIBOLD, quality),
         }
     }
 

@@ -1,6 +1,6 @@
 [English](viewer-ui.md) | [简体中文](../zh-CN/viewer-ui.md)
 
-<!-- doc-id: viewer-ui; revision: 8; status: active -->
+<!-- doc-id: viewer-ui; revision: 9; status: active -->
 
 # Native viewer interface
 
@@ -94,6 +94,19 @@ Keyboard & mouse, and Recycle confirmation — follow the active Windows visual 
 the bottom-left canvas overlay (`src/window/notice.rs`) sitting directly over the dark checkerboard
 uses a darkroom charcoal HUD treatment under standard themes, reverting completely to system colours
 and standard buttons under Windows High Contrast.
+Text on that charcoal surface is built with `ANTIALIASED_QUALITY` (grayscale) instead of the system
+ClearType default: ClearType lays one grey coverage ramp out across the red, green and blue subpixels,
+and light glyphs over a dark fill turn that offset into coloured fringing at the glyph edges. Two cases
+keep the system quality untouched — Windows High Contrast, because that quality is the user's own
+accessibility choice and the card falls back to system colours there anyway, and font smoothing turned
+off, because then nothing is subpixel-blended and there is no fringe left to remove.
+`window::font::dark_surface_quality` makes that decision, and the resulting quality is part of the
+overlay's font cache key so a High Contrast toggle cannot leave the old handles and their measured line
+heights in place. `dark_card_text_draws_without_subpixel_fringing` measures a line of white text on the
+card's real surface: 0 fringed pixels through the production path, and a forced ClearType control in the
+same test must stay above 0 so the first assertion cannot pass by measuring nothing. The control measured
+1664 and 1876 on the development machine — its magnitude follows the system message font, which is why the
+assertion only requires a positive number instead of comparing against one.
 
 Where a control paints custom row layouts (such as the two-column Image info list and the
 Jump/Recent list) or secondary hint text (`WM_CTLCOLORSTATIC`), it queries `GetSysColor` /

@@ -482,7 +482,7 @@
       "id": "viewer-ui",
       "en": "docs/en/viewer-ui.md",
       "zh-CN": "docs/zh-CN/viewer-ui.md",
-      "revision": 8,
+      "revision": 9,
       "shared_literals": [
         "release_spread_gpu_pixels",
         "256 MiB",
@@ -550,7 +550,10 @@
         "verify_pr.ps1",
         "settings.ini",
         "anyhow::Context",
-        "Pixstride-界面设计.html"
+        "Pixstride-界面设计.html",
+        "ANTIALIASED_QUALITY",
+        "dark_surface_quality",
+        "dark_card_text_draws_without_subpixel_fringing"
       ]
     },
     {

@@ -1,6 +1,6 @@
 [English](../en/viewer-ui.md) | [简体中文](viewer-ui.md)
 
-<!-- doc-id: viewer-ui; revision: 8; status: active -->
+<!-- doc-id: viewer-ui; revision: 9; status: active -->
 
 # 原生查看器界面
 
@@ -77,6 +77,14 @@ Pixstride 对所有独立对话框与菜单条直接使用标准 Win32 comctl32 
 设置、图片信息、跳转、最近文件夹、边界选项、快捷键与鼠标、回收站确认全部遵循当前 Windows 视觉样式。
 仅浮在深灰画布之上的左下角反馈层（`src/window/notice.rs`）在常规主题下采用暗房炭灰表面以协调画布亮度，
 并在开启 Windows 高对比度时完整退回系统色与标准按钮。
+这块炭灰底面上的文字用 `ANTIALIASED_QUALITY`（灰度）建字体，不沿用系统的 ClearType：ClearType 是把同一条
+灰度覆盖斜坡按红绿蓝三条子像素错开铺出来的，浅字配深底时这个错位就表现为字边缘的彩色毛边。两种情况刻意不改
+——开启 Windows 高对比度时那一档质量本就是用户在辅助功能里为自己定的，何况卡片在这种主题下退回系统色；
+系统关闭字体平滑时不存在子像素混合，也就没有彩边可去。判断落在 `window::font::dark_surface_quality`，
+选出的质量档同时进这块浮层的字体缓存键，切换高对比度就不会沿用旧字体句柄和停在旧度量上的行高。
+`dark_card_text_draws_without_subpixel_fringing` 在卡片实际底色上量一行白字：生产通路彩边 0 个像素，
+同一用例里强制 ClearType 的对照组必须大于 0（本机两轮实测 1664 与 1876，绝对值随系统消息字体变化，
+所以只断言正数、不比数字），否则那条 0 就是空转出来的。
 
 需要自定义行布局的控件（例如两列式「图片信息」列表和「跳转到图片 / 最近文件夹」列表）以及次要
 说明文本（`WM_CTLCOLORSTATIC`）直接向 `GetSysColor` / `GetSysColorBrush` 取色，不再维护手工
