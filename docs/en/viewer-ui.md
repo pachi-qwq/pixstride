@@ -1,6 +1,6 @@
 [English](viewer-ui.md) | [简体中文](../zh-CN/viewer-ui.md)
 
-<!-- doc-id: viewer-ui; revision: 6; status: active -->
+<!-- doc-id: viewer-ui; revision: 7; status: active -->
 
 # Native viewer interface
 
@@ -141,10 +141,23 @@ never clipped in half.
 
 ## Jump and recent lists
 
-Jump-to-image (`choose_jump`) provides a two-tab native `SysTabControl32` bar switching between
-**Current folder** and **Open path** (`Ctrl+Tab`, `Ctrl+1`, `Ctrl+2`, or automatically when typing
-or pasting an absolute disk path). It also opens cleanly when no image is loaded, starting in Open
-path mode. In Current folder mode, the `EDIT` box filters as you type; lists up to
+Open Jump to image (`choose_jump`) with `Ctrl+G`. Its native `SysTabControl32` always offers
+**Current folder** (`Ctrl+1`) and **Open path** (`Ctrl+2`). Typing or pasting an absolute drive
+path in Current folder switches to Open path. With no image loaded, the dialog starts in Open path.
+
+If Everything is running when the dialog opens, **Search everywhere** (`Ctrl+3`) searches its local
+index for images and ZIP/CBZ archives. Start Everything and reopen the dialog if the tab is missing.
+`Ctrl+Tab` cycles through the available tabs. Type a keyword, check the parent folder to distinguish
+identical names, then press Enter or double-click a result to open it. The list shows up to 200 matches.
+An empty field sends no query.
+
+A worker owns a message-only window for the lifetime of the search session. It waits 80 ms after
+the last edit before sending a [local Everything query](https://www.voidtools.com/support/everything/sdk/ipc_c_example/)
+via `WM_COPYDATA`. The send timeout is 300 ms. Only the latest query can populate the list.
+Closing the dialog stops the worker and waits for it to exit. Pixstride runs as `asInvoker` and
+uses the existing index without installing a service.
+
+In Current folder mode, the `EDIT` box filters as you type. Lists up to
 `ACCESSIBLE_ROW_LIMIT` (512 entries, covering every Recent folders list and ordinary folders) keep
 `LBS_HASSTRINGS` so screen readers can read each item directly, while larger folders or archives
 switch to virtualization (`LBS_NODATA` plus owner draw with `LB_SETCOUNT`) so 20,000 entries do not
