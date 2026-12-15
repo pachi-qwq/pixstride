@@ -1221,7 +1221,10 @@ pub(super) struct Ruler {
 impl Ruler {
     /// 取系统消息字体（96 DPI 基准，与 `DialogTemplate` 写进模板的那份同源）并量出排版基准单位。
     pub(super) fn new() -> Self {
-        let log = font::message_font(96);
+        Self::from_log(font::message_font(96))
+    }
+
+    fn from_log(log: LOGFONTW) -> Self {
         // SAFETY: 屏幕 DC 只用来造内存 DC，下面 Drop 里成对归还。
         let screen = unsafe { GetDC(None) };
         // SAFETY: screen 是刚取到的显示 DC（为 NULL 时按显示设备创建，同样合法）。
@@ -4887,7 +4890,22 @@ mod tests {
 
     #[test]
     fn layout_keeps_every_part_inside_the_dialog() {
-        let ruler = Ruler::new();
+        // 指定平均字宽，即使系统没有安装 MiSans，替代字体也能覆盖宽字形的换算。
+        let with_width = |face: &str, width| {
+            let mut log = font::message_font(96);
+            log.lfWidth = width;
+            log.lfFaceName.fill(0);
+            for (slot, unit) in log.lfFaceName.iter_mut().zip(face.encode_utf16()) {
+                *slot = unit;
+            }
+            Ruler::from_log(log)
+        };
+        let rulers = [
+            Ruler::new(),
+            with_width("Segoe UI", 7),
+            with_width("MiSans", 12),
+        ];
+        assert!(rulers[1].base_x < rulers[2].base_x, "未覆盖两种平均字宽");
         for search in [true, false] {
             for detail in [true, false] {
                 let space = geometry(search, detail, 3, TEST_ROW, TEST_HINT);
@@ -4910,22 +4928,26 @@ mod tests {
                     let gap = space.count[1] - (space.list[1] + space.list[3]);
                     assert!(gap <= 20, "无详情带时底部空了 {gap} 像素");
                 }
-                assert!(ruler.dlu_x(space.open[2]) >= 40, "按钮宽度换算后不能塌成 0");
-                // 换算回设计像素的误差不得超过一个基准单位：写死 1.5 像素一档时纵向差 4 成。
-                let back_x = i32::from(ruler.dlu_x(space.width)) * ruler.base_x / 4;
-                let back_y = i32::from(ruler.dlu_y(space.height)) * ruler.base_y / 8;
-                assert!(
-                    (back_x - space.width).abs() <= ruler.base_x,
-                    "横向换算偏 {} 像素（基准 {}",
-                    (back_x - space.width).abs(),
-                    ruler.base_x
-                );
-                assert!(
-                    (back_y - space.height).abs() <= ruler.base_y,
-                    "纵向换算偏 {} 像素（基准 {}",
-                    (back_y - space.height).abs(),
-                    ruler.base_y
-                );
+                // 同样的设计像素在宽字体下占用的 DLU 更少。按钮下限与换算误差分开检查。
+                assert!(space.open[2] >= 60, "打开按钮不足 60 个设计像素");
+                for ruler in &rulers {
+                    for width in [space.width, space.open[2]] {
+                        let back_x = i32::from(ruler.dlu_x(width)) * ruler.base_x / 4;
+                        assert!(
+                            (back_x - width).abs() <= ruler.base_x,
+                            "横向换算偏 {} 像素（基准 {}）",
+                            (back_x - width).abs(),
+                            ruler.base_x
+                        );
+                    }
+                    let back_y = i32::from(ruler.dlu_y(space.height)) * ruler.base_y / 8;
+                    assert!(
+                        (back_y - space.height).abs() <= ruler.base_y,
+                        "纵向换算偏 {} 像素（基准 {}）",
+                        (back_y - space.height).abs(),
+                        ruler.base_y
+                    );
+                }
             }
         }
     }
