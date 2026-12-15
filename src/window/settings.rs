@@ -487,7 +487,8 @@ const MIN_VIEWPORT_PAGE_H: i32 = 88;
 const WORK_MARGIN: i32 = 20;
 const ROW_H: i32 = 22;
 const COMBO_H: i32 = 24;
-const EDIT_H: i32 = 23;
+// 单行 EDIT 从上边框排字，额外高度只会留在字下方。与右侧按钮按中心排布。
+const EDIT_H: i32 = 21;
 const BTN_H: i32 = 24;
 const BTN_PAD: i32 = 14;
 const BTN_MIN_W: i32 = 80;
@@ -651,7 +652,7 @@ fn layout_page_slots(
 
                 let btn_w = inputs.open_folder_w.clamp(BTN_MIN_W, 160);
                 let edit_w = (inner_w - btn_w - BTN_GAP).max(140);
-                let edit_y = y + (BTN_H - EDIT_H) / 2;
+                let edit_y = y + (BTN_H - EDIT_H + 1) / 2;
                 page_slots.push((EDT_CONFIG_PATH, (PAGE_PAD, edit_y, edit_w, EDIT_H)));
                 page_slots.push((
                     BTN_CONFIG_OPEN_FOLDER,
