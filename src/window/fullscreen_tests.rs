@@ -122,7 +122,7 @@ fn native_fullscreen_state_restores_normal_maximized_and_failed_transactions() -
     shared.set_view_mode(crate::app::ViewMode::NativePixels);
     shared.zoom_at(3.0, (31.0, 77.0));
     shared.pan_by(37.0, -59.0);
-    let center = |s: crate::app::RenderSnapshot| {
+    let center = |s: &crate::app::RenderSnapshot| {
         crate::view_transform::ViewTransform::new(
             (701, 1400),
             (s.width, s.height),
@@ -134,7 +134,7 @@ fn native_fullscreen_state_restores_normal_maximized_and_failed_transactions() -
         .client_to_image((s.width as f64 * 0.5, s.height as f64 * 0.5))
     };
     let before = shared.current_snapshot();
-    let observed = center(before);
+    let observed = center(&before);
     w.key(VK_ESCAPE.0, false);
     assert!(!w.context.close_started);
     for i in 0..8 {
@@ -161,7 +161,7 @@ fn native_fullscreen_state_restores_normal_maximized_and_failed_transactions() -
             original.ex_style & !FRAME_EX
         );
         assert_eq!(shared.image_generation(), 17);
-        let actual = center(shared.current_snapshot());
+        let actual = center(&shared.current_snapshot());
         assert!((actual.0 - observed.0).abs() < 1e-7 && (actual.1 - observed.1).abs() < 1e-7);
         w.key(VK_F11.0, true);
         assert!(w.context.fullscreen.is_fullscreen(), "F11 自动重复不能退出");

@@ -482,8 +482,10 @@
       "id": "viewer-ui",
       "en": "docs/en/viewer-ui.md",
       "zh-CN": "docs/zh-CN/viewer-ui.md",
-      "revision": 6,
+      "revision": 7,
       "shared_literals": [
+        "release_spread_gpu_pixels",
+        "256 MiB",
         "6c4a1e61",
         "app.manifest",
         "Microsoft.Windows.Common-Controls",

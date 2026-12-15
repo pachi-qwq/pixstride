@@ -680,7 +680,7 @@ impl Tiles {
         shared: &Shared,
         snapshot: &RenderSnapshot,
     ) -> Result<Option<u64>> {
-        let mut snapshot = *snapshot;
+        let mut snapshot = snapshot.clone();
         let mut changed = None;
         for reply in self.worker.drain() {
             match reply {
@@ -1487,6 +1487,10 @@ mod tests {
             orientation: crate::app::ViewOrientation::IDENTITY,
             nearest: false,
             checker_cell_px: crate::checker::CHECKER_CELL_SCREEN_PX,
+            companion_image: None,
+            spread_enabled: false,
+            spread_rtl: false,
+            spread_gap_px: 0.0,
         }
     }
 

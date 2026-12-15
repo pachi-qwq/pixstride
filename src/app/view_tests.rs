@@ -46,19 +46,19 @@ fn resize_and_minimize_preserve_source_center_and_user_mode() -> Result<()> {
         shared.set_view_mode(mode);
         shared.zoom_at(3.0, (123.0, 77.0));
         shared.pan_by(37.0, -59.0);
-        let source_center = |s: RenderSnapshot| {
+        let source_center = |s: &RenderSnapshot| {
             ViewTransform::new((701, 1400), (s.width, s.height), s.view_mode, s.zoom, s.pan)
                 .unwrap()
                 .client_to_image((f64::from(s.width) * 0.5, f64::from(s.height) * 0.5))
         };
         let old = shared.current_snapshot();
-        let point = source_center(old);
+        let point = source_center(&old);
         // 只使用物理客户区尺寸；150%/200% 不会改变 NativePixels 的一比一倍率。
         for client in [(1500, 900), (2000, 1200), (1000, 600)] {
             shared.resize(0, 0);
             shared.resize(client.0, client.1);
             let s = shared.current_snapshot();
-            let now = source_center(s);
+            let now = source_center(&s);
             assert!((now.0 - point.0).abs() < 1e-7 && (now.1 - point.1).abs() < 1e-7);
             assert_eq!(s.view_mode, mode);
         }

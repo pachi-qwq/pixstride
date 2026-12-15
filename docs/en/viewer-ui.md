@@ -1,6 +1,6 @@
 [English](viewer-ui.md) | [简体中文](../zh-CN/viewer-ui.md)
 
-<!-- doc-id: viewer-ui; revision: 6; status: active -->
+<!-- doc-id: viewer-ui; revision: 7; status: active -->
 
 # Native viewer interface
 
@@ -64,6 +64,26 @@ occupy the range from 400, kept apart from the menu bar ranges (1, 20–39, 100�
 returns nothing for an unbound command. `default_key_labels_agree_with_the_live_mapping` compares the
 displayed default keys against the real `key_action` table, because those two used to be maintained
 by hand.
+
+## Comic reading
+
+Choose a direction from **Reading** to read left to right or right to left. Press **D** to toggle
+double-page view. If reading was off, this starts left to right at fit width. The cover stands
+alone. The next two pages appear as `2–3 / 180` or `3–2 / 180` in screen order. **Shift+D** pairs
+the first two pages when the scan has no cover. **Ctrl+Shift+D** toggles a gap of four image
+pixels before zoom. All three shortcuts can be reassigned.
+
+With the default wheel binding, scroll to an edge and continue in the same direction for two
+notches. A pause longer than 500 ms resets the count. Scrolling down opens the next page or
+spread at the top. Scrolling up returns to the bottom of the previous one. Hold Ctrl to zoom.
+
+The viewer learns page sizes as it decodes nearby images in a folder or archive. A page whose
+width exceeds 1.15 times its height after EXIF correction stands alone. Pairing starts again on
+the next page. The loader decodes the companion alongside the main page, then preloads up to
+two more pages. Both textures share one transform and a 256 MiB GPU image cache while
+double-page view is enabled. If the pair cannot fit, advance one page at a time.
+The separate Release test `release_spread_gpu_pixels` checks both directions, zoom, pan and
+cache eviction by reading back the rendered pixels and counting cached texture bytes.
 
 ## Appearance
 

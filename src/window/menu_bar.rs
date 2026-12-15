@@ -20,7 +20,10 @@ use windows::{
 };
 
 use crate::{
-    app::{WindowAction, WindowContext, reading::ReadingMode},
+    app::{
+        WindowAction, WindowContext,
+        reading::{ReadingMode, SpreadLayout},
+    },
     i18n::{TextKey, WideString, formatted, t},
     image::navigation::{FolderDirection, SortKey},
     settings::{Preference, Preferences},
@@ -168,45 +171,58 @@ const VIEW: &[&[MenuItem]] = &[
     ],
     &[(256, TextKey::MenuImageInfo, WindowAction::ImageInfo)],
 ];
-/// 阅读（300 段）。条目与设计稿定稿一致，本轮只接入 i18n，没有增删。
+/// 阅读（300 段）。方向、双页排版和幻灯片各自成组。
 /// 幻灯片的秒数写在动作里，标签用 `{0}` 占位符从动作取，键与参数不会各写一遍而对不上。
-const READING: &[&[MenuItem]] = &[&[
-    (
-        300,
-        TextKey::MenuReadingOff,
-        WindowAction::ReadingMode(ReadingMode::Off),
-    ),
-    (
-        301,
-        TextKey::MenuReadingLtr,
-        WindowAction::ReadingMode(ReadingMode::LeftToRight),
-    ),
-    (
-        302,
-        TextKey::MenuReadingRtl,
-        WindowAction::ReadingMode(ReadingMode::RightToLeft),
-    ),
-    (
-        310,
-        TextKey::MenuSlideshowSeconds,
-        WindowAction::Slideshow(Some(3)),
-    ),
-    (
-        311,
-        TextKey::MenuSlideshowSeconds,
-        WindowAction::Slideshow(Some(5)),
-    ),
-    (
-        312,
-        TextKey::MenuSlideshowSeconds,
-        WindowAction::Slideshow(Some(10)),
-    ),
-    (
-        313,
-        TextKey::MenuSlideshowStop,
-        WindowAction::Slideshow(None),
-    ),
-]];
+const READING: &[&[MenuItem]] = &[
+    &[
+        (
+            300,
+            TextKey::MenuReadingOff,
+            WindowAction::ReadingMode(ReadingMode::Off),
+        ),
+        (
+            301,
+            TextKey::MenuReadingLtr,
+            WindowAction::ReadingMode(ReadingMode::LeftToRight),
+        ),
+        (
+            302,
+            TextKey::MenuReadingRtl,
+            WindowAction::ReadingMode(ReadingMode::RightToLeft),
+        ),
+    ],
+    &[
+        (303, TextKey::MenuSpread, WindowAction::ToggleSpread),
+        (
+            304,
+            TextKey::MenuSpreadOffset,
+            WindowAction::ToggleSpreadOffset,
+        ),
+        (305, TextKey::MenuSpreadGap, WindowAction::ToggleSpreadGap),
+    ],
+    &[
+        (
+            310,
+            TextKey::MenuSlideshowSeconds,
+            WindowAction::Slideshow(Some(3)),
+        ),
+        (
+            311,
+            TextKey::MenuSlideshowSeconds,
+            WindowAction::Slideshow(Some(5)),
+        ),
+        (
+            312,
+            TextKey::MenuSlideshowSeconds,
+            WindowAction::Slideshow(Some(10)),
+        ),
+        (
+            313,
+            TextKey::MenuSlideshowStop,
+            WindowAction::Slideshow(None),
+        ),
+    ],
+];
 /// 设置分区（100 段）。偏好开关与直接命令共用一个条目类型：前者的动作是
 /// `TogglePreference`，`update_checks` 据此刷新勾选，不需要再知道 `Preference` 的存在。
 const SETTINGS: &[&[MenuItem]] = &[
@@ -295,6 +311,8 @@ pub(super) struct MenuState {
     lock_zoom: bool,
     pub(crate) nearest: bool,
     reading: ReadingMode,
+    spread: SpreadLayout,
+    gap: bool,
     slide_interval: Option<u32>,
 }
 
@@ -307,6 +325,12 @@ impl From<&WindowContext> for MenuState {
             lock_zoom: context.shared.zoom_locked(),
             nearest: snapshot.nearest,
             reading: context.reader.mode,
+            spread: if context.reader.mode == ReadingMode::Off {
+                SpreadLayout::Single
+            } else {
+                context.reader.layout
+            },
+            gap: context.reader.gap_px > 0.0,
             slide_interval: context.reader.interval,
         }
     }
@@ -407,6 +431,11 @@ pub(super) fn update_checks(menu: HMENU, state: MenuState) {
             WindowAction::ToggleZoomLock => state.lock_zoom,
             WindowAction::ToggleSampling => state.nearest,
             WindowAction::ReadingMode(mode) => state.reading == mode,
+            WindowAction::ToggleSpread => state.spread != SpreadLayout::Single,
+            WindowAction::ToggleSpreadOffset => {
+                matches!(state.spread, SpreadLayout::Double { offset: true, .. })
+            }
+            WindowAction::ToggleSpreadGap => state.spread != SpreadLayout::Single && state.gap,
             WindowAction::Slideshow(Some(seconds)) => state.slide_interval == Some(seconds),
             _ => continue,
         };
@@ -563,6 +592,9 @@ mod tests {
             WindowAction::ZoomOut,
             WindowAction::ResetView,
             WindowAction::ToggleSampling,
+            WindowAction::ToggleSpread,
+            WindowAction::ToggleSpreadOffset,
+            WindowAction::ToggleSpreadGap,
             WindowAction::ToggleAnimation,
             WindowAction::FrameStepBackward,
             WindowAction::FrameStepForward,
@@ -575,6 +607,53 @@ mod tests {
         ] {
             assert!(covers(&action), "{action:?} 在菜单条上没有入口");
         }
+    }
+
+    #[test]
+    fn reading_menu_checks_follow_layout_offset_and_gap_independently() {
+        use windows::Win32::UI::WindowsAndMessaging::GetMenuState;
+
+        // SAFETY: 本线程创建未挂到窗口的菜单，OwnedMenu 持有句柄直到所有查询结束。
+        let menu = OwnedMenu(unsafe { CreatePopupMenu() }.expect("创建阅读子菜单失败"));
+        append_items(menu.0, READING).expect("装填阅读子菜单失败");
+        let check = |spread, gap, expected| {
+            update_checks(
+                menu.0,
+                MenuState {
+                    preferences: Preferences::default(),
+                    view: ViewMode::FitWidth,
+                    lock_zoom: false,
+                    nearest: false,
+                    reading: ReadingMode::RightToLeft,
+                    spread,
+                    gap,
+                    slide_interval: None,
+                },
+            );
+            let actual = [
+                WindowAction::ToggleSpread,
+                WindowAction::ToggleSpreadOffset,
+                WindowAction::ToggleSpreadGap,
+            ]
+            .map(|action| {
+                let id = items()
+                    .find(|(_, _, cmd)| *cmd == action)
+                    .expect("缺少阅读菜单项")
+                    .0;
+                // SAFETY: menu.0 在闭包执行期间由本线程持有，查询只读取指定命令的状态。
+                let flags = unsafe { GetMenuState(menu.0, id, MF_BYCOMMAND) };
+                assert_ne!(flags, u32::MAX, "阅读子菜单没有 {action:?}");
+                flags & MF_CHECKED.0 != 0
+            });
+            assert_eq!(actual, expected);
+        };
+        let double = |offset| SpreadLayout::Double {
+            cover_single: true,
+            offset,
+        };
+        check(double(false), true, [true, false, true]);
+        check(double(true), false, [true, true, false]);
+        check(SpreadLayout::Single, true, [false, false, false]);
     }
 
     /// 查看菜单里的「像素格显示（不平滑）」必须按 `MenuState.nearest` 显示和取消原生勾选。
@@ -596,6 +675,8 @@ mod tests {
             lock_zoom: false,
             nearest: false,
             reading: ReadingMode::Off,
+            spread: SpreadLayout::Single,
+            gap: false,
             slide_interval: None,
         };
         update_checks(menu.0, state);
