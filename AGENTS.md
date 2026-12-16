@@ -54,7 +54,7 @@ code. Performance changes must describe a validation method and distinguish targ
 
 Use short-lived `feat/*`, `fix/*`, `docs/*`, `refactor/*`, `test/*`, or `chore/*` branches from `main`.
 There is no long-lived `develop` branch. Follow checks → maintainer review → squash merge; agents
-must not merge a PR automatically. See [maintenance](docs/en/maintenance.md) for first publication.
+must not merge a PR automatically. See [overview](docs/en/overview.md) for project status.
 Do not push, change GitHub settings or visibility, rewrite history, or delete remote branches without
 the owner's explicit authorization. Do not force-push or rewrite history as routine task cleanup.
 Do not install administrator-only tools without approval.

@@ -12,7 +12,6 @@
         "windows-rs",
         "D3D11",
         "DXGI",
-        "Rust Stable",
         "1.85"
       ]
     },
@@ -24,8 +23,7 @@
       "shared_literals": [
         "python -B scripts/check_docs.py",
         "python -B -m unittest discover -s scripts/tests",
-        "docs/document-pairs.json",
-        "MIT OR Apache-2.0"
+        "docs/document-pairs.json"
       ]
     },
     {
@@ -159,7 +157,6 @@
       "shared_literals": [
         "487",
         "23",
-        "17",
         "running 1 test",
         "owned_row_bytes",
         "PeakWorkingSet64"
@@ -177,6 +174,13 @@
       "en": "docs/TERMINOLOGY.md",
       "zh-CN": "docs/TERMINOLOGY.zh-CN.md",
       "revision": 2,
+      "shared_literals": []
+    },
+    {
+      "id": "agents",
+      "en": "AGENTS.md",
+      "zh-CN": "AGENTS.zh-CN.md",
+      "revision": 7,
       "shared_literals": []
     }
   ],

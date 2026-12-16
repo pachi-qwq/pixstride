@@ -50,7 +50,7 @@ Rust 开发获准后，修改 Rust 代码须运行适用的 fmt、Clippy、测�
 
 正常开发从 `main` 创建短期 `feat/*`、`fix/*`、`docs/*`、`refactor/*`、`test/*` 或
 `chore/*` 分支，不建立长期 `develop` 分支。流程为检查 → 维护者评审 → Squash Merge，
-Agent 不自动合并 PR。首次发布流程见[维护说明](docs/zh-CN/maintenance.md)。
+Agent 不自动合并 PR。项目状态见[概述](docs/zh-CN/overview.md)。
 没有负责人明确授权，不推送、不修改 GitHub 设置或可见性、不改写历史，也不删除远程分支。
 不把强推或历史改写作为日常任务清理步骤。
 管理员工具安装必须先获批准。
