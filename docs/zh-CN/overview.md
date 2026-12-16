@@ -1,6 +1,6 @@
 [English](../en/overview.md) | [简体中文](overview.md)
 
-<!-- doc-id: overview; revision: 1; status: active -->
+<!-- doc-id: overview; revision: 2; status: active -->
 
 # 概述
 
@@ -46,4 +46,5 @@ Direct3D 11、DXGI Flip Model 交换链。没有 Electron，没有 WebView，没
 
 ## 项目状态
 
-没有公开发布。许可证为 MIT OR Apache-2.0。版本 0.1.0。
+首个公开发布是 v0.2.0，以 Windows x64 便携 ZIP 提供，附 `SHA256SUMS.txt` 校验文件，由 CI 从这个 tag 构建。
+许可证为 MIT OR Apache-2.0。版本 0.2.0。
