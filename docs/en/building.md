@@ -1,0 +1,76 @@
+[English](building.md) | [简体中文](../zh-CN/building.md)
+
+<!-- doc-id: building; revision: 1; status: active -->
+
+# Building and testing
+
+## Prerequisites
+
+- Windows 10 or 11, x64.
+- Rust Stable 1.85 or later. Install with `rustup toolchain install stable`.
+- The `x86_64-pc-windows-msvc` target.
+- Python 3.11 or later (documentation checks only).
+
+## Build
+
+```sh
+cargo build --release --locked
+```
+
+The binary lands in `target/release/pixstride.exe`.
+
+## Run the default test suite
+
+```sh
+cargo test --locked
+```
+
+The default suite runs unit tests and in-process integration tests. At the time of writing it
+reports 487 passed, 0 failed, 66 ignored. The ignored tests are GPU probes that need a real
+D3D11 device and a `--release` build.
+
+## Run the PR verification gate
+
+The gate script `scripts/verify_pr.ps1` runs 23 steps: static checks, unit tests, documentation
+checks, release build, and 17 named GPU probes. Each probe step requires at least one test to
+execute. `cargo test` exits 0 even when a name filter matches zero tests, so the gate script
+checks the `running 1 test` line itself.
+
+```powershell
+pwsh -File scripts/verify_pr.ps1
+```
+
+The probe steps need a test fixture directory outside the repository. Set `PIXSTRIDE_TEST_ROOT`
+or let the script create one under `..\..\logs\pixstride-verify` relative to the repo.
+
+The 17 named probes are:
+
+| Step name | What it proves |
+|---|---|
+| `probe-a1-recovery` | Tile cache warm path under 1000 us p50 |
+| `probe-a1-unattended-viewer` | Cache hit sequence across viewer sessions |
+| `probe-tile-gpu-readback` | Tile pixels reach the GPU texture |
+| `probe-checker-background-gpu-pixels` | Checker background pixel count, pan and zoom invariance, resize anchor |
+| `probe-view-transform-gpu-pixels` | ViewTransform output matches GPU readback |
+| `probe-fullscreen-gpu-pixels` | Fullscreen render produces correct pixels |
+| `probe-fullscreen-viewer` | Fullscreen viewer window lifecycle |
+| `probe-tile-rotation-gpu-readback` | 90-degree tile rotation swaps UV in shader |
+| `probe-tile-jpeg-gpu-readback` | Large JPEG tiles match across four quality levels |
+| `probe-tile-exif-gpu-readback` | All 8 EXIF orientations produce correct tiles, 32 configurations |
+| `probe-webp-gpu-frames` | WebP animation frames reach the GPU with correct pixels |
+| `probe-webp-animation-memory` | WebP animation credit and queue bounds |
+| `probe-apng-animation-memory` | APNG animation credit bounds and DISPOSE_OP_PREVIOUS snapshot cost |
+| `probe-apng-gpu-frames` | APNG frames reach the GPU with correct pixels and alpha |
+| `probe-streaming-memory` | Row-streaming memory uses `owned_row_bytes`, not process working set |
+| `probe-wic-band-memory` | WIC band path stays below half the full frame size |
+| `probe-jump-resize` | Jump dialog controls stay inside the client area across four resize steps |
+
+## Documentation checks
+
+```sh
+python -B scripts/check_docs.py
+python -B -m unittest discover -s scripts/tests
+```
+
+The first command validates UTF-8 without BOM, LF line endings, final newlines, heading
+structure, link targets, and the document-pairs catalog. The second tests the checker itself.
