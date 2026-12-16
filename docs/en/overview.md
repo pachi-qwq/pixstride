@@ -1,6 +1,6 @@
 [English](overview.md) | [简体中文](../zh-CN/overview.md)
 
-<!-- doc-id: overview; revision: 1; status: active -->
+<!-- doc-id: overview; revision: 2; status: active -->
 
 # Overview
 
@@ -50,4 +50,5 @@ These gaps are known and unverified. They are not planned in this document set.
 
 ## Project status
 
-There is no public release. The license is MIT OR Apache-2.0. The version is 0.1.0.
+The first public release is v0.2.0, published as a portable Windows x64 ZIP with a `SHA256SUMS.txt` checksum
+file built by CI from the tag. The license is MIT OR Apache-2.0. The version is 0.2.0.
