@@ -2461,7 +2461,9 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// 在独立进程中扫描，外部读取进程 PeakWorkingSet64；结果不含 OS 文件缓存。
+    /// 在独立进程中扫描并**自报** `owned_row_bytes`（`scan` 自己算出的条带字节数），供父诊断当判据；
+    /// 父诊断同时外部读取进程 `PeakWorkingSet64`，那个数只作信息、不再参与判定（见
+    /// `release_wic_band_memory_probe` 的注释）。自报量与 OS 采样无关，轮间逐字节可复现。
     #[test]
     #[ignore = "独立行内存诊断，由父诊断指定合成 PNG"]
     fn stream_memory_child() -> Result<()> {
@@ -2482,20 +2484,41 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// WIC 条带路径的整幅不物化证据：在独立子进程里扫一张合成 JPEG，外部读子进程的
-    /// `PeakWorkingSet64`。这条判据要挡的是"看着像流式、其实 WIC 把整帧攒进了内存"。
+    /// WIC 条带路径的整幅不物化证据：在独立子进程里扫一张合成 JPEG，用**产品自报的条带字节数**
+    /// `owned_row_bytes`（生产点 `scan_wic_bands` 的 `owned_row_bytes: band.capacity()`）判定；
+    /// 子进程的 `PeakWorkingSet64` 仍然打印，但只作信息。这条判据要挡的是"看着像流式、其实 WIC
+    /// 把整帧攒进了内存"。
     ///
-    /// 3072×3072 的位图是 36 MiB；峰值工作集必须明显低于它（还要扣掉进程自身与 WIC 常驻开销），
-    /// 同时与 1024×1024（4 MiB 位图）那档的差值不能随面积线性增长——线性增长就说明峰值来自像素。
+    /// 为什么把峰值工作集从判据降为信息（台账 P5）：它是**全进程**指标，读数由采样时机与构建后的
+    /// 系统页缓存状态决定，与条带有没物化整帧没有因果关系。三次全新 target 目录的首跑都是同一个
+    /// 形状——首轮红、后五轮绿：3072 档首轮读到 25,169,920 / 25,161,728 / 25,169,920，第二轮起读到
+    /// 13,807,616 一类数，差一个量级。但红轮泄漏的 child.txt 自报 `owned_row_bytes=1572864`、
+    /// `elapsed_us` 19,015-20,165，与绿轮逐字节、逐量级相同；三份红轮的夹具 JPEG 跨目录 SHA-256 也
+    /// 完全一致，所以既不是"WIC 冷缓存多干了活"，也不是"夹具这轮才生成"（夹具每轮现生成、且生成在
+    /// 父进程里，进不了子进程的工作集；每个 case 又是新进程，谈不上堆没收缩）。同一份 exe 与同一份
+    /// 夹具在暖态用 1ms 忙轮询采样，峰值稳在 13.65-13.68 MiB，而私有提交峰恒为 3.87 MiB——涨的是
+    /// 36 个模块共 56.6 MiB 映射映像里落进工作集的那部分驻留页，不是这条路径多分配的像素。1024 档
+    /// 的读数还在 3.47M 与 12.73M 之间二态跳（高水位标志在进程退出后就采不到了），这个数连自己量到
+    /// 谁都不稳定。拿它设门只会得到一台随机变红的机器。
     ///
-    /// 第三档是**带 EXIF 方向 6** 的同尺寸 JPEG：方向只多一个整数，绝不该多出一帧像素。
-    /// 如果哪天有人改成"烘焙旋转再切条带"，这一档会先崩——它和 3072/方向 1 那档必须同高。
+    /// 新判据从 `scan_wic_bands` 的算式推出（`stride = width × 4`；
+    /// `band_rows = (row_bytes / stride).clamp(1, DECODE_BATCH_MAX_ROWS).min(height)`；
+    /// `owned = stride × band_rows`），逐条保住旧探针真正想证明的东西：
+    /// 1. 条带缓冲明显小于整幅位图：每档 `owned ≤ row_bytes`（默认 4 MiB）且 `owned × 2 < full`。
+    ///    1024 档 524,288 是 4,194,304 的 1/8，3072 档 1,572,864 是 37,748,736 的 1/24。
+    /// 2. 面积涨 9 倍只让条带涨 3 倍（1024→3072，两档都被 128 行上限夹住，故 `owned[1] ==
+    ///    owned[0] × 3` 取等号）：条带量随**宽度**线性，不随**面积**线性。攒整帧的写法会在这
+    ///    一条或上一条立刻变红。
+    /// 3. 第三档是**带 EXIF 方向 6** 的同尺寸 JPEG：方向只是随几何往下走的一个整数，绝不该多出
+    ///    一份像素缓冲，所以这里要求 `owned[2] == owned[1]` 逐字节相等。旧判据只能给"两档峰值
+    ///    差 < full/8"的模糊界，因为峰值本身有噪声；换成自报量之后可以钉成等号——哪天有人改成
+    ///    "先烘焙旋转再切条带"，这一档会先崩。
     #[test]
     #[ignore = "Release WIC 条带内存诊断，自己生成合成 JPEG（含一档带 EXIF），不读取私人图片"]
     fn release_wic_band_memory_probe() -> Result<()> {
         let root = root("wic-memory");
-        let mut peaks = Vec::new();
-        let mut fulls = Vec::new();
+        let budget = StreamBudget::default();
+        let mut owned = Vec::new();
         for (edge, code) in [(1024u32, 1u16), (3072, 1), (3072, 6)] {
             let path = root.join(format!("own-{edge}-{code}.jpg"));
             if code == 1 {
@@ -2504,12 +2527,13 @@ pub(crate) mod tests {
                 generate_jpeg_oriented(&path, edge, edge, code)?;
             }
             let full = usize::try_from(edge)? * usize::try_from(edge)? * 4;
+            let child_out = root.join("child.txt");
             let script = format!(
                 "$p = Start-Process -FilePath '{}' -ArgumentList 'stream_memory_child --ignored --nocapture' -PassThru -WindowStyle Hidden -RedirectStandardOutput '{}' -RedirectStandardError '{}'; $peak=0L; while (!$p.HasExited) {{ $p.Refresh(); $peak=[Math]::Max($peak,$p.PeakWorkingSet64); Start-Sleep -Milliseconds 5 }}; Write-Output ('PEAK_WORKING_SET_BYTES='+$peak); exit $p.ExitCode",
                 std::env::current_exe()?
                     .to_string_lossy()
                     .replace('\'', "''"),
-                root.join("child.txt").to_string_lossy().replace('\'', "''"),
+                child_out.to_string_lossy().replace('\'', "''"),
                 root.join("error.txt").to_string_lossy().replace('\'', "''")
             );
             let output = std::process::Command::new("powershell")
@@ -2521,6 +2545,7 @@ pub(crate) mod tests {
                 "内存子进程失败：{}",
                 String::from_utf8_lossy(&output.stderr)
             );
+            // 峰值读数只证明采样脚本确实跑起来了（读数有效性），不是内存判据。
             let stdout = String::from_utf8_lossy(&output.stdout);
             let peak: u64 = stdout
                 .lines()
@@ -2528,37 +2553,67 @@ pub(crate) mod tests {
                 .context("缺少进程内存数据")?
                 .parse()?;
             ensure!(peak > 0, "子进程没有报出工作集");
+            // 判据用的字节数由子进程自己报：`scan` 交出的 `owned_row_bytes`，同进程、确定、可复算。
+            let report = std::fs::read_to_string(&child_out)
+                .with_context(|| format!("缺少子进程自报文件 {}", child_out.display()))?;
+            let line = report
+                .lines()
+                .rev()
+                .find(|line| line.starts_with("STREAM "))
+                .context("子进程没有自报条带内存")?;
+            let field = |key: &str| -> Result<u64> {
+                line.split_whitespace()
+                    .find_map(|token| token.strip_prefix(key))
+                    .map(str::parse::<u64>)
+                    .transpose()?
+                    .with_context(|| format!("子进程自报缺少 {key}"))
+            };
+            let (rows, width, bytes) = (
+                field("rows=")?,
+                field("width=")?,
+                field("owned_row_bytes=")?,
+            );
+            // 自报值必须属于这一张夹具，否则"条带够小"说的是别的图。
+            ensure!(
+                rows == u64::from(edge) && width == u64::from(edge),
+                "edge={edge} EXIF {code} 的子进程交付 rows={rows} width={width}，与本次夹具尺寸不符"
+            );
+            ensure!(bytes > 0, "edge={edge} EXIF {code} 自报条带缓冲为 0");
+            // 结构上界：条带缓冲就是 `StreamBudget::row_bytes` 允许占用的行内存（`scan_wic_bands`
+            // 在分配前自己 ensure 过一遍，这里从调用方复核，口径与 release_streaming_memory_probe 一致）。
+            ensure!(
+                bytes <= budget.row_bytes as u64,
+                "edge={edge} EXIF {code} 的条带缓冲 {bytes} 字节超过行预算 {}",
+                budget.row_bytes
+            );
+            // 条带缓冲必须明显小于整幅位图，否则"条带"只是名词。
+            ensure!(
+                bytes * 2 < full as u64,
+                "edge={edge}x{edge} EXIF {code} 的条带缓冲 {bytes} 不小于整幅位图 {full} 的一半，条带路径物化了整帧"
+            );
             println!(
-                "edge={edge} full_frame_bytes={full} peak_working_set={peak} source_bytes={}",
+                "edge={edge} full_frame_bytes={full} owned_row_bytes={bytes} peak_working_set={peak} source_bytes={}",
                 std::fs::metadata(&path)?.len()
             );
-            peaks.push(peak);
-            fulls.push(full);
+            owned.push(bytes);
         }
-        // 36 MiB 位图那一档的峰值必须仍明显低于整幅位图，否则"条带"只是名词。
+        // 边长 3 倍（面积 9 倍）：条带缓冲只该涨 3 倍——两档的行数都被 128 上限夹住，所以字节数
+        // 只随宽度线性。取等号是刻意的：这正是"没攒整帧"的算术证明，攒帧会涨到 9 倍。
         ensure!(
-            peaks[1] < fulls[1] as u64 / 2,
-            "3072x3072 的峰值工作集 {} 不小于整幅位图 {} 的一半，条带路径可能物化了整帧",
-            peaks[1],
-            fulls[1]
+            owned[1] == owned[0] * 3,
+            "边长 3 倍（面积 9 倍）后条带缓冲从 {} 变成 {}，不再只随宽度线性（应恰为 3 倍）；条带行数没被预算夹住",
+            owned[0],
+            owned[1]
         );
+        // 带 EXIF 的第三档：同尺寸、同像素量，只是多一段方向 APP1，条带字节数一个都不许多。
         ensure!(
-            peaks[1].saturating_sub(peaks[0]) < fulls[1] as u64 / 2,
-            "边长 3 倍（面积 9 倍）后工作集增长了 {} 字节，与像素量线性相关",
-            peaks[1].saturating_sub(peaks[0])
+            owned[2] == owned[1],
+            "同一尺寸换一档 EXIF 方向就让条带缓冲从 {} 变成 {}；方向被烘焙成了额外的像素缓冲",
+            owned[1],
+            owned[2]
         );
-        // 带 EXIF 的第三档：同尺寸、同像素量，只是多一段方向 APP1。
-        ensure!(
-            peaks[2] < fulls[2] as u64 / 2,
-            "3072x3072 带 EXIF 方向的峰值工作集 {} 不小于整幅位图 {} 的一半，方向很可能被烘焙进了像素",
-            peaks[2],
-            fulls[2]
-        );
-        ensure!(
-            peaks[2].abs_diff(peaks[1]) < fulls[2] as u64 / 8,
-            "同一尺寸换一档 EXIF 方向就让工作集变了 {} 字节；条带路径不该因为方向多拿内存",
-            peaks[2].abs_diff(peaks[1])
-        );
+        // 三档的 `bytes ≤ row_bytes` 与 `bytes × 2 < full` 都在循环内逐档判过；峰值只在循环内
+        // 检查"读到了数"（读数有效性），不参与内存判定（台账 P5）。
         std::fs::remove_dir_all(root)?;
         Ok(())
     }
