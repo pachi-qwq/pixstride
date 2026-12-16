@@ -673,6 +673,13 @@ impl Tiles {
             .is_some_and(|s| !s.pieces.is_empty() && s.pieces.iter().all(|p| s.resident(p.id)))
     }
 
+    /// 探针专用：正式瓦片场景是否已经接管。构建期粗览与建完之后都算 `active()`，
+    /// 渐进预览取证必须能把"还在构建"与"已经 Ready"分开，否则毫秒数没有意义。
+    #[cfg(test)]
+    pub(super) fn scene_ready(&self) -> bool {
+        self.scene.is_some()
+    }
+
     pub(super) fn pump(
         &mut self,
         device: &ID3D11Device,
@@ -710,6 +717,8 @@ impl Tiles {
                     // 瓦片金字塔永远是**解码序**的原生像素，所以这里交出去的是原生尺寸配上
                     // 索引里的原生方向；静态路径（`renderer::d3d11`）相反，交出去的是已烘焙的
                     // 显示尺寸配恒等。两侧复合出来的画面必须相同，见 `app::Viewed` 的注释。
+                    // 冷建期用户缩放过时，`Shared::register_preview_source` 已按粗览帧里同一份
+                    // (原生尺寸, 原生方向) 登记过，这次登记因此不复位他放大的那一档。
                     let size = (cache.plan.size.width, cache.plan.size.height);
                     let base = cache.plan.size.orientation();
                     let Some(view) = shared.activate_view(generation, size, base) else {

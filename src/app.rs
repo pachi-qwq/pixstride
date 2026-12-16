@@ -226,7 +226,9 @@ pub(crate) struct Shared {
     // 构建进度独立使用单槽，不能覆盖缓存命中/错误答复；后台只唤醒 UI，不触发绘制。
     large_progress: Mutex<Option<(u64, crate::large::progress::Stage, Duration)>>,
     // 构建期粗览预览的字节单槽：与 Reply::PreviewGrow 信号配套，新快照直接覆盖旧值；
-    // 只由 Builder 线程写、Render Thread 读，代际不匹配时读写两侧都视为空。
+    // Builder 线程写，Render Thread 读像素；UI 只在不碰文件与像素的前提下读它的**原生几何**
+    // （冷建期的缩放需要"这张图多大"，见 `register_preview_source`）。
+    // 代际不匹配时读写两侧都视为空。
     overview: Mutex<Option<(u64, Arc<crate::large::overview::OverviewFrame>)>>,
     ui_ready_event: Mutex<isize>,
     animation_completion: Mutex<Option<crate::image::animation::Completion>>,
@@ -298,7 +300,8 @@ impl Shared {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((generation, frame));
     }
 
-    /// Render Thread 读取指定代际的最新粗览帧；代际已切换则返回 None 并拒绝旧帧。
+    /// 读取指定代际的最新粗览帧；代际已切换则返回 None 并拒绝旧帧。
+    /// Render Thread 取像素去上传，UI 只在 `register_preview_source` 里取它的原生几何。
     pub(crate) fn read_overview(
         &self,
         generation: u64,
@@ -745,9 +748,37 @@ impl Shared {
         self.pending().displayed.as_ref().and_then(Weak::upgrade)
     }
 
+    /// 冷建期把**已经在屏幕上的粗览**登记成当前视图的像素源；信箱为空时什么都不做。
+    ///
+    /// 为什么需要它：缩放要把光标下的画面点当不动点，所以必须先知道"这张图多大"，`zoom_at`
+    /// 因此只认 `view_image`。而大图路径过去只在瓦片金字塔 `Reply::Ready` 时才登记像素源，
+    /// 于是十几秒的冷建期里滚轮请求被那道门槛整条丢掉——粗览带明明正在生长、平移照常跟手
+    /// （`pan_by` 不需要像素源尺寸），用户却"图出来了但放大不了"。
+    ///
+    /// 粗览帧自带的 `StreamSize` 与 Ready 分支交出去的是同一口径（原生尺寸 + 原生方向），
+    /// 所以这里复用同一个 `activate_view`：不新增"预览模式"状态，也不给缩放另开一条几何来源。
+    /// 一个刻意的后果：登记之后 Ready 那次同世代同几何的 `activate_view` 不再复位视图，
+    /// 用户在构建期放大的那一档会活到瓦片接管，而不是建完弹回 Fit（那等于白等十几秒）。
+    ///
+    /// 只读信箱与既有状态，不读文件、不碰像素、不上 GPU；普通图片与已建完的大图走不到这里
+    /// （信箱在 Ready/换图/取消时被清空），缩放路径与历史逐字一致。
+    fn register_preview_source(&self) {
+        let generation = self.image_generation();
+        let Some(frame) = self.read_overview(generation) else {
+            return;
+        };
+        self.activate_view(
+            generation,
+            (frame.source.width, frame.source.height),
+            frame.source.orientation(),
+        );
+    }
+
     /// 锚点使用客户区物理像素；只做数学和状态发布，不读取文件或重新解码。
     /// 传入当前显示方向，因此旋转后的滚轮缩放仍以光标处的画面为不动点。
+    /// 冷建期先按粗览的原生几何补上像素源，否则这一刻还没有任何可算的图像尺寸。
     pub(crate) fn zoom_at(&self, factor: f64, point: (f64, f64)) {
+        self.register_preview_source();
         self.publish(RequestOrigin::Paint, |p| {
             if let Some(viewed) = p.view_image {
                 let geometry = crate::view_transform::ViewGeometry::new(
@@ -1186,6 +1217,16 @@ impl Shared {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .increment(counter);
+    }
+
+    /// 读取单个计数器。`src/renderer` 下的用例与探针据此核对取证计数——它们拿不到
+    /// `metrics` 字段（那是 `app` 模块私有），只走这条只读入口。生产构建编译不出去。
+    #[cfg(test)]
+    pub(crate) fn counter(&self, counter: Counter) -> u64 {
+        self.metrics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .counter(counter)
     }
 
     pub(crate) fn set_cpu_cache_bytes(&self, cpu: u64) {
@@ -4660,6 +4701,11 @@ pub(crate) mod tests {
     /// `image_generation` 不会变小，故 `accepted <= image_generation` 恒成立；拒绝条件
     /// `generation < accepted` 与之矛盾。生产里代际只由三处
     /// `navigation.generation.wrapping_add(1).max(1)` 推进，全部不减（u64 回绕除外）。
+    ///
+    /// 这条不变量之外还留了运行时取证：`renderer::d3d11::claim_probe_generation` 会数三个计数器
+    /// ——`GPU 探测快路径代际认领尝试`（分母）、`GPU 探测代际认领被拒（拒绝分支被走到）`、
+    /// `GPU 探测代际认领被拒且本帧仍需渲染`——都印在探针退出时的指标报告里。后两个一旦非零，
+    /// 就是这条单调性被后来的改动破坏了；分母非零而它们为零，才说明这条快路径仍然安全。
     #[test]
     fn monotonic_generations_make_the_probe_claim_unrejectable() -> Result<()> {
         let (shared, _event) = test_shared()?;

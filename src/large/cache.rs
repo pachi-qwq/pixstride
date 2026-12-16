@@ -1217,6 +1217,95 @@ fn remove_inactive_with(path: &Path, delete: impl Fn(File) -> Result<()>) -> Res
     Ok(())
 }
 
+/// Windows 把「已置好删除位、名字还没从父目录摘掉」的路径报成 ERROR_ACCESS_DENIED(5)：
+/// 内核态是 STATUS_DELETE_PENDING，Win32 侧一律映射到 5。只要有另一个打开方（实时防护、
+/// 备份、目录列举）在我们置位之前打开了这个目录还没关，名字就会多活几毫秒。
+/// 标准库的 `remove_dir_all` 同样把它当作「已有人在删，稍后会成功」跳过，而不是当失败。
+const ERROR_PATH_PENDING_DELETE: i32 = 5;
+/// 等名字摘掉的预算：60 × 5ms = 300ms，比实测的毫秒级收尾宽一个量级，
+/// 又不会把大图 Worker 长时间挂住；用尽后按失败处理，绝不放行。
+const PENDING_DELETE_ATTEMPTS: u32 = 60;
+const PENDING_DELETE_DELAY: Duration = Duration::from_millis(5);
+
+fn pending_delete_wait() {
+    std::thread::sleep(PENDING_DELETE_DELAY);
+}
+
+/// 一次观测对「这个名字还在不在、还能不能用」的回答。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PathState {
+    /// 名字已经不在了。
+    Absent,
+    /// 名字还在，而且还能按缓存目录打开：旧的无效缓存仍会挡住发布。
+    Present,
+    /// 名字停在删除收尾里（拒绝访问）：对象已置删除位，没有别的句柄压着就会自己消失。
+    PendingDelete,
+}
+
+/// 在有限预算内把 `PendingDelete` 等成 `Absent`。预算用尽仍待删除时返回错误——
+/// 宁可失败，也不把可能还在的旧缓存当作已清理。
+/// `probe` 与 `wait` 由调用方注入：用例可以排出确定性的「前 N 次待删除、之后消失」序列，
+/// 既不需要真的睡觉，也不可能用 sleep 掩盖竞态。
+fn settle_path(
+    probe: &impl Fn() -> io::Result<PathState>,
+    wait: &impl Fn(),
+) -> io::Result<PathState> {
+    for attempt in 0..PENDING_DELETE_ATTEMPTS {
+        match probe()? {
+            state @ (PathState::Absent | PathState::Present) => return Ok(state),
+            PathState::PendingDelete => {
+                if attempt + 1 == PENDING_DELETE_ATTEMPTS {
+                    return Err(io::Error::from_raw_os_error(ERROR_PATH_PENDING_DELETE));
+                }
+                wait();
+            }
+        }
+    }
+    // 预算为 0 时才会走到这里，按「无法判定」处理，与预算用尽同口径。
+    Err(io::Error::from_raw_os_error(ERROR_PATH_PENDING_DELETE))
+}
+
+/// 按属性判断名字是否仍然存在。删除**之前**的存在性检查用这一条：此时不存在收尾态，
+/// 属性够用，而且拒绝访问本来就该被当作「读不到、不能证明归属」。
+fn path_present(path: &Path) -> io::Result<bool> {
+    let probe = || match fs::symlink_metadata(path) {
+        Ok(_) => Ok(PathState::Present),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(PathState::Absent),
+        Err(error) if error.raw_os_error() == Some(ERROR_PATH_PENDING_DELETE) => {
+            Ok(PathState::PendingDelete)
+        }
+        Err(error) => Err(error),
+    };
+    Ok(matches!(
+        settle_path(&probe, &pending_delete_wait)?,
+        PathState::Present
+    ))
+}
+
+/// 按「还能不能当缓存目录打开」判断名字是否仍挡住发布。删除**之后**的复核必须走这一条：
+/// 本机实测（`logs/pending-delete-evidence.txt`）名字停在删除收尾里时
+/// `symlink_metadata` 会成功返回「仍在」、而 `read_dir`/按目录打开都报拒绝访问，
+/// 只看属性就会把已经在删的目录误判成「归属不明、正在使用」，把构建白白打死。
+fn path_blocked(path: &Path) -> io::Result<bool> {
+    let probe = || {
+        match pin_directory(path, false) {
+            Ok(_) => Ok(PathState::Present),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(PathState::Absent),
+            Err(error) if error.raw_os_error() == Some(ERROR_PATH_PENDING_DELETE) => {
+                Ok(PathState::PendingDelete)
+            }
+            // `pin_directory` 对非目录/重解析点返回的自定义拒绝访问：仍按「挡住」处理，
+            // 调用方据此报错，绝不放行。
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Ok(PathState::Present),
+            Err(error) => Err(error),
+        }
+    };
+    Ok(matches!(
+        settle_path(&probe, &pending_delete_wait)?,
+        PathState::Present
+    ))
+}
+
 struct ManagedEntry {
     path: PathBuf,
     bytes: u64,
@@ -1259,7 +1348,19 @@ fn managed_entries_with(
         ensure!(scanned < 4096, "专用缓存根目录条目超过清理上限");
         ensure!(valid(), "大图任务已取消");
         let entry = entry?;
-        let metadata = fs::symlink_metadata(entry.path())?;
+        // 条目名可能正停在上一轮清理的删除收尾里：已消失或属性直接拒绝访问都按
+        // 「不计费、不淘汰」跳过——否则一次清理会把下一次清理打成拒绝访问；
+        // 别的 I/O 失败仍按原口径报错，不把读不到的目录混过预算。
+        let metadata = match fs::symlink_metadata(entry.path()) {
+            Ok(metadata) => metadata,
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    || error.raw_os_error() == Some(ERROR_PATH_PENDING_DELETE) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
         if !metadata.is_dir() || metadata.file_attributes() & REPARSE_POINT != 0 {
             continue;
         }
@@ -1267,7 +1368,14 @@ fn managed_entries_with(
         if !name.starts_with("cache-") && !name.starts_with(".build-") {
             continue;
         }
-        let directory = pin_directory(&entry.path(), false)?;
+        let directory = match pin_directory(&entry.path(), false) {
+            Ok(file) => file,
+            // 属性查到与真正打开之间名字消失了、或落进删除收尾（拒绝访问）：
+            // 同样是别的清理在收尾，跳过而不是报错。
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) if error.raw_os_error() == Some(ERROR_PATH_PENDING_DELETE) => continue,
+            Err(error) => return Err(error.into()),
+        };
         let Some(mut owner) = optional_file(
             OpenOptions::new()
                 .read(true)
@@ -1316,16 +1424,7 @@ fn clean_for_build(
 ) -> Result<()> {
     let mut entries = managed_entries(root, valid)?;
     let mut used = managed_bytes(&entries)?;
-    let target_exists = fs::symlink_metadata(target).map_or_else(
-        |e| {
-            if e.kind() == io::ErrorKind::NotFound {
-                Ok(false)
-            } else {
-                Err(e)
-            }
-        },
-        |_| Ok(true),
-    )?;
+    let target_exists = path_present(target)?;
     ensure!(
         !target_exists || entries.iter().any(|e| e.path == target),
         "无效目标缓存无法安全替换：不能证明归属或目录类型不安全"
@@ -1358,15 +1457,12 @@ fn clean_for_build(
             }
         }
     }
+    // 删除走到「置好删除位、名字还压在别人的只读句柄上」这一步时，Windows 的删除收尾会让
+    // 这个目录既查得到属性、又打不开也列不出（实测见 logs/pending-delete-evidence.txt）。
+    // 成员与目录都已由我们的独占句柄置过删除位，不可能再被当成有效缓存读出来，所以这里按
+    // 「能不能再当缓存目录打开」复核，并在有限预算内等名字真正摘掉：等掉才放行，等不掉报错。
     ensure!(
-        !fs::symlink_metadata(target).map_or_else(
-            |e| if e.kind() == io::ErrorKind::NotFound {
-                Ok(false)
-            } else {
-                Err(e)
-            },
-            |_| Ok(true)
-        )?,
+        !path_blocked(target)?,
         "无效目标缓存无法安全替换：归属不明、正在使用或不可删除"
     );
     // 删除可能只完成一部分。重新读取实际长度后再准入，不把失败当作已释放预算。
@@ -2589,6 +2685,184 @@ mod tests {
         }
         // 像素日志没被这轮反复重建改写成长度不符的形状。
         assert_eq!(std::fs::read(directory.join("pixels.bin"))?.len(), payload);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// 删除收尾的等掉/放行/报错语义，全部用注入的 probe/wait 走，不真睡觉。
+    /// 断言盯死四件事：待删除必须等、查到「仍在」时不许空等、预算必须封顶、
+    /// 与待删除无关的错误不得被吞成消失。
+    #[test]
+    fn pending_delete_settle_waits_reports_and_never_loops_forever() -> io::Result<()> {
+        use std::cell::Cell;
+        let calls = Cell::new(0u32);
+        let waits = Cell::new(0u32);
+        let count = || calls.set(calls.get() + 1);
+        let reset = || {
+            calls.set(0);
+            waits.set(0);
+        };
+        let tick = || waits.set(waits.get() + 1);
+
+        // 1) 连报 3 次待删除、第 4 次消失：判定为已消失，并且正好等 3 次。
+        reset();
+        let probe = || {
+            count();
+            Ok(if calls.get() <= 3 {
+                PathState::PendingDelete
+            } else {
+                PathState::Absent
+            })
+        };
+        assert!(
+            matches!(settle_path(&probe, &tick)?, PathState::Absent),
+            "待删除收敛成消失之后必须放行"
+        );
+        assert_eq!(
+            (calls.get(), waits.get()),
+            (4, 3),
+            "只在待删除这一档等待，且每次等待都记账"
+        );
+
+        // 2) 第一次就查到「仍在」：立刻返回，一次都不等，不许白烧预算。
+        reset();
+        let probe = || {
+            count();
+            Ok(PathState::Present)
+        };
+        assert!(matches!(settle_path(&probe, &tick)?, PathState::Present));
+        assert_eq!(
+            (calls.get(), waits.get()),
+            (1, 0),
+            "已有结论时不得重复查询或空等"
+        );
+
+        // 3) 一直是待删除：预算用尽必须报错（宁可失败也不放行），查询与等待次数封顶。
+        reset();
+        let probe = || {
+            count();
+            Ok(PathState::PendingDelete)
+        };
+        let error = settle_path(&probe, &tick).expect_err("删不掉的目录不能当成已清理放过去");
+        assert_eq!(
+            error.raw_os_error(),
+            Some(ERROR_PATH_PENDING_DELETE),
+            "超预算时要把拒绝访问带回给调用方：{error}"
+        );
+        assert_eq!(
+            (calls.get(), waits.get()),
+            (PENDING_DELETE_ATTEMPTS, PENDING_DELETE_ATTEMPTS - 1),
+            "查询与等待都必须有上限，不能死循环"
+        );
+
+        // 4) 与待删除无关的错误（这里是共享冲突 32）：原样报错，不等、更不当成消失。
+        reset();
+        let probe = || {
+            count();
+            Err(io::Error::from_raw_os_error(32))
+        };
+        let error = settle_path(&probe, &tick).expect_err("别的 I/O 失败不能被吞掉");
+        assert_eq!(error.raw_os_error(), Some(32));
+        assert_eq!(
+            (calls.get(), waits.get()),
+            (1, 0),
+            "非待删除错误必须立刻返回"
+        );
+        Ok(())
+    }
+
+    /// 两条生产口径的存在性查询必须对「不存在 / 正常目录」给出确定答案，
+    /// 并且都不能因为存在性判断本身而等待（拒绝访问档由下一条用例负责）。
+    #[test]
+    fn presence_probes_answer_without_stalling() -> Result<()> {
+        let standing = root("presence-probes");
+        let missing = standing.join("never-created");
+        let at = Instant::now();
+        assert!(path_present(&standing)?, "存在的目录必须判定为仍在");
+        assert!(!path_present(&missing)?, "不存在的路径必须判定为已消失");
+        assert!(
+            path_blocked(&standing)?,
+            "能按缓存目录打开的路径必须算作挡住发布"
+        );
+        assert!(!path_blocked(&missing)?, "没有名字就没什么能挡住发布");
+        assert!(
+            at.elapsed() < Duration::from_millis(200),
+            "常规查询不得触发删除收尾等待，实测 {:?}",
+            at.elapsed()
+        );
+        fs::remove_dir_all(standing)?;
+        Ok(())
+    }
+
+    /// 复刻 12-15 归档里 11/12 红的现场并把它钉住：另一个只读句柄把旧缓存目录压在删除收尾
+    /// （`ERROR_ACCESS_DENIED`/STATUS_DELETE_PENDING）时，重建必须等名字真正摘掉后照常完成，
+    /// 而不是把这次构建打成「无效目标缓存无法安全替换 / Access is denied. (os error 5)」。
+    /// 外部句柄不是靠固定时长松手，而是观察到属性查询开始报拒绝访问（= 删除位已生效）才松手，
+    /// 所以这条用例既是真·并发现场，又不依赖运气。
+    #[test]
+    fn rebuild_waits_out_a_cache_directory_held_in_pending_delete() -> Result<()> {
+        let root = root("pending-delete-holder");
+        let image = root.join("own.jpg");
+        let cache_root = root.join("tiles");
+        generate_jpeg(&image, 601, 399)?;
+        let (cache, _) = build_or_open(&image, &cache_root, CacheBudget::default(), || true)?;
+        let directory = cache.directory.clone();
+        drop(cache);
+        // 索引方向被改成与源图不一致：下一次 build_or_open 必须走未命中 + 替换同一个目录。
+        rewrite_orientation(&directory.join("index.bin"), 2)?;
+
+        let (armed_tx, armed_rx) = std::sync::mpsc::channel::<bool>();
+        let held = directory.clone();
+        let holder = std::thread::spawn(move || {
+            // 只读 + FILE_SHARE_READ|WRITE|DELETE：这是能与 `pin_directory(delete=true)`
+            // 共存的唯一口径，也是实时防护/目录列举的典型打开方式。
+            let handle = OpenOptions::new()
+                .read(true)
+                .share_mode(0x1 | 0x2 | 0x4)
+                .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
+                .open(&held);
+            let Ok(handle) = handle else {
+                let _ = armed_tx.send(false);
+                return;
+            };
+            let _ = armed_tx.send(true);
+            // 松手条件不是时长而是事件：目录一旦进入删除收尾，`read_dir` 立刻报拒绝访问
+            // （属性查询反而会成功返回「仍在」——这正是这次偶发红的判据错位）。
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut entered = None;
+            while Instant::now() < deadline {
+                match fs::read_dir(&held) {
+                    Ok(_) => std::thread::sleep(Duration::from_millis(1)),
+                    Err(error) if error.raw_os_error() == Some(ERROR_PATH_PENDING_DELETE) => {
+                        entered = Some(Instant::now());
+                        break;
+                    }
+                    Err(error) => {
+                        entered = Some(Instant::now());
+                        eprintln!("持有线程看到非预期错误：{error}");
+                        break;
+                    }
+                }
+            }
+            println!(
+                "PENDING-DELETE-EVIDENCE 进入删除收尾={:?} 属性查询={:?}",
+                entered.map(|_| "已确认"),
+                fs::symlink_metadata(&held).err().map(|e| e.raw_os_error()),
+            );
+            drop(handle);
+        });
+        assert!(
+            armed_rx
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap_or(false),
+            "外部句柄没能打开待替换的缓存目录，用例没有构成删除收尾现场"
+        );
+
+        let (cache, report) = build_or_open(&image, &cache_root, CacheBudget::default(), || true)?;
+        assert!(!report.cache_hit, "方向被改坏后必须重建，而不是复用旧索引");
+        assert_eq!(cache.directory, directory, "重建必须发布回同一个缓存键");
+        holder.join().expect("持有线程异常退出");
+        drop(cache);
         fs::remove_dir_all(root)?;
         Ok(())
     }

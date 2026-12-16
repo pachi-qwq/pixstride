@@ -105,6 +105,97 @@ fn progress_geometry_uses_existing_generation_watermark() -> Result<()> {
     Ok(())
 }
 
+/// 冷建期（粗览已发布、瓦片金字塔还没接管）滚轮缩放必须落地，而且要活到瓦片接管之后。
+///
+/// 缺陷现象：`zoom_at` 只认 `view_image`，而大图路径只在 `Reply::Ready` 分支登记像素源，
+/// 于是十几秒的构建期里滚轮请求被整条丢掉——平移照常跟手（`pan_by` 不需要像素源尺寸），
+/// 用户看到的是「图出来了但放大不了，要等建完才能缩放」。
+///
+/// 判据是**发布帧的几何真的变了**，不是计数器变了：构建期屏幕上那块粗览 quad 的目标矩形由
+/// `ViewTransform::oriented(source, viewport, mode, zoom, pan, orientation)` 算出
+/// （`renderer::tiles::preview_instance` 用的就是这一条），所以这里按同一函数比对缩放前后的
+/// 带矩形。粗览帧由 Builder 的 sink 走生产入口 `publish_overview` 交进单槽信箱，
+/// 与真实冷建期完全同源，没有为用例另开一条状态。
+#[test]
+fn wheel_zoom_lands_while_the_large_preview_is_still_growing() -> Result<()> {
+    use crate::large::{overview::OverviewFrame, stream::StreamSize};
+    use std::sync::Arc;
+
+    let (shared, _wake) = tests::test_shared()?;
+    shared.resize(1000, 700);
+    shared.set_image_generation(7);
+    shared.set_view_mode(ViewMode::Fit);
+    // 48k 档的几何口径：采样因子 8 → 概览 600×400 行，本帧已扫完 200 行（= 1600 源行）。
+    let source = StreamSize::new(4800, 3200);
+    let (factor, columns, rows, total) = (8u32, 600u32, 200u32, 400u32);
+    shared.publish_overview(
+        7,
+        Arc::new(OverviewFrame {
+            source,
+            factor,
+            width: columns,
+            height: total,
+            rows,
+            bytes: vec![0; columns as usize * rows as usize * 4],
+        }),
+    );
+    // 冷建期：瓦片金字塔还没建完，此刻没有任何已登记的像素源。
+    assert_eq!(shared.viewed_image(), None);
+
+    // 粗览带在 NDC 里的目标矩形：与 `preview_instance` 的算法逐字同源。
+    let band = |view: &RenderSnapshot| -> [f32; 4] {
+        let scanned = (u64::from(rows) * u64::from(factor)).min(u64::from(source.height)) as f64;
+        ViewTransform::oriented(
+            (source.width, source.height),
+            (view.width, view.height),
+            view.view_mode,
+            view.zoom,
+            view.pan,
+            view.orientation,
+        )
+        .expect("客户区与源尺寸都非零，视图变换必须有效")
+        .ndc_rect([0.0, 0.0, f64::from(source.width), scanned])
+    };
+
+    let before = shared.current_snapshot();
+    let band_before = band(&before);
+    shared.zoom_at(2.0, (500.0, 350.0));
+    let after = shared.current_snapshot();
+    assert_ne!(
+        after.zoom, before.zoom,
+        "冷建期滚轮缩放请求被丢弃：粗览信箱里有当前代际 7 的帧（屏幕上已经有像素源），\
+         zoom 却停在 {}，用户要等瓦片建完才能放大",
+        after.zoom
+    );
+    assert_ne!(
+        band(&after),
+        band_before,
+        "snapshot.zoom 变了但发布帧的粗览几何没变：quad 仍画在 {band_before:?}"
+    );
+
+    // 像素源已按粗览的**原生几何**登记，于是 Ready 分支同世代同几何的那次登记不再复位视图：
+    // 构建期放大的那一档活到瓦片接管，而不是建完就弹回 Fit（那等于白缩放十几秒）。
+    assert_eq!(shared.viewed_image(), Some((7, (4800, 3200))));
+    shared.activate_view(7, (4800, 3200), ViewOrientation::IDENTITY);
+    let ready = shared.current_snapshot();
+    assert_eq!(
+        (ready.zoom, ready.pan),
+        (after.zoom, after.pan),
+        "瓦片接管把构建期的缩放抹掉了：{:?} → {:?}",
+        (after.zoom, after.pan),
+        (ready.zoom, ready.pan)
+    );
+
+    // 对照：信箱空了（Ready 会清）之后的普通图片缩放路径与历史逐字一致。
+    shared.clear_overview();
+    shared.set_image_generation(8);
+    shared.activate_view(8, (400, 200), ViewOrientation::IDENTITY);
+    let small = shared.current_snapshot();
+    shared.zoom_at(2.0, (100.0, 100.0));
+    assert!((shared.current_snapshot().zoom - small.zoom * 2.0).abs() < 1e-9);
+    Ok(())
+}
+
 #[test]
 #[ignore = "Windows Release：生产鼠标坐标、GIF 视口持续性、普通图/Tile 导航与空闲"]
 fn release_view_transform_input_and_playback() -> Result<()> {

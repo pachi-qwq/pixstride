@@ -215,10 +215,18 @@ pub(crate) enum Counter {
     AnimationSkipped,
     AnimationPaused,
     AnimationCompleted,
+    /// 渲染线程在 GPU 探测快路径上调用 `claim_image_generation` 的次数（分母）。
+    GpuProbeClaimAttempt,
+    /// 上述认领被拒的次数，即那条 `continue` 真的被走到了，不论本帧是否还有活可干。
+    GpuProbeClaimRejected,
+    /// 上述认领被拒**且本帧尾部仍有渲染工作**的次数。台账 P1-LIVENESS 要量的就是它：
+    /// 那条 `continue` 会连带跳过 resize 检查、`tiles.pump`、`needs_render` 合并、动画泵与一个
+    /// 预加载槽。三个计数器一起，"读数为 0"才能区分"分支没被走到"与"计数器没接上"。
+    GpuProbeClaimRejectedWithWork,
 }
 
 impl Counter {
-    const ALL: [Self; 30] = [
+    const ALL: [Self; 33] = [
         Self::CpuCacheHit,
         Self::CpuCacheMiss,
         Self::GpuCacheHit,
@@ -249,6 +257,9 @@ impl Counter {
         Self::AnimationSkipped,
         Self::AnimationPaused,
         Self::AnimationCompleted,
+        Self::GpuProbeClaimAttempt,
+        Self::GpuProbeClaimRejected,
+        Self::GpuProbeClaimRejectedWithWork,
     ];
 
     fn index(self) -> usize {
@@ -283,6 +294,9 @@ impl Counter {
             Self::AnimationSkipped => 27,
             Self::AnimationPaused => 28,
             Self::AnimationCompleted => 29,
+            Self::GpuProbeClaimAttempt => 30,
+            Self::GpuProbeClaimRejected => 31,
+            Self::GpuProbeClaimRejectedWithWork => 32,
         }
     }
 
@@ -318,6 +332,11 @@ impl Counter {
             Self::DecodeCancelled => "阶段间提前取消的过期图片任务",
             Self::BudgetRejectionHit => "同一源修订的预算拒绝命中",
             Self::NavigationProgressPresented => "长按进度图片 Present 成功返回次数",
+            Self::GpuProbeClaimAttempt => "GPU 探测快路径代际认领尝试",
+            Self::GpuProbeClaimRejected => "GPU 探测代际认领被拒（拒绝分支被走到）",
+            Self::GpuProbeClaimRejectedWithWork => {
+                "GPU 探测代际认领被拒且本帧仍需渲染（被连带跳过的帧工作）"
+            }
         }
     }
 }
@@ -978,6 +997,37 @@ mod tests {
         assert!(report.contains("GPU texture cache current=0 peak=0 bytes"));
         assert!(report.contains("CPU 缓存命中: 0"));
         assert!(report.contains("当前选择 CPU 缓存命中率: n=0"));
+    }
+
+    /// 计数器的三条实现（`ALL`、`index`、`name`）必须逐一对应。少写一条 `index` 分支会先被编译器
+    /// 拦下；把两个变体写成同一个下标没人拦——那两个计数器会互相吞数，而 P1-LIVENESS 的取证正依赖
+    /// 这两个下标各自独立。名字重复同理：报告里两行同名，读数就无法归属。
+    #[test]
+    fn counter_indexes_and_names_are_exclusive_and_listed_in_report() {
+        let mut indices = super::Counter::ALL.map(|counter| counter.index());
+        indices.sort_unstable();
+        let shared_slots = indices.windows(2).filter(|pair| pair[0] == pair[1]).count();
+        assert_eq!(
+            shared_slots, 0,
+            "有两个计数器共用同一个下标，其中一个的计数被写进了另一个的槽位"
+        );
+        assert_eq!(
+            indices.last().copied(),
+            Some(super::Counter::ALL.len() - 1),
+            "下标没有铺满 0..ALL.len()，报告里会出现读不到的槽位"
+        );
+        let mut names = super::Counter::ALL.map(|counter| counter.name());
+        names.sort_unstable();
+        let duplicated_names = names.windows(2).filter(|pair| pair[0] == pair[1]).count();
+        assert_eq!(
+            duplicated_names, 0,
+            "两条计数器在报告里同名，读数无法归属到具体分支"
+        );
+
+        let report = Metrics::default().report();
+        assert!(report.contains("GPU 探测快路径代际认领尝试: 0"));
+        assert!(report.contains("GPU 探测代际认领被拒（拒绝分支被走到）: 0"));
+        assert!(report.contains("GPU 探测代际认领被拒且本帧仍需渲染（被连带跳过的帧工作）: 0"));
     }
 
     #[test]
