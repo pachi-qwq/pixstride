@@ -20,8 +20,10 @@
 //! * `ready_ms` / `first_full_view_ms`：瓦片场景接管的时刻，与 Builder 自报的
 //!   `Tile cache: ... build_or_open_us=` 对照。
 //! * `pan_follows` / `zoom_during_build_applied` / `zoom_follows`：构建期画面跟不跟手势。
-//!   平移必须跟手（断言）；缩放当前被 `Shared::zoom_at` 的 `view_image` 门槛挡住，探针把
-//!   这件事如实记成 `zoom_during_build_applied=false`，门槛改掉后转而要求预览跟上新视图。
+//!   三条都是硬断言，字段名与语义不变：平移必须跟手；缩放也必须落地（`snapshot.zoom` 真的变）
+//!   并且让粗览带按新的视图几何重画。缩放曾经被 `Shared::zoom_at` 的 `view_image` 门槛整条
+//!   丢弃，本探针当时只把它如实记成 `zoom_during_build_applied=false`（PR #30）；现在粗览就是
+//!   构建期已上图的像素源，"缩放没生效"直接让探针红，而不是只打印一行读数。
 
 use super::*;
 use crate::large::worker::Request;
@@ -347,7 +349,7 @@ fn release_large_preview_progressive_evidence() -> Result<()> {
     let mut full_view_us: Option<u128> = None;
     let mut pan_deltas: Option<[f64; 4]> = None;
     let mut pan_ok = false;
-    let mut zoom_applied = true;
+    let mut zoom_applied = false;
     let mut zoom_ok = false;
     let deadline = Instant::now() + std::time::Duration::from_secs(1500);
     loop {
@@ -387,6 +389,10 @@ fn release_large_preview_progressive_evidence() -> Result<()> {
             );
             // 带高第一次够"可辨认"时，就地做平移与缩放对照。
             if pan_deltas.is_none() && band_px >= READABLE_BAND_PX {
+                // 带高够阈值就意味着这一帧真的量到了粗览矩形；缩放锚点要用它自己的中心。
+                let Some(band) = box_ else {
+                    anyhow::bail!("带高量到 {band_px}px，却没有对应的粗览矩形");
+                };
                 shared.pan_by(-300.0, 0.0);
                 let panned = shared.current_snapshot();
                 let want_pan = expected_rect(frame.rows, frame.factor, native, &panned);
@@ -396,21 +402,42 @@ fn release_large_preview_progressive_evidence() -> Result<()> {
                     .context("平移之后粗览整块消失，画面没有跟视图")?;
                 pan_ok = matches(&got, &want_pan);
                 pan_deltas = Some(deltas(&got, &want_pan));
-                // 缩放：构建期 `Shared::zoom_at` 要求 `view_image`，而大图在 Ready 之前还没有
-                // 已上图的像素源，所以滚轮缩放此时会被丢弃。两种结果都接受，只把事实记下来：
-                // 门槛一旦改掉，`zoom_during_build_applied` 翻成 true，本探针转而要求预览跟上新视图。
-                zoom_applied = false;
-                shared.zoom_centered(2.0);
-                let zoomed = shared.current_snapshot();
-                if (zoomed.zoom - view.zoom).abs() > 1e-6 {
-                    zoom_applied = true;
-                    let want_zoom = expected_rect(frame.rows, frame.factor, native, &zoomed);
-                    let pixels = shot(&canvas, &context, &tiles, &zoomed)?;
-                    zoom_ok = content_box(&pixels, CLIENT.0, CLIENT.1, want_zoom.top as usize)
-                        .1
-                        .is_some_and(|got| matches(&got, &want_zoom));
-                }
+                // 平移对照做完先复原：缩放要在未平移的视图上做。2× 之后整幅图比客户区宽，
+                // 左右缘都夹在客户区边上，平移与缩放会互相掩盖，量不出各自的差别。
                 shared.pan_by(300.0, 0.0);
+                // 缩放：粗览就是构建期已上图的像素源，`Shared::zoom_at` 会先按它的原生几何把
+                // 视图登记上去，所以这一档缩放必须当场落地，并且画面上那块带要跟着新视图走。
+                // 两条都是硬断言——只打印 `zoom_during_build_applied=false` 曾经让这个缺陷
+                // 在门禁里隐身（PR #30 就是这样把它记下来的）。
+                //
+                // 锚点取**实测**到的带中心，即用户把光标停在他看得见的那块画面上滚滚轮。
+                // 锚在客户区中心不行：第一次可辨认发布时带只有几十屏幕像素高、贴着图像顶边，
+                // 绕客户区中心放大 2× 会把它整块推出上边界，那时量到的是"画面里没有带"，
+                // 而不是"缩放没生效"，判据会指错方向。
+                let anchor = (
+                    (band.left + band.right) * 0.5,
+                    (band.top + band.bottom) * 0.5,
+                );
+                shared.zoom_at(2.0, anchor);
+                let zoomed = shared.current_snapshot();
+                anyhow::ensure!(
+                    zoomed.zoom > view.zoom + 1e-6,
+                    "冷建期滚轮缩放请求被丢弃：zoom 停在 {}（缩放前 {}），屏幕上的粗览不会跟着变",
+                    zoomed.zoom,
+                    view.zoom
+                );
+                zoom_applied = true;
+                let want_zoom = expected_rect(frame.rows, frame.factor, native, &zoomed);
+                let pixels = shot(&canvas, &context, &tiles, &zoomed)?;
+                let got_zoom = content_box(&pixels, CLIENT.0, CLIENT.1, want_zoom.top as usize)
+                    .1
+                    .context("缩放之后粗览整块消失，画面没有跟视图")?;
+                zoom_ok = matches(&got_zoom, &want_zoom);
+                anyhow::ensure!(
+                    zoom_ok,
+                    "构建期缩放落地了但画面没跟上：带边实测 {got_zoom:?} 期望 {want_zoom:?} 差 {:?}",
+                    deltas(&got_zoom, &want_zoom)
+                );
             }
         }
         if due
@@ -460,6 +487,16 @@ fn release_large_preview_progressive_evidence() -> Result<()> {
         ready / 1000
     );
     anyhow::ensure!(pan_ok, "构建期平移不跟手，带边差 {:?}", pan_deltas);
+    // 缩放的两条判据必须在循环里真的跑到：手势块被跳过就等于什么都没验，
+    // 这时探针要红，而不是把 `zoom_during_build_applied=false` 打印出来当读数。
+    anyhow::ensure!(
+        zoom_applied,
+        "冷建期缩放没有落地：snapshot.zoom 自始至终没变，用户仍要等瓦片建完才能放大"
+    );
+    anyhow::ensure!(
+        zoom_ok,
+        "冷建期缩放落地了但发布帧几何没跟上：粗览带没有按新的视图几何重画"
+    );
     let growth: Vec<String> = publishes
         .iter()
         .map(|p| {
