@@ -25,7 +25,7 @@ cargo build --release --locked
 cargo test --locked
 ```
 
-默认套件跑单元测试和进程内集成测试。写作时报告 487 passed、0 failed、66 ignored。
+默认套件跑单元测试和进程内集成测试。写作时报告 492 passed、0 failed、67 ignored。
 被忽略的用例是需要真实 D3D11 设备和 `--release` 构建的 GPU 探针。
 
 ## 跑 PR 门禁

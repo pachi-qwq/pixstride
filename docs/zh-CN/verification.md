@@ -13,7 +13,7 @@ Pixstride 用分层验证策略。单元测试在进程内跑。GPU 探针需要
 cargo test --locked
 ```
 
-默认套件写作时报告 487 passed、0 failed、66 ignored。被忽略的用例是标了 `#[ignore]`
+默认套件写作时报告 492 passed、0 failed、67 ignored。被忽略的用例是标了 `#[ignore]`
 的 GPU 探针，需要 `cargo test --release` 和真实 GPU。
 
 ## PR 门禁

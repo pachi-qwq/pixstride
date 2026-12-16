@@ -26,7 +26,7 @@ cargo test --locked
 ```
 
 The default suite runs unit tests and in-process integration tests. At the time of writing it
-reports 487 passed, 0 failed, 66 ignored. The ignored tests are GPU probes that need a real
+reports 492 passed, 0 failed, 67 ignored. The ignored tests are GPU probes that need a real
 D3D11 device and a `--release` build.
 
 ## Run the PR verification gate

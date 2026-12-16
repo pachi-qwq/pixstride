@@ -66,10 +66,18 @@ band that grows from top to bottom. The band advances in 17 steps, each adding 3
 rows (about 43 screen pixels), at 0.65 to 0.75 s intervals. All 17 published band edges match
 the position computed by `ViewTransform` (worst case 1.3 pixels).
 
-Panning during construction tracks the input. Scroll-wheel zoom does not take effect during
-construction. The root cause is that `Shared::zoom_at` requires `view_image`
-(`src/app.rs:750-752`), and the large-image path only calls `activate_view` in the Ready
-branch (`src/renderer/tiles.rs:715`). A separate branch is fixing this.
+Input during construction is live, not queued behind the build. Panning tracks the pointer, and
+wheel zoom works from the moment the overview band is on screen: `zoom_at` registers the published
+overview frame as the pixel source (`register_preview_source` in `src/app.rs`) instead of waiting for
+the Ready branch, because that frame already carries the image's native size and orientation. The zoom
+reached during the build also survives tile takeover — Ready reuses the registered generation rather
+than resetting the view back to fit.
+
+The probe asserts both halves: `pan_follows=true`, and `zoom_during_build_applied=true` measured by
+comparing published band geometry before and after the gesture, with the zoom anchor taken from the
+observed band centre. An earlier draft anchored at the client-area centre and went red, because at the
+first readable publish the band is 44 px tall against the top edge and a 2× zoom about the centre moves
+it off screen.
 
 ## Known gaps
 

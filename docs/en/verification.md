@@ -14,7 +14,7 @@ unattended run.
 cargo test --locked
 ```
 
-The default suite reports 487 passed, 0 failed, 66 ignored at the time of writing. The
+The default suite reports 492 passed, 0 failed, 67 ignored at the time of writing. The
 ignored tests are GPU probes marked `#[ignore]` that need `cargo test --release` and a real
 GPU.
 
