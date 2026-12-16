@@ -17,14 +17,21 @@ Tile Worker（`src/large/worker.rs`）接收渲染线程的请求，通过流式
 
 ## 行条带流式解码
 
-流式解码器（`src/large/stream.rs`）按批读行。内存判据使用产品自报的 `owned_row_bytes`
-字段（`src/large/stream.rs:138`），不用进程工作集。条带内存探针
-（`scripts/verify_pr.ps1` 中的 `probe-streaming-memory`）报告三个夹具大小的
-`owned=[524288, 1572864, 1572864]`。12 轮连跑全绿。
+流式解码器（`src/large/stream.rs`）按批读行。内存判据看的是产品自己报出来的条带字节数
+（`owned_row_bytes`，`src/large/stream.rs:138`），不是进程工作集。
 
-旧判据用全进程峰值工作集。冷启动首轮跳到 25,169,920，与条带路径无关。WIC 条带探针
-（`probe-wic-band-memory`）确认条带路径占用低于整幅的一半（3072 边长夹具为
-37,748,736 字节）。
+门禁里有两步读这个字段：
+
+- `probe-streaming-memory` 要求两个夹具分别交出 `owned_row_bytes=4161536` 和
+  `owned_row_bytes=12615680`。
+- `probe-wic-band-memory` 在 1024 边长夹具交出 `524288`，在 3072 边长夹具的两种 EXIF 方向都
+  交出 `1572864`。这一步要求每个值都低于 `StreamBudget::row_bytes`，两倍之后仍小于一整幅
+  （3072 边长为 37,748,736 字节），从 1024 到 3072 只涨 3 倍而不是 9 倍，并且两种方向逐字节
+  相同。全新 target 目录连跑 12 轮全绿。
+
+WIC 那一步原来判的是子进程峰值工作集。冷 target 目录首次运行读到 25,169,920，同一份代码后续
+运行只读到 13,800,000 上下，说明它量的是进程而不是条带路径。峰值仍然打印出来，采样失败看得见，
+但不再决定这一步的成败。
 
 ## 渐进预览
 

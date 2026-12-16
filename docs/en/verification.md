@@ -73,15 +73,17 @@ If any pattern is missing, the gate fails even if the test itself exits 0.
 
 ## Memory probe evolution
 
-The streaming memory probe changed its judgement criterion. The old criterion used per-process
-peak working set (`PeakWorkingSet64`). This is a whole-process metric that includes test
-binary overhead. Cold-start round one jumped to 25,169,920, which had nothing to do with the
-band path.
+`probe-wic-band-memory` (`large::stream::tests::release_wic_band_memory_probe`) changed its
+judgement criterion. It used to read the child process peak working set (`PeakWorkingSet64`), a
+whole-process figure that also carries test-binary overhead. On a fresh target directory its first
+run read 25,169,920 while the same code read roughly 13,800,000 in later runs, so the first round
+could turn the gate red without anything in the band path changing.
 
-The new criterion uses the product-reported `owned_row_bytes` field
-(`src/large/stream.rs:138`). This is a path-level, deterministic quantity. The probe reports
-`owned=[524288, 1572864, 1572864]` across three fixture sizes. Twelve consecutive runs all
-pass with byte-identical results.
+The criterion is now the field the product reports for the band buffers
+(`owned_row_bytes`, `src/large/stream.rs:138`): `524288` at edge 1024 and `1572864` for both EXIF
+orientations at edge 3072. Twelve consecutive runs on a fresh target directory pass with identical
+figures. `probe-streaming-memory` in the same module has always used its own `owned_row_bytes`
+readings (`4161536` and `12615680`) rather than process memory.
 
 ## Documentation checks
 

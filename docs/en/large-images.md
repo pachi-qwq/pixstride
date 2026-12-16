@@ -20,16 +20,24 @@ Render Thread reads tiles back from disk and uploads them to the GPU.
 
 ## Row-band streaming
 
-The streaming decoder (`src/large/stream.rs`) reads rows in batches. The memory judgement uses
-the product-reported `owned_row_bytes` field (`src/large/stream.rs:138`), not the process
-working set. The band memory probe (`probe-streaming-memory` in `scripts/verify_pr.ps1`)
-reports `owned=[524288, 1572864, 1572864]` across three fixture sizes. Twelve consecutive runs
-all pass.
+The streaming decoder (`src/large/stream.rs`) reads rows in batches, and memory is judged on the
+bytes the product reports for itself (`owned_row_bytes`, `src/large/stream.rs:138`) instead of the
+process working set.
 
-The old judgement used per-process peak working set. Cold-start round one jumped to 25,169,920,
-which has nothing to do with the band path. The WIC band probe (`probe-wic-band-memory`)
-confirms the band path stays below half the full frame size (37,748,736 bytes for a 3072-edge
-fixture).
+Two gate steps read that field:
+
+- `probe-streaming-memory` requires `owned_row_bytes=4161536` and `owned_row_bytes=12615680` for
+  its two fixtures.
+- `probe-wic-band-memory` reports `524288` for its 1024-edge fixture and `1572864` for both EXIF
+  orientations of the 3072-edge fixture. The step requires each value to stay under
+  `StreamBudget::row_bytes`, to stay below half of one full frame when doubled (37,748,736 bytes
+  at edge 3072), to grow by a factor of 3 rather than 9 from edge 1024 to edge 3072, and to be
+  byte-identical across orientations. Twelve consecutive runs on a fresh target directory pass.
+
+The WIC step used to assert on the child process peak working set. On a cold target directory its
+first run read 25,169,920 while later runs of the same code read about 13,800,000, so it measured
+the process rather than the band path. The peak is still printed, so a failed sample is visible,
+but it no longer decides the outcome.
 
 ## Progressive preview
 
