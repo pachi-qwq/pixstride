@@ -4,25 +4,105 @@ use std::{sync::Arc, time::SystemTime};
 
 /// 测试独占的仓库外目录；退出时只清理本对象创建的目录。
 pub(crate) struct Directory(pub(crate) PathBuf);
+/// 本进程内单调递增的夹具序号。墙钟只以 100ns 前进，同一 tick 里并发的两次申请会算出
+/// 同一个「进程号 + 时间」，序号负责让同进程的每次申请都换一个新名字。
+static NEXT_FIXTURE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 impl Directory {
     /// PIXSTRIDE_TEST_ROOT 可由本地诊断指定；CI 使用自身临时目录。
+    ///
+    /// 目录用 `create_dir` **独占**创建：名字已存在就换下一个序号重试，绝不和别的夹具共用
+    /// 目录。跨进程撞名（例如上次崩溃留下的空目录）同样只会让本次换一个名字。
     pub(crate) fn new() -> Result<Self> {
-        let root = std::env::var_os("PIXSTRIDE_TEST_ROOT")
+        let base = std::env::var_os("PIXSTRIDE_TEST_ROOT")
             .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-            .join(format!(
-                "gif-poster-{}-{}",
+            .unwrap_or_else(std::env::temp_dir);
+        fs::create_dir_all(&base)?;
+        for _ in 0..NEXT_FIXTURE_RETRY_BUDGET {
+            let seq = NEXT_FIXTURE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let root = base.join(format!(
+                "gif-poster-{}-{}-{seq}",
                 std::process::id(),
                 SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
             ));
-        fs::create_dir_all(&root)?;
-        Ok(Self(root))
+            match fs::create_dir(&root) {
+                Ok(()) => return Ok(Self(root)),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        bail!(
+            "夹具目录连续 {} 次独占创建都撞到已存在路径：{}",
+            NEXT_FIXTURE_RETRY_BUDGET,
+            base.display()
+        )
     }
 }
+/// 独占创建的重试预算：进程号 + 时间 + 序号三级已经足够，这里只兜底极端残留。
+const NEXT_FIXTURE_RETRY_BUDGET: u32 = 64;
 impl Drop for Directory {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+/// 夹具目录在同进程内必须逐次独占，这条用例把 PR-2 查到的根因钉住。
+///
+/// Windows 墙钟只以 100ns 前进，只用「进程号 + 时间」命名时，同一 tick 里启动的两条用例
+/// 会算出同一个目录名，而 `create_dir_all` 对已存在的目录不报错，于是两条用例共用一个目录。
+/// `app::cache_progress_tests` 里那两条删除用例就是这样成对偶发红：一条数到 4 个图片文件
+/// （别人的 `only.png` 落在自己目录里），另一条删完最后一张后目录没空、走不到清屏分支。
+#[test]
+fn fixture_directories_stay_isolated_under_concurrent_requests() -> Result<()> {
+    const THREADS: usize = 16;
+    const PER_THREAD: usize = 4;
+    let gate = Arc::new(std::sync::Barrier::new(THREADS));
+    let mut workers = Vec::with_capacity(THREADS);
+    for _ in 0..THREADS {
+        let gate = Arc::clone(&gate);
+        workers.push(std::thread::spawn(move || -> Result<Vec<Directory>> {
+            gate.wait();
+            let mut owned = Vec::with_capacity(PER_THREAD);
+            for _ in 0..PER_THREAD {
+                owned.push(Directory::new()?);
+            }
+            Ok(owned)
+        }));
+    }
+    let mut dirs: Vec<Directory> = Vec::with_capacity(THREADS * PER_THREAD);
+    for worker in workers {
+        match worker.join() {
+            Ok(Ok(owned)) => dirs.extend(owned),
+            Ok(Err(error)) => return Err(error),
+            Err(_) => bail!("夹具申请线程异常退出，无法判定目录是否独占"),
+        }
+    }
+    let paths: Vec<&Path> = dirs.iter().map(|directory| directory.0.as_path()).collect();
+    let distinct = paths
+        .iter()
+        .copied()
+        .collect::<std::collections::HashSet<&Path>>();
+    assert_eq!(
+        distinct.len(),
+        paths.len(),
+        "{THREADS} 线程 × {PER_THREAD} 次并发申请只拿到 {} 条不同路径",
+        distinct.len()
+    );
+    // 独占性还要能从内容上验证：写进某个夹具的标记不得出现在别的夹具里。
+    for (index, directory) in dirs.iter().enumerate() {
+        fs::write(directory.0.join(format!("marker-{index}.txt")), b"mine")?;
+    }
+    for (index, directory) in dirs.iter().enumerate() {
+        let names = fs::read_dir(&directory.0)?
+            .map(|entry| entry.map(|item| item.file_name().to_string_lossy().into_owned()))
+            .collect::<std::io::Result<Vec<String>>>()?;
+        assert_eq!(
+            names,
+            vec![format!("marker-{index}.txt")],
+            "夹具目录 {} 里看到了别人的文件",
+            directory.0.display()
+        );
+    }
+    Ok(())
 }
 
 fn frame(out: &mut Vec<u8>, rect: [u16; 4], transparent: bool, local: bool) {
