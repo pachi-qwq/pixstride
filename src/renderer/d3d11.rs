@@ -581,7 +581,21 @@ impl Renderer {
                             self.image_cache.get(&selection.identity)
                         {
                             let dimensions = (*width, *height);
-                            if !shared.claim_image_generation(selection.generation) {
+                            // 认领失败 → `continue`，本帧尾部的 resize 检查、`tiles.pump`、companion
+                            // 上传、`needs_render` 合并、动画泵与一个预加载槽一起被跳过。台账
+                            // P1-LIVENESS 要的取证计数由 `claim_probe_generation` 负责，判据写在
+                            // `ProbeFrameWork::skips_render_work`，与本批次尾部代码逐条对应。
+                            let claim_frame = ProbeFrameWork {
+                                viewport: (snapshot.width, snapshot.height),
+                                surface: (self.width, self.height),
+                                needs_render,
+                                redraw: work.redraw,
+                                companion: work.companion.is_some(),
+                                tiles: self.tiles.is_some(),
+                                playback: self.playback.is_some(),
+                                queued_preloads: self.pending_preloads.len(),
+                            };
+                            if !claim_probe_generation(shared, selection.generation, claim_frame) {
                                 continue;
                             }
                             if let Some(tiles) = self.tiles.as_mut() {
@@ -1360,6 +1374,101 @@ impl Renderer {
     }
 }
 
+/// GPU 探测快路径那次 `continue` 会连带跳过的本帧工作。八个字段与 `Renderer::run` 尾部的六件事
+/// 一一对应（resize、`tiles.pump`、companion 上传、`needs_render` 合并、动画泵、预加载槽），
+/// 用具名字段而不是一个 bool，是为了让"漏计哪一件"在代码里就能看出来。
+#[derive(Clone, Copy, Debug)]
+struct ProbeFrameWork {
+    /// 本批次快照的视口宽高。零视口（窗口最小化或尚无图片）时尾部既不会 resize 也不会 Present，
+    /// 跳过它不丢画面，因此不算"本帧仍需渲染"。
+    viewport: (u32, u32),
+    /// Swap Chain 当前绑定的尺寸，用来判定尾部那次 resize 是否真的会发生。
+    surface: (u32, u32),
+    /// 进入本帧时携带的重绘意图；尾部把它与 `redraw` 合并后决定是否提交这一帧。
+    needs_render: bool,
+    redraw: bool,
+    companion: bool,
+    tiles: bool,
+    playback: bool,
+    queued_preloads: usize,
+}
+
+impl ProbeFrameWork {
+    /// 这次拒绝是否会把本帧的渲染工作一起跳过——也就是台账担心的"吞帧"是否真的发生。
+    fn skips_render_work(self) -> bool {
+        let (width, height) = self.viewport;
+        width > 0
+            && height > 0
+            && (self.needs_render
+                || self.redraw
+                || (width, height) != self.surface
+                || self.tiles
+                || self.companion
+                || self.playback
+                || self.queued_preloads > 0)
+    }
+}
+
+/// 注入开关：让 GPU 探测快路径的代际认领人为失败，用来证明拒绝分支的计数器真的有牙。
+/// 它只在 `cfg(test)` 构建里存在，正式 `cargo build --release` 产物里没有这个开关。置位有两条
+/// 途径，分别服务两类取证：进程内原子量给单元用例，环境变量给独立桌面上跑的 Release 窗口探针
+/// （命令行即可开关，取证不必改代码）。
+#[cfg(test)]
+pub(crate) static PROBE_CLAIM_FORCE_REJECT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+fn probe_claim_injected() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    static FROM_ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    PROBE_CLAIM_FORCE_REJECT.load(Relaxed)
+        || *FROM_ENV.get_or_init(|| {
+            matches!(
+                std::env::var("PIXSTRIDE_TEST_PROBE_CLAIM_REJECT").as_deref(),
+                Ok("1") | Ok("true")
+            )
+        })
+}
+
+/// 本帧是否被要求人为拒绝。生产构建恒为 false，`claim_probe_generation` 里那次短路随之被优化掉；
+/// 注入只留这一处实现，取证用例与探针走的就是同一个判断。
+fn probe_claim_injection() -> bool {
+    #[cfg(test)]
+    {
+        probe_claim_injected()
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+/// GPU 探测快路径的代际认领，同时给台账 P1-LIVENESS 供数。三个计数器各管一个问句：
+///
+/// - `GpuProbeClaimAttempt`：这条快路径本轮走到过几次（分母）。
+/// - `GpuProbeClaimRejected`：那次 `continue` 真的被执行了几次（不论本帧有没有活）。
+/// - `GpuProbeClaimRejectedWithWork`：其中本帧尾部确实还有渲染工作、因而可能被连带跳过的次数。
+///
+/// 于是探针报告里的 0 只剩三种读法，且彼此可区分：分母为 0 = 本轮没走到这条快路径；分母非 0 而
+/// 两个分子为 0 = 走到了、认领从未失败；`Rejected` 非 0 而 `...WithWork` 为 0 = 失败过，但都落在
+/// 零视口或本无待办的帧上，不构成吞帧。任何一种都不需要"计数器没接上"这种解释——注入正对照会把
+/// 分母与 `Rejected` 一起顶起来（实测：`PIXSTRIDE_TEST_PROBE_CLAIM_REJECT=1` 跑翻图探针，
+/// 30 次尝试全部落进 `Rejected`），`...WithWork` 则由单元用例与全屏探针证明它会跟着走。
+///
+/// 注入命中时不调用真实的 `claim_image_generation`，免得把 `accepted_image_generation` 水位抬上去；
+/// 注入必须与被真实判据拒掉时留下的状态完全一致，否则它测的是另一条路径。
+fn claim_probe_generation(shared: &Shared, generation: u64, frame: ProbeFrameWork) -> bool {
+    shared.increment(crate::diagnostics::Counter::GpuProbeClaimAttempt);
+    let claimed = !probe_claim_injection() && shared.claim_image_generation(generation);
+    if !claimed {
+        shared.increment(crate::diagnostics::Counter::GpuProbeClaimRejected);
+        if frame.skips_render_work() {
+            shared.increment(crate::diagnostics::Counter::GpuProbeClaimRejectedWithWork);
+        }
+    }
+    claimed
+}
+
 #[cfg(test)]
 fn fit_viewport(
     image_width: u32,
@@ -1574,6 +1683,210 @@ fn create_rasterizer(device: &ID3D11Device) -> Result<ID3D11RasterizerState> {
 mod tests {
     use super::fit_viewport;
     use crate::app::ViewMode;
+
+    /// 把注入置位并在用例结束时复位到进入前的值——注入是进程级原子量，不复位会污染同进程的其它用例。
+    struct InjectionGuard(bool);
+
+    impl InjectionGuard {
+        fn on() -> Self {
+            use std::sync::atomic::Ordering::Relaxed;
+            Self(super::PROBE_CLAIM_FORCE_REJECT.swap(true, Relaxed))
+        }
+    }
+
+    impl Drop for InjectionGuard {
+        fn drop(&mut self) {
+            use std::sync::atomic::Ordering::Relaxed;
+            super::PROBE_CLAIM_FORCE_REJECT.store(self.0, Relaxed);
+        }
+    }
+
+    /// 台账 P1-LIVENESS 的正对照：注入让认领人为失败时，"被拒且本帧仍需渲染"必须立刻非零；
+    /// 撤掉注入后同一调用必须重新认领成功、计数不再增长（新开一轮无注入的进程则读到 0，
+    /// 那一半证据在 Release 探针回执里）。没有这条用例，计数恒 0 就分不清是分支没走到还是计数没接上。
+    #[test]
+    fn injected_claim_rejection_moves_the_counter_and_reverts() -> anyhow::Result<()> {
+        use super::{ProbeFrameWork, claim_probe_generation};
+        use crate::diagnostics::Counter;
+        let (shared, _event) = crate::app::tests::test_shared()?;
+        shared.resize(1280, 720);
+        shared.set_image_generation(7);
+        let frame = ProbeFrameWork {
+            viewport: (1280, 720),
+            surface: (1280, 720),
+            needs_render: false,
+            redraw: true,
+            companion: false,
+            tiles: false,
+            playback: false,
+            queued_preloads: 0,
+        };
+        // 注入关闭：这一代际必须认领成功，分母 1、两个分子 0 —— 正向那几行断言不是恒真。
+        assert!(
+            claim_probe_generation(&shared, 7, frame),
+            "注入关闭时当前代际应能认领，否则本用例已经在测另一条路径"
+        );
+        assert_eq!(shared.counter(Counter::GpuProbeClaimAttempt), 1);
+        assert_eq!(shared.counter(Counter::GpuProbeClaimRejected), 0);
+        assert_eq!(shared.counter(Counter::GpuProbeClaimRejectedWithWork), 0);
+        // 注入开启：同一次调用必须被拒，`continue` 分支与被吞掉的帧工作各自 +1。
+        let guard = InjectionGuard::on();
+        assert!(
+            !claim_probe_generation(&shared, 7, frame),
+            "注入没有让认领失败，拒绝分支与它的计数器都是死的"
+        );
+        assert_eq!(shared.counter(Counter::GpuProbeClaimAttempt), 2);
+        assert_eq!(shared.counter(Counter::GpuProbeClaimRejected), 1);
+        assert_eq!(
+            shared.counter(Counter::GpuProbeClaimRejectedWithWork),
+            1,
+            "拒绝已发生且本帧仍需渲染，计数却没跟上"
+        );
+        // 注入不得留下副作用：水位没被抬高，撤掉注入后同代际照常认领，两个分子停在 1。
+        drop(guard);
+        assert!(
+            claim_probe_generation(&shared, 7, frame),
+            "注入那次被拒的调用偷偷抬了 accepted 水位"
+        );
+        assert_eq!(shared.counter(Counter::GpuProbeClaimRejected), 1);
+        assert_eq!(shared.counter(Counter::GpuProbeClaimRejectedWithWork), 1);
+        assert_eq!(shared.counter(Counter::GpuProbeClaimAttempt), 3);
+        Ok(())
+    }
+
+    /// 计数挂的是"被拒"这个事实，不是注入标志：把代际真的倒退一次（生产里不该出现，
+    /// 由 `app::tests::monotonic_generations_make_the_probe_claim_unrejectable` 钉住），
+    /// 无注入也必须计到。
+    #[test]
+    fn a_real_generation_regression_is_counted_without_injection() -> anyhow::Result<()> {
+        use super::{ProbeFrameWork, claim_probe_generation};
+        use crate::diagnostics::Counter;
+        let (shared, _event) = crate::app::tests::test_shared()?;
+        shared.resize(1000, 800);
+        let frame = ProbeFrameWork {
+            viewport: (1000, 800),
+            surface: (1000, 800),
+            needs_render: true,
+            redraw: false,
+            companion: false,
+            tiles: false,
+            playback: false,
+            queued_preloads: 0,
+        };
+        shared.set_image_generation(9);
+        assert!(claim_probe_generation(&shared, 9, frame));
+        shared.set_image_generation(5);
+        assert!(shared.is_image_generation_current(5));
+        assert!(
+            !claim_probe_generation(&shared, 5, frame),
+            "代际倒退后仍认领成功，说明 `accepted` 水位没有承重"
+        );
+        assert_eq!(shared.counter(Counter::GpuProbeClaimAttempt), 2);
+        assert_eq!(shared.counter(Counter::GpuProbeClaimRejected), 1);
+        assert_eq!(shared.counter(Counter::GpuProbeClaimRejectedWithWork), 1);
+        // 同一个拒绝落在零视口帧上（窗口已最小化或尚无图片）：分支走到了，但那段尾部本来也不会
+        // 提交画面，所以只进 `Rejected`，不进 `...WithWork`。少了这一格，分子为 0 就说不清是
+        // "从未被拒"还是"被拒但没吞活"。
+        let hidden = ProbeFrameWork {
+            viewport: (0, 0),
+            ..frame
+        };
+        assert!(!claim_probe_generation(&shared, 5, hidden));
+        assert_eq!(shared.counter(Counter::GpuProbeClaimAttempt), 3);
+        assert_eq!(shared.counter(Counter::GpuProbeClaimRejected), 2);
+        assert_eq!(
+            shared.counter(Counter::GpuProbeClaimRejectedWithWork),
+            1,
+            "零视口的拒绝不该算成被吞掉的帧工作"
+        );
+        Ok(())
+    }
+
+    /// "且本帧仍需渲染"这一半限定必须真的在承重：零视口那次拒绝不算吞帧，非零视口的六件事
+    /// 各自单独成立时都要算。把 `skips_render_work` 写成恒真或恒假，这条用例都会红。
+    #[test]
+    fn only_a_frame_with_tail_work_counts_as_skipped() {
+        use super::ProbeFrameWork;
+        let idle = ProbeFrameWork {
+            viewport: (800, 600),
+            surface: (800, 600),
+            needs_render: false,
+            redraw: false,
+            companion: false,
+            tiles: false,
+            playback: false,
+            queued_preloads: 0,
+        };
+        assert!(
+            !idle.skips_render_work(),
+            "尾部六件事都无的帧不该算被连带跳过，否则计数会虚高"
+        );
+        assert!(
+            ProbeFrameWork {
+                needs_render: true,
+                ..idle
+            }
+            .skips_render_work()
+        );
+        assert!(
+            ProbeFrameWork {
+                redraw: true,
+                ..idle
+            }
+            .skips_render_work()
+        );
+        assert!(
+            ProbeFrameWork {
+                surface: (800, 599),
+                ..idle
+            }
+            .skips_render_work(),
+            "视口与 Swap Chain 尺寸不一致时尾部会 resize，被跳过就是丢画面"
+        );
+        assert!(
+            ProbeFrameWork {
+                tiles: true,
+                ..idle
+            }
+            .skips_render_work()
+        );
+        assert!(
+            ProbeFrameWork {
+                companion: true,
+                ..idle
+            }
+            .skips_render_work()
+        );
+        assert!(
+            ProbeFrameWork {
+                playback: true,
+                ..idle
+            }
+            .skips_render_work()
+        );
+        assert!(
+            ProbeFrameWork {
+                queued_preloads: 1,
+                ..idle
+            }
+            .skips_render_work()
+        );
+        // 零视口（最小化或尚无图片）取消以上全部：那段尾部本来也不会提交画面。
+        let hidden = ProbeFrameWork {
+            viewport: (0, 0),
+            needs_render: true,
+            redraw: true,
+            companion: true,
+            tiles: true,
+            playback: true,
+            queued_preloads: 2,
+            ..idle
+        };
+        assert!(
+            !hidden.skips_render_work(),
+            "零视口下跳过尾部不会丢帧，计进分子会夸大问题"
+        );
+    }
 
     #[test]
     fn fit_and_native_viewports_preserve_image_aspect_and_pixel_size() {
