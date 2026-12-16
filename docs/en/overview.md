@@ -1,0 +1,53 @@
+[English](overview.md) | [简体中文](../zh-CN/overview.md)
+
+<!-- doc-id: overview; revision: 1; status: active -->
+
+# Overview
+
+Pixstride is a native Windows image viewer written in Rust. It targets Windows 10 and 11 on x64.
+The project prioritises fast startup, responsive input during large-image decoding, and bounded
+resource use.
+
+The stack is Rust Stable (edition 2024, minimum rust 1.85), Win32 through `windows-rs` 0.62,
+Direct3D 11, and a DXGI Flip Model swap chain. There is no Electron, no web view, and no cross-platform
+abstraction layer.
+
+## What the current build can do
+
+The merged code on `main` provides:
+
+- A native Win32 UI with D3D11 hardware rendering.
+- JPEG, PNG, and BMP browsing through background WIC decoding, directory navigation, CPU and GPU
+  caches, and adjacent-file preloading.
+- Large-image row streaming for PNG, JPEG, and TIFF above the WIC single-frame limit. A disk tile
+  pyramid stores decoded regions. The viewport renders tiles from that pyramid with zoom and pan.
+- GIF decoding and playback with autoplay, `Space` pause and resume, and `.` / `,` frame stepping.
+- Animated WebP playback through the same bounded animation pipeline.
+- APNG decoding and playback.
+- Static WebP, ICO, and TIFF through the bounded WIC path.
+- EXIF orientation correction for tiled images.
+- Cursor-anchored wheel zoom, left-drag pan, and Fit / 100% view modes shared across ordinary
+  images, GIF frames, and tiles.
+- Borderless fullscreen via F11 and Esc.
+- Two-page comic reading with edge turns.
+- A Jump to Image dialog with optional Everything search integration.
+- Per-monitor DPI awareness (Per Monitor V2).
+
+## What the current build does not do
+
+These gaps are known and unverified. They are not planned in this document set.
+
+- Device Lost recovery has no rebuild path.
+- AVIF, HEIC, and HEIF appear in the browser but do not decode.
+- Some PNG, JPEG, and TIFF encodings and ICC or HDR profiles are unsupported.
+- Animated WebP and APNG playback has not passed a human visual inspection.
+- Cross-program Ctrl+V paste has not passed human acceptance.
+- Cold-start and warm-start latency have no controlled comparison measurement.
+- Input-to-photon latency is unmeasured.
+- Long-duration stability is untested.
+- PresentMon capture and WPA analysis are not done.
+- Monitors and scaling factors other than the development machine at 168 DPI are not covered.
+
+## Project status
+
+There is no public release. The license is MIT OR Apache-2.0. The version is 0.1.0.
