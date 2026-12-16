@@ -1,0 +1,75 @@
+[English](../en/viewer.md) | [简体中文](viewer.md)
+
+<!-- doc-id: viewer; revision: 1; status: active -->
+
+# 查看器界面
+
+查看器是 Win32 原生应用。模态对话框用 `DialogBoxIndirectParamW`，非模态用
+`CreateDialogIndirectParamW`。主窗口是标准重叠窗口带菜单栏。所有控件通过
+`EnableThemeDialogTexture` 主题化。
+
+## 窗口尺寸
+
+跳转对话框默认客户区 980×903 像素（168 DPI，20 个文件）。1.5 倍后客户区 1470×1354。
+最大化后文件列表 3784×1784。最小客户区 352×300 DIP（`src/window/choice.rs:5500`）。
+
+新键 `jump_window`（`src/settings.rs:35-37`）存用户上次用完时的 DIP 尺寸，只在拖拽
+结束时落盘。其它选择对话框保持原尺寸。测试
+`jump_dialog_gets_a_taller_list_and_a_wider_frame_than_the_other_dialogs`
+（`src/window/choice.rs:5317`）钉住这条不变量。
+
+门禁探针 `probe-jump-resize` 驱动真窗口过四档缩放（最小、1.5 倍、2 倍、工作区），
+确认全部 10 个控件在客户区内，列表高度逐档严格增加。
+
+## 导航
+
+目录导航用 Loader 线程扫描相邻文件。CPU 缓存存解码像素，GPU 缓存存已上传纹理。
+相邻文件按导航方向预载。
+
+## 视图模式
+
+`ViewTransform`（`src/view_transform.rs`）提供三种视图模式：
+
+- **Fit。** 图像缩放适配客户区。基础倍率按图像和客户区尺寸计算。
+- **100%。** 一个图像像素对应一个屏幕像素。
+- **用户缩放。** 滚轮在 0.01 到 64.0 之间调节倍率，锚定在鼠标指针位置。
+
+左键拖拽平移。平移有上限，防止图像完全离开视口。
+
+## 全屏
+
+F11 进入无边框全屏，Esc 退出。实现用 `WINDOWPLACEMENT` 和 `MonitorFromWindow` /
+`GetMonitorInfoW` 恢复原窗口位置和大小（`src/window/fullscreen.rs`）。全屏期间窗口
+样式去掉 `WS_SYSMENU`，退出时恢复。`DXGI_MWA_NO_ALT_ENTER` 和
+`DXGI_MWA_NO_WINDOW_CHANGES` 阻止 D3D 运行时干扰。
+
+## 双页阅读
+
+漫画文件（ZIP、CBZ）支持双页对开阅读。对开几何以较高的一页为逻辑画布高度。页宽
+按宽高比计算，让交互与绘制共用同一条页边（`src/view_transform.rs:13-18`）。光标到达
+左或右边缘时翻页到上一或下一对开。
+
+## 跳转到图片
+
+跳转对话框列出当前目录的文件。可选集成 Everything 搜索（`src/search/everything.rs`）
+实现递归查找。大目录用 `LBS_NODATA` 加 `LB_SETCOUNT`，超过 `ACCESSIBLE_ROW_LIMIT`
+时虚拟化列表。
+
+## 设置
+
+设置存在 `%LOCALAPPDATA%\Pixstride\settings.ini`。`jump_window` 键由专用单键更新
+路径写入（`src/settings.rs:391-399`），调用方不需要持有完整 `Preferences` 结构体。
+
+## DPI 感知
+
+进程通过 `SetProcessDpiAwarenessContext` 设置
+`DPI_AWARENESS_CONTEXT_PER_MONITOR_AVE_V2`。应用处理 `WM_DPICHANGED` 调整窗口大小
+和重排控件。棋盘底格子在 100%、150%、200% 缩放下都是恒定 32 屏幕像素，由门禁
+`probe-checker-background-gpu-pixels` 确认。
+
+## 国际化
+
+界面字符串用 `GetUserDefaultUILanguage` 选语言。翻译表在 `src/i18n.rs` 和
+`src/page_text.rs`。键标签来自 `InputBindings::binding_text`
+（`src/window/input_bindings.rs`），读实时键映射。测试
+`default_key_labels_agree_with_the_live_mapping` 确认标签与映射一致。
