@@ -1,0 +1,89 @@
+name: Release
+
+# Tag pushes of v* build the portable ZIP and publish it as a draft GitHub Release
+# with a SHA-256 checksum file. Windows package already builds the same artifact for
+# main pushes; this workflow exists because an artifact is not downloadable by users
+# without GitHub sign-in, so a tag needs a real Release entry.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to publish from, for example v0.2.0
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Windows x64 release
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      RUSTFLAGS: -C target-feature=+crt-static
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.inputs.tag || github.ref }}
+      - name: Refuse to publish an untaged version mismatch
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = if ('${{ github.event_name }}' -eq 'workflow_dispatch') { '${{ github.event.inputs.tag }}' } else { '${{ github.ref_name }}' }
+          $cargo = (Get-Content Cargo.toml | Select-String -Pattern '^\s*version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          # app.manifest writes assemblyIdentity across several lines and the file carries a second
+          # assemblyIdentity for Common-Controls (6.0.0.0), so read the whole file and pin our name.
+          # A line-by-line Select-String matches nothing here; that was measured, not assumed.
+          $identityMatch = [regex]::Match((Get-Content app.manifest -Raw), 'name="Pixstride\.Viewer"\s+version="([0-9.]+)"')
+          if (-not $identityMatch.Success) { throw 'app.manifest: no version attribute found for the Pixstride.Viewer assemblyIdentity' }
+          $identity = $identityMatch.Groups[1].Value
+          if ($tag -ne "v$cargo") { throw "tag $tag does not match Cargo.toml version $cargo" }
+          # The manifest version is four parts, so a bump that misses one file shows up here.
+          if ($identity -ne "$cargo.0") { throw "app.manifest version $identity is not Cargo.toml $cargo expressed as $cargo.0" }
+          "Cargo.toml $cargo, app.manifest $identity, tag $tag agree"
+      - name: Install Rust toolchain
+        run: rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
+      - name: Run tests before publishing
+        run: cargo +stable test --release --locked --target x86_64-pc-windows-msvc
+      - name: Build Windows x64 executable
+        run: cargo +stable build --release --locked --target x86_64-pc-windows-msvc
+      - name: Package portable ZIP with checksum
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP 'release'
+          New-Item -ItemType Directory -Path $out | Out-Null
+          $zip = Join-Path $out 'pixstride-windows-x64.zip'
+          $binary = 'target/x86_64-pc-windows-msvc/release/pixstride.exe'
+          $inputs = @($binary, 'LICENSE-APACHE', 'LICENSE-MIT', 'THIRD-PARTY-NOTICES.txt')
+          Compress-Archive -LiteralPath $inputs -DestinationPath $zip
+          # The ZIP must round-trip: a missing licence file would otherwise ship silently.
+          $probe = Join-Path $env:RUNNER_TEMP 'release-verify'
+          Expand-Archive -LiteralPath $zip -DestinationPath $probe
+          $expected = $inputs | ForEach-Object { Split-Path -Leaf $_ }
+          $actual = Get-ChildItem -LiteralPath $probe -Force | Select-Object -ExpandProperty Name
+          if (Compare-Object $expected $actual) { throw 'Unexpected ZIP contents' }
+          (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant() + "  pixstride-windows-x64.zip" |
+            Set-Content -LiteralPath (Join-Path $out 'SHA256SUMS.txt') -Encoding ascii
+      - name: Create draft release
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = if ('${{ github.event_name }}' -eq 'workflow_dispatch') { '${{ github.event.inputs.tag }}' } else { '${{ github.ref_name }}' }
+          $out = Join-Path $env:RUNNER_TEMP 'release'
+          gh release create $tag `
+            --draft `
+            --title "Pixstride $tag" `
+            --notes "Portable Windows x64 build. Unzip and run pixstride.exe. Verify the archive against SHA256SUMS.txt before first run." `
+            (Join-Path $out 'pixstride-windows-x64.zip') `
+            (Join-Path $out 'SHA256SUMS.txt')
+        env:
+          GH_TOKEN: ${{ github.token }}
