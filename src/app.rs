@@ -1188,6 +1188,16 @@ impl Shared {
             .increment(counter);
     }
 
+    /// 读取单个计数器。`src/renderer` 下的用例与探针据此核对取证计数——它们拿不到
+    /// `metrics` 字段（那是 `app` 模块私有），只走这条只读入口。生产构建编译不出去。
+    #[cfg(test)]
+    pub(crate) fn counter(&self, counter: Counter) -> u64 {
+        self.metrics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .counter(counter)
+    }
+
     pub(crate) fn set_cpu_cache_bytes(&self, cpu: u64) {
         self.metrics
             .lock()
@@ -4660,6 +4670,11 @@ pub(crate) mod tests {
     /// `image_generation` 不会变小，故 `accepted <= image_generation` 恒成立；拒绝条件
     /// `generation < accepted` 与之矛盾。生产里代际只由三处
     /// `navigation.generation.wrapping_add(1).max(1)` 推进，全部不减（u64 回绕除外）。
+    ///
+    /// 这条不变量之外还留了运行时取证：`renderer::d3d11::claim_probe_generation` 会数三个计数器
+    /// ——`GPU 探测快路径代际认领尝试`（分母）、`GPU 探测代际认领被拒（拒绝分支被走到）`、
+    /// `GPU 探测代际认领被拒且本帧仍需渲染`——都印在探针退出时的指标报告里。后两个一旦非零，
+    /// 就是这条单调性被后来的改动破坏了；分母非零而它们为零，才说明这条快路径仍然安全。
     #[test]
     fn monotonic_generations_make_the_probe_claim_unrejectable() -> Result<()> {
         let (shared, _event) = test_shared()?;
