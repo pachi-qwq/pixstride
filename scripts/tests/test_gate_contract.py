@@ -75,7 +75,17 @@ EVIDENCE = {
         "transparent_pixels=",
     ],
     "probe-streaming-memory": ["owned_row_bytes=4161536", "owned_row_bytes=12615680"],
-    "probe-wic-band-memory": ["full_frame_bytes=37748736", "peak_working_set="],
+    # 条带内存的判据是产品自报的条带字节数：1024 档 524,288 = 4,096×128，3072 档 1,572,864 =
+    # 12,288×128，两档行数同被 128 夹住，所以面积 9 倍只让条带涨 3 倍——钉死这两个数就是钉住
+    # "没有物化整帧"。peak_working_set= 仍留一条：它只证明采样脚本确实跑了、读数仍然可见，
+    # 但这个全进程指标首轮与后续轮差一个量级（台账 P5），门禁不再拿它的数值设门。
+    "probe-wic-band-memory": [
+        "full_frame_bytes=37748736",
+        "owned_row_bytes=524288",
+        "owned_row_bytes=1572864",
+        "edge=1024 full_frame_bytes=4194304 owned_row_bytes=524288 peak_working_set=\\d+",
+        "peak_working_set=",
+    ],
     # 只钉与 DPI/系统字体无关的两件事实：四档都量到全部 10 个控件，且列表高度逐档递增。
     "probe-jump-resize": ["控件数=10", "列表=", "计数行 y="],
 }
