@@ -243,6 +243,29 @@ try {
             Save-Report
             throw "probe-wic-band-memory peak_working_set $maxPeak is not below half the 37,748,736-byte full frame; the band path appears to materialise frames."
         }
+
+        # 跳转框拉伸契约（负责人反馈「太小，而且不支持拉伸」）。探针把一扇真窗口按最小、1.5 倍、
+        # 2 倍、工作区四档改尺寸，逐控件回读矩形并断言都在客户区内。门禁这里只核对两件与 DPI、
+        # 系统字体无关的事实：四档都确实量到 10 个控件，且列表高度逐档严格增加。具体像素数随
+        # 字体度量浮动，不进断言——把 352 这种数字写死会变成第二台"随机变红的机器"。
+        $jumpResize = Invoke-GateStep 'probe-jump-resize' 'cargo' @('test', '--release', '--locked', 'window::choice::tests::release_jump_resize_probe', '--', '--exact', '--ignored', '--nocapture') -RequireTested
+        $null = Require-Pattern $jumpResize '控件数=10' 4 'probe-jump-resize'
+        $bodies = @(Require-Pattern $jumpResize '列表=\(\d+,\d+\) (\d+)x(\d+)' 4 'probe-jump-resize' | ForEach-Object { [int]$_.Groups[2].Value })
+        $anchors = @(Require-Pattern $jumpResize '计数行 y=(\d+)' 4 'probe-jump-resize' | ForEach-Object { [int]$_.Groups[1].Value })
+        for ($index = 1; $index -lt $bodies.Count; $index++) {
+            if ($bodies[$index] -le $bodies[$index - 1]) {
+                $report.Status = 'Failed'
+                Save-Report
+                throw "probe-jump-resize 列表高度没有逐档增加：$($bodies -join ' -> ')"
+            }
+        }
+        for ($index = 1; $index -lt $anchors.Count; $index++) {
+            if ($anchors[$index] -le $anchors[$index - 1]) {
+                $report.Status = 'Failed'
+                Save-Report
+                throw "probe-jump-resize 底部锚点没有随窗口下移：$($anchors -join ' -> ')"
+            }
+        }
     }
 
     $report.Status = 'Passed'

@@ -1,6 +1,6 @@
 [English](development.md) | [简体中文](../zh-CN/development.md)
 
-<!-- doc-id: development; revision: 49; status: fullscreen-review -->
+<!-- doc-id: development; revision: 50; status: fullscreen-review -->
 
 # Development status and checks
 
@@ -422,13 +422,16 @@ user put it; the lock is released when the process exits. Pass `-SkipReleaseProb
 test steps only. `scripts/verify_pr.ps1` remains usable on its own when no foreground protection is
 needed.
 
-The gate has 22 steps: `cargo-fmt`, `cargo-clippy`, `cargo-test`, `docs-check`, `docs-tests`,
-`cargo-build-release`, and sixteen Release probes (`probe-a1-recovery`, `probe-a1-unattended-viewer`,
+The gate has 23 steps: `cargo-fmt`, `cargo-clippy`, `cargo-test`, `docs-check`, `docs-tests`,
+`cargo-build-release`, and seventeen Release probes (`probe-a1-recovery`, `probe-a1-unattended-viewer`,
 `probe-tile-gpu-readback`, `probe-checker-background-gpu-pixels`, `probe-view-transform-gpu-pixels`,
 `probe-fullscreen-gpu-pixels`, `probe-fullscreen-viewer`, `probe-tile-rotation-gpu-readback`,
 `probe-tile-jpeg-gpu-readback`, `probe-tile-exif-gpu-readback`, `probe-webp-gpu-frames`,
 `probe-webp-animation-memory`, `probe-apng-animation-memory`, `probe-apng-gpu-frames`,
-`probe-streaming-memory`, `probe-wic-band-memory`). Six of them joined the previous round, so the tile
+`probe-streaming-memory`, `probe-wic-band-memory`, `probe-jump-resize`). The last one joined with the
+resizable jump dialog: it resizes a real dialog through four sizes and reads every control back, and the
+gate only pins the three readings that cannot drift with DPI or the message font - all ten controls found
+at every size, a list height that strictly increases, and the bottom row moving down with the window. Six of them joined the previous round, so the tile
 rotation, large-JPEG and animated-WebP readbacks that used to be manual-only now fail the gate on their
 own; this round adds the two APNG probes, closing the "about 2,100 lines of APNG code have zero gate
 coverage" gap recorded as P5-REVIEW-C1, plus `probe-streaming-memory` — admitted only after it was

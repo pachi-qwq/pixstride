@@ -1,6 +1,6 @@
 [English](../en/viewer-ui.md) | [简体中文](viewer-ui.md)
 
-<!-- doc-id: viewer-ui; revision: 9; status: active -->
+<!-- doc-id: viewer-ui; revision: 10; status: active -->
 
 # 原生查看器界面
 
@@ -138,6 +138,16 @@ EXIF 回写。四种状态在界面上互不相同：读取中、没有记录、
 按 `Ctrl+G` 打开「跳转到图片」（`choose_jump`）。顶部的原生 `SysTabControl32` 始终提供
 **当前文件夹**（`Ctrl+1`）和**按路径打开**（`Ctrl+2`）。在当前文件夹中键入或粘贴带盘符的绝对路径，
 会自动切换到按路径打开。尚未加载图片时，对话框默认进入按路径打开。
+
+跳转框是这一族对话框里唯一开了拉伸边框的一扇：用 `WS_THICKFRAME` 与 `WS_MAXIMIZEBOX` 顶掉
+`DS_MODALFRAME`，因此既能拖边框改尺寸，也能最大化。默认客户区宽 560 DIP，列表行区上限 360 DIP
+（按实测行高约 12 行）；最近文件夹等其余 choice 对话框仍是 436 DIP 宽、240 DIP 行区，本轮逐项不变。
+`WM_GETMINMAXINFO` 给出下限——宽度取「计数行与两颗按钮都不被裁切」的最窄值，高度 = 顶部区 +
+列表最小高度 + 底部区——上限取所在显示器的工作区。每次 `WM_SIZE` 与 `WM_DPICHANGED` 都按这套锚点
+重排：列表吃掉纵向增量，标签条、筛选标签与筛选框横向跟随宽度，计数行与「取消」「打开」按钮锚在底部，
+空态那一组在行区里保持垂直居中。用户结束拖拽或最大化时，当前尺寸（DIP 的宽和高，形如 `560x434`）以
+`jump_window` 写进 `settings.ini`，下次打开直接沿用；读不懂的值静默回落到默认尺寸，「恢复默认」会清掉这个键。
+`release_jump_resize_probe` 会把一扇真窗口改到几档尺寸，并回报实测的控件矩形。
 
 打开对话框时，如果 Everything 正在运行，还会显示**全盘搜图**（`Ctrl+3`），可以在本地索引中查找图片和
 ZIP/CBZ 压缩包。如果没有这个标签，启动 Everything 后重新打开对话框即可。`Ctrl+Tab` 循环切换现有标签。

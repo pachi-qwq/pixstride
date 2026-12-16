@@ -7,7 +7,7 @@ use windows::Win32::{
     System::LibraryLoader::GetModuleHandleW,
     UI::WindowsAndMessaging::{
         DLGPROC, DS_CENTER, DS_MODALFRAME, DS_SETFONT, DialogBoxIndirectParamW, WS_CAPTION,
-        WS_CHILD, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+        WS_CHILD, WS_MAXIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
     },
 };
 
@@ -24,14 +24,28 @@ pub(super) struct DialogTemplate(Vec<u16>);
 
 impl DialogTemplate {
     pub(super) fn new(title: &str, width: u16, height: u16) -> Self {
-        Self::with_font(title, width, height, &system_message_font())
+        Self::with_font(title, width, height, &system_message_font(), false)
     }
 
-    fn with_font(title: &str, width: u16, height: u16, font: &LOGFONTW) -> Self {
-        let style = WS_POPUP.0
-            | WS_CAPTION.0
-            | WS_SYSMENU.0
-            | (DS_CENTER | DS_MODALFRAME | DS_SETFONT) as u32;
+    /// 可拉伸、可最大化的对话框模板。**只有跳转对话框用它**：其余 choice 对话框（最近文件夹、
+    /// 压缩包成员、边界选项）继续走 `new`，窗口样式逐位保持原样。
+    pub(super) fn resizable(title: &str, width: u16, height: u16) -> Self {
+        Self::with_font(title, width, height, &system_message_font(), true)
+    }
+
+    /// `resizable` = false 时用 `DS_MODALFRAME`：它画的是「看得见但拖不动」的模态粗边，
+    /// User32 因此不给这扇窗口缩放边框与最大化，跳转框「太小又不能拉」就是从这里来的。
+    /// `resizable` = true 时换成真正的缩放边框 `WS_THICKFRAME`，并补 `WS_MAXIMIZEBOX`
+    /// 让标题栏那颗最大化按钮可用；`DS_MODALFRAME` 与 `WS_THICKFRAME` 同时给会互相顶掉，
+    /// 所以两者只取其一。
+    fn with_font(title: &str, width: u16, height: u16, font: &LOGFONTW, resizable: bool) -> Self {
+        let frame = if resizable {
+            WS_THICKFRAME.0 | WS_MAXIMIZEBOX.0
+        } else {
+            DS_MODALFRAME as u32
+        };
+        let style =
+            WS_POPUP.0 | WS_CAPTION.0 | WS_SYSMENU.0 | (DS_CENTER | DS_SETFONT) as u32 | frame;
         // DIALOGEX 保留系统字体的斜体与字符集。User32 自动以正常字重显示。
         let mut words = vec![1, 0xffff, 0, 0, 0, 0, style as u16, (style >> 16) as u16];
         words.extend([0, 0, 0, width, height, 0, 0]);
@@ -235,9 +249,74 @@ mod tests {
             ..system
         };
         verify(
-            DialogTemplate::with_font("字体检查", 116, 40, &larger),
+            DialogTemplate::with_font("字体检查", 116, 40, &larger, false),
             larger,
         )?;
+        Ok(())
+    }
+
+    /// 样式闸：`resizable` 模板建出来的窗口必须带缩放边框与最大化框、且不再有 `DS_MODALFRAME`；
+    /// 默认模板必须逐位保持原样（有 `DS_MODALFRAME`，没有 `WS_THICKFRAME`/`WS_MAXIMIZEBOX`），
+    /// 否则「只给跳转框开拉伸」这条就没人守着了。判据取自真窗口的 `GWL_STYLE`，不是模板字节。
+    #[test]
+    fn resizable_template_changes_only_the_frame_style() -> Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DestroyWindow, GWL_STYLE, GetWindowLongPtrW,
+        };
+
+        struct HiddenDialog(HWND);
+        impl Drop for HiddenDialog {
+            fn drop(&mut self) {
+                // SAFETY: 当前测试线程创建并持有此隐藏对话框。
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+
+        fn style_of(template: DialogTemplate) -> Result<u32> {
+            // SAFETY: 模板创建为隐藏窗口，无回调与 init 状态；测试线程负责销毁。
+            let dialog = HiddenDialog(unsafe { template.create_hidden(None, LPARAM(0)) }?);
+            // SAFETY: dialog 归本测试线程所有，只读它自己的样式位。
+            Ok(unsafe { GetWindowLongPtrW(dialog.0, GWL_STYLE) } as u32)
+        }
+
+        let fixed = style_of(DialogTemplate::new("固定", 116, 40))?;
+        let stretchy = style_of(DialogTemplate::resizable("可拉", 116, 40))?;
+        println!("template style: fixed=0x{fixed:08X} resizable=0x{stretchy:08X}");
+
+        assert_ne!(
+            fixed & DS_MODALFRAME as u32,
+            0,
+            "默认模板必须留着 DS_MODALFRAME"
+        );
+        assert_eq!(
+            fixed & WS_THICKFRAME.0,
+            0,
+            "默认模板不该有缩放边框——最近文件夹等对话框必须仍然拉不动"
+        );
+        assert_eq!(fixed & WS_MAXIMIZEBOX.0, 0, "默认模板不该有最大化按钮");
+
+        assert_eq!(
+            stretchy & DS_MODALFRAME as u32,
+            0,
+            "跳转框必须去掉 DS_MODALFRAME"
+        );
+        assert_ne!(
+            stretchy & WS_THICKFRAME.0,
+            0,
+            "跳转框必须带上 WS_THICKFRAME 才拖得动边框"
+        );
+        assert_ne!(
+            stretchy & WS_MAXIMIZEBOX.0,
+            0,
+            "跳转框必须带上 WS_MAXIMIZEBOX 才能最大化"
+        );
+        // 除这几位边框样式之外，两扇窗口共有的标题栏、系统菜单、弹出式等位必须一模一样。
+        let mask = DS_MODALFRAME as u32 | WS_THICKFRAME.0 | WS_MAXIMIZEBOX.0;
+        assert_eq!(
+            fixed & !mask,
+            stretchy & !mask,
+            "拉伸开关动到了边框以外的样式位"
+        );
         Ok(())
     }
 }

@@ -1,6 +1,6 @@
 [English](../en/development.md) | [简体中文](development.md)
 
-<!-- doc-id: development; revision: 49; status: fullscreen-review -->
+<!-- doc-id: development; revision: 50; status: fullscreen-review -->
 
 # 开发状态与检查
 
@@ -342,13 +342,15 @@ pwsh7 scripts/gate_nofocus.ps1
 进程退出即释放该锁。加 `-SkipReleaseProbes` 只跑静态与测试步骤。不需要前台保护时，
 `scripts/verify_pr.ps1` 仍可单独运行。
 
-门禁共 22 步：`cargo-fmt`、`cargo-clippy`、`cargo-test`、`docs-check`、`docs-tests`、
-`cargo-build-release`，以及十六项 Release 探针（`probe-a1-recovery`、`probe-a1-unattended-viewer`、
+门禁共 23 步：`cargo-fmt`、`cargo-clippy`、`cargo-test`、`docs-check`、`docs-tests`、
+`cargo-build-release`，以及十七项 Release 探针（`probe-a1-recovery`、`probe-a1-unattended-viewer`、
 `probe-tile-gpu-readback`、`probe-checker-background-gpu-pixels`、`probe-view-transform-gpu-pixels`、
 `probe-fullscreen-gpu-pixels`、`probe-fullscreen-viewer`、`probe-tile-rotation-gpu-readback`、
 `probe-tile-jpeg-gpu-readback`、`probe-tile-exif-gpu-readback`、`probe-webp-gpu-frames`、
 `probe-webp-animation-memory`、`probe-apng-animation-memory`、`probe-apng-gpu-frames`、
-`probe-streaming-memory`、`probe-wic-band-memory`）。前一轮新纳六项，把过去只能人工显式跑的瓦片旋转、
+`probe-streaming-memory`、`probe-wic-band-memory`、`probe-jump-resize`）。最后一项随可拉伸的跳转框一起
+纳入：它把一扇真窗口按四档改尺寸并逐控件回读，门禁只钉三件不会随 DPI 与系统字体漂移的事实——每档都
+量到全部 10 个控件、列表高度逐档严格增加、底部那一排的 y 也逐档下移。前一轮新纳六项，把过去只能人工显式跑的瓦片旋转、
 超大 JPEG 与动图 WebP 回读收进门禁；本轮再纳 APNG 两条，关掉 P5-REVIEW-C1 记下的"约 2,100 行 APNG
 代码在门禁里零守卫"缺口。`probe-streaming-memory` 是重写后才纳入的：旧版量的是子进程
 `PeakWorkingSet64` 的两档差值，那是全进程指标、轮间方差近 90%（P4 审阅记过），挂进免焦点门禁等于装一台

@@ -44,14 +44,17 @@ use windows::{
         Graphics::{
             Dwm::{DWM_TIMING_INFO, DwmFlush, DwmGetCompositionTimingInfo},
             // DrawTextW / 双缓冲 / 字体与系统配色调用只在这里出现；DT_* 与 LOGFONTW 同属 Gdi 命名空间。
+            // 显示器工作区那几个符号（`MONITORINFO` / `MonitorFromWindow` / `GetMonitorInfoW`）
+            // 在 windows 0.62 里归 Gdi，不在 WindowsAndMessaging。
             Gdi::{
                 BeginPaint, BitBlt, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW,
                 COLOR_WINDOWTEXT, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontIndirectW,
                 DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_TOP, DeleteDC, DeleteObject, DrawTextW,
-                EndPaint, FillRect, GetDC, GetObjectW, GetSysColor, GetSysColorBrush,
-                GetTextExtentPoint32W, GetTextMetricsW, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ,
-                InvalidateRect, LOGFONTW, PAINTSTRUCT, ReleaseDC, SRCCOPY, ScreenToClient,
-                SelectObject, SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT, UpdateWindow,
+                EndPaint, FillRect, GetDC, GetMonitorInfoW, GetObjectW, GetSysColor,
+                GetSysColorBrush, GetTextExtentPoint32W, GetTextMetricsW, HBITMAP, HBRUSH, HDC,
+                HFONT, HGDIOBJ, InvalidateRect, LOGFONTW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+                MonitorFromWindow, PAINTSTRUCT, ReleaseDC, SRCCOPY, ScreenToClient, SelectObject,
+                SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT, UpdateWindow,
             },
         },
         Storage::FileSystem::GetLogicalDrives,
@@ -84,19 +87,20 @@ use windows::{
                 GetWindowRect, HMENU, HWND_TOP, IDCANCEL, IDOK, IsWindowVisible, LB_ADDSTRING,
                 LB_GETCURSEL, LB_RESETCONTENT, LB_SETCOUNT, LB_SETCURSEL, LB_SETITEMHEIGHT,
                 LBN_DBLCLK, LBN_SELCHANGE, LBS_HASSTRINGS, LBS_NODATA, LBS_NOINTEGRALHEIGHT,
-                LBS_NOTIFY, LBS_OWNERDRAWFIXED, MSG, MoveWindow, PostMessageW, SB_BOTTOM,
-                SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK,
-                SB_TOP, SB_VERT, SCROLLINFO, SIF_ALL, SIF_TRACKPOS, SPI_GETWHEELSCROLLLINES,
-                SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW, SetDlgItemTextW,
+                LBS_NOTIFY, LBS_OWNERDRAWFIXED, MINMAXINFO, MSG, MoveWindow, PostMessageW,
+                SB_BOTTOM, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION,
+                SB_THUMBTRACK, SB_TOP, SB_VERT, SCROLLINFO, SIF_ALL, SIF_TRACKPOS,
+                SPI_GETWHEELSCROLLLINES, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+                SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW, SetDlgItemTextW,
                 SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW,
                 WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DESTROY,
-                WM_DRAWITEM, WM_ERASEBKGND, WM_GETDLGCODE, WM_GETFONT, WM_GETTEXT,
-                WM_GETTEXTLENGTH, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_INITDIALOG,
-                WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MEASUREITEM,
-                WM_MOUSEWHEEL, WM_NCDESTROY, WM_NOTIFY, WM_PAINT, WM_SETFOCUS, WM_SETFONT,
-                WM_SETREDRAW, WM_SETTINGCHANGE, WM_SIZE, WM_THEMECHANGED, WM_VSCROLL, WS_BORDER,
-                WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+                WM_DPICHANGED, WM_DRAWITEM, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE,
+                WM_GETDLGCODE, WM_GETFONT, WM_GETMINMAXINFO, WM_GETTEXT, WM_GETTEXTLENGTH,
+                WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_INITDIALOG, WM_KEYDOWN,
+                WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MEASUREITEM, WM_MOUSEWHEEL,
+                WM_NCDESTROY, WM_NOTIFY, WM_PAINT, WM_SETFOCUS, WM_SETFONT, WM_SETREDRAW,
+                WM_SETTINGCHANGE, WM_SIZE, WM_THEMECHANGED, WM_VSCROLL, WS_BORDER, WS_CHILD,
+                WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
             },
         },
     },
@@ -108,6 +112,7 @@ use super::font;
 use crate::i18n::{TextKey, t};
 use crate::page_text::{PageKey, formatted, p};
 use crate::search::everything::{EverythingEvent, EverythingSearch, WM_APP_EVERYTHING_RESULTS};
+use crate::settings::{JumpWindow, Preferences};
 
 const LIST: u16 = 100;
 const FILTER: u16 = 101;
@@ -123,10 +128,17 @@ const MODE_TABS: u16 = 109;
 /// 按路径浏览模式下单个目录最多扫描的条目数，避免超大目录阻塞界面线程。
 const PATH_SCAN_LIMIT: usize = 10_000;
 /// 路径模式空列表启动时的默认可见行数，避免无图启动时对话框缩得过矮。
-const EMPTY_JUMP_INITIAL_ROWS: usize = 8;
+///
+/// 跟着跳转框新的行区上限走：`JUMP_LIST_MAX_BODY` 360 DIP ÷ 实测行高 ≈ 12 行，
+/// 空列表也按同样的档预留，切到有结果时窗口不会忽然长一截。
+const EMPTY_JUMP_INITIAL_ROWS: usize = 12;
 
 /// 列表平滑滚动的 VSync 节拍消息（由后台 `DwmFlush` 节拍器按显示器原生刷新率投递）。
 const WM_APP_SCROLL_TICK: u32 = WM_APP + 0x21;
+/// DPI 变更之后补做一轮重排的消息。User32 的默认处理会在我们返回之后按 DPI 比例逐个挪子控件，
+/// 直接在同一趟消息里重排会被它盖掉，所以推后一条消息再做。
+/// 号位避开 `WM_APP_SCROLL_TICK`（0x21）与 `search::everything` 的 `WM_APP_EVERYTHING_RESULTS`（0x22）。
+const WM_APP_RELAYOUT: u32 = WM_APP + 0x23;
 const LIST_SUBCLASS_ID: usize = 0x5058_434C;
 /// 平滑滚动指数收敛时间常数（秒）：约 29 ms 半衰期，兼顾跟手响应与 120Hz+ 逐帧丝滑感。
 const SMOOTH_SCROLL_TAU_SEC: f64 = 0.042;
@@ -163,15 +175,66 @@ const HINT_GAP: i32 = 2;
 /// 列表框在行集之外留的内边距（DIP，上下各一份）。
 const LIST_PAD_Y: i32 = 4;
 
-/// 列表行区的上限高度（DIP）：行数超过上限就把列表钉在这里，多出来的交给滚动条。
+/// 列表行区的默认上限高度（DIP）：行数超过上限就把列表钉在这里，多出来的交给滚动条。
+/// 最近文件夹、压缩包成员等非跳转对话框用这一档，本轮一个字不改（240 DIP ÷ 29 DIP ≈ 8 行）。
 const LIST_MAX_BODY: i32 = 240;
 
-/// 列表行区的下限高度（DIP）。空态那一组（大标题 + 说明 + 清除按钮）要落在行区里，
-/// 而带筛选框的列表随时可能筛到 0 条，所以下限对这种列表一直生效。
+/// 跳转对话框的列表行区默认上限（DIP）：240 → 360，默认就能看到约 12 行（以实测行高为准）。
+/// 它只管**默认高度**：用户把窗口拉高之后，列表按客户区余量继续长，不受这条上限压回去。
+const JUMP_LIST_MAX_BODY: i32 = 360;
+
+/// 列表行区的下限高度（DIP），同时**是最小尺寸里的「列表最小高度」**。
+/// 空态那一组（大标题 + 说明 + 清除按钮）要落在行区里，而带筛选框的列表随时可能筛到 0 条，
+/// 所以下限对这种列表一直生效；跳转框缩到最小的时候也靠它保住空态。
 const NOTICE_MIN_BODY: i32 = 100;
 
 /// 空态那一组从上到下的总高度（DIP）：标题 20 + 6 + 说明 36 + 12 + 按钮 24。
 const NOTICE_BLOCK: i32 = 20 + 6 + 36 + 12 + 24;
+
+/// 客户区宽度（DIP）：除跳转框以外的 choice 对话框沿用设计稿的 436，本轮逐位保持原样。
+const DIALOG_WIDTH: i32 = 436;
+
+/// 客户区宽度（DIP）：跳转框默认宽度。负责人反馈「弹窗太小」，436 → 560。
+const JUMP_WIDTH: i32 = 560;
+
+/// 两侧留宽（DIP）。
+const MARGIN_X: i32 = 16;
+
+/// 顶部与底部留白（DIP）。
+const TOP_MARGIN: i32 = 14;
+const BOTTOM_MARGIN: i32 = 14;
+
+/// 顶部标签条高度与它到筛选标签的间距（DIP，仅跳转框）。
+const TAB_HEIGHT: i32 = 26;
+const TAB_GAP: i32 = 6;
+
+/// 筛选标签 → 筛选框、筛选框 → 列表的间距，以及筛选框高度（DIP）。
+const LABEL_GAP: i32 = 4;
+const EDIT_HEIGHT: i32 = 23;
+const EDIT_GAP: i32 = 6;
+
+/// 列表 → 详情带、详情带 → 底部行、无详情带时列表 → 底部行的间距（DIP），
+/// 以及详情带高度（DIP）。这三段是底部锚点的位置来源。
+const LIST_TO_DETAIL: i32 = 8;
+const DETAIL_HEIGHT: i32 = 34;
+const DETAIL_TO_FOOT: i32 = 8;
+const LIST_TO_FOOT: i32 = 14;
+
+/// 按钮宽高与两颗按钮之间的间距（DIP）。
+const BUTTON_WIDTH: i32 = 82;
+const BUTTON_HEIGHT: i32 = 24;
+const BUTTON_GAP: i32 = 8;
+
+/// 计数行宽度、「清除筛选」按钮宽度与详情标签列宽（DIP）。
+const COUNT_WIDTH: i32 = 200;
+const COUNT_HEIGHT: i32 = 18;
+const CLEAR_WIDTH: i32 = 110;
+const DETAIL_LABEL_WIDTH: i32 = 84;
+const DETAIL_LABEL_GAP: i32 = 8;
+
+/// 计数行在不被按钮挤掉的前提下至少要留下的宽度（DIP）。
+/// 最小宽度就是由它推出来的：`MARGIN_X * 2 + COUNT_MIN_WIDTH + BUTTON_GAP + 两颗按钮`。
+const COUNT_MIN_WIDTH: i32 = 140;
 
 /// 「当前」标记与主行文字之间的水平间距（DIP）。
 const MARKER_GAP: i32 = 8;
@@ -307,7 +370,7 @@ pub(crate) fn choose(owner: HWND, request: &ChoiceList<'_>) -> Result<Option<usi
     }
     let two_line = has_hint_line(request.entries);
     let ruler = Ruler::new();
-    let detail = needs_detail_with_ruler(request.entries, &ruler);
+    let detail = needs_detail_with_ruler(request.entries, &ruler, DIALOG_WIDTH);
     // 模板那一版行高按 96 DPI 现量（与模板字体同源）；真实 DPI 下的行高由 `initialize`
     // 用列表控件实际在用的字体再量一次，并把行区落位到实测像素。
     let design = ruler.design_rows(two_line);
@@ -343,24 +406,27 @@ pub(crate) fn choose(owner: HWND, request: &ChoiceList<'_>) -> Result<Option<usi
 ///
 /// 即使 `request.entries` 为空也会打开对话框，并直接落到「按路径打开」标签预填 `initial_dir`，
 /// 使无图启动或空目录状态下按 `Ctrl+G` 仍可直接键入或补全本地路径。
+///
+/// 跳转框是这一族对话框里唯一可拉伸、可最大化的一扇（见 `dialog_template::resizable`）。
+/// 打开时优先用 `settings.ini` 里记住的尺寸（`jump_window`，单位 DIP），坏值与缺项回默认；
+/// 用户拖完边框或最大化结束时把它重新写回，本函数再把内存里那份同步成新值。
 pub(crate) fn choose_jump(
     owner: HWND,
     request: &ChoiceList<'_>,
     initial_dir: Option<&Path>,
+    preferences: &mut Preferences,
 ) -> Result<Option<JumpSelection>> {
     ensure_tab_control_class();
     let two_line = has_hint_line(request.entries);
     let ruler = Ruler::new();
-    let detail = needs_detail_with_ruler(request.entries, &ruler);
+    // 详情带判据按跳转框的默认宽度实测（记住的尺寸更宽时判据只会更宽松，不在这里来回变）。
+    let detail = needs_detail_with_ruler(request.entries, &ruler, JUMP_WIDTH);
     let design = ruler.design_rows(two_line);
-    let state = RefCell::new(State::new_with_mode(
-        owner,
-        request,
-        detail,
-        two_line,
-        true,
-        initial_dir,
-    ));
+    let mut state = State::new_with_mode(owner, request, detail, two_line, true, initial_dir);
+    // 坏值（缺字段、非数字、非正数、超过 8192）在 `JumpWindow::parse` 那一步就已经回 `None`，
+    // 这里直接沿用，不再二次校验；`None` = 用默认尺寸打开。
+    state.remembered = preferences.jump_window;
+    let state = RefCell::new(state);
     let strings_mode = state.borrow().strings_mode;
     let template = build_template_with_mode(
         request,
@@ -380,6 +446,12 @@ pub(crate) fn choose_jump(
             LPARAM(std::ptr::from_ref(&state) as isize),
         )
     }?;
+    // 拖边框 / 最大化结束时已经落盘（见 `WM_EXITSIZEMOVE` 那一支）；这里只把调用方手上那份
+    // 内存值同步成新尺寸，免得后面别的写盘路径拿旧值把它盖回去。
+    let saved = state.borrow_mut().saved_size.take();
+    if let Some(size) = saved {
+        preferences.jump_window = Some(size);
+    }
     if let Some(error) = state.borrow_mut().error.take() {
         return Err(error.context("选择列表中途出错"));
     }
@@ -432,6 +504,16 @@ struct State<'a> {
     two_line: bool,
     /// 列表控件所在显示器的 DPI；行内留白与行距都由它换算，不写死物理像素。
     dpi: i32,
+    /// `settings.ini` 里记住的跳转框客户区尺寸（DIP）。`None` = 没记过或值是坏的，按默认开。
+    /// 只有跳转框会读它，非跳转对话框恒为 `None`。
+    remembered: Option<JumpWindow>,
+    /// 当前客户区尺寸（DIP），每次 `WM_SIZE` 之后刷新；拖拽结束时按它落盘 `jump_window`。
+    client_dip: [i32; 2],
+    /// 用户正在拖边框 / 点最大化（`WM_ENTERSIZEMOVE` 到 `WM_EXITSIZEMOVE` 之间）。
+    /// 只有这段时间里发生的尺寸变化才算「用户改的」，程序自己的落位不写盘。
+    dragging: bool,
+    /// 本次会话里已经写进 `settings.ini` 的尺寸，交回 `choose_jump` 同步内存值。
+    saved_size: Option<JumpWindow>,
     /// 行排版尺寸（物理像素，`initialize` 里按控件真实字体实测）。
     metrics: RowMetrics,
     /// 实测用：本对话框收到多少次 WM_MEASUREITEM。两万行时这个数字决定选固定行高还是可变行高。
@@ -972,6 +1054,10 @@ impl<'a> State<'a> {
             hint_font: HFONT::default(),
             two_line,
             dpi: window_dpi(owner),
+            remembered: None,
+            client_dip: [0, 0],
+            dragging: false,
+            saved_size: None,
             // 先按所有者 DPI 估一版，`initialize` 拿到列表控件的真实字体后换成实测值。
             metrics: row_metrics_at(owner, two_line),
             measure_requests: 0,
@@ -1074,16 +1160,19 @@ fn paint_first_frame(dialog: HWND) {
 #[cfg(test)]
 fn needs_detail(entries: &[ChoiceEntry]) -> bool {
     let ruler = Ruler::new();
-    needs_detail_with_ruler(entries, &ruler)
+    needs_detail_with_ruler(entries, &ruler, DIALOG_WIDTH)
 }
 
-fn needs_detail_with_ruler(entries: &[ChoiceEntry], ruler: &Ruler) -> bool {
-    // 列表宽度 404 DIP 扣除边框与滚动条约 24 DIP，得到主行可绘制宽度（96 DPI）。
-    const LIST_INNER_96_DIP: i32 = 436 - 16 * 2 - 24;
+/// 按列表内宽实测主行会不会被折叠掉，决定要不要留「完整名称 / 完整路径」那一行。
+///
+/// `width` 是本扇对话框的客户区宽（DIP）：跳转框 560、其余 436。列表越宽，同样的文件名
+/// 越不容易被折，判据必须跟着宽度走，不能一直按 436 量。
+fn needs_detail_with_ruler(entries: &[ChoiceEntry], ruler: &Ruler, width: i32) -> bool {
+    // 客户区宽扣掉两侧留白与边框 / 滚动条约 24 DIP，得到主行可绘制宽度（96 DPI）。
+    const LIST_CHROME_96_DIP: i32 = MARGIN_X * 2 + 24;
+    let list_inner = (width - LIST_CHROME_96_DIP).max(24);
     let marker_px = ruler.width(p(PageKey::JumpCurrent));
-    needs_detail_measured(entries, LIST_INNER_96_DIP, marker_px, |text| {
-        ruler.width(text)
-    })
+    needs_detail_measured(entries, list_inner, marker_px, |text| ruler.width(text))
 }
 
 fn needs_detail_measured(
@@ -1117,9 +1206,10 @@ fn needs_detail_measured(
 /// 对话框几何（96 DPI 基准像素）。`DialogTemplate` 收 DLU，换算集中在 [`Ruler`]，
 /// 这样这些数字可以直接对着设计稿读。
 struct Geometry {
+    /// 客户区宽（不是窗口外框宽）。
     width: i32,
+    /// 客户区高。由 `list_top + 行区高 + 底部区` 推出，行区一变它跟着变。
     height: i32,
-    #[cfg(test)]
     mode_tabs: [i32; 4],
     filter_label: [i32; 4],
     edit: [i32; 4],
@@ -1136,13 +1226,22 @@ struct Geometry {
 
 /// DIP（96 DPI 设计像素）→ 目标 DPI 的物理像素。留白、行距这类设计尺寸一律走这里换算，
 /// 这样同一份布局在 96/144/192 下算出来的都是各自空间里的同一个数。
+/// `scale = 96` 时它就是恒等，模板那一版布局因此直接算在 DIP 空间里。
 fn dip(value: i32, dpi: i32) -> i32 {
     (value * dpi.max(96) + 48) / 96
 }
 
+/// 物理像素 → DIP。记住窗口尺寸时用它把客户区像素换算回 DIP 落盘，与 [`dip`] 互逆。
+fn undip(value: i32, dpi: i32) -> i32 {
+    (value * 96 + dpi.max(96) / 2) / dpi.max(96)
+}
+
 /// 可见行上限：行高越大，钉得住的行数越少（双行批次因此比单行少几行）。
-fn visible_row_cap(row_height: i32, dpi: i32) -> i32 {
-    (dip(LIST_MAX_BODY, dpi) / row_height.max(1)).max(1)
+///
+/// `max_body` 是行区上限（DIP）。跳转框与其余 choice 对话框不同档（360 / 240），
+/// 所以这里收参数而不是把公共常量整体改掉——后者会顺手把最近文件夹也撑大。
+fn visible_row_cap(row_height: i32, dpi: i32, max_body: i32) -> i32 {
+    (dip(max_body, dpi) / row_height.max(1)).max(1)
 }
 
 /// 列表高度 = `min(行数, 可见上限) × 行高 + 上下内边距`。
@@ -1152,8 +1251,10 @@ fn visible_row_cap(row_height: i32, dpi: i32) -> i32 {
 ///
 /// `filterable` = 有筛选框。这种列表随时能筛到 0 条，空态那一组要落在行区里，
 /// 所以行区有个下限；下限对不能筛的列表只在「本来就是空列表」时生效。
-fn list_height(rows: usize, row_height: i32, filterable: bool, dpi: i32) -> i32 {
-    let visible = (rows as i32).min(visible_row_cap(row_height, dpi)).max(0);
+fn list_height(rows: usize, row_height: i32, filterable: bool, dpi: i32, max_body: i32) -> i32 {
+    let visible = (rows as i32)
+        .min(visible_row_cap(row_height, dpi, max_body))
+        .max(0);
     let body = visible * row_height;
     let floor = if filterable || rows == 0 {
         dip(NOTICE_MIN_BODY, dpi)
@@ -1165,12 +1266,13 @@ fn list_height(rows: usize, row_height: i32, filterable: bool, dpi: i32) -> i32 
 
 /// 对话框布局。`detail` = 这一批条目里有没有需要「完整名称 / 完整路径」那一行；
 /// `rows` / `row_height` 决定列表行区，窗口高度由它推出来，不再写死。
+/// 模板那一版走 96 DPI 设计像素（`scale = 96`）。
 #[cfg(test)]
 fn geometry(search: bool, detail: bool, rows: usize, row_height: i32, label_line: i32) -> Geometry {
     geometry_for(search, false, detail, rows, row_height, label_line)
 }
 
-/// 带顶部标签条（`path_jump`）的对话框布局计算。
+/// 默认尺寸下的布局计算（`scale = 96`，即设计 DIP）。带顶部标签条的用 `path_jump` 区分。
 fn geometry_for(
     search: bool,
     path_jump: bool,
@@ -1179,66 +1281,226 @@ fn geometry_for(
     row_height: i32,
     label_line: i32,
 ) -> Geometry {
-    let width = 436;
-    let margin = 16;
-    let inner = width - margin * 2;
-    let top = 14;
-    let tab_height = 26;
-    #[cfg(test)]
-    let mode_tabs = [margin, top, inner, tab_height];
-    let filter_top = top + if path_jump { tab_height + 6 } else { 0 };
-    // 标签高度用现量的字体行高，不写死。这里以前是常量 15 DIP，而标签吃的是小号字体：
-    // 15 装不下它的 tmHeight，底部被切掉一两像素，实拍看起来就是"字挤在一起"。
-    let label_height = label_line.max(12);
-    let edit_height = 23;
-    let list_box_height = list_height(rows, row_height, search, 96);
-    let list_top = filter_top
-        + if search {
-            label_height + 4 + edit_height + 6
+    let skeleton = Skeleton::new(search, path_jump, detail, label_line, 96);
+    skeleton.default(rows, row_height)
+}
+
+/// 一扇对话框的骨架：把「客户区尺寸 → 每个控件矩形」这套算法收到一处。
+///
+/// 同一份骨架服务两种单位，由 `scale` 决定：
+/// - `scale = 96`：算出来是设计 DIP，喂 [`Ruler`] 换成模板 DLU；
+/// - `scale = 窗口 DPI`：算出来是物理像素，直接喂 `MoveWindow`（控件位置要的就是像素）。
+///
+/// 这样做重排而不是另写一套拉伸布局，是为了让模板落位与运行时落位（见 [`fit_list_band`]）
+/// 共用同一批锚点常量——两处各编一份数字，就是以前列表下面那段死白的来历。
+struct Skeleton {
+    /// 有筛选框（标签 + 输入框占顶部一段）。
+    search: bool,
+    /// 跳转框：顶部多一条模式标签带，宽度和行区上限都另有档位，且只有它能拉伸。
+    path_jump: bool,
+    /// 这一批条目带「完整名称 / 完整路径」那一行。
+    detail: bool,
+    /// 筛选标签那款字体的实测行高（`scale` 同一空间），不写死。
+    label_line: i32,
+    /// 这套数字所在的空间：96 = 设计 DIP，其它 = 窗口 DPI 的物理像素。
+    scale: i32,
+}
+
+impl Skeleton {
+    fn new(search: bool, path_jump: bool, detail: bool, label_line: i32, scale: i32) -> Self {
+        Self {
+            search,
+            path_jump,
+            detail,
+            label_line,
+            scale,
+        }
+    }
+
+    /// 按窗口实测度量搭骨架（物理像素空间）。标签吃的是对话框字体，行高取 `metrics.name_line`。
+    fn runtime(state: &State<'_>) -> Self {
+        Self::new(
+            state.request.search,
+            state.path_jump,
+            state.detail_band,
+            state.metrics.name_line,
+            state.dpi,
+        )
+    }
+
+    fn margin(&self) -> i32 {
+        dip(MARGIN_X, self.scale)
+    }
+
+    /// 默认客户区宽：跳转框 560 DIP，其余 choice 对话框保持 436 DIP。
+    fn default_width(&self) -> i32 {
+        dip(
+            if self.path_jump {
+                JUMP_WIDTH
+            } else {
+                DIALOG_WIDTH
+            },
+            self.scale,
+        )
+    }
+
+    /// 行区上限档位（DIP）：跳转框 360，其余 240。只影响默认高度，不限制用户拉大。
+    fn max_body(&self) -> i32 {
+        if self.path_jump {
+            JUMP_LIST_MAX_BODY
+        } else {
+            LIST_MAX_BODY
+        }
+    }
+
+    /// 顶部标签条那一段（含它到筛选标签的间距）。
+    fn tabs_band(&self) -> i32 {
+        if self.path_jump {
+            dip(TAB_HEIGHT + TAB_GAP, self.scale)
         } else {
             0
+        }
+    }
+
+    /// 筛选标签 + 筛选框 + 到列表的间距。标签高吃实测行高，早先写死 15 DIP 会切掉字底。
+    fn filter_band(&self) -> i32 {
+        if self.search {
+            self.label_line + dip(LABEL_GAP + EDIT_HEIGHT + EDIT_GAP, self.scale)
+        } else {
+            0
+        }
+    }
+
+    /// 列表下沿到客户区底沿之间固定要占掉的一段（详情带 + 按钮行 + 底部留白）。
+    /// 底部锚点就是它：窗口长高多少，列表就吃掉多少，这一段原地跟着底边走。
+    fn foot_band(&self) -> i32 {
+        let above = if self.detail {
+            LIST_TO_DETAIL + DETAIL_HEIGHT + DETAIL_TO_FOOT
+        } else {
+            LIST_TO_FOOT
         };
-    let list_bottom = list_top + list_box_height;
-    let detail_top = list_bottom + 8;
-    let detail_height = 34;
-    // 没有长名条目就不预留那一行：用户拍的跳转列表里，列表下面那一大段空白正是
-    // 「详情带被隐藏、位置还占着」留下来的。
-    let foot_top = if detail {
-        detail_top + detail_height + 8
-    } else {
-        list_bottom + 14
-    };
-    let button_height = 24;
-    let button_width = 82;
-    let height = foot_top + button_height + 14;
-    // 空态那一组在行区里垂直居中：行区收到多短，它就跟着挪多高，不会顶到列表外。
-    let notice_top = list_top + ((list_box_height - NOTICE_BLOCK) / 2).max(0);
-    Geometry {
-        width,
-        height,
-        #[cfg(test)]
-        mode_tabs,
-        filter_label: [margin, filter_top, inner, label_height],
-        edit: [margin, filter_top + label_height + 4, inner, edit_height],
-        list: [margin, list_top, inner, list_box_height],
-        notice_title: [margin, notice_top, inner, 20],
-        notice_hint: [margin, notice_top + 26, inner, 36],
-        clear: [(width - 110) / 2, notice_top + 74, 110, button_height],
-        detail_label: [margin, detail_top + 8, 84, 18],
-        detail_value: [margin + 92, detail_top, inner - 92, detail_height],
-        count: [margin, foot_top + 4, 200, 18],
-        cancel: [
-            width - margin - button_width,
-            foot_top,
-            button_width,
-            button_height,
-        ],
-        open: [
-            width - margin - button_width * 2 - 8,
-            foot_top,
-            button_width,
-            button_height,
-        ],
+        dip(above, self.scale) + dip(BUTTON_HEIGHT + BOTTOM_MARGIN, self.scale)
+    }
+
+    /// 列表上沿的 y。
+    fn list_top(&self) -> i32 {
+        dip(TOP_MARGIN, self.scale) + self.tabs_band() + self.filter_band()
+    }
+
+    /// 行区下限 = 空态那一组要落进来的最小高度（`NOTICE_MIN_BODY` + 上下内边距）。
+    fn min_body(&self) -> i32 {
+        dip(NOTICE_MIN_BODY + LIST_PAD_Y * 2, self.scale)
+    }
+
+    /// 内容不被裁切所需的最小客户区宽：两侧留白 + 计数行最小宽 + 两颗按钮（含间距）。
+    /// 底部那一排是横向最挤的一组——计数行左对齐、按钮右对齐，谁也不许压到谁。
+    fn min_width(&self) -> i32 {
+        self.margin() * 2
+            + dip(
+                COUNT_MIN_WIDTH + BUTTON_GAP + BUTTON_WIDTH * 2 + BUTTON_GAP,
+                self.scale,
+            )
+    }
+
+    /// 最小客户区尺寸：宽按内容不被裁切，高 = 顶部区 + 列表最小高度 + 底部区。
+    fn min_client(&self) -> [i32; 2] {
+        [
+            self.min_width(),
+            self.list_top() + self.min_body() + self.foot_band(),
+        ]
+    }
+
+    /// 默认尺寸：行区按 `min(行数, 上限) × 实测行高` 收，宽度取本档默认宽。
+    ///
+    /// 这里刻意**不**把行区夹到 `min_body`：非跳转对话框（最近文件夹等）以前就是按行数收到
+    /// 比空态下限还矮的，本轮要求它们默认尺寸逐项保持原样。下限只在拉伸路径（`relayout`）
+    /// 与 `list_height` 自带的空态下限上生效。
+    fn default(&self, rows: usize, row_height: i32) -> Geometry {
+        let body = list_height(rows, row_height, self.search, self.scale, self.max_body());
+        self.layout(self.default_width(), body)
+    }
+
+    /// 按「客户区宽 + 行区高」排出整套控件矩形（`scale` 同一空间）。
+    ///
+    /// 锚点约定：
+    /// - 列表吃满纵向余量（`list_body` 由调用方给，拉伸态就是客户区剩下的那截）；
+    /// - 标签条 / 筛选标签 / 筛选框横向跟随宽度，左右各留 `MARGIN_X`；
+    /// - 计数行左锚、取消与打开右锚，整排底锚（y 由行区高度推出）；
+    /// - 空态那一组在行区里垂直居中。
+    fn layout(&self, width: i32, list_body: i32) -> Geometry {
+        let margin = self.margin();
+        let inner = (width - margin * 2).max(dip(24, self.scale));
+        let list_body = list_body.max(0);
+        let list_top = self.list_top();
+        let list_bottom = list_top + list_body;
+        let label_height = self.label_line.max(dip(12, self.scale));
+        let filter_top = list_top - self.filter_band();
+        let edit_top = filter_top + label_height + dip(LABEL_GAP, self.scale);
+        let detail_top = list_bottom + dip(LIST_TO_DETAIL, self.scale);
+        // 没有长名条目就不预留那一行：用户拍的跳转列表里，列表下面那一大段空白正是
+        // 「详情带被隐藏、位置还占着」留下来的。
+        let foot_top = if self.detail {
+            detail_top + dip(DETAIL_HEIGHT + DETAIL_TO_FOOT, self.scale)
+        } else {
+            list_bottom + dip(LIST_TO_FOOT, self.scale)
+        };
+        let height = foot_top + dip(BUTTON_HEIGHT + BOTTOM_MARGIN, self.scale);
+        // 空态那一组在行区里垂直居中：行区收到多短它就跟着挪多高，行区拉长它也跟着居中。
+        let notice_top = list_top + ((list_body - dip(NOTICE_BLOCK, self.scale)) / 2).max(0);
+        let button_width = dip(BUTTON_WIDTH, self.scale);
+        let button_height = dip(BUTTON_HEIGHT, self.scale);
+        let cancel_x = width - margin - button_width;
+        let open_x = cancel_x - button_width - dip(BUTTON_GAP, self.scale);
+        let detail_column = dip(DETAIL_LABEL_WIDTH + DETAIL_LABEL_GAP, self.scale);
+        Geometry {
+            width,
+            height,
+            mode_tabs: [
+                margin,
+                dip(TOP_MARGIN, self.scale),
+                inner,
+                dip(TAB_HEIGHT, self.scale),
+            ],
+            filter_label: [margin, filter_top, inner, label_height],
+            edit: [margin, edit_top, inner, dip(EDIT_HEIGHT, self.scale)],
+            list: [margin, list_top, inner, list_body],
+            notice_title: [margin, notice_top, inner, dip(20, self.scale)],
+            notice_hint: [
+                margin,
+                notice_top + dip(26, self.scale),
+                inner,
+                dip(36, self.scale),
+            ],
+            clear: [
+                (width - dip(CLEAR_WIDTH, self.scale)) / 2,
+                notice_top + dip(74, self.scale),
+                dip(CLEAR_WIDTH, self.scale),
+                button_height,
+            ],
+            detail_label: [
+                margin,
+                detail_top + dip(8, self.scale),
+                dip(DETAIL_LABEL_WIDTH, self.scale),
+                dip(COUNT_HEIGHT, self.scale),
+            ],
+            detail_value: [
+                margin + detail_column,
+                detail_top,
+                (inner - detail_column).max(dip(24, self.scale)),
+                dip(DETAIL_HEIGHT, self.scale),
+            ],
+            // 计数行右沿不许越过「打开」按钮，窄窗口下就按可用宽度收。
+            count: [
+                margin,
+                foot_top + dip(4, self.scale),
+                dip(COUNT_WIDTH, self.scale)
+                    .max(dip(24, self.scale))
+                    .min((open_x - dip(BUTTON_GAP, self.scale) - margin).max(dip(24, self.scale))),
+                dip(COUNT_HEIGHT, self.scale),
+            ],
+            cancel: [cancel_x, foot_top, button_width, button_height],
+            open: [open_x, foot_top, button_width, button_height],
+        }
     }
 }
 
@@ -1422,11 +1684,21 @@ fn build_template_with_mode(
         row_height,
         label_line,
     );
-    let mut template = DialogTemplate::new(
-        request.title,
-        ruler.dlu_x(space.width),
-        ruler.dlu_y(space.height),
-    );
+    // 只有跳转框开拉伸（`WS_THICKFRAME` + `WS_MAXIMIZEBOX`、去掉 `DS_MODALFRAME`）；
+    // 最近文件夹等其余 choice 对话框继续用默认模板，窗口样式逐位不变。
+    let mut template = if path_jump {
+        DialogTemplate::resizable(
+            request.title,
+            ruler.dlu_x(space.width),
+            ruler.dlu_y(space.height),
+        )
+    } else {
+        DialogTemplate::new(
+            request.title,
+            ruler.dlu_x(space.width),
+            ruler.dlu_y(space.height),
+        )
+    };
     if request.search {
         // 筛选框上方保留简短常驻标签，与框内占位文案分工明确。
         let label_key = if path_jump {
@@ -1774,6 +2046,121 @@ unsafe extern "system" fn dialog_proc(
             }
             0
         }
+        WM_GETMINMAXINFO => {
+            // 只有跳转框可拉伸，非跳转对话框一律交回默认处理，行为逐位保持原样。
+            let jump = with_state(dialog, |state| state.path_jump).unwrap_or(false);
+            if !jump {
+                return 0;
+            }
+            // SAFETY: 系统保证本条消息的 lparam 非空，且在消息处理期间指向可写的 MINMAXINFO；
+            // 这里只往系统给的缓冲里写跟踪上限与最大化尺寸，可变引用随本分支结束即丢弃。
+            let Some(info) =
+                (lparam.0 != 0).then(|| unsafe { &mut *(lparam.0 as *mut MINMAXINFO) })
+            else {
+                return 0;
+            };
+            let Some(min) =
+                with_state(dialog, |state| Some(Skeleton::runtime(state).min_client())).flatten()
+            else {
+                return 0;
+            };
+            // 最小值按客户区算，交给系统的要换成窗口外框：补一份非客户区厚度（标题栏 + 边框）。
+            let outer = window_size(dialog).unwrap_or([0, 0]);
+            let inner = client_size(dialog);
+            let frame = [outer[0] - inner[0], outer[1] - inner[1]];
+            info.ptMinTrackSize.x = min[0] + frame[0];
+            info.ptMinTrackSize.y = min[1] + frame[1];
+            // 最大值取窗口所在显示器的工作区：拖不出屏幕，最大化也不压住任务栏。
+            if let Some((work, monitor)) = monitor_area(dialog) {
+                info.ptMaxTrackSize.x = work.right - work.left;
+                info.ptMaxTrackSize.y = work.bottom - work.top;
+                info.ptMaxSize.x = work.right - work.left;
+                info.ptMaxSize.y = work.bottom - work.top;
+                info.ptMaxPosition.x = work.left - monitor.left;
+                info.ptMaxPosition.y = work.top - monitor.top;
+            }
+            0
+        }
+        WM_SIZE => {
+            let jump = with_state(dialog, |state| state.path_jump).unwrap_or(false);
+            if !jump {
+                return 0;
+            }
+            with_state(dialog, |state| relayout_after_resize(dialog, state, true));
+            0
+        }
+        WM_ENTERSIZEMOVE => {
+            with_state(dialog, |state| {
+                if state.path_jump {
+                    state.dragging = true;
+                }
+            });
+            0
+        }
+        WM_EXITSIZEMOVE => {
+            // 用户拖完边框 / 结束最大化这一刻落盘一次，而不是每次 WM_SIZE 都写配置文件。
+            let pending = with_state(dialog, |state| {
+                state.dragging = false;
+                if !state.path_jump || state.client_dip[0] <= 0 || state.client_dip[1] <= 0 {
+                    return None;
+                }
+                let size = JumpWindow {
+                    width: state.client_dip[0],
+                    height: state.client_dip[1],
+                };
+                (Some(size) != state.saved_size).then_some(size)
+            })
+            .flatten();
+            let Some(size) = pending else {
+                return 0;
+            };
+            match Preferences::store_jump_window(size) {
+                Ok(()) => {
+                    with_state(dialog, |state| state.saved_size = Some(size));
+                }
+                // 写不进去不该影响这次跳转：下次打开回到上次记住的尺寸或默认值。
+                Err(error) => eprintln!("跳转框尺寸写入设置失败：{error:#}"),
+            }
+            0
+        }
+        WM_DPICHANGED => {
+            let jump = with_state(dialog, |state| state.path_jump).unwrap_or(false);
+            if !jump {
+                return 0;
+            }
+            // SAFETY: 系统保证本条消息的 lparam 指向建议矩形；只取值复制到栈上，不持有指针。
+            let Some(proposed) = (unsafe { item_ref::<RECT>(lparam) }).copied() else {
+                return 0;
+            };
+            // 先按系统建议的矩形挪窗口（含尺寸）。此刻 `WM_SIZE` 会被送回来，但那一趟只做
+            // 一次粗略重排，User32 随后还要按 DPI 比例逐个挪子控件，所以再推一条消息兜底。
+            // SAFETY: proposed 是本函数栈上的值；dialog 属于当前线程；不动 Z 序也不抢激活。
+            let _ = unsafe {
+                SetWindowPos(
+                    dialog,
+                    None,
+                    proposed.left,
+                    proposed.top,
+                    proposed.right - proposed.left,
+                    proposed.bottom - proposed.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+            };
+            // SAFETY: 向本线程自己拥有的对话框投递一条私有消息，两个参数都不用。
+            let _ = unsafe {
+                PostMessageW(
+                    Some(dialog),
+                    WM_APP_RELAYOUT,
+                    WPARAM::default(),
+                    LPARAM::default(),
+                )
+            };
+            0
+        }
+        WM_APP_RELAYOUT => {
+            with_state(dialog, |state| relayout_after_resize(dialog, state, true));
+            1
+        }
         WM_THEMECHANGED | WM_SETTINGCHANGE => {
             with_state(dialog, |state| {
                 state.palette.refresh(state.hint_font);
@@ -1920,7 +2307,7 @@ fn initialize(dialog: HWND, state: &mut State<'_>) -> Result<()> {
 }
 
 /// 只有启动本地查询线程成功时才添加第三个标签。
-fn create_mode_tabs(dialog: HWND, state: &State<'_>) -> Result<()> {
+fn create_mode_tabs(dialog: HWND, state: &mut State<'_>) -> Result<()> {
     ensure_tab_control_class();
     // 以模板放好的筛选标签/输入框物理坐标作为对齐基准，保证标签条左右与下方控件逐像素齐平。
     // SAFETY: FILTER_LABEL / FILTER / LIST 均来自本对话框模板且归当前 UI 线程所有。
@@ -2014,7 +2401,7 @@ fn create_mode_tabs(dialog: HWND, state: &State<'_>) -> Result<()> {
         }
     }
     if extra.is_some() {
-        fit_search_tabs(dialog, tabs, fw, state.dpi)?;
+        fit_search_tabs(dialog, tabs, fw, state);
     }
     // SAFETY: tabs 归本对话框所有；TCM_SETCURSEL 不发送 TCN_SELCHANGE。
     unsafe {
@@ -2025,8 +2412,11 @@ fn create_mode_tabs(dialog: HWND, state: &State<'_>) -> Result<()> {
 
 /// 宽字体下模板横向单位与标签实际字宽可能不同。按原生控件量出的三个标签宽度补齐窗口，
 /// 避免「全盘搜图」被标签条右侧的滚动箭头遮住。
-fn fit_search_tabs(dialog: HWND, tabs: HWND, available: i32, dpi: i32) -> Result<()> {
-    let mut required = dip(6, dpi);
+///
+/// 补齐走「加宽客户区 + 整排重排」这条路（与拉伸之后同一套锚点，见 [`relayout`]），
+/// 不再逐个挪控件：挪一遍、随后 `relayout` 又按锚点挪一遍，两遍口径不同就会抖。
+fn fit_search_tabs(dialog: HWND, tabs: HWND, available: i32, state: &mut State<'_>) {
+    let mut required = dip(6, state.dpi);
     for index in 0..3 {
         let mut rect = RECT::default();
         // SAFETY: tabs 刚插入三项，TCM_GETITEMRECT 同步写入本次循环的栈上矩形。
@@ -2039,59 +2429,18 @@ fn fit_search_tabs(dialog: HWND, tabs: HWND, available: i32, dpi: i32) -> Result
             )
         };
         if measured.0 == 0 {
-            return Ok(());
+            return;
         }
         required += rect.right - rect.left;
     }
     let delta = required - available;
     if delta <= 0 {
-        return Ok(());
+        return;
     }
-    let mut outer = RECT::default();
-    // SAFETY: dialog 由当前 UI 线程持有，outer 是可写的局部矩形，只在初始化时调整窗口。
-    unsafe {
-        GetWindowRect(dialog, &raw mut outer)?;
-        SetWindowPos(
-            dialog,
-            None,
-            outer.left - delta / 2,
-            outer.top,
-            outer.right - outer.left + delta,
-            outer.bottom - outer.top,
-            SWP_NOZORDER | SWP_NOACTIVATE,
-        )?;
-    }
-    for id in [
-        MODE_TABS,
-        FILTER_LABEL,
-        FILTER,
-        LIST,
-        NOTICE_TITLE,
-        NOTICE_HINT,
-        DETAIL_VALUE,
-        COUNT,
-        CLEAR,
-        IDOK.0 as u16,
-        IDCANCEL.0 as u16,
-    ] {
-        // SAFETY: 只查询本对话框的子控件，短文件名布局可能没有详情框。
-        let Ok(child) = (unsafe { GetDlgItem(Some(dialog), i32::from(id)) }) else {
-            continue;
-        };
-        let Some([x, y, width, height]) = child_bounds(child) else {
-            continue;
-        };
-        let (shift, grow) = if id == CLEAR {
-            (delta / 2, 0)
-        } else if id == IDOK.0 as u16 || id == IDCANCEL.0 as u16 {
-            (delta, 0)
-        } else {
-            (0, delta)
-        };
-        // SAFETY: child 属于当前线程，坐标来自该控件的父窗口客户区。
-        unsafe { MoveWindow(child, x + shift, y, width + grow, height, false) }?;
-    }
-    Ok(())
+    let client = client_size(dialog);
+    // SAFETY: dialog 属于当前线程，只改自己的宽度，位置由 `set_client_size` 保持中心不动。
+    let grown = set_client_size(dialog, [client[0] + delta, client[1]]);
+    relayout(dialog, state, grown, false);
 }
 
 /// 为「完整名称 / 完整路径」多行只读框设置按 DPI 缩放的内部留白。
@@ -2178,13 +2527,244 @@ fn child_bounds(control: HWND) -> Option<[i32; 4]> {
     ])
 }
 
-/// 把列表行区收到「实测行数 × 实测行高」，并把它下方的控件与窗口整体平移。
+/// 客户区尺寸（物理像素）。
+fn client_size(dialog: HWND) -> [i32; 2] {
+    let mut rect = RECT::default();
+    // SAFETY: dialog 属于当前线程，rect 是本函数的可写局部量。
+    if unsafe { GetClientRect(dialog, &raw mut rect) }.is_ok() {
+        [
+            (rect.right - rect.left).max(0),
+            (rect.bottom - rect.top).max(0),
+        ]
+    } else {
+        [0, 0]
+    }
+}
+
+/// 窗口外框尺寸（物理像素）。
+fn window_size(dialog: HWND) -> Option<[i32; 2]> {
+    let mut rect = RECT::default();
+    // SAFETY: dialog 属于当前线程，rect 是本函数的可写局部量。
+    (unsafe { GetWindowRect(dialog, &raw mut rect) })
+        .ok()
+        .map(|_| [rect.right - rect.left, rect.bottom - rect.top])
+}
+
+/// 窗口所在显示器的工作区与整屏矩形（物理像素），取不到时 `None`。
+fn monitor_area(dialog: HWND) -> Option<(RECT, RECT)> {
+    // SAFETY: 只查询窗口所在显示器，GetMonitorInfoW 写的是本函数栈上的 MONITORINFO。
+    let monitor = unsafe { MonitorFromWindow(dialog, MONITOR_DEFAULTTONEAREST) };
+    if monitor.is_invalid() {
+        return None;
+    }
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: info.cbSize 已按结构体大小填好，monitor 是上一步刚拿到的有效句柄。
+    if !unsafe { GetMonitorInfoW(monitor, &raw mut info) }.as_bool() {
+        return None;
+    }
+    Some((info.rcWork, info.rcMonitor))
+}
+
+/// 工作区能容下的最大客户区尺寸（物理像素）。取不到显示器就按不限处理。
+fn max_client_size(dialog: HWND) -> [i32; 2] {
+    let Some((work, _)) = monitor_area(dialog) else {
+        return [i32::MAX / 4, i32::MAX / 4];
+    };
+    let frame = window_size(dialog)
+        .zip(Some(client_size(dialog)))
+        .map(|(outer, inner)| [outer[0] - inner[0], outer[1] - inner[1]])
+        .unwrap_or([0, 0]);
+    [
+        (work.right - work.left - frame[0]).max(1),
+        (work.bottom - work.top - frame[1]).max(1),
+    ]
+}
+
+/// 把窗口调到「客户区 = `want`」，中心保持不动（`DS_CENTER` 给的位置不偏走），返回真正落到的客户区尺寸。
+///
+/// 非客户区厚度（标题栏 + 边框）不自己算，直接从当前窗口量：本函数只改尺寸，
+/// 厚度由系统给的那份边框决定，拉伸框与普通模态框不一样，写死就会在 DPI 变化后错位。
+/// 返回值是量出来的实际客户区——`WM_GETMINMAXINFO` 的最小值会把请求夹住，调用方必须按实际值排。
+fn set_client_size(dialog: HWND, want: [i32; 2]) -> [i32; 2] {
+    let Some(outer) = window_size(dialog) else {
+        return client_size(dialog);
+    };
+    let inner = client_size(dialog);
+    let frame = [outer[0] - inner[0], outer[1] - inner[1]];
+    let target = [(want[0] + frame[0]).max(1), (want[1] + frame[1]).max(1)];
+    // 中心不动：左移 / 上移多出来的一半，跟 `fit_list_band` 一贯的口径一致。
+    let left = outer[0] - (outer[0] - target[0]) / 2;
+    let top = outer[1] - (outer[1] - target[1]) / 2;
+    // SAFETY: dialog 属于当前线程，只改它自己的位置与尺寸，不动 Z 序也不抢激活。
+    let _ = unsafe {
+        SetWindowPos(
+            dialog,
+            None,
+            left,
+            top,
+            target[0],
+            target[1],
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    };
+    client_size(dialog)
+}
+
+/// 客户区高度 → 行区高度：列表吃掉纵向余量，但**不低于空态那一组需要的最小高度**。
+///
+/// `WM_GETMINMAXINFO` 已经把窗口拖不到最小以下，正常路径上取不到比 `min_body()` 更小的值。
+/// 这一层是给绕过下限的路径兜底的：状态还没装好时系统按默认值放行、程序化 `SetWindowPos`、
+/// 换 DPI 后最小尺寸长过当前窗口。少了它，列表会被压成零高，空态文案直接落到窗口外。
+fn stretch_list_body(skeleton: &Skeleton, client: [i32; 2]) -> i32 {
+    (client[1] - skeleton.list_top() - skeleton.foot_band()).max(skeleton.min_body())
+}
+
+/// 按新客户区尺寸重排全部控件（物理像素）。
+///
+/// 锚点约定与 [`Skeleton::layout`] 一致：列表吃掉纵向余量（不低于空态下限），标签条 /
+/// 筛选标签 / 筛选框横向跟随宽度，计数行左锚、取消与打开右锚并整排贴底，空态那一组
+/// 在行区里垂直居中。这里只 `MoveWindow` 子控件，绝不改窗口尺寸——改尺寸会再进来一次
+/// `WM_SIZE`，那就转圈了。
+fn relayout(dialog: HWND, state: &mut State<'_>, client: [i32; 2], repaint: bool) {
+    let skeleton = Skeleton::runtime(state);
+    let list_body = stretch_list_body(&skeleton, client);
+    let space = skeleton.layout(client[0], list_body);
+    for (id, rect) in [
+        (MODE_TABS, space.mode_tabs),
+        (FILTER_LABEL, space.filter_label),
+        (FILTER, space.edit),
+        (LIST, space.list),
+        (NOTICE_TITLE, space.notice_title),
+        (NOTICE_HINT, space.notice_hint),
+        (CLEAR, space.clear),
+        (DETAIL_LABEL, space.detail_label),
+        (DETAIL_VALUE, space.detail_value),
+        (COUNT, space.count),
+        (IDCANCEL.0 as u16, space.cancel),
+        (IDOK.0 as u16, space.open),
+    ] {
+        // SAFETY: 只查询本对话框自己的子控件；模板里没这两块时返回错误，跳过即可。
+        let Ok(control) = (unsafe { GetDlgItem(Some(dialog), i32::from(id)) }) else {
+            continue;
+        };
+        // SAFETY: control 是本对话框的子控件，坐标在父窗客户区内，尺寸为正数。
+        // repaint=false 用于首帧前落位（由 `paint_first_frame` 统一补画），true 用于运行中改尺寸。
+        let _ = unsafe { MoveWindow(control, rect[0], rect[1], rect[2], rect[3], repaint) };
+    }
+    state.client_dip = [undip(client[0], state.dpi), undip(client[1], state.dpi)];
+}
+
+/// DPI 变更后刷新跟字体有关的一切：窗口 DPI、两款字体、实测行高、配色缓存与折叠行文缓存。
+/// 同 DPI 直接返回，避免每次 `WM_SIZE` 都重造字体。
+fn sync_dpi_metrics(dialog: HWND, state: &mut State<'_>) {
+    let dpi = window_dpi(dialog);
+    if dpi == state.dpi {
+        return;
+    }
+    state.dpi = dpi;
+    let Ok(list) = (unsafe { GetDlgItem(Some(dialog), i32::from(LIST)) }) else {
+        return;
+    };
+    // SAFETY: LIST 属于本对话框；WM_GETFONT 回的是控件自己持有的字体句柄，只取不释放。
+    // User32 在处理 WM_DPICHANGED 时已按新 DPI 重设过这款字体。
+    let handle = unsafe { SendMessageW(list, WM_GETFONT, None, None).0 };
+    if handle != 0 {
+        state.name_font = HFONT(handle as *mut core::ffi::c_void);
+    }
+    // 次要行字体由本模块创建，换 DPI 就要重建一份；旧的在这一刻没有任何 DC 还选着它。
+    // 造不出新字体就沿用旧的：行高按旧字体量，界面不会因此裁切，也比拿到空字体更稳。
+    if let Ok(font) = create_hint_font(state.name_font, dpi) {
+        if !state.hint_font.is_invalid() {
+            // SAFETY: 该句柄由本模块 CreateFontIndirectW 创建，只临时选入测量 DC 并已还原。
+            let _ = unsafe { DeleteObject(HGDIOBJ(state.hint_font.0)) };
+        }
+        state.hint_font = font;
+    }
+    state.metrics = measured_rows(state.name_font, state.hint_font, state.two_line, dpi);
+    state.palette.refresh(state.hint_font);
+    state.row_cache.clear();
+    // SAFETY: list 属于本对话框；LB_SETITEMHEIGHT 的 wparam 是行号（固定行高只写 0 号），
+    // lparam 是新行高，与 `initialize` 里同一处写法一致。
+    let _ = unsafe {
+        SendMessageW(
+            list,
+            LB_SETITEMHEIGHT,
+            Some(WPARAM(0)),
+            Some(LPARAM(state.metrics.height as isize)),
+        )
+    };
+    // SAFETY: list 是本对话框的子控件，这里只请求整帧重绘。
+    let _ = unsafe { InvalidateRect(Some(list), None, true) };
+}
+
+/// 尺寸或 DPI 变了之后的一轮完整重排：先换字体度量，再按新客户区挪控件。
+fn relayout_after_resize(dialog: HWND, state: &mut State<'_>, repaint: bool) {
+    sync_dpi_metrics(dialog, state);
+    let mut client = client_size(dialog);
+    // 兜住下限：客户区比最小尺寸还小（被外部消息改窗口时才可能走到这里）就按最小尺寸排，
+    // 保证任何情况下控件都落在客户区里，而不是排到窗口外去。
+    let skeleton = Skeleton::runtime(state);
+    let min = skeleton.min_client();
+    client[0] = client[0].max(min[0]);
+    client[1] = client[1].max(min[1]);
+    relayout(dialog, state, client, repaint);
+}
+
+/// 按实测度量给对话框落位。两条路走两套口径：
+///
+/// - 跳转框（唯一可拉伸的一扇）：算出目标客户区尺寸（记住的尺寸优先，否则按默认行区），
+///   把窗口调到那个尺寸，再按新客户区重排全部控件——拉伸之后的 `WM_SIZE` 走的是同一个 `relayout`；
+/// - 其余 choice 对话框：**保持原样**。只按实测行高收列表行区、把它下方的控件与窗口整体平移，
+///   宽度沿用模板 DLU 落下来的那一版，不重排、不改宽。本轮要求它们逐项不变。
+fn fit_list_band(dialog: HWND, state: &mut State<'_>) {
+    if state.path_jump {
+        fit_jump_band(dialog, state);
+    } else {
+        fit_choice_band(dialog, state);
+    }
+    apply_detail_padding(dialog, state);
+}
+
+/// 跳转框的初始落位（见 [`fit_list_band`]）：记住的尺寸优先，坏值 / 缺项回默认，
+/// 两者都夹进「最小尺寸 ~ 工作区」这一段，默认高度因此不会顶出屏幕。
 ///
 /// 为什么模板之外还要再落这一遍位：模板走 DLU，User32 换算成像素用的是对话框字体在目标 DPI
 /// 下的字模高度；行高用的是列表控件自己那款字体的 tmHeight。两处各自取整，谁也不知道对方
 /// 最后落在哪个像素上，而「列表下边界 − 最后一行下边界 ≤ 1.5 行高」这条判据是逐像素的。
-/// 所以模板只当近似，这里以控件的真实高度为准收口。窗口此刻还没显示，挪动不会被看见。
-fn fit_list_band(dialog: HWND, state: &State<'_>) {
+/// 所以模板只当近似，这里以控件的真实度量为准收口。窗口此刻还没显示，挪动不会被看见。
+fn fit_jump_band(dialog: HWND, state: &mut State<'_>) {
+    let skeleton = Skeleton::runtime(state);
+    let min = skeleton.min_client();
+    let max = max_client_size(dialog);
+    let layout_rows = initial_layout_rows(state.request.entries.len(), state.path_jump);
+    let default_client = skeleton.default(layout_rows, state.metrics.height);
+    let want = match state.remembered {
+        Some(size) => [
+            // 记住的是 DIP，按当前 DPI 换成像素；两头越界都夹回可用范围。
+            dip(size.width, state.dpi).clamp(min[0], max[0]),
+            dip(size.height, state.dpi).clamp(min[1], max[1]),
+        ],
+        None => [
+            default_client.width.clamp(min[0], max[0]),
+            default_client.height.clamp(min[1], max[1]),
+        ],
+    };
+    let client = set_client_size(dialog, want);
+    relayout(dialog, state, client, false);
+    // 盘上现在有的这一份就是打开时用的那份；只有用户再拖出别的尺寸才需要重新写。
+    state.saved_size = state.remembered.or_else(|| {
+        Some(JumpWindow {
+            width: state.client_dip[0],
+            height: state.client_dip[1],
+        })
+    });
+}
+
+/// 非跳转对话框的落位：本轮之前的写法，原样保留（连 `client_dip` 都只作记录，不参与排布）。
+fn fit_choice_band(dialog: HWND, state: &mut State<'_>) {
     let Ok(list) = (unsafe { GetDlgItem(Some(dialog), i32::from(LIST)) }) else {
         return;
     };
@@ -2197,6 +2777,7 @@ fn fit_list_band(dialog: HWND, state: &State<'_>) {
         state.metrics.height,
         state.request.search,
         state.dpi,
+        LIST_MAX_BODY,
     );
     let delta = want - have;
     if delta != 0 {
@@ -2237,7 +2818,8 @@ fn fit_list_band(dialog: HWND, state: &State<'_>) {
             };
         }
     }
-    apply_detail_padding(dialog, state);
+    let client = client_size(dialog);
+    state.client_dip = [undip(client[0], state.dpi), undip(client[1], state.dpi)];
 }
 
 /// 一行的排版尺寸。单位跟调用方：模板那一版是 96 DPI 设计像素，绘制那一版是目标 DPI 的
@@ -4688,8 +5270,10 @@ mod tests {
     #[test]
     fn list_height_follows_the_visible_row_count() {
         let row = TEST_ROW;
-        let cap = visible_row_cap(row, 96);
+        // 非跳转档：本轮要求逐项保持原样，240 DIP 上限 / 29 DIP 行高 = 8 行。
+        let cap = visible_row_cap(row, 96, LIST_MAX_BODY);
         assert_eq!(cap, 8, "240 DIP 上限 / 29 DIP 行高 = 8 行");
+        assert_eq!(LIST_MAX_BODY, 240, "非跳转对话框的行区上限被改动了");
         // 全程按 i32 算：list_height 的返回就是 i32，混进 usize 只会逼出一堆转换。
         for rows in [1i32, 2, 3, 5, 8, 9, 12, 20_000] {
             let rows_usize = usize::try_from(rows).unwrap();
@@ -4697,7 +5281,7 @@ mod tests {
             let want = visible * row + LIST_PAD_Y * 2;
             // 不能筛的列表（最近文件夹）没有空态下限，就是公式本身。
             assert_eq!(
-                list_height(rows_usize, row, false, 96),
+                list_height(rows_usize, row, false, 96, LIST_MAX_BODY),
                 want.max(if rows == 0 {
                     NOTICE_MIN_BODY + LIST_PAD_Y * 2
                 } else {
@@ -4707,24 +5291,528 @@ mod tests {
             );
             // 能筛的列表随时可能筛到 0 条，行区有空态那一组的下限。
             assert_eq!(
-                list_height(rows_usize, row, true, 96),
+                list_height(rows_usize, row, true, 96, LIST_MAX_BODY),
                 want.max(NOTICE_MIN_BODY + LIST_PAD_Y * 2)
             );
         }
-        let few = list_height(3, row, true, 96);
-        let many = list_height(20_000, row, true, 96);
+        let few = list_height(3, row, true, 96, LIST_MAX_BODY);
+        let many = list_height(20_000, row, true, 96, LIST_MAX_BODY);
         assert!(
             few * 2 < many,
             "三行 ({few}) 的高度必须远小于两万行 ({many})"
         );
         // 行高随 DPI 放大，上限行数就跟着变少——同一份判据在两种口径下都成立。
         assert_eq!(
-            list_height(3, row, false, 96) * 2,
-            list_height(3, row * 2, false, 192),
+            list_height(3, row, false, 96, LIST_MAX_BODY) * 2,
+            list_height(3, row * 2, false, 192, LIST_MAX_BODY),
             "192 DPI 下同一批行应该正好放大一档"
         );
         // 双行批次（最近文件夹）行高更大，钉住的行数更少。
-        assert!(visible_row_cap(44, 96) < visible_row_cap(row, 96));
+        assert!(visible_row_cap(44, 96, LIST_MAX_BODY) < visible_row_cap(row, 96, LIST_MAX_BODY));
+    }
+
+    /// 跳转档：行区上限从 240 提到 360 DIP，默认就能看到约 12 行；两档共用同一个函数，
+    /// 谁也没被顺手改掉——把 `JUMP_LIST_MAX_BODY` 或 `LIST_MAX_BODY` 任一边挪一下都会红。
+    #[test]
+    fn jump_dialog_gets_a_taller_list_and_a_wider_frame_than_the_other_dialogs() {
+        let row = TEST_ROW;
+        assert_eq!(JUMP_LIST_MAX_BODY, 360, "跳转框行区上限不再是 360 DIP");
+        assert_eq!(LIST_MAX_BODY, 240, "非跳转对话框的行区上限被连带改掉了");
+        assert_eq!(JUMP_WIDTH, 560, "跳转框默认宽度不再是 560 DIP");
+        assert_eq!(DIALOG_WIDTH, 436, "其余 choice 对话框的宽度被连带改掉了");
+        // 同一个行高下，跳转档比默认档多钉 4 行（360/29=12 对 240/29=8）。
+        let jump_cap = visible_row_cap(row, 96, JUMP_LIST_MAX_BODY);
+        let other_cap = visible_row_cap(row, 96, LIST_MAX_BODY);
+        assert_eq!(
+            jump_cap, 12,
+            "跳转框默认可见行数应约 12 行，实得 {jump_cap}"
+        );
+        assert_eq!(other_cap, 8, "非跳转对话框仍应是 8 行，实得 {other_cap}");
+        assert!(jump_cap > other_cap, "跳转档的行区上限必须比默认档高");
+        // 行很少的时候两档一样高——上限只管钉得住的那一段，不把短列表也撑大。
+        assert_eq!(
+            list_height(3, row, true, 96, JUMP_LIST_MAX_BODY),
+            list_height(3, row, true, 96, LIST_MAX_BODY),
+        );
+        // 两万行时两档都钉在自己的上限上。
+        assert!(
+            list_height(20_000, row, true, 96, JUMP_LIST_MAX_BODY)
+                > list_height(20_000, row, true, 96, LIST_MAX_BODY)
+        );
+        // 布局层面的默认尺寸：跳转框更宽更高，其余对话框保持原样。
+        let jump = geometry_for(true, true, false, 20_000, row, TEST_HINT);
+        let other = geometry_for(true, false, false, 20_000, row, TEST_HINT);
+        assert_eq!(jump.width, JUMP_WIDTH);
+        assert_eq!(other.width, DIALOG_WIDTH);
+        assert!(
+            jump.height > other.height,
+            "跳转框默认高度没跟上更大的行区：{} vs {}",
+            jump.height,
+            other.height
+        );
+        // 空列表（路径模式预填）也按新的行数档预留。
+        assert_eq!(initial_layout_rows(0, true), EMPTY_JUMP_INITIAL_ROWS);
+        assert_eq!(EMPTY_JUMP_INITIAL_ROWS, 12);
+        assert_eq!(initial_layout_rows(0, false), 0, "非跳转空列表不许被撑高");
+    }
+
+    /// 窗口化探针（真窗口，**必须在独立桌面上跑**，别把窗口开到用户当前桌面）：
+    /// 建一扇跳转框，用 `SetWindowPos` 把它改成最小、1.5 倍、2 倍与工作区大小四档，
+    /// 每档回读全部控件矩形，断言都在客户区内、列表高度随尺寸增加、底部按钮 y 随窗口高度增加，
+    /// 并打印实测数字。
+    ///
+    /// 跑法（env 先加载隔离变量）：
+    /// `python -B <bench>/tools/desktop.py cargo test --release --locked -- --ignored release_jump_resize --nocapture`
+    #[test]
+    #[ignore = "开真窗口改尺寸回读控件矩形，需要桌面，只作本轮回执证据"]
+    fn release_jump_resize_probe() -> Result<()> {
+        let measured = with_hidden_jump_dialog("release-resize", |dialog, state| {
+            let min = Skeleton::runtime(&state.borrow()).min_client();
+            let work = monitor_area(dialog)
+                .map(|(area, _)| [area.right - area.left, area.bottom - area.top]);
+            let mut steps: Vec<(&str, [i32; 2])> = vec![
+                ("min", min),
+                ("1.5x", [min[0] * 3 / 2, min[1] * 3 / 2]),
+                ("2x", [min[0] * 2, min[1] * 2]),
+            ];
+            if let Some(area) = work {
+                steps.push(("work", [area[0] - 40, area[1] - 40]));
+            }
+            let mut rows = Vec::new();
+            for (label, want) in steps {
+                // SAFETY: dialog 属于本测试线程；这里用消息改窗口尺寸，不动 Z 序也不抢激活。
+                let _ = unsafe {
+                    SetWindowPos(
+                        dialog,
+                        None,
+                        0,
+                        0,
+                        // 客户区目标换算成窗口尺寸：加上当前非客户区厚度。
+                        want[0]
+                            + (window_size(dialog).unwrap_or([0, 0])[0] - client_size(dialog)[0]),
+                        want[1]
+                            + (window_size(dialog).unwrap_or([0, 0])[1] - client_size(dialog)[1]),
+                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    )
+                };
+                pump();
+                let (client, controls) = dialog_measurements(dialog)?;
+                let pick = |id: u16| {
+                    controls
+                        .iter()
+                        .find(|(found, _)| *found == id)
+                        .map(|(_, rect)| *rect)
+                };
+                for (id, rect) in &controls {
+                    let [x, y, width, height] = *rect;
+                    assert!(
+                        x >= 0
+                            && y >= 0
+                            && width > 0
+                            && height > 0
+                            && x + width <= client[0]
+                            && y + height <= client[1],
+                        "{label} 档控件 {id} 越出客户区：{rect:?} vs {client:?}"
+                    );
+                }
+                rows.push((
+                    label,
+                    client,
+                    pick(LIST).unwrap_or([0, 0, 0, 0]),
+                    pick(IDOK.0 as u16).unwrap_or([0, 0, 0, 0]),
+                    pick(COUNT).unwrap_or([0, 0, 0, 0]),
+                    controls.len(),
+                ));
+                println!(
+                    "probe[{label}]: 客户区={client:?} 控件数={} 列表=({},{}) {}x{} 打开=({},{}) 计数行 y={}",
+                    controls.len(),
+                    pick(LIST).map_or(0, |r| r[0]),
+                    pick(LIST).map_or(0, |r| r[1]),
+                    pick(LIST).map_or(0, |r| r[2]),
+                    pick(LIST).map_or(0, |r| r[3]),
+                    pick(IDOK.0 as u16).map_or(0, |r| r[0]),
+                    pick(IDOK.0 as u16).map_or(0, |r| r[1]),
+                    pick(COUNT).map_or(0, |r| r[1]),
+                );
+            }
+            Ok(rows)
+        })?;
+        assert!(measured.len() >= 3);
+        for pair in measured.windows(2) {
+            let (previous, next) = (&pair[0], &pair[1]);
+            assert!(
+                next.1[1] > previous.1[1],
+                "{} → {} 客户区高度没增加",
+                previous.0,
+                next.0
+            );
+            assert!(
+                next.2[3] > previous.2[3],
+                "{} → {} 列表高度没随窗口增加：{} → {}",
+                previous.0,
+                next.0,
+                previous.2[3],
+                next.2[3]
+            );
+            assert!(
+                next.3[1] > previous.3[1],
+                "{} → {} 打开按钮 y 没随窗口高度下移：{} → {}",
+                previous.0,
+                next.0,
+                previous.3[1],
+                next.3[1]
+            );
+        }
+        Ok(())
+    }
+
+    /// 锚点常量钉死表（96 DPI 设计像素）。这一组数字就是**最小尺寸的定义**：
+    /// 顶部区 = 14 + 标签条 32 + 筛选段 58，列表最小高度 = 100 + 内边距 8，
+    /// 底部区 = 详情带 50 + 按钮行与底部留白 38，最小宽度 = 留白 32 + 计数行 140 + 间距 8 + 按钮 172。
+    /// 改动其中任何一个锚点常量或下限常量，这条用例当场红——上面那两条真窗口用例是按同一套
+    /// 常量算期望值的，改常量它们不会红，所以钉死表必须独立存在。
+    #[test]
+    fn jump_dialog_anchor_numbers_are_pinned() {
+        let skeleton = Skeleton::new(true, true, true, TEST_HINT, 96);
+        assert_eq!(
+            skeleton.tabs_band(),
+            32,
+            "标签条那一段 = TAB_HEIGHT 26 + TAB_GAP 6"
+        );
+        assert_eq!(
+            skeleton.filter_band(),
+            58,
+            "筛选段 = 标签行高 25 + LABEL_GAP 4 + EDIT_HEIGHT 23 + EDIT_GAP 6"
+        );
+        assert_eq!(skeleton.list_top(), 104, "顶部区不再等于 14 + 32 + 58");
+        assert_eq!(
+            skeleton.min_body(),
+            108,
+            "列表最小高度 = NOTICE_MIN_BODY + LIST_PAD_Y × 2"
+        );
+        assert_eq!(
+            skeleton.foot_band(),
+            88,
+            "底部区 = 详情带 (8+34+8) + 按钮行与底部留白 (24+14)"
+        );
+        assert_eq!(
+            skeleton.min_client(),
+            [352, 300],
+            "最小客户区尺寸的定义变了：宽 = 内容不被裁切，高 = 顶部区 + 列表最小高度 + 底部区"
+        );
+        // 非跳转档：标签条那段不存在，宽度仍是 436，最小宽度按同一套底部内容算出来。
+        let plain = Skeleton::new(true, false, false, TEST_HINT, 96);
+        assert_eq!(plain.tabs_band(), 0);
+        assert_eq!(plain.list_top(), 72, "没有标签条时顶部区 = 14 + 筛选段 58");
+        // 无详情带时底部区 = LIST_TO_FOOT 14 + 按钮行与底部留白 38 = 52。
+        assert_eq!(plain.foot_band(), 52);
+        assert_eq!(plain.min_client(), [352, 232]);
+
+        // 默认档：跳转框 560 宽，两万行钉在 360 DIP 行区上限（12 × 29 + 4 × 2 = 356）。
+        let space = geometry_for(true, true, true, 20_000, TEST_ROW, TEST_HINT);
+        assert_eq!(space.width, JUMP_WIDTH);
+        assert_eq!(space.list[3], 356, "跳转框行区上限没落在 360 DIP 这一档");
+        assert_eq!(
+            space.height,
+            104 + 356 + 88,
+            "默认高度不等于顶部区 + 行区 + 底部区"
+        );
+        // 底部锚点：按钮行底沿 + 底部留白 = 客户区高；右沿贴 margin。
+        assert_eq!(space.open[1] + space.open[3] + BOTTOM_MARGIN, space.height);
+        assert_eq!(space.cancel[0] + BUTTON_WIDTH, space.width - MARGIN_X);
+        assert_eq!(
+            space.open[0] + BUTTON_WIDTH + BUTTON_GAP,
+            space.cancel[0],
+            "两颗按钮之间的间距不是 BUTTON_GAP"
+        );
+        // 横向跟随：标签条、筛选标签、筛选框、列表同宽 = 客户区宽 − 两侧留白。
+        assert_eq!(space.list[2], space.width - MARGIN_X * 2);
+        assert_eq!(space.edit[2], space.list[2]);
+        assert_eq!(space.mode_tabs[2], space.list[2]);
+        // 空态那一组在行区里垂直居中。
+        let notice_center = space.notice_title[1] + dip(NOTICE_BLOCK, 96) / 2;
+        assert!(
+            (notice_center - (space.list[1] + space.list[3] / 2)).abs() <= 1,
+            "空态那一组没在行区里居中：{} vs {}",
+            notice_center,
+            space.list[1] + space.list[3] / 2
+        );
+    }
+
+    /// 一扇对话框的实测形态：客户区尺寸，以及每个控件在客户区里的矩形（都是物理像素）。
+    type DialogShape = ([i32; 2], Vec<(u16, [i32; 4])>);
+
+    /// 读一扇对话框的客户区尺寸与全部控件矩形（物理像素，父窗客户区坐标）。
+    /// 只有真建出来的窗口才能证明 `relayout` 写进去的数字确实落到了控件上。
+    fn dialog_measurements(dialog: HWND) -> Result<DialogShape> {
+        let ids: [u16; 10] = [
+            MODE_TABS,
+            FILTER_LABEL,
+            FILTER,
+            LIST,
+            NOTICE_TITLE,
+            CLEAR,
+            DETAIL_LABEL,
+            DETAIL_VALUE,
+            COUNT,
+            IDOK.0 as u16,
+        ];
+        let mut controls = Vec::new();
+        for id in ids {
+            // SAFETY: 控件号属于本测试创建的对话框；模板里没有的那块返回 Err，跳过。
+            let Ok(child) = (unsafe { GetDlgItem(Some(dialog), i32::from(id)) }) else {
+                continue;
+            };
+            // SAFETY: child 是本线程创建的对话框的子控件。
+            let Some(bounds) = child_bounds(child) else {
+                continue;
+            };
+            controls.push((id, bounds));
+        }
+        Ok((client_size(dialog), controls))
+    }
+
+    /// 建一扇隐藏的跳转框（双长名，因此带详情带），交调用方按尺寸逐项量控件。
+    fn with_hidden_jump_dialog<R>(
+        tag: &str,
+        body: impl FnOnce(HWND, &RefCell<State<'static>>) -> Result<R>,
+    ) -> Result<R> {
+        let built: Vec<ChoiceEntry> = [
+            "very-long-photograph-archive-export-2026-12-13-0001.png",
+            "very-long-photograph-archive-export-2026-12-13-0002.png",
+        ]
+        .iter()
+        .map(|name| ChoiceEntry {
+            main: (*name).to_owned(),
+            hint: None,
+            full: (*name).to_owned(),
+            current: false,
+        })
+        .collect();
+        // 窗口要在几档尺寸之间来回改，request / entries / state 都得活得比这一串断言久，
+        // 所以搬到堆上交给进程回收（测试夹具，量完即弃，不参与生产路径）。
+        let entries: &'static [ChoiceEntry] = Box::leak(built.into_boxed_slice());
+        let request: &'static ChoiceList<'static> = Box::leak(Box::new(ChoiceList {
+            title: "跳转到图片",
+            list_label: "图片",
+            entries,
+            initial: 0,
+            search: true,
+            empty: None,
+            count_template: PageKey::JumpTotal,
+        }));
+        let ruler = Ruler::new();
+        let detail = needs_detail_with_ruler(request.entries, &ruler, JUMP_WIDTH);
+        assert!(detail, "{tag}: 夹具本该触发详情带");
+        let design = ruler.design_rows(false);
+        let state: &'static RefCell<State<'static>> = Box::leak(Box::new(RefCell::new(
+            State::new_with_mode(HWND::default(), request, detail, false, true, None),
+        )));
+        let strings_mode = state.borrow().strings_mode;
+        let template = build_template_with_mode(
+            request,
+            strings_mode,
+            detail,
+            true,
+            design.height,
+            design.name_line,
+            &ruler,
+        );
+        // SAFETY: state 活在堆上、活到窗口销毁之后；owner 为空句柄，本用例不走 EndDialog，
+        // 只走下面的 DestroyWindow（它会经 WM_DESTROY 归还本模块自建的 GDI 对象）。
+        let dialog = unsafe {
+            template.create_hidden(Some(dialog_proc), LPARAM(state as *const _ as isize))
+        }?;
+        let result = body(dialog, state);
+        // SAFETY: 本测试线程创建并持有该隐藏对话框。
+        let _ = unsafe { DestroyWindow(dialog) };
+        result
+    }
+
+    /// 拉伸判据零：行区下限。绕过 `WM_GETMINMAXINFO` 的输入（程序化改尺寸、换 DPI 后
+    /// 最小值长过当前窗口）也必须让列表留在空态下限之上，且窗口长高时行区一格不少地跟着长。
+    #[test]
+    fn jump_list_body_keeps_the_notice_floor_when_the_window_is_crushed() {
+        let skeleton = Skeleton::new(true, true, true, TEST_HINT, 96);
+        let minimum = skeleton.min_client();
+        assert_eq!(
+            stretch_list_body(&skeleton, minimum),
+            skeleton.min_body(),
+            "最小客户区应当正好给到行区下限"
+        );
+        for crushed in [minimum[1] - 120, minimum[1] / 2, 0] {
+            assert_eq!(
+                stretch_list_body(&skeleton, [minimum[0], crushed]),
+                skeleton.min_body(),
+                "客户区高 {crushed} 时行区塌到下限以下，空态文案会落到窗口外"
+            );
+        }
+        assert_eq!(
+            stretch_list_body(&skeleton, [minimum[0], minimum[1] + 120]),
+            skeleton.min_body() + 120,
+            "窗口长高 120 DIP 时行区没吃满增量"
+        );
+    }
+
+    /// 拉伸判据一：**最小尺寸**下每个控件都必须在客户区里（顶边不越界、底边不裁掉、右沿不出框）。
+    #[test]
+    fn jump_dialog_fits_every_control_at_its_minimum_size() -> Result<()> {
+        let minimum = with_hidden_jump_dialog("min", |_dialog, state| {
+            let skeleton = Skeleton::runtime(&state.borrow());
+            Ok(skeleton.min_client())
+        })?;
+        with_hidden_jump_dialog("min-apply", |dialog, state| {
+            // 先缩到比最小还小，验证系统按 ptMinTrackSize 夹住；再用最小尺寸本身量一遍。
+            let _ = set_client_size(dialog, [minimum[0] / 2, minimum[1] / 2]);
+            let clamped = client_size(dialog);
+            assert!(
+                clamped[0] >= minimum[0] && clamped[1] >= minimum[1],
+                "缩到一半后客户区只有 {clamped:?}，最小尺寸没夹住（应为至少 {minimum:?}）"
+            );
+            let applied = set_client_size(dialog, minimum);
+            let (client, controls) = dialog_measurements(dialog)?;
+            assert!(!controls.is_empty(), "一个控件都没量到，隐藏对话框没建起来");
+            for (id, [x, y, width, height]) in &controls {
+                assert!(
+                    *x >= 0 && *y >= 0,
+                    "控件 {id} 跑到客户区左上角外面去了：{x},{y}"
+                );
+                assert!(
+                    *width > 0 && *height > 0,
+                    "控件 {id} 尺寸为 {width}x{height}，最小高度下被压没了"
+                );
+                assert!(
+                    x + width <= client[0],
+                    "控件 {id} 右沿 {} 越过客户区宽 {}",
+                    x + width,
+                    client[0]
+                );
+                assert!(
+                    y + height <= client[1],
+                    "控件 {id} 底边 {} 越过客户区高 {}（实际客户区 {client:?}，请求最小 {applied:?}）",
+                    y + height,
+                    client[1],
+                );
+            }
+            // 下限的牙：列表行区不得低于空态那一组要落进来的最小高度。
+            let list = controls
+                .iter()
+                .find(|(id, _)| *id == LIST)
+                .map(|(_, rect)| rect[3])
+                .expect("夹具里必须有列表控件");
+            let body_floor = Skeleton::runtime(&state.borrow()).min_body();
+            assert!(
+                list >= body_floor,
+                "最小尺寸下列表行区 {list} 低于空态下限 {body_floor}"
+            );
+            println!("probe: 跳转框最小客户区 {client:?}（请求 {minimum:?}），列表行区 {list}");
+            Ok(())
+        })
+    }
+
+    /// 拉伸判据二：拉到 1.5 倍与 2 倍后，**列表高度确实增加**、**底部锚点确实跟随**，
+    /// 而且每一档所有控件仍在客户区内。
+    #[test]
+    fn jump_dialog_list_and_bottom_anchor_follow_the_window_size() -> Result<()> {
+        let sizes = with_hidden_jump_dialog("stretch", |dialog, state| {
+            let base = client_size(dialog);
+            let mut got = Vec::new();
+            for factor in [1, 3, 4] {
+                // 1x、1.5x、2x（按 2/1、3/2、4/2 取整避免浮点）。
+                let want = [base[0] * factor / 2, base[1] * factor / 2];
+                // `set_client_size` 回的是系统真正落到的客户区（最小值会夹住），断言按它来。
+                let _ = set_client_size(dialog, want);
+                let (client, controls) = dialog_measurements(dialog)?;
+                assert!(
+                    client[0] >= min_client_width_of(&state.borrow())
+                        && client[1] >= min_client_height_of(&state.borrow()),
+                    "{factor}/2 倍档客户区 {client:?} 掉到最小尺寸以下"
+                );
+                for (id, rect) in &controls {
+                    let [x, y, width, height] = *rect;
+                    assert!(
+                        x >= 0
+                            && y >= 0
+                            && width > 0
+                            && height > 0
+                            && x + width <= client[0]
+                            && y + height <= client[1],
+                        "{factor}/2 倍档下控件 {id} 越出客户区：{rect:?} vs 客户区 {client:?}"
+                    );
+                }
+                let pick = |id: u16| {
+                    controls
+                        .iter()
+                        .find(|(found, _)| *found == id)
+                        .map(|(_, rect)| *rect)
+                        .expect("夹具里必须有这块控件")
+                };
+                got.push((
+                    client,
+                    pick(LIST),
+                    pick(IDOK.0 as u16),
+                    pick(COUNT),
+                    pick(FILTER),
+                ));
+            }
+            Ok(got)
+        })?;
+        assert_eq!(sizes.len(), 3);
+        let base_height = sizes[0].2[3];
+        for pair in [(1usize, 0usize), (2, 1)] {
+            let (grow, anchor) = (pair.0, pair.1);
+            let window_delta = sizes[grow].0[1] - sizes[anchor].0[1];
+            let list_delta = sizes[grow].1[3] - sizes[anchor].1[3];
+            assert!(
+                window_delta > 0,
+                "第 {grow} 档窗口高度没超过第 {anchor} 档：{:?} vs {:?}",
+                sizes[grow].0,
+                sizes[anchor].0
+            );
+            assert!(
+                list_delta >= window_delta - 2,
+                "窗口高了 {window_delta} 像素，列表只长了 {list_delta} —— 纵向增量没被列表吃掉"
+            );
+            assert!(
+                sizes[grow].2[1] > sizes[anchor].2[1],
+                "打开按钮 y 没随窗口高度下移：{} → {}",
+                sizes[anchor].2[1],
+                sizes[grow].2[1]
+            );
+            assert!(
+                sizes[grow].3[1] > sizes[anchor].3[1],
+                "计数行没跟着底部锚点走：{} → {}",
+                sizes[anchor].3[1],
+                sizes[grow].3[1]
+            );
+        }
+        // 横向跟随：筛选框宽度按客户区增量一起长。
+        let width_delta = sizes[2].0[0] - sizes[0].0[0];
+        assert!(
+            sizes[2].4[2] >= sizes[0].4[2] + width_delta - 2,
+            "客户区宽了 {width_delta}，筛选框只从 {} 长到 {}",
+            sizes[0].4[2],
+            sizes[2].4[2]
+        );
+        assert!(base_height > 0, "初始档位量到的列表高度为 0，重排根本没跑");
+        println!(
+            "probe: 三档客户区 {:?} / 列表高 {:?} / 打开按钮 y {:?} / 筛选框宽 {:?}",
+            sizes.iter().map(|s| s.0).collect::<Vec<_>>(),
+            sizes.iter().map(|s| s.1[3]).collect::<Vec<_>>(),
+            sizes.iter().map(|s| s.2[1]).collect::<Vec<_>>(),
+            sizes.iter().map(|s| s.4[2]).collect::<Vec<_>>(),
+        );
+        Ok(())
+    }
+
+    /// 最小尺寸的两个分量（供用例断言，不复用 `relayout` 之外的算法）。
+    fn min_client_width_of(state: &State<'_>) -> i32 {
+        Skeleton::runtime(state).min_client()[0]
+    }
+
+    /// 见 [`min_client_width_of`]。
+    fn min_client_height_of(state: &State<'_>) -> i32 {
+        Skeleton::runtime(state).min_client()[1]
     }
 
     /// 本轮判据二：「当前」标记与文件名同基线。两款字体 ascent 不同，同顶边不等于同基线，
@@ -5260,7 +6348,7 @@ mod tests {
             count_template: PageKey::JumpTotal,
         };
         let ruler = Ruler::new();
-        let detail = needs_detail_with_ruler(request.entries, &ruler);
+        let detail = needs_detail_with_ruler(request.entries, &ruler, DIALOG_WIDTH);
         assert!(detail);
         let design = ruler.design_rows(false);
         let state = RefCell::new(State::new(HWND::default(), &request, detail, false));
@@ -5398,7 +6486,7 @@ mod tests {
             count_template: PageKey::JumpTotal,
         };
         let ruler = Ruler::new();
-        let detail = needs_detail_with_ruler(request.entries, &ruler);
+        let detail = needs_detail_with_ruler(request.entries, &ruler, DIALOG_WIDTH);
         let design = ruler.design_rows(false);
         let state = RefCell::new(State::new(HWND::default(), &request, detail, false));
         let strings_mode = state.borrow().strings_mode;
@@ -5743,7 +6831,7 @@ mod tests {
         };
         ensure_tab_control_class();
         let ruler = Ruler::new();
-        let detail = needs_detail_with_ruler(request.entries, &ruler);
+        let detail = needs_detail_with_ruler(request.entries, &ruler, DIALOG_WIDTH);
         assert!(detail);
         let design = ruler.design_rows(false);
         let state = RefCell::new(State::new_with_mode(
