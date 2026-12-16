@@ -75,7 +75,20 @@ EVIDENCE = {
         "transparent_pixels=",
     ],
     "probe-streaming-memory": ["owned_row_bytes=4161536", "owned_row_bytes=12615680"],
-    "probe-wic-band-memory": ["full_frame_bytes=37748736", "peak_working_set="],
+    # 条带内存的判据是产品自报的条带字节数：1024 档 524,288 = 4,096×128，3072 档 1,572,864 =
+    # 12,288×128，两档行数同被 128 夹住，所以面积 9 倍只让条带涨 3 倍——钉死这两个数就是钉住
+    # "没有物化整帧"。peak_working_set= 仍留一条：它只证明采样脚本确实跑了、读数仍然可见，
+    # 但这个全进程指标首轮与后续轮差一个量级（台账 P5），门禁不再拿它的数值设门。
+    # 这一组的每条都带上了脚本里的单引号：EVIDENCE 只做子串匹配，不加引号时
+    # "owned_row_bytes=1572864" 会被那条更长的组合格式串顺带满足，删掉单独一条校验也不会红
+    # （守卫变异实测过：删掉后 50 条用例照样 OK）。带引号才是"一条模式 = 一条 Require-Pattern"。
+    "probe-wic-band-memory": [
+        "'full_frame_bytes=37748736'",
+        "'owned_row_bytes=524288'",
+        "'owned_row_bytes=1572864'",
+        "'edge=1024 full_frame_bytes=4194304 owned_row_bytes=524288 peak_working_set=\\d+'",
+        "'peak_working_set='",
+    ],
     # 只钉与 DPI/系统字体无关的两件事实：四档都量到全部 10 个控件，且列表高度逐档递增。
     "probe-jump-resize": ["控件数=10", "列表=", "计数行 y="],
 }
@@ -135,6 +148,23 @@ class GateContractTests(unittest.TestCase):
                     blocks[step],
                     f"{step} 没有核对打印字段 {pattern!r}；该步退化成\"跑过就算\"",
                 )
+
+    def test_band_memory_step_gates_self_reported_bytes_not_process_peak(self):
+        # 台账 P5：`peak_working_set` 是子进程的**全进程**指标，同一份代码连跑六轮，首轮 3072 档能
+        # 读到 25,169,920、后续轮读到 13,807,616（红轮自报的 owned_row_bytes 与绿轮逐字节相同），
+        # 拿它设门就是一条随机变红的判据。所以这一步的判据必须落在自报字节数上，峰值只许打印。
+        block = self._blocks()["probe-wic-band-memory"]
+        self.assertIn(
+            "Require-Pattern $bandMemory 'owned_row_bytes=1572864' 2",
+            block,
+            "probe-wic-band-memory 没有按最小次数核对 3072 档自报条带字节，判据退化",
+        )
+        for forbidden in ("$peaks", "Measure-Object -Maximum", "[int64]$_.Groups"):
+            self.assertNotIn(
+                forbidden,
+                block,
+                f"probe-wic-band-memory 又把进程峰值抽成数值拿来设门（{forbidden}）；它只能作为信息打印",
+            )
 
     def test_host_side_effect_probes_stay_out_of_the_gate(self):
         # 负责人定的常驻禁区：剪贴板与回收箱探针既不进门禁也不在门禁脚本里被引用。
