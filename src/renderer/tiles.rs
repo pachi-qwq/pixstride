@@ -673,6 +673,13 @@ impl Tiles {
             .is_some_and(|s| !s.pieces.is_empty() && s.pieces.iter().all(|p| s.resident(p.id)))
     }
 
+    /// 探针专用：正式瓦片场景是否已经接管。构建期粗览与建完之后都算 `active()`，
+    /// 渐进预览取证必须能把"还在构建"与"已经 Ready"分开，否则毫秒数没有意义。
+    #[cfg(test)]
+    pub(super) fn scene_ready(&self) -> bool {
+        self.scene.is_some()
+    }
+
     pub(super) fn pump(
         &mut self,
         device: &ID3D11Device,

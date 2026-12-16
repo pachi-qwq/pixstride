@@ -19,6 +19,10 @@ mod orientation_tests;
 #[path = "view_tests.rs"]
 mod view_tests;
 
+#[cfg(test)]
+#[path = "preview_evidence_tests.rs"]
+mod preview_evidence_tests;
+
 use std::{
     collections::{HashMap, VecDeque},
     sync::Arc,
