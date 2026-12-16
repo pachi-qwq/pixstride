@@ -1194,21 +1194,40 @@ pub(crate) mod tests {
     use super::*;
     use std::io::Write;
 
+    /// 大图表语的仓库外根目录：与 `image::gif_tests::Directory` 同一套独占申请口径。
+    /// 墙钟只以 100ns 前进，只靠「进程号 + 时间」会让并发用例拿到同一个根目录，
+    /// 共用 `tiles` 根之后一条用例的清理会直接打到另一条正在用的缓存上。
     pub(crate) fn root(name: &str) -> std::path::PathBuf {
         let base = std::env::var_os("PIXSTRIDE_TEST_ROOT")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
-        let p = base.join(format!(
-            "stage-c-{name}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&p).unwrap();
-        p
+        std::fs::create_dir_all(&base).unwrap();
+        for _ in 0..ROOT_RETRY_BUDGET {
+            let seq = NEXT_ROOT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let p = base.join(format!(
+                "stage-c-{name}-{}-{}-{seq}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            match std::fs::create_dir(&p) {
+                Ok(()) => return p,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("无法为测试创建独占根目录 {p:?}：{error}"),
+            }
+        }
+        panic!(
+            "测试根目录连续 {ROOT_RETRY_BUDGET} 次独占创建都撞到已存在路径：{}",
+            base.display()
+        )
     }
+
+    /// 独占创建的重试预算，与 `image::gif_tests::NEXT_FIXTURE_RETRY_BUDGET` 同口径。
+    const ROOT_RETRY_BUDGET: u32 = 64;
+    /// 本进程内单调递增的夹具序号，保证同一时钟 tick 里的并发申请也各得其所。
+    static NEXT_ROOT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     pub(crate) fn generate(path: &Path, width: u32, height: u32) -> Result<()> {
         let mut e = png::Encoder::new(std::io::BufWriter::new(File::create(path)?), width, height);
@@ -1523,6 +1542,39 @@ pub(crate) mod tests {
             first_bad.unwrap_or_default()
         );
         Ok(worst as usize)
+    }
+
+    /// `root()` 的独占性守卫：并发申请的根目录必须两两不同。共用根目录的用例会共用同一个
+    /// `tiles` 缓存根，一条用例的清理就会打到另一条正在使用的缓存上（与
+    /// `image::gif_tests::fixture_directories_stay_isolated_under_concurrent_requests` 同一条防线）。
+    #[test]
+    fn test_roots_stay_isolated_under_concurrent_requests() {
+        const THREADS: usize = 16;
+        const PER_THREAD: usize = 4;
+        let gate = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+        let mut workers = Vec::with_capacity(THREADS);
+        for _ in 0..THREADS {
+            let gate = std::sync::Arc::clone(&gate);
+            workers.push(std::thread::spawn(move || {
+                gate.wait();
+                (0..PER_THREAD)
+                    .map(|_| root("isolation"))
+                    .collect::<Vec<std::path::PathBuf>>()
+            }));
+        }
+        let mut roots = Vec::with_capacity(THREADS * PER_THREAD);
+        for worker in workers {
+            roots.extend(worker.join().expect("夹具线程异常退出"));
+        }
+        let distinct = roots.iter().collect::<std::collections::HashSet<_>>().len();
+        assert_eq!(
+            distinct,
+            roots.len(),
+            "{THREADS} 线程 × {PER_THREAD} 次并发申请只拿到 {distinct} 条不同根目录"
+        );
+        for path in &roots {
+            let _ = std::fs::remove_dir_all(path);
+        }
     }
 
     #[test]
