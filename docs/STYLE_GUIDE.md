@@ -175,5 +175,5 @@ The rewrite separates the action, soft target, and fallback without implying a m
 - Have private paths, credentials, local logs, and unapproved media been removed?
 - Do links, Markdown, pair metadata, and tooling checks pass? Has a person reviewed warnings and prose?
 
-See [writing sources and license review](en/writing-sources.md) for adopted principles and exceptions.
+See the [overview](en/overview.md) for project status and scope.
 Automatic checks catch specific defects; they do not certify readability or factual correctness.

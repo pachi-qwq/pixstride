@@ -1,0 +1,74 @@
+[English](../en/building.md) | [简体中文](building.md)
+
+<!-- doc-id: building; revision: 1; status: active -->
+
+# 构建与测试
+
+## 前置条件
+
+- Windows 10 或 11，x64。
+- Rust Stable 1.85 或更高。用 `rustup toolchain install stable` 安装。
+- `x86_64-pc-windows-msvc` 目标。
+- Python 3.11 或更高（仅文档检查需要）。
+
+## 构建
+
+```sh
+cargo build --release --locked
+```
+
+产物在 `target/release/pixstride.exe`。
+
+## 跑默认测试套件
+
+```sh
+cargo test --locked
+```
+
+默认套件跑单元测试和进程内集成测试。写作时报告 492 passed、0 failed、67 ignored。
+被忽略的用例是需要真实 D3D11 设备和 `--release` 构建的 GPU 探针。
+
+## 跑 PR 门禁
+
+门禁脚本 `scripts/verify_pr.ps1` 跑 23 步：静态检查、单元测试、文档检查、release 构建、
+17 个命名 GPU 探针。每个探针步骤要求至少执行一个用例。`cargo test` 在名字过滤器匹配
+零用例时仍退出 0，所以门禁脚本自己检查 `running 1 test` 行。
+
+```powershell
+pwsh -File scripts/verify_pr.ps1
+```
+
+探针步骤需要一个仓库外的测试夹具目录。设置 `PIXSTRIDE_TEST_ROOT` 环境变量，或让脚本
+在仓库的 `..\..\logs\pixstride-verify` 下自动创建。
+
+17 个命名探针：
+
+| 步骤名 | 证明什么 |
+|---|---|
+| `probe-a1-recovery` | 瓦片缓存热路径 p50 低于 1000 us |
+| `probe-a1-unattended-viewer` | 查看器跨会话的缓存命中序列 |
+| `probe-tile-gpu-readback` | 瓦片像素到达 GPU 纹理 |
+| `probe-checker-background-gpu-pixels` | 棋盘背景像素数、平移缩放不变性、缩放锚点 |
+| `probe-view-transform-gpu-pixels` | ViewTransform 输出与 GPU 回读一致 |
+| `probe-fullscreen-gpu-pixels` | 全屏渲染产出正确像素 |
+| `probe-fullscreen-viewer` | 全屏查看器窗口生命周期 |
+| `probe-tile-rotation-gpu-readback` | 90 度瓦片旋转在 shader 中交换 UV 轴 |
+| `probe-tile-jpeg-gpu-readback` | 大 JPEG 瓦片在四档质量下逐像素一致 |
+| `probe-tile-exif-gpu-readback` | 全部 8 种 EXIF 方向产出正确瓦片，32 种配置 |
+| `probe-webp-gpu-frames` | WebP 动画帧到达 GPU，像素正确 |
+| `probe-webp-animation-memory` | WebP 动画 credit 与队列上限 |
+| `probe-apng-animation-memory` | APNG 动画 credit 上限与 DISPOSE_OP_PREVIOUS 恢复快照开销 |
+| `probe-apng-gpu-frames` | APNG 帧到达 GPU，像素与 alpha 正确 |
+| `probe-streaming-memory` | 行流式内存用 `owned_row_bytes`，不用进程工作集 |
+| `probe-wic-band-memory` | WIC 条带路径占用低于整幅的一半 |
+| `probe-jump-resize` | 跳转对话框控件在四档缩放下保持在客户区内 |
+
+## 文档检查
+
+```sh
+python -B scripts/check_docs.py
+python -B -m unittest discover -s scripts/tests
+```
+
+第一条命令校验 UTF-8 无 BOM、LF 行尾、末尾换行、标题结构、链接目标和文档对目录。
+第二条测试检查器自身。

@@ -6,7 +6,7 @@
    成功退出，于是那两步长期"零用例 PASS"（台账 P08-B 与 P4 第 86 行都记过这个形状）。
    今天加的六步也一样：把探针名改错、把 `-RequireTested` 删掉、或者把证据校验整段拿掉，
    门禁自己照样能打 19/19，所以必须由一个不跑门禁的测试来钉。
-2. 双语门禁契约写在 `docs/{en,zh-CN}/development.md` 里。文档与脚本各改各的没人会发现，
+2. 双语门禁契约写在 `docs/{en,zh-CN}/verification.md` 里。文档与脚本各改各的没人会发现，
    所以这里按步骤名双向对齐一次。
 
 这个测试**不运行门禁**，只读脚本与文档。
@@ -19,8 +19,9 @@ import unittest
 REPO = Path(__file__).resolve().parents[2]
 GATE = REPO / "scripts" / "verify_pr.ps1"
 FOCUS_WRAPPER = REPO / "scripts" / "gate_nofocus.ps1"
-DOC_EN = REPO / "docs" / "en" / "development.md"
-DOC_ZH = REPO / "docs" / "zh-CN" / "development.md"
+# 文档重写后门禁契约落在 verification 篇（按产品能力分篇，不再按开发阶段分篇）。
+DOC_EN = REPO / "docs" / "en" / "verification.md"
+DOC_ZH = REPO / "docs" / "zh-CN" / "verification.md"
 
 # 步骤清单就是契约本身。增删步骤必须同时改这里、两份文档与 document-pairs.json 的 revision；
 # 任何一处漏改，下面的用例都会红，而不是留下"门禁还是绿的但没人验方向"这种状态。
@@ -107,11 +108,14 @@ class GateContractTests(unittest.TestCase):
         count = len(STEPS)
         for path in (DOC_EN, DOC_ZH):
             body = path.read_text(encoding="utf-8")
-            self.assertRegex(
-                body,
-                rf"(?i)(gate has {count} steps|门禁共 {count} 步)",
-                f"{path.name} 没写门禁现在是 {count} 步",
-            )
+            # 只钉「数字与契约一致」，不钉措辞：文档可以写 runs / has / in sequence，
+            # 但步数变了而文档没跟上，这里必须红。
+            # 用 .{0,60} 而不是 [^.]，因为句子中间会出现 `verify_pr.ps1` 这种带句点的文件名。
+            if path == DOC_EN:
+                pattern = rf"(?is)gate.{{0,60}}\b(?:has|runs|contains)\b {count} steps"
+            else:
+                pattern = rf"门禁.{{0,60}}(?:共|跑|包含) {count} 步"
+            self.assertRegex(body, pattern, f"{path.name} 没写门禁现在是 {count} 步")
 
     def test_every_step_name_is_named_in_both_documents(self):
         en = DOC_EN.read_text(encoding="utf-8")

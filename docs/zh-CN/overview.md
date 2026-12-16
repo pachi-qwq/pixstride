@@ -1,0 +1,49 @@
+[English](../en/overview.md) | [简体中文](overview.md)
+
+<!-- doc-id: overview; revision: 1; status: active -->
+
+# 概述
+
+Pixstride 是一个用 Rust 编写的 Windows 原生图片查看器，目标平台为 Windows 10 和 11 x64。
+项目优先保证启动快、大图解码时输入跟手、资源占用有上限。
+
+技术栈为 Rust Stable（edition 2024，最低 rust 1.85）、通过 `windows-rs` 0.62 调用 Win32、
+Direct3D 11、DXGI Flip Model 交换链。没有 Electron，没有 WebView，没有跨平台抽象层。
+
+## 当前版本能做什么
+
+`main` 上已合并的代码提供：
+
+- Win32 原生 UI，D3D11 硬件渲染。
+- JPEG、PNG、BMP 浏览：后台 WIC 解码、目录导航、CPU 与 GPU 缓存、相邻文件预载。
+- 大图行流式解码：PNG、JPEG、TIFF 超过 WIC 单帧上限时启用。磁盘瓦片金字塔存储已解码区域，
+  视口从金字塔中取瓦片渲染，支持缩放与平移。
+- GIF 解码与播放：自动播放、`Space` 暂停/恢复、`.` / `,` 逐帧步进。
+- 动图 WebP 播放，走同一套有上限的动画管线。
+- APNG 解码与播放。
+- 静态 WebP、ICO、TIFF 走有上限的 WIC 路径。
+- 瓦片路径的 EXIF 方向校正。
+- 鼠标指针锚点的滚轮缩放、左键拖拽平移、Fit / 100% 视图模式，普通图片、GIF 帧、瓦片共用。
+- F11 进入无边框全屏，Esc 退出。
+- 双页漫画阅读与边缘翻页。
+- 跳转到图片对话框，可选集成 Everything 搜索。
+- Per Monitor V2 每显示器 DPI 感知。
+
+## 当前版本做不到的事
+
+以下缺口已查明，未验证。本文档集不包含它们的计划。
+
+- 设备丢失（Device Lost）后没有重建通路。
+- AVIF、HEIC、HEIF 在浏览器中可见但不能解码。
+- 部分 PNG、JPEG、TIFF 编码与 ICC 或 HDR 配置不支持。
+- 动图 WebP 与 APNG 播放未通过人工目检。
+- 跨程序 Ctrl+V 粘贴未通过人工验收。
+- 冷热启动延迟没有对照实测。
+- Input-to-Photon 延迟未测。
+- 长时间稳定性未测。
+- PresentMon 实抓与 WPA 分析未做。
+- 除开发机 168 DPI 之外的显示器与缩放档位未覆盖。
+
+## 项目状态
+
+没有公开发布。许可证为 MIT OR Apache-2.0。版本 0.1.0。
