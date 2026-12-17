@@ -1495,54 +1495,99 @@ pub(crate) struct PurgeReport {
     pub(crate) retained_bytes: u64,
 }
 
-/// 每 GiB 的字节数。只用于把报错里的字节数换算成用户读得懂的量级。
+/// 每 GiB 的字节数。**只在测试里用**：把注入的可用空间写成「1234 GiB」这种好核对的数。
+///
+/// 生产路径上不再需要它——字节数换算成 GiB 是文案层的事（`page_text::gib_value`），
+/// 本模块只交出原始字节数。让换算留在缓存层的话，中英文两侧就得各自再写一遍格式化。
+#[cfg(test)]
 const GIB: u64 = 1024 * 1024 * 1024;
 
-/// 介质类型在报错文案里的说法。**未知必须说未知**，不许含糊成固态：
-/// 用户照着「固态」去挪缓存，结果挪到一块机械盘上，开图会更慢而不是更快。
-fn media_word(media: super::volume::MediaKind) -> &'static str {
-    match media {
-        super::volume::MediaKind::SolidState => "固态",
-        super::volume::MediaKind::Rotational => "机械",
-        super::volume::MediaKind::Unknown => "介质类型未知",
+/// 建议改到哪块盘。只留界面真正要用的三样，`volume::Ranked` 里那些排序理由码
+/// 不外泄：调用方要的是「落哪儿」，不是「为什么别的盘没被选上」。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct VolumeSuggestion {
+    /// 盘符（大写，如 `'E'`）。
+    pub(crate) letter: char,
+    /// 介质类型。**`Unknown` 必须如实说未知**，不许含糊成固态：
+    /// 用户照着「固态」去挪缓存，结果挪到一块机械盘上，开图会更慢而不是更快。
+    pub(crate) media: super::volume::MediaKind,
+    /// 该卷可用空间；探不到为 `None`，界面说「容量未知」，不编一个数字。
+    pub(crate) free_bytes: Option<u64>,
+}
+
+/// 一次「缓存超过上限、拒绝构建」的**结构化事实**。
+///
+/// 为什么要有这个结构，而不是继续只给一条字符串：这条事实有两个消费者，
+/// 一个要**句子**（暗房失败卡、日志），一个要**数字**（首开对话框的三个动作——
+/// 「按推荐建立」得知道该把本次上限提到多少，「打开设置」得知道建议哪块盘）。
+/// 只给句子的话，对话框那边就得反过来 parse 一段人类文案，而那件事注定做不牢：
+/// 文案一改、语言一切，parse 就崩。所以这里交出的是字段，句子由 `page_text`
+/// 按当前语言现场拼（见 [`std::fmt::Display`] 的实现）。
+///
+/// 本模块**不写任何一个要显示给用户的字**：语言归 `page_text`，
+/// 键名选择也在那边按这些字段决定。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OverBudget {
+    /// 这张图的缓存实际需要多少字节（层 0 像素 + 金字塔 + 索引）。
+    pub(crate) needed_bytes: u64,
+    /// 本次构建生效的磁盘上限（字节）。
+    pub(crate) limit_bytes: u64,
+    /// 缓存根目录（已 canonicalize）。
+    pub(crate) cache_dir: PathBuf,
+    /// 缓存目录所在卷的可用空间；读不出来为 `None`，此时 `free_space_error` 带原因。
+    /// 与 `None` 且不报错是两件事，所以两格分开：读不出来不该被当成「剩 0 B」。
+    pub(crate) volume_free_bytes: Option<u64>,
+    /// `volume_free_bytes` 为 `None` 时的失败原因（`{:#}` 形式的错误链）。
+    pub(crate) free_space_error: Option<String>,
+    /// 建议改到哪块盘；本机没有装得下它的固定盘时为 `None`。
+    pub(crate) suggestion: Option<VolumeSuggestion>,
+}
+
+impl std::fmt::Display for OverBudget {
+    /// 人类可读的那一段。**在渲染这一刻**按当前语言取键，不在拒绝构建那一刻定死：
+    /// 用户可能在构建失败与看到失败卡之间切了语言。
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&crate::page_text::over_budget_text(self))
     }
 }
 
-/// 超限报错的后半句：当前卷还剩多少、哪块盘装得下、去哪儿改。
+impl std::error::Error for OverBudget {}
+
+/// 拒绝构建时把超限这件事读成结构化事实。
 ///
-/// 探测本身失败时如实说「探不到」，不编一个建议——编出来的建议会把用户
+/// 卷探测只跑一次：`recommend` 要对每个盘符发 IOCTL，重复调用既慢，
+/// 又可能在两次之间读到不一致的数。
+///
+/// 探测本身失败时如实留 `None`，不编一个建议——编出来的建议会把用户
 /// 引到一块其实装不下的盘上，那比没有建议更糟。
-fn over_budget_hint(root: &Path, needed: u64, available: &impl Fn(&Path) -> Result<u64>) -> String {
-    let here = match available(root) {
-        Ok(free) => format!(
-            "缓存目录 {} 所在卷还剩 {:.1} GiB。",
-            root.display(),
-            free as f64 / GIB as f64
-        ),
-        Err(error) => format!(
-            "缓存目录 {} 的可用空间读不出来（{error:#}）。",
-            root.display()
-        ),
+fn over_budget_facts(
+    root: &Path,
+    needed: u64,
+    limit_bytes: u64,
+    available: &impl Fn(&Path) -> Result<u64>,
+) -> OverBudget {
+    let (volume_free_bytes, free_space_error) = match available(root) {
+        Ok(free) => (Some(free), None),
+        Err(error) => (None, Some(format!("{error:#}"))),
     };
-    // 只探一次：卷探测要对每个盘符发 IOCTL，重复调用既慢又可能在两次之间读到不一致的数。
     let recommendation = super::volume::recommend(needed);
-    let suggestion = match recommendation
+    let suggestion = recommendation
         .ranked
         .iter()
         .find(|entry| Some(entry.letter) == recommendation.best)
-    {
-        Some(entry) => format!(
-            "建议改到 {} 盘（{}，可用 {}）。",
-            entry.letter,
-            media_word(entry.media),
-            entry.free_bytes.map_or_else(
-                || "容量未知".to_owned(),
-                |free| format!("{:.1} GiB", free as f64 / GIB as f64)
-            )
-        ),
-        None => "本机没有探到装得下它的固定盘。".to_owned(),
-    };
-    format!("{here}{suggestion}可在「设置 → 大图缓存」里提高上限（最高 10 GiB）或换一个缓存位置。")
+        .map(|entry| VolumeSuggestion {
+            letter: entry.letter,
+            media: entry.media,
+            free_bytes: entry.free_bytes,
+        });
+    OverBudget {
+        needed_bytes: needed,
+        limit_bytes,
+        cache_dir: root.to_path_buf(),
+        volume_free_bytes,
+        free_space_error,
+        suggestion,
+    }
 }
 
 /// 读取缓存根目录的当前占用。目录还不存在时按空缓存算，**不报错**：
@@ -1801,15 +1846,16 @@ fn build_reporting(
         // 第一反应就是「程序坏了」（负责人自测时的原话是「坏了」）——而真实原因是
         // 一条他自己在「设置 → 大图缓存」里就能改的配置。
         //
-        // 顺带把卷探测的建议一并给出：既然已经知道要多少字节，就该顺手告诉用户
-        // 哪块盘装得下，而不是让他自己去猜该把缓存挪到哪儿。
-        anyhow::bail!(
-            "这张图的缓存需要 {needed} 字节（约 {:.1} GiB），超过当前上限 {} 字节（{} GiB）。{}",
-            needed as f64 / GIB as f64,
+        // 交出去的是 `OverBudget` 这个**错误类型本身**，不是一条拼好的字符串：
+        // 上层用 `downcast_ref::<OverBudget>()` 就能拿到全部字段去开首开对话框，
+        // 而 `format!("{e:#}")` 仍然给出人类可读的那一段（暗房失败卡与日志用它）。
+        // 两条路同源，不存在「对话框读到的数字和卡片上的句子对不上」。
+        return Err(anyhow::Error::new(over_budget_facts(
+            &root,
+            needed,
             budget.disk_bytes,
-            budget.disk_bytes / GIB,
-            over_budget_hint(&root, needed, &available)
-        );
+            &available,
+        )));
     }
     clean_for_build(&root, &target, needed, budget.disk_bytes, &valid)?;
     ensure!(
