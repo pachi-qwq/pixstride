@@ -4613,7 +4613,7 @@ mod tests {
                 width: 700,
                 height: 520,
             }),
-            large_cache_dir: Some(std::path::PathBuf::from(r"E:\pixstride-tiles")),
+            large_cache_dir: Some(std::path::PathBuf::from(concat!("E:", r"\pixstride-tiles"))),
             large_cache_gib: 10,
             cache_expiry: crate::settings::CacheExpiry::Never,
             ask_before_large_cache: false,

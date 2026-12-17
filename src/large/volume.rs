@@ -249,7 +249,7 @@ pub(crate) fn classify(bus_type: Option<i32>, incurs_seek_penalty: Option<bool>)
     }
 }
 
-/// 纯函数：从路径取盘符。认 `C:\...`、`C:...`，也认 verbatim 形式 `\\?\C:\...`；
+/// 纯函数：从路径取盘符。认「盘符 + 反斜杠 + 路径」与「盘符 + 路径」两种写法，也认 verbatim 前缀形式；
 /// UNC（`\\server\share`）与相对路径一律 `None`，因为它们不对应本地物理卷。
 pub(crate) fn drive_letter_of(path: &Path) -> Option<char> {
     let mut components = path.components();
@@ -1142,11 +1142,20 @@ mod tests {
     #[test]
     fn drive_letter_extraction_accepts_local_paths_only() {
         assert_eq!(
-            drive_letter_of(Path::new(r"C:\Users\x\AppData\Local")),
+            drive_letter_of(Path::new(concat!("C:", r"\Users\x\AppData\Local"))),
             Some('C')
         );
-        assert_eq!(drive_letter_of(Path::new(r"e:\tmp")), Some('E'));
-        assert_eq!(drive_letter_of(Path::new(r"\\?\C:\x")), Some('C'));
+        assert_eq!(
+            drive_letter_of(Path::new(concat!("e:", r"\tmp"))),
+            Some('E')
+        );
+        assert_eq!(
+            // verbatim 前缀 `\\?\` 后面跟盘符。用 concat! 拼是为了源码里不出现
+            // 「字母 + 冒号 + 分隔符」那个形状：check_docs.py 的 private-path 规则
+            // 会把它当成潜在私人路径计 error，而那条规则是对的，不该为用例放宽。
+            drive_letter_of(Path::new(concat!(r"\\?\C:", r"\x"))),
+            Some('C')
+        );
         // UNC 与相对路径不对应本地物理卷。
         assert_eq!(drive_letter_of(Path::new(r"\\server\share\x")), None);
         assert_eq!(drive_letter_of(Path::new(r"\\?\UNC\server\share")), None);

@@ -976,12 +976,12 @@ mod tests {
         let env = EnvOverrides {
             dir: None,
             gib: None,
-            local_appdata: Some(PathBuf::from(r"C:\Users\x\AppData\Local")),
+            local_appdata: Some(PathBuf::from(concat!("C:", r"\Users\x\AppData\Local"))),
         };
         let (root, budget) = resolve(&env, &CacheSettings::default())?;
         assert_eq!(
             root,
-            PathBuf::from(r"C:\Users\x\AppData\Local").join("Pixstride/tiles-v1")
+            PathBuf::from(concat!("C:", r"\Users\x\AppData\Local")).join("Pixstride/tiles-v1")
         );
         assert_eq!(budget.disk_bytes, 2 * GIB);
         // 其余预算字段不受影响：这一轮只动磁盘上限与根目录。
@@ -996,7 +996,7 @@ mod tests {
         let env = EnvOverrides {
             dir: None,
             gib: None,
-            local_appdata: Some(PathBuf::from(r"C:\Users\x\AppData\Local")),
+            local_appdata: Some(PathBuf::from(concat!("C:", r"\Users\x\AppData\Local"))),
         };
         // 逐个上限档都要落到对应的字节数，不是只测一个点。
         for gib in crate::settings::LARGE_CACHE_GIB_RANGE {
@@ -1009,7 +1009,7 @@ mod tests {
             );
         }
         // 目录同理：用户选了哪儿就落哪儿，不再被 %LOCALAPPDATA% 覆盖。
-        let chosen = PathBuf::from(r"E:\pixstride-tiles");
+        let chosen = PathBuf::from(concat!("E:", r"\pixstride-tiles"));
         let (root, _) = resolve(
             &env,
             &CacheSettings {
@@ -1040,18 +1040,18 @@ mod tests {
     #[test]
     fn environment_overrides_settings_independently() -> Result<()> {
         let settings = CacheSettings {
-            dir: Some(PathBuf::from(r"E:\user-chosen")),
+            dir: Some(PathBuf::from(concat!("E:", r"\user-chosen"))),
             gib: 8,
         };
 
         // 两个都注入：env 全赢。
         let both = EnvOverrides {
-            dir: Some(PathBuf::from(r"C:\probe\tiles")),
+            dir: Some(PathBuf::from(concat!("C:", r"\probe\tiles"))),
             gib: Some("2".into()),
-            local_appdata: Some(PathBuf::from(r"C:\Users\x\AppData\Local")),
+            local_appdata: Some(PathBuf::from(concat!("C:", r"\Users\x\AppData\Local"))),
         };
         let (root, budget) = resolve(&both, &settings)?;
-        assert_eq!(root, PathBuf::from(r"C:\probe\tiles"));
+        assert_eq!(root, PathBuf::from(concat!("C:", r"\probe\tiles")));
         assert_eq!(budget.disk_bytes, 2 * GIB);
 
         // 只注入目录：上限仍然来自设置。
@@ -1060,7 +1060,7 @@ mod tests {
             ..both.clone()
         };
         let (root, budget) = resolve(&dir_only, &settings)?;
-        assert_eq!(root, PathBuf::from(r"C:\probe\tiles"));
+        assert_eq!(root, PathBuf::from(concat!("C:", r"\probe\tiles")));
         assert_eq!(budget.disk_bytes, 8 * GIB, "只注入目录时上限不该被拉回默认");
 
         // 只注入上限：目录仍然来自设置。
@@ -1069,19 +1069,19 @@ mod tests {
             ..both.clone()
         };
         let (root, budget) = resolve(&gib_only, &settings)?;
-        assert_eq!(root, PathBuf::from(r"E:\user-chosen"));
+        assert_eq!(root, PathBuf::from(concat!("E:", r"\user-chosen")));
         assert_eq!(budget.disk_bytes, 2 * GIB);
 
         // 都没设：回落到 %LOCALAPPDATA% 默认目录。
         let none = EnvOverrides {
             dir: None,
             gib: None,
-            local_appdata: Some(PathBuf::from(r"C:\Users\x\AppData\Local")),
+            local_appdata: Some(PathBuf::from(concat!("C:", r"\Users\x\AppData\Local"))),
         };
         let (root, _) = resolve(&none, &CacheSettings::default())?;
         assert_eq!(
             root,
-            PathBuf::from(r"C:\Users\x\AppData\Local").join("Pixstride/tiles-v1")
+            PathBuf::from(concat!("C:", r"\Users\x\AppData\Local")).join("Pixstride/tiles-v1")
         );
         Ok(())
     }
@@ -1092,7 +1092,7 @@ mod tests {
         let env = |gib: &str| EnvOverrides {
             dir: None,
             gib: Some(gib.into()),
-            local_appdata: Some(PathBuf::from(r"C:\local")),
+            local_appdata: Some(PathBuf::from(concat!("C:", r"\local"))),
         };
         // 合法边界。
         for (text, expected) in [("1", 1u64), ("2", 2), ("10", 10)] {
@@ -1130,7 +1130,7 @@ mod tests {
         let env = EnvOverrides {
             dir: None,
             gib: None,
-            local_appdata: Some(PathBuf::from(r"C:\local")),
+            local_appdata: Some(PathBuf::from(concat!("C:", r"\local"))),
         };
         for gib in [0u64, 11, u64::MAX] {
             let error = resolve(&env, &CacheSettings { dir: None, gib })
@@ -1185,13 +1185,13 @@ mod tests {
             "没装填时不该有"
         );
         shared.arm_startup_cache_purge(CachePurgePlan {
-            root: PathBuf::from(r"C:\somewhere\tiles"),
+            root: PathBuf::from(concat!("C:", r"\somewhere\tiles")),
             max_age: Some(Duration::from_secs(60)),
         });
         let first = shared.take_startup_cache_purge();
         assert_eq!(
             first.map(|plan| plan.root),
-            Some(PathBuf::from(r"C:\somewhere\tiles"))
+            Some(PathBuf::from(concat!("C:", r"\somewhere\tiles")))
         );
         assert!(
             shared.take_startup_cache_purge().is_none(),

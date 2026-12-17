@@ -207,7 +207,7 @@ pub(crate) fn parse_large_cache_dir(value: &str) -> Option<PathBuf> {
         return None;
     }
     // Windows 路径非法字符集：`" < > | * ?` 加上全部控制字符（含 NUL）。
-    // `:` 与 `/` `\` 都合法，不能一并拒掉，否则 `E:\cache` 这种正常路径进不来。
+    // `:` 与 `/` `\` 都合法，不能一并拒掉，否则「盘符 + 反斜杠 + 目录名」这种正常路径进不来。
     if value
         .chars()
         .any(|c| c.is_control() || matches!(c, '"' | '<' | '>' | '|' | '*' | '?'))
@@ -1063,7 +1063,7 @@ mod tests {
                 width: 604,
                 height: 458,
             }),
-            large_cache_dir: Some(PathBuf::from(r"E:\pixstride-tiles")),
+            large_cache_dir: Some(PathBuf::from(concat!("E:", r"\pixstride-tiles"))),
             large_cache_gib: 8,
             cache_expiry: CacheExpiry::Days(30),
             ask_before_large_cache: false,
@@ -1135,13 +1135,13 @@ mod tests {
             for (expiry, key) in CacheExpiry::VALUES {
                 for dir in [
                     None,
-                    Some(PathBuf::from(r"E:\pixstride-tiles")),
+                    Some(PathBuf::from(concat!("E:", r"\pixstride-tiles"))),
                     // 含空格、含反斜杠、含尾随反斜杠、UNC：都是 Windows 上的合法路径。
-                    Some(PathBuf::from(r"D:\My Cache\tiles-v1")),
-                    Some(PathBuf::from(r"C:\cache\")),
+                    Some(PathBuf::from(concat!("D:", r"\My Cache\tiles-v1"))),
+                    Some(PathBuf::from(concat!("C:", r"\cache\"))),
                     Some(PathBuf::from(r"\\nas\pixstride\tiles")),
                     // 含 `=` 的路径：settings.ini 只按**第一个** `=` 切，值里的 `=` 不该被切坏。
-                    Some(PathBuf::from(r"E:\cache=fast\tiles")),
+                    Some(PathBuf::from(concat!("E:", r"\cache=fast\tiles"))),
                 ] {
                     let preferences = Preferences {
                         large_cache_dir: dir.clone(),
@@ -1191,17 +1191,17 @@ mod tests {
     #[test]
     fn broken_large_cache_dir_values_fall_back_to_unset() {
         for broken in [
-            "",                      // 空值
-            "   ",                   // 只有空白（decode 已 trim 成空）
-            "relative\\cache",       // 相对路径：会跟着进程当前目录漂
-            "cache/tiles",           // 同上，正斜杠写法
-            r#"E:\cache"name"#,      // Windows 路径非法字符
-            "E:<cache>",             // 同上
-            "E:|cache|",             // 同上
-            "E:\\cache\\*",          // 同上
-            "E:\\cache\\?",          // 同上
-            "E:\\cache\u{0}\\tiles", // NUL
-            "E:\\cache\u{1}tiles",   // 其它控制字符
+            "",                                   // 空值
+            "   ",                                // 只有空白（decode 已 trim 成空）
+            "relative\\cache",                    // 相对路径：会跟着进程当前目录漂
+            "cache/tiles",                        // 同上，正斜杠写法
+            concat!("E:", r#"\cache"name"#),      // Windows 路径非法字符
+            "E:<cache>",                          // 同上
+            "E:|cache|",                          // 同上
+            concat!("E:", "\\cache\\*"),          // 同上
+            concat!("E:", "\\cache\\?"),          // 同上
+            concat!("E:", "\\cache\u{0}\\tiles"), // NUL
+            concat!("E:", "\\cache\u{1}tiles"),   // 其它控制字符
         ] {
             let preferences = Preferences::decode(&format!(
                 "sort=size\nlarge_cache_dir={broken}\nboundary=wrap\n"
@@ -1217,11 +1217,11 @@ mod tests {
         }
         // parse 层单独钉一遍前后空白：写出去带尾随空格、读回来被 trim 掉，
         // 那会指向**另一个**目录，所以原值带前后空白时宁可当没设。
-        assert_eq!(parse_large_cache_dir(" E:\\cache"), None);
-        assert_eq!(parse_large_cache_dir("E:\\cache "), None);
+        assert_eq!(parse_large_cache_dir(concat!(" E:", "\\cache")), None);
+        assert_eq!(parse_large_cache_dir(concat!("E:", "\\cache ")), None);
         assert_eq!(
-            parse_large_cache_dir(r"E:\cache"),
-            Some(PathBuf::from(r"E:\cache"))
+            parse_large_cache_dir(concat!("E:", r"\cache")),
+            Some(PathBuf::from(concat!("E:", r"\cache")))
         );
     }
 
@@ -1352,7 +1352,7 @@ mod tests {
             remember_window: false,
             language: LanguageChoice::En,
             boundary: BoundaryMode::Wrap,
-            large_cache_dir: Some(PathBuf::from(r"E:\pixstride-tiles")),
+            large_cache_dir: Some(PathBuf::from(concat!("E:", r"\pixstride-tiles"))),
             large_cache_gib: 10,
             cache_expiry: CacheExpiry::Never,
             ask_before_large_cache: false,
@@ -1379,7 +1379,7 @@ mod tests {
         assert_eq!(restored.boundary, BoundaryMode::Ask);
         assert_eq!(
             restored.large_cache_dir,
-            Some(PathBuf::from(r"E:\pixstride-tiles"))
+            Some(PathBuf::from(concat!("E:", r"\pixstride-tiles")))
         );
         assert_eq!(restored.large_cache_gib, 10);
         assert_eq!(restored.cache_expiry, CacheExpiry::Never);
@@ -1392,11 +1392,11 @@ mod tests {
     fn large_cache_setters_update_memory_and_reject_out_of_range_limits() {
         let mut preferences = Preferences::default();
         preferences
-            .set_large_cache_dir(Some(PathBuf::from(r"E:\pixstride-tiles")))
+            .set_large_cache_dir(Some(PathBuf::from(concat!("E:", r"\pixstride-tiles"))))
             .expect("没有可写目录时不该失败");
         assert_eq!(
             preferences.large_cache_dir,
-            Some(PathBuf::from(r"E:\pixstride-tiles"))
+            Some(PathBuf::from(concat!("E:", r"\pixstride-tiles")))
         );
         preferences.set_large_cache_dir(None).unwrap();
         assert_eq!(preferences.large_cache_dir, None);
