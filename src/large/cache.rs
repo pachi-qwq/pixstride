@@ -1495,6 +1495,56 @@ pub(crate) struct PurgeReport {
     pub(crate) retained_bytes: u64,
 }
 
+/// 每 GiB 的字节数。只用于把报错里的字节数换算成用户读得懂的量级。
+const GIB: u64 = 1024 * 1024 * 1024;
+
+/// 介质类型在报错文案里的说法。**未知必须说未知**，不许含糊成固态：
+/// 用户照着「固态」去挪缓存，结果挪到一块机械盘上，开图会更慢而不是更快。
+fn media_word(media: super::volume::MediaKind) -> &'static str {
+    match media {
+        super::volume::MediaKind::SolidState => "固态",
+        super::volume::MediaKind::Rotational => "机械",
+        super::volume::MediaKind::Unknown => "介质类型未知",
+    }
+}
+
+/// 超限报错的后半句：当前卷还剩多少、哪块盘装得下、去哪儿改。
+///
+/// 探测本身失败时如实说「探不到」，不编一个建议——编出来的建议会把用户
+/// 引到一块其实装不下的盘上，那比没有建议更糟。
+fn over_budget_hint(root: &Path, needed: u64, available: &impl Fn(&Path) -> Result<u64>) -> String {
+    let here = match available(root) {
+        Ok(free) => format!(
+            "缓存目录 {} 所在卷还剩 {:.1} GiB。",
+            root.display(),
+            free as f64 / GIB as f64
+        ),
+        Err(error) => format!(
+            "缓存目录 {} 的可用空间读不出来（{error:#}）。",
+            root.display()
+        ),
+    };
+    // 只探一次：卷探测要对每个盘符发 IOCTL，重复调用既慢又可能在两次之间读到不一致的数。
+    let recommendation = super::volume::recommend(needed);
+    let suggestion = match recommendation
+        .ranked
+        .iter()
+        .find(|entry| Some(entry.letter) == recommendation.best)
+    {
+        Some(entry) => format!(
+            "建议改到 {} 盘（{}，可用 {}）。",
+            entry.letter,
+            media_word(entry.media),
+            entry.free_bytes.map_or_else(
+                || "容量未知".to_owned(),
+                |free| format!("{:.1} GiB", free as f64 / GIB as f64)
+            )
+        ),
+        None => "本机没有探到装得下它的固定盘。".to_owned(),
+    };
+    format!("{here}{suggestion}可在「设置 → 大图缓存」里提高上限（最高 10 GiB）或换一个缓存位置。")
+}
+
 /// 读取缓存根目录的当前占用。目录还不存在时按空缓存算，**不报错**：
 /// 用户从没打开过大图时，设置页该显示「0 B」而不是一个错误提示。
 pub(crate) fn usage(root: &Path) -> Result<CacheUsage> {
@@ -1745,11 +1795,22 @@ fn build_reporting(
         .bytes
         .checked_add(index_bytes)
         .context("缓存大小溢出")?;
-    ensure!(
-        needed <= budget.disk_bytes,
-        "预计缓存需要 {needed} 字节，超过磁盘预算 {}；大于 2 GiB 的首次缓存须负责人批准",
-        budget.disk_bytes
-    );
+    if needed > budget.disk_bytes {
+        // 这条报错必须一次把「要多少、上限多少、落在哪个盘、盘还剩多少、该去哪儿改」说全。
+        // 原来那句只有「超过磁盘预算」加一句「须负责人批准」，用户看不到任何一个自己的数字，
+        // 第一反应就是「程序坏了」（负责人自测时的原话是「坏了」）——而真实原因是
+        // 一条他自己在「设置 → 大图缓存」里就能改的配置。
+        //
+        // 顺带把卷探测的建议一并给出：既然已经知道要多少字节，就该顺手告诉用户
+        // 哪块盘装得下，而不是让他自己去猜该把缓存挪到哪儿。
+        anyhow::bail!(
+            "这张图的缓存需要 {needed} 字节（约 {:.1} GiB），超过当前上限 {} 字节（{} GiB）。{}",
+            needed as f64 / GIB as f64,
+            budget.disk_bytes,
+            budget.disk_bytes / GIB,
+            over_budget_hint(&root, needed, &available)
+        );
+    }
     clean_for_build(&root, &target, needed, budget.disk_bytes, &valid)?;
     ensure!(
         available(&root)?
@@ -3529,6 +3590,58 @@ mod tests {
         assert_eq!(usage.bytes, 2048 + 512);
 
         let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    /// 超限报错必须带上用户自己的四个数字（要多少、上限多少、缓存落在哪、那卷还剩多少）
+    /// 与「去哪儿改」。原来那句只有「超过磁盘预算」加一句「须负责人批准」，
+    /// 用户看不到任何一个自己的数字，第一反应就是程序坏了。
+    #[test]
+    fn over_budget_error_names_the_numbers_and_where_to_change_them() -> Result<()> {
+        let root = super::stream::tests::root("over-budget-message");
+        let image = root.join("source.png");
+        super::stream::tests::generate(&image, 4096, 2048)?;
+        let cache_root = root.join("tiles");
+        fs::create_dir_all(&cache_root)?;
+
+        // 上限压到 1 GiB，而 4096×2048 的 PBGRA8 层 0 就要 32 MiB 起、
+        // 加上金字塔各层与索引远超 1 GiB？不——所以把上限直接压到 1 字节，
+        // 保证一定超限，同时让「需要多少」这个数字是真实的而不是编的。
+        let budget = CacheBudget {
+            disk_bytes: 1,
+            ..CacheBudget::default()
+        };
+        let free = 1234 * GIB;
+        let error = build_with_space(&image, &cache_root, budget, || true, move |_| Ok(free))
+            .err()
+            .context("上限 1 字节时必须拒绝构建")?;
+        let message = format!("{error:#}");
+
+        // 1. 要多少：既给字节也给 GiB 量级。
+        assert!(message.contains("这张图的缓存需要 "), "{message}");
+        assert!(message.contains(" GiB）"), "{message}");
+        // 2. 上限多少：1 字节 / 0 GiB。
+        assert!(message.contains("超过当前上限 1 字节"), "{message}");
+        // 3. 落在哪个盘 + 那卷还剩多少：注入的 available 是 1234 GiB。
+        assert!(
+            message.contains("缓存目录 ") && message.contains("1234.0 GiB"),
+            "{message}"
+        );
+        // 4. 去哪儿改。
+        assert!(message.contains("设置 → 大图缓存"), "{message}");
+        assert!(message.contains("最高 10 GiB"), "{message}");
+        // 5. 那句已经废除的审批话不许再出现。
+        assert!(
+            !message.contains("负责人批准"),
+            "超限报错里还留着已废除的审批话：{message}"
+        );
+        // 6. 建议那一格必须给出盘符与介质说法；探不到时要如实说探不到，不编一个建议。
+        assert!(
+            message.contains("建议改到 ") || message.contains("本机没有探到装得下它的固定盘"),
+            "{message}"
+        );
+
+        fs::remove_dir_all(root)?;
         Ok(())
     }
 

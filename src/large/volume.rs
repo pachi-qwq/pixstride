@@ -63,6 +63,10 @@ const DRIVE_REMOVABLE: u32 = 2;
 const DRIVE_FIXED: u32 = 3;
 const DRIVE_REMOTE: u32 = 4;
 const DRIVE_CDROM: u32 = 5;
+/// RAM 盘。生产路径上不会出现（`assemble` 只把它落成「三个标志全假」，
+/// 由选择层以 `NotEligible` 剔除），保留常量是为了让这张取值表完整、
+/// 并让单测能断言 RAM 盘确实被排除。
+#[allow(dead_code)]
 const DRIVE_RAMDISK: u32 = 6;
 
 /// 卷的介质类型。三档而不是两档，第三档是「没探出来」。

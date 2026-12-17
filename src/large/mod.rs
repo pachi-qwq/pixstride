@@ -5,10 +5,7 @@ pub(crate) mod overview;
 pub(crate) mod progress;
 pub(crate) mod stream;
 pub(crate) mod view;
-/// 卷探测与缓存落盘选择。U1 先把探测与纯选择规则连同表驱动单测落地；
-/// 生产调用方在 U3（worker 按任务取预算）与 U5（首开决策对话框）接上，
-/// 接线之前 `recommend` / `probe` 在非测试构建里还没有调用点，故暂时放过 dead_code。
-/// **U5 收尾时必须把这个 allow 摘掉**，见 `PLAN.md` 的单位进度。
-#[allow(dead_code)]
+/// 卷探测与缓存落盘选择。生产调用方是 `cache::over_budget_hint`：
+/// 缓存超过上限时，报错文案会顺手给出「哪块盘装得下、是固态还是机械、还剩多少」。
 pub(crate) mod volume;
 pub(crate) mod worker;

@@ -392,7 +392,10 @@ fn resolve_gib(env: &EnvOverrides, settings: &CacheSettings) -> Result<u64> {
             .context("PIXSTRIDE_TILE_CACHE_GIB 必须为正整数")?;
         anyhow::ensure!(
             crate::settings::LARGE_CACHE_GIB_RANGE.contains(&gib),
-            "磁盘缓存上限必须在 1–10 GiB；超过 2 GiB 需负责人批准"
+            // 校验语义（正整数、1..=10）与改动前一致。原文案里那句「超过 2 GiB 需负责人批准」
+            // 已经不成立：上限现在是用户在「设置 → 大图缓存」里显式选的，
+            // 留着一句指向已废除流程的话只会让人以为还要走审批。
+            "磁盘缓存上限必须在 1–10 GiB 之间"
         );
         return Ok(gib);
     }
