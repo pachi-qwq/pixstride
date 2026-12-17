@@ -1977,6 +1977,7 @@ mod tests {
             generation: 1,
             path: source,
             started: Instant::now(),
+            settings: Default::default(),
         })?;
         let desc = D3D11_TEXTURE2D_DESC {
             Width: 1025,
@@ -2217,6 +2218,7 @@ mod tests {
             generation: 1,
             path: source,
             started: Instant::now(),
+            settings: Default::default(),
         })?;
         let sampler = create_sampler(&device)?;
         let blend = create_alpha_blend(&device)?;
@@ -2568,6 +2570,7 @@ mod tests {
                 generation: 1,
                 path: source.clone(),
                 started: Instant::now(),
+                settings: Default::default(),
             })?;
             let sampler = create_sampler(&device)?;
             let blend = create_alpha_blend(&device)?;
@@ -2859,6 +2862,7 @@ mod tests {
             generation: 1,
             path: source,
             started: Instant::now(),
+            settings: Default::default(),
         })?;
         let desc = D3D11_TEXTURE2D_DESC {
             Width: CLIENT_W as u32,

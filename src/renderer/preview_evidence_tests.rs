@@ -336,6 +336,7 @@ fn release_large_preview_progressive_evidence() -> Result<()> {
         generation: 1,
         path: source,
         started,
+        settings: Default::default(),
     })?;
 
     let mut publishes: Vec<Publish> = Vec::new();

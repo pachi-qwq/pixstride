@@ -33,7 +33,11 @@ const RUN_ENTRY: usize = 8 + 4;
 /// + 源长度 + 修改时间 + 三处采样。`orientation` 是 v3 新增的原生 EXIF 方向（1..=8）。
 const INDEX_HEADER_FIXED: usize = 8 + 7 * 4 + 8 + 16 + 3 * 4;
 
-/// 磁盘和 Builder 有独立预算；超过 2 GiB 的覆盖值只能在负责人批准后配置。
+/// 磁盘和 Builder 有独立预算。
+///
+/// `disk_bytes` 的取值来源见 `src/large/worker.rs` 的 `resolve`，优先级
+/// **env（`PIXSTRIDE_TILE_CACHE_GIB`）> 用户在设置页选的上限 > 默认 2 GiB**，
+/// 合法范围 1..=10 GiB。这里只负责按拿到的预算准入，不重新决定预算是多少。
 ///
 /// builder_bytes 的口径（`price_build` 计费与 `CacheReport::builder_owned_bytes` 同一条线）：
 /// 解码器 allowance（`StreamBudget::decoder_bytes`）+ 行/瓦片自有缓冲 + index 与 run 表 +

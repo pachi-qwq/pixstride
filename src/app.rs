@@ -3751,6 +3751,11 @@ fn process_loader_messages(
                         generation,
                         path,
                         started: requested_at,
+                        // 在发布请求这一刻抄一份设置快照：用户在设置页改了缓存位置或上限，
+                        // 下一张大图就按新值建，不用重启。
+                        settings: crate::large::worker::CacheSettings::from_preferences(
+                            &context.preferences,
+                        ),
                     });
                 }
             }
@@ -4244,12 +4249,14 @@ pub(crate) mod tests {
             generation: 3,
             path: "old.png".into(),
             started: Instant::now(),
+            settings: Default::default(),
         });
         assert!(shared.take_pending().large_request.is_none());
         shared.request_large(crate::large::worker::Request {
             generation: 4,
             path: "new.png".into(),
             started: Instant::now(),
+            settings: Default::default(),
         });
         // 请求尚未就绪时保留旧画面；接受新预览的同一入口才重置普通图/Tile 的视图。
         assert_eq!(shared.current_snapshot().pan, (20.0, 40.0));
@@ -5633,6 +5640,7 @@ pub(crate) mod tests {
                 generation: 1,
                 path: image,
                 started: Instant::now(),
+                settings: Default::default(),
             });
             pump(&mut context, &loader, hwnd, || n(Metric::TileViewport) > 0)?;
             shared.set_view_mode(super::ViewMode::NativePixels);
@@ -6470,6 +6478,7 @@ pub(crate) mod tests {
                 generation: 1,
                 path: source,
                 started: Instant::now(),
+                settings: Default::default(),
             });
             pump(&mut context, &loader, hwnd, || n(Metric::LargePreview) > 0)?;
             pump(&mut context, &loader, hwnd, || n(Metric::TileViewport) > 0)?;

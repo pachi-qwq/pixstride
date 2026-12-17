@@ -16,6 +16,44 @@ pub(crate) struct Request {
     pub(crate) generation: u64,
     pub(crate) path: PathBuf,
     pub(crate) started: Instant,
+    /// 本次任务的缓存设置快照。由 UI 线程在**发布请求那一刻**从当前 `Preferences` 取，
+    /// 所以改了设置不用重启：下一个任务自然带着新值进来，正在跑的那个任务不受影响
+    /// （它的预算在开跑时就定了，中途改上限会让"已准入的字节数"与"当前上限"对不上）。
+    pub(crate) settings: CacheSettings,
+}
+
+/// 一次构建任务要用的缓存设置。只装从 `Preferences` 抄来的两个值，
+/// **不含**环境变量的影响——env 覆盖在 [`configuration`] 里做，那样才能单测
+/// 「改设置会换预算」与「env 仍能覆盖」这两件事而不用改进程环境。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CacheSettings {
+    /// 用户显式选过的缓存根目录；`None` = 没选过，走默认目录。
+    pub(crate) dir: Option<PathBuf>,
+    /// 用户选的磁盘上限（GiB），范围见 `settings::LARGE_CACHE_GIB_RANGE`。
+    pub(crate) gib: u64,
+}
+
+impl Default for CacheSettings {
+    /// 与 `Preferences::default()` 的对应两项一致：没选过目录、上限 2 GiB。
+    /// 让 `Request` 在测试里能写 `..Default::default()`，也让「忘了传设置」
+    /// 退化成旧行为而不是一个 panic。
+    fn default() -> Self {
+        Self {
+            dir: None,
+            gib: crate::settings::LARGE_CACHE_GIB_DEFAULT,
+        }
+    }
+}
+
+impl CacheSettings {
+    /// 从当前偏好抄一份快照。纯搬运，不做校验：`Preferences` 的解析层已经保证
+    /// `large_cache_gib` 落在 1..=10（见 `settings::decode` 与 `set_large_cache_gib`）。
+    pub(crate) fn from_preferences(preferences: &crate::settings::Preferences) -> Self {
+        Self {
+            dir: preferences.large_cache_dir.clone(),
+            gib: preferences.large_cache_gib,
+        }
+    }
 }
 /// 只传不可变缓存引用和像素所有权；GPU 对象从不出现在后台答复中。
 pub(crate) enum Reply {
@@ -236,25 +274,100 @@ impl Drop for Worker {
     }
 }
 
-fn configuration() -> Result<(PathBuf, CacheBudget)> {
-    let root = std::env::var_os("PIXSTRIDE_TILE_CACHE")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("Pixstride/tiles-v1"))
-        })
-        .context("无法确定专用 Tile Cache 目录")?;
+/// 环境变量名。门禁与基准脚本靠这两个注入独立的缓存根目录与预算，
+/// 所以它们的优先级**必须**高于设置：产品用户走设置页，探针走环境变量，
+/// 两边都不该被对方改掉。
+const ENV_CACHE_DIR: &str = "PIXSTRIDE_TILE_CACHE";
+const ENV_CACHE_GIB: &str = "PIXSTRIDE_TILE_CACHE_GIB";
+
+/// 每 GiB 的字节数。上限校验放在 GiB 这一层做，不在字节层做：
+/// `gib * GiB` 在 1..=10 的范围内不可能溢出 u64，写起来也不必处处 checked_mul。
+const GIB_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// 从进程环境读到的两个注入值。
+///
+/// 单独立这么一个结构，是为了让「env > 设置 > 默认」这条优先级**可以单测**：
+/// `std::env::set_var` 在 edition 2024 里是 `unsafe`，而且改的是整个进程的环境，
+/// 并行跑的用例会互相踩。把 env 当成一个可注入的入参，判定逻辑就是纯函数，
+/// 真读环境只发生在 [`EnvOverrides::from_process`] 这一个地方。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct EnvOverrides {
+    /// `PIXSTRIDE_TILE_CACHE` 的原始值。
+    pub(crate) dir: Option<PathBuf>,
+    /// `PIXSTRIDE_TILE_CACHE_GIB` 的原始字符串。**不在这里 parse**：
+    /// 解析失败必须是 `configuration` 的一条错误（会当成构建失败报给用户），
+    /// 提前 parse 并丢掉就变成静默回落到设置值了。
+    pub(crate) gib: Option<String>,
+    /// `%LOCALAPPDATA%`。默认目录由它拼出来，也要能注入才测得了。
+    pub(crate) local_appdata: Option<PathBuf>,
+}
+
+impl EnvOverrides {
+    fn from_process() -> Self {
+        Self {
+            dir: std::env::var_os(ENV_CACHE_DIR).map(PathBuf::from),
+            gib: std::env::var(ENV_CACHE_GIB).ok(),
+            local_appdata: std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
+        }
+    }
+}
+
+/// 解析本次任务的缓存根目录与磁盘预算。优先级 **env > 设置 > 默认**。
+///
+/// 这个函数**每个构建任务调一次**（在 `run()` 的 build 分支里），不是线程启动时调一次；
+/// 加上设置快照按任务传进来，改设置就不用重启程序。
+fn configuration(settings: &CacheSettings) -> Result<(PathBuf, CacheBudget)> {
+    resolve(&EnvOverrides::from_process(), settings)
+}
+
+/// [`configuration`] 的纯函数内核。目录与上限**各自独立**解析：
+/// env 只设了目录、没设上限时，上限仍然来自设置，反之亦然。
+fn resolve(env: &EnvOverrides, settings: &CacheSettings) -> Result<(PathBuf, CacheBudget)> {
+    let root = resolve_root(env, settings)?;
     let mut budget = CacheBudget::default();
-    if let Ok(value) = std::env::var("PIXSTRIDE_TILE_CACHE_GIB") {
+    budget.disk_bytes = resolve_gib(env, settings)? * GIB_BYTES;
+    Ok((root, budget))
+}
+
+/// 缓存根目录：`PIXSTRIDE_TILE_CACHE` > 用户选的目录 > `%LOCALAPPDATA%\Pixstride\tiles-v1`。
+fn resolve_root(env: &EnvOverrides, settings: &CacheSettings) -> Result<PathBuf> {
+    if let Some(root) = &env.dir {
+        return Ok(root.clone());
+    }
+    if let Some(dir) = &settings.dir {
+        return Ok(dir.clone());
+    }
+    env.local_appdata
+        .as_ref()
+        .map(|local| local.join("Pixstride/tiles-v1"))
+        .context("无法确定专用 Tile Cache 目录")
+}
+
+/// 磁盘上限（GiB）：`PIXSTRIDE_TILE_CACHE_GIB` > 用户选的上限 > 默认 2 GiB。
+///
+/// env 的校验语义与改动前一字不差：必须 parse 成正整数、必须落在 1..=10，
+/// 报错文案也不改（探针脚本与既有台账按这两句话判读）。
+///
+/// 设置值也再校一次——它正常来路（`settings::decode` / `set_large_cache_gib`）已经保证
+/// 在范围内，但 `Preferences` 是 `pub(crate)` 结构体，任何一处直接写字段都能绕过校验；
+/// 预算是磁盘写入量的闸，闸门前多一道检查不亏。
+fn resolve_gib(env: &EnvOverrides, settings: &CacheSettings) -> Result<u64> {
+    if let Some(value) = &env.gib {
         let gib: u64 = value
             .parse()
             .context("PIXSTRIDE_TILE_CACHE_GIB 必须为正整数")?;
         anyhow::ensure!(
-            (1..=10).contains(&gib),
+            crate::settings::LARGE_CACHE_GIB_RANGE.contains(&gib),
             "磁盘缓存上限必须在 1–10 GiB；超过 2 GiB 需负责人批准"
         );
-        budget.disk_bytes = gib * 1024 * 1024 * 1024;
+        return Ok(gib);
     }
-    Ok((root, budget))
+    let gib = settings.gib;
+    anyhow::ensure!(
+        crate::settings::LARGE_CACHE_GIB_RANGE.contains(&gib),
+        "大图缓存上限 {gib} GiB 超出 1–10 GiB 的合法范围"
+    );
+    Ok(gib)
 }
 fn run(control: &Control) {
     let mut cache_key = PathBuf::new();
@@ -287,7 +400,9 @@ fn run(control: &Control) {
             cpu.clear();
             cache_key.clear();
             let result = (|| -> Result<_> {
-                let (root, budget) = configuration()?;
+                // 按任务解析：设置快照来自发布请求那一刻的 `Preferences`，
+                // 环境变量仍然优先，门禁探针因此照旧能注入独立缓存。
+                let (root, budget) = configuration(&job.settings)?;
                 // 粗览增量发布：字节本体走 Shared 单槽信箱，信号走既有有界 Reply 通道；不开新线程。
                 // sink 返回 false 时 Builder 的采集器立即静默，取消/换图后不会再发布过期代际。
                 // 闭包只捕获 Copy 状态与 &Control（Control: Sync），因此满足 sink 的 Send 约束。
@@ -701,6 +816,7 @@ mod tests {
                 generation,
                 path: PathBuf::from("own.png"),
                 started: Instant::now(),
+                settings: Default::default(),
             })?;
         }
         assert_eq!(control.lock().build.as_ref().unwrap().generation, 1000);
@@ -710,7 +826,8 @@ mod tests {
                 .build(Request {
                     generation: 1001,
                     path: PathBuf::from("new.png"),
-                    started: Instant::now()
+                    started: Instant::now(),
+                    settings: Default::default()
                 })
                 .is_err()
         );
@@ -759,6 +876,7 @@ mod tests {
                 generation,
                 path: image.clone(),
                 started: Instant::now(),
+                settings: Default::default(),
             })?;
             worker.view(generation, generation, Arc::clone(&cache), vec![0]);
         }
@@ -780,5 +898,201 @@ mod tests {
         drop(cache);
         std::fs::remove_dir_all(root)?;
         Ok(())
+    }
+
+    // ---------------------------------------------------------------------
+    // 预算解析：env > 设置 > 默认
+    // ---------------------------------------------------------------------
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    /// 只有 `%LOCALAPPDATA%`、没有 env 注入、没有用户设置：走默认目录与 2 GiB。
+    /// 这一档就是改动前的行为，必须一字不变——门禁的 17 条探针与既有台账都按它判读。
+    #[test]
+    fn defaults_keep_the_pre_existing_behaviour() -> Result<()> {
+        let env = EnvOverrides {
+            dir: None,
+            gib: None,
+            local_appdata: Some(PathBuf::from(r"C:\Users\x\AppData\Local")),
+        };
+        let (root, budget) = resolve(&env, &CacheSettings::default())?;
+        assert_eq!(
+            root,
+            PathBuf::from(r"C:\Users\x\AppData\Local").join("Pixstride/tiles-v1")
+        );
+        assert_eq!(budget.disk_bytes, 2 * GIB);
+        // 其余预算字段不受影响：这一轮只动磁盘上限与根目录。
+        assert_eq!(budget.builder_bytes, CacheBudget::default().builder_bytes);
+        assert_eq!(budget.tile_edge, CacheBudget::default().tile_edge);
+        Ok(())
+    }
+
+    /// **改设置会换预算**：这是本轮的主要目的——上限与目录都来自用户设置，不用重启。
+    #[test]
+    fn changing_settings_changes_the_budget_without_a_restart() -> Result<()> {
+        let env = EnvOverrides {
+            dir: None,
+            gib: None,
+            local_appdata: Some(PathBuf::from(r"C:\Users\x\AppData\Local")),
+        };
+        // 逐个上限档都要落到对应的字节数，不是只测一个点。
+        for gib in crate::settings::LARGE_CACHE_GIB_RANGE {
+            let settings = CacheSettings { dir: None, gib };
+            let (_, budget) = resolve(&env, &settings)?;
+            assert_eq!(
+                budget.disk_bytes,
+                gib * GIB,
+                "设置 {gib} GiB 没换成对应预算"
+            );
+        }
+        // 目录同理：用户选了哪儿就落哪儿，不再被 %LOCALAPPDATA% 覆盖。
+        let chosen = PathBuf::from(r"E:\pixstride-tiles");
+        let (root, _) = resolve(
+            &env,
+            &CacheSettings {
+                dir: Some(chosen.clone()),
+                gib: 4,
+            },
+        )?;
+        assert_eq!(root, chosen);
+
+        // 从设置快照构造：`Preferences` 的两个字段必须原样搬过来。
+        let preferences = crate::settings::Preferences {
+            large_cache_dir: Some(chosen.clone()),
+            large_cache_gib: 8,
+            ..crate::settings::Preferences::default()
+        };
+        assert_eq!(
+            CacheSettings::from_preferences(&preferences),
+            CacheSettings {
+                dir: Some(chosen),
+                gib: 8,
+            }
+        );
+        Ok(())
+    }
+
+    /// **env 仍能覆盖设置**：门禁探针与基准脚本靠这两个环境变量注入独立缓存，
+    /// 产品用户走设置页，两边都不该被对方改掉。目录与上限各自独立覆盖。
+    #[test]
+    fn environment_overrides_settings_independently() -> Result<()> {
+        let settings = CacheSettings {
+            dir: Some(PathBuf::from(r"E:\user-chosen")),
+            gib: 8,
+        };
+
+        // 两个都注入：env 全赢。
+        let both = EnvOverrides {
+            dir: Some(PathBuf::from(r"C:\probe\tiles")),
+            gib: Some("2".into()),
+            local_appdata: Some(PathBuf::from(r"C:\Users\x\AppData\Local")),
+        };
+        let (root, budget) = resolve(&both, &settings)?;
+        assert_eq!(root, PathBuf::from(r"C:\probe\tiles"));
+        assert_eq!(budget.disk_bytes, 2 * GIB);
+
+        // 只注入目录：上限仍然来自设置。
+        let dir_only = EnvOverrides {
+            gib: None,
+            ..both.clone()
+        };
+        let (root, budget) = resolve(&dir_only, &settings)?;
+        assert_eq!(root, PathBuf::from(r"C:\probe\tiles"));
+        assert_eq!(budget.disk_bytes, 8 * GIB, "只注入目录时上限不该被拉回默认");
+
+        // 只注入上限：目录仍然来自设置。
+        let gib_only = EnvOverrides {
+            dir: None,
+            ..both.clone()
+        };
+        let (root, budget) = resolve(&gib_only, &settings)?;
+        assert_eq!(root, PathBuf::from(r"E:\user-chosen"));
+        assert_eq!(budget.disk_bytes, 2 * GIB);
+
+        // 都没设：回落到 %LOCALAPPDATA% 默认目录。
+        let none = EnvOverrides {
+            dir: None,
+            gib: None,
+            local_appdata: Some(PathBuf::from(r"C:\Users\x\AppData\Local")),
+        };
+        let (root, _) = resolve(&none, &CacheSettings::default())?;
+        assert_eq!(
+            root,
+            PathBuf::from(r"C:\Users\x\AppData\Local").join("Pixstride/tiles-v1")
+        );
+        Ok(())
+    }
+
+    /// env 的上限校验语义与改动前一字不差：非正整数报错、越界报错、边界 1 与 10 合法。
+    #[test]
+    fn environment_limit_validation_semantics_are_unchanged() {
+        let env = |gib: &str| EnvOverrides {
+            dir: None,
+            gib: Some(gib.into()),
+            local_appdata: Some(PathBuf::from(r"C:\local")),
+        };
+        // 合法边界。
+        for (text, expected) in [("1", 1u64), ("2", 2), ("10", 10)] {
+            let (_, budget) = resolve(&env(text), &CacheSettings::default())
+                .unwrap_or_else(|error| panic!("{text} 应当合法：{error:#}"));
+            assert_eq!(budget.disk_bytes, expected * GIB);
+        }
+        // 非整数：错误里必须点出这个环境变量名，用户/脚本才知道该改哪儿。
+        for broken in ["", "abc", "2.5", "-2", "99999999999999999999999"] {
+            let error = resolve(&env(broken), &CacheSettings::default())
+                .err()
+                .unwrap_or_else(|| panic!("{broken:?} 应当被拒绝"));
+            assert!(
+                format!("{error:#}").contains("PIXSTRIDE_TILE_CACHE_GIB"),
+                "非整数的报错没点出变量名：{error:#}"
+            );
+        }
+        // 越界：0 与 11 都拒。
+        for out_of_range in ["0", "11", "9999"] {
+            let error = resolve(&env(out_of_range), &CacheSettings::default())
+                .err()
+                .unwrap_or_else(|| panic!("{out_of_range} 应当被拒绝"));
+            assert!(
+                format!("{error:#}").contains("1–10 GiB"),
+                "越界的报错没说清合法范围：{error:#}"
+            );
+        }
+    }
+
+    /// 设置里的上限被绕过校验直接写坏时（`Preferences` 是 pub(crate) 结构体，
+    /// 任何一处直接写字段都能绕过 `set_large_cache_gib`），预算解析必须自己挡住。
+    /// 这是磁盘写入量的最后一道闸，不能指望上游永远守规矩。
+    #[test]
+    fn out_of_range_settings_are_rejected_at_resolution_time() {
+        let env = EnvOverrides {
+            dir: None,
+            gib: None,
+            local_appdata: Some(PathBuf::from(r"C:\local")),
+        };
+        for gib in [0u64, 11, u64::MAX] {
+            let error = resolve(&env, &CacheSettings { dir: None, gib })
+                .err()
+                .unwrap_or_else(|| panic!("设置上限 {gib} 应当被拒绝"));
+            assert!(
+                format!("{error:#}").contains("1–10 GiB"),
+                "报错没说清合法范围：{error:#}"
+            );
+        }
+    }
+
+    /// 三处都取不到目录时报错，不悄悄落到当前目录——那等于把几 GiB 缓存
+    /// 写进用户没同意的位置，还可能是一个只读或临时目录。
+    #[test]
+    fn missing_every_directory_source_is_an_error() {
+        let env = EnvOverrides {
+            dir: None,
+            gib: None,
+            local_appdata: None,
+        };
+        let error = resolve(&env, &CacheSettings::default()).expect_err("三处都没有目录时必须报错");
+        assert!(
+            format!("{error:#}").contains("无法确定专用 Tile Cache 目录"),
+            "报错文案变了：{error:#}"
+        );
     }
 }
