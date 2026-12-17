@@ -274,6 +274,27 @@ impl Drop for Worker {
     }
 }
 
+/// 启动后要做的那一次过期缓存清理。由 UI 线程按当前偏好算好，
+/// 大图 I/O 线程在 `run()` 开头取走并执行。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CachePurgePlan {
+    /// 缓存根目录（已经按 env > 设置 > 默认解析过）。
+    pub(crate) root: PathBuf,
+    /// 保留时长；`None` = 用户选了「从不清理」，此时连目录都不必读。
+    pub(crate) max_age: Option<Duration>,
+}
+
+/// 按当前偏好算出启动清理计划。缓存根目录定不下来时回 `None`：
+/// 那种情况下没有可清的目录，不必让 I/O 线程白跑一趟。
+pub(crate) fn startup_purge_plan(
+    preferences: &crate::settings::Preferences,
+) -> Option<CachePurgePlan> {
+    Some(CachePurgePlan {
+        root: effective_cache_root(preferences)?,
+        max_age: preferences.cache_expiry.max_age(),
+    })
+}
+
 /// 环境变量名。门禁与基准脚本靠这两个注入独立的缓存根目录与预算，
 /// 所以它们的优先级**必须**高于设置：产品用户走设置页，探针走环境变量，
 /// 两边都不该被对方改掉。
@@ -383,6 +404,32 @@ fn resolve_gib(env: &EnvOverrides, settings: &CacheSettings) -> Result<u64> {
     Ok(gib)
 }
 fn run(control: &Control) {
+    // 启动后空闲时清一次过期缓存。放在等第一个任务之前，因为这一刻线程一定空闲；
+    // take 保证一个进程生命周期里最多执行一次，不会每次开大图都重扫缓存根目录。
+    //
+    // **失败只记日志，绝不影响看图**：清理是省磁盘的锦上添花，一次读不出目录、
+    // 删不掉被占用的条目，都不该让用户打不开图片。所以这里不 `?`、不发布 Reply::Error。
+    if let Some(plan) = control
+        .shared
+        .upgrade()
+        .and_then(|shared| shared.take_startup_cache_purge())
+    {
+        if plan.max_age.is_some() {
+            let started = Instant::now();
+            match cache::purge_expired(&plan.root, std::time::SystemTime::now(), plan.max_age) {
+                Ok(report) if report.removed_entries > 0 => println!(
+                    "大图缓存过期清理：删除 {} 份 / {} 字节，保留 {} 份；耗时 {:.1}s",
+                    report.removed_entries,
+                    report.removed_bytes,
+                    report.retained_entries,
+                    started.elapsed().as_secs_f64()
+                ),
+                Ok(_) => {}
+                Err(error) => eprintln!("大图缓存过期清理未完成，保留现有缓存：{error:#}"),
+            }
+        }
+    }
+
     let mut cache_key = PathBuf::new();
     let mut cpu: VecDeque<Arc<TilePixels>> = VecDeque::new();
     let mut peak_cpu = 0usize;
@@ -1091,6 +1138,63 @@ mod tests {
                 "报错没说清合法范围：{error:#}"
             );
         }
+    }
+
+    /// 启动清理计划跟着「自动清理」偏好走：从不清理时 `max_age` 为 `None`，
+    /// 天数档折算成对应的秒数。根目录定不下来时整个计划为 `None`。
+    #[test]
+    fn startup_purge_plan_follows_the_expiry_preference() {
+        let day = Duration::from_secs(24 * 60 * 60);
+        let base = crate::settings::Preferences::default();
+
+        let plan = startup_purge_plan(&base).expect("默认偏好下应当能定出缓存根目录");
+        assert_eq!(plan.max_age, Some(90 * day), "默认档是 90 天");
+
+        let never = crate::settings::Preferences {
+            cache_expiry: crate::settings::CacheExpiry::Never,
+            ..base.clone()
+        };
+        // 「从不清理」折算成 None：run() 据此连缓存目录都不读。
+        assert_eq!(startup_purge_plan(&never).map(|p| p.max_age), Some(None));
+
+        for (expiry, days) in [
+            (crate::settings::CacheExpiry::Days(30), 30u32),
+            (crate::settings::CacheExpiry::Days(180), 180),
+        ] {
+            let preferences = crate::settings::Preferences {
+                cache_expiry: expiry,
+                ..base.clone()
+            };
+            assert_eq!(
+                startup_purge_plan(&preferences).map(|p| p.max_age),
+                Some(Some(day * days))
+            );
+        }
+    }
+
+    /// 启动清理计划在一个进程生命周期里最多被执行一次：`take` 之后槽位就空了。
+    /// 否则每次开大图都会重扫一遍缓存根目录，那是白花的 I/O。
+    #[test]
+    fn startup_cache_purge_is_armed_once_and_taken_once() -> Result<()> {
+        let (shared, _event) = crate::app::tests::test_shared()?;
+        assert!(
+            shared.take_startup_cache_purge().is_none(),
+            "没装填时不该有"
+        );
+        shared.arm_startup_cache_purge(CachePurgePlan {
+            root: PathBuf::from(r"C:\somewhere\tiles"),
+            max_age: Some(Duration::from_secs(60)),
+        });
+        let first = shared.take_startup_cache_purge();
+        assert_eq!(
+            first.map(|plan| plan.root),
+            Some(PathBuf::from(r"C:\somewhere\tiles"))
+        );
+        assert!(
+            shared.take_startup_cache_purge().is_none(),
+            "取走之后槽位必须清空，否则会重复清理"
+        );
+        Ok(())
     }
 
     /// 三处都取不到目录时报错，不悄悄落到当前目录——那等于把几 GiB 缓存

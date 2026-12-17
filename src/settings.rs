@@ -164,6 +164,17 @@ impl CacheExpiry {
             .find(|(_, value)| *value == key)
             .map(|(expiry, _)| *expiry)
     }
+
+    /// 折算成 `cache::purge_expired` 要的 `max_age`。`Never` → `None`，
+    /// 那一档连缓存目录都不读，一次也不必要的 I/O 都不做。
+    pub(crate) fn max_age(self) -> Option<std::time::Duration> {
+        match self {
+            CacheExpiry::Never => None,
+            CacheExpiry::Days(days) => Some(std::time::Duration::from_secs(
+                u64::from(days) * 24 * 60 * 60,
+            )),
+        }
+    }
 }
 
 /// 大图缓存目录的合法上限档（GiB）。与 `PIXSTRIDE_TILE_CACHE_GIB` 的既有校验语义一致：

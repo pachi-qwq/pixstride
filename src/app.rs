@@ -236,6 +236,13 @@ pub(crate) struct Shared {
     /// GPU 纹理缓存是否至少装过一张图片。只由 Render Thread 在写入 `image_cache` 后置真，
     /// UI 只读：冷启动首图据此跳过必然未命中的 GPU 探测往返。
     gpu_cache_ever_warm: AtomicBool,
+    /// 启动后要做的那一次过期缓存清理。UI 线程在启动时按当前偏好装填，
+    /// 大图 I/O 线程在 `run()` 开头**取走一次**（`take`，不是 `clone`）后执行。
+    ///
+    /// 放在这里而不是新开一个线程：清理是纯文件 I/O，大图线程本来就是干这个的，
+    /// 而且它启动时正好空闲。单槽 + take 保证一个进程生命周期里最多清一次，
+    /// 不会每次开大图都重新扫一遍缓存根目录。
+    startup_cache_purge: Mutex<Option<crate::large::worker::CachePurgePlan>>,
 }
 
 /// 后台已校验的选择请求；只携带源修订和路径，不跨线程传递任何 COM 对象。
@@ -1257,6 +1264,22 @@ impl Shared {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error);
     }
 
+    /// 装填启动后那一次过期缓存清理。只由 UI 线程在启动路径上调用一次。
+    pub(crate) fn arm_startup_cache_purge(&self, plan: crate::large::worker::CachePurgePlan) {
+        *self
+            .startup_cache_purge
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(plan);
+    }
+
+    /// 取走启动清理计划。取走即清空，所以一个进程生命周期里最多执行一次。
+    pub(crate) fn take_startup_cache_purge(&self) -> Option<crate::large::worker::CachePurgePlan> {
+        self.startup_cache_purge
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
     fn fatal_error(&self) -> Option<String> {
         self.fatal_error
             .lock()
@@ -1833,7 +1856,14 @@ pub(crate) fn run() -> Result<()> {
         animation_completion: Mutex::new(None),
         retired_animation_worker: Mutex::new(None),
         gpu_cache_ever_warm: AtomicBool::new(false),
+        startup_cache_purge: Mutex::new(None),
     });
+
+    // 必须在渲染线程起来（也就是大图 I/O 线程被创建）之前装填：那条线程一启动就会
+    // 把计划 take 走，装填晚了就等于这次启动不清理。
+    if let Some(plan) = crate::large::worker::startup_purge_plan(&preferences) {
+        shared.arm_startup_cache_purge(plan);
+    }
 
     let mut loader = ImageLoader::start(ImageBudget::default(), Arc::clone(&shared))?;
     shared.set_ui_ready_event(loader.ready_handle());
@@ -4232,6 +4262,7 @@ pub(crate) mod tests {
             animation_completion: Mutex::new(None),
             retired_animation_worker: Mutex::new(None),
             gpu_cache_ever_warm: AtomicBool::new(false),
+            startup_cache_purge: Mutex::new(None),
         });
         Ok((shared, event))
     }
