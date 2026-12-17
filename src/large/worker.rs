@@ -22,25 +22,37 @@ pub(crate) struct Request {
     pub(crate) settings: CacheSettings,
 }
 
-/// 一次构建任务要用的缓存设置。只装从 `Preferences` 抄来的两个值，
-/// **不含**环境变量的影响——env 覆盖在 [`configuration`] 里做，那样才能单测
-/// 「改设置会换预算」与「env 仍能覆盖」这两件事而不用改进程环境。
+/// 一次构建任务要用的缓存设置。装从 `Preferences` 抄来的两个值，外加一个
+/// **只对本次任务生效**的上限；**不含**环境变量的影响——env 覆盖在
+/// [`configuration`] 里做，那样才能单测「改设置会换预算」与「env 仍能覆盖」
+/// 这两件事而不用改进程环境。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CacheSettings {
     /// 用户显式选过的缓存根目录；`None` = 没选过，走默认目录。
     pub(crate) dir: Option<PathBuf>,
     /// 用户选的磁盘上限（GiB），范围见 `settings::LARGE_CACHE_GIB_RANGE`。
     pub(crate) gib: u64,
+    /// **本次这一张图**的专用上限（GiB），由首开对话框的「按推荐建立」填。
+    ///
+    /// 为什么不复用 `gib`：`gib` 是用户的持久偏好，`resolve_gib` 对它强制
+    /// `1..=10`（设置页的下拉只有这十档，写进去的也只可能是这十档）。而对话框
+    /// 答应的是「把这一张图建起来」，真图可能要 40 GiB——塞进 `gib` 会被那条
+    /// `ensure!` 当场打回，而且**顺手把用户的持久设置改成了 40**，那是他没同意的。
+    /// 所以单开一格：它不落盘、不进 `Preferences`，只活在这一个 `Request` 里。
+    ///
+    /// 优先级见 [`resolve_gib`]：env 仍然最高，这样门禁探针注入的预算钉得死。
+    pub(crate) this_build_gib: Option<u64>,
 }
 
 impl Default for CacheSettings {
-    /// 与 `Preferences::default()` 的对应两项一致：没选过目录、上限 2 GiB。
-    /// 让 `Request` 在测试里能写 `..Default::default()`，也让「忘了传设置」
-    /// 退化成旧行为而不是一个 panic。
+    /// 与 `Preferences::default()` 的对应两项一致：没选过目录、上限 2 GiB、
+    /// 没有本次专用上限。让 `Request` 在测试里能写 `..Default::default()`，
+    /// 也让「忘了传设置」退化成旧行为而不是一个 panic。
     fn default() -> Self {
         Self {
             dir: None,
             gib: crate::settings::LARGE_CACHE_GIB_DEFAULT,
+            this_build_gib: None,
         }
     }
 }
@@ -48,11 +60,30 @@ impl Default for CacheSettings {
 impl CacheSettings {
     /// 从当前偏好抄一份快照。纯搬运，不做校验：`Preferences` 的解析层已经保证
     /// `large_cache_gib` 落在 1..=10（见 `settings::decode` 与 `set_large_cache_gib`）。
+    ///
+    /// `this_build_gib` 恒为 `None`：它不是偏好，是**一次对话的结果**，
+    /// 由调用方在拿到用户答复后另外填（见 [`CacheSettings::for_this_build`]）。
     pub(crate) fn from_preferences(preferences: &crate::settings::Preferences) -> Self {
         Self {
             dir: preferences.large_cache_dir.clone(),
             gib: preferences.large_cache_gib,
+            this_build_gib: None,
         }
+    }
+
+    /// 在偏好快照之上叠一个「本次专用上限」，返回新的快照，不改原值。
+    ///
+    /// 用消耗 `self` 的写法而不是一个 setter，是为了让调用点读起来就是一句话：
+    /// 「拿当前偏好，这一张按 N GiB 建」。
+    ///
+    /// 临时 `#[allow(dead_code)]`：生产调用方是首开对话框「按推荐建立」那一格，
+    /// 尚未接线（本轮只落了预算这一侧的地基），目前只有单测在用。
+    /// 接线后必须摘掉这个 allow，与 `page_text::over_budget_prompt_body`、
+    /// `settings::set_ask_before_large_cache` 上那两颗同一处理方式。
+    #[allow(dead_code)]
+    pub(crate) fn for_this_build(mut self, gib: u64) -> Self {
+        self.this_build_gib = Some(gib);
+        self
     }
 }
 /// 只传不可变缓存引用和像素所有权；GPU 对象从不出现在后台答复中。
@@ -65,10 +96,7 @@ pub(crate) enum Reply {
     },
     /// 构建期粗览预览增量：`rows` 为概览已完成的行数。像素本体走 Shared 单槽信箱，
     /// 这里只发信号，渲染线程收到后按当前代际读取最新快照；过期代际在 publish 处即被丢弃。
-    PreviewGrow {
-        generation: u64,
-        rows: u32,
-    },
+    PreviewGrow { generation: u64, rows: u32 },
     Tile {
         generation: u64,
         pixels: Arc<TilePixels>,
@@ -82,6 +110,16 @@ pub(crate) enum Reply {
     Error {
         generation: u64,
         message: String,
+        /// 「缓存超过上限、拒绝构建」时带上那份**结构化事实**，其余失败一律 `None`。
+        ///
+        /// 为什么不让 UI 侧从 `message` 里 parse：句子是按当前语言现场拼的
+        /// （见 `page_text::over_budget_text`），parse 一段人类文案注定做不牢——
+        /// 文案一改、语言一切就崩。首开对话框要的是数字（该把本次上限提到多少 GiB、
+        /// 建议哪块盘），所以数字走字段，句子只在**显示这一刻**拼。
+        ///
+        /// 用 `Arc` 而不是值：这条答复要穿两次线程边界（I/O → Render → UI），
+        /// 而 `OverBudget` 里带一个 `PathBuf`，克隆三份不值当。
+        over_budget: Option<Arc<cache::OverBudget>>,
     },
 }
 struct ViewJob {
@@ -197,6 +235,8 @@ impl Worker {
                         Reply::Error {
                             generation,
                                 message: "大图后台线程发生 panic，已停止接收工作；可浏览普通图片，重试大图需重启程序".into(),
+                                // panic 不是超限，没有可交给对话框的数字。
+                                over_budget: None,
                         },
                     );
                 }
@@ -377,7 +417,20 @@ fn resolve_root(env: &EnvOverrides, settings: &CacheSettings) -> Result<PathBuf>
         .context("无法确定专用 Tile Cache 目录")
 }
 
-/// 磁盘上限（GiB）：`PIXSTRIDE_TILE_CACHE_GIB` > 用户选的上限 > 默认 2 GiB。
+/// 本次专用上限的合法上界（GiB）。
+///
+/// 为什么要有上界：这一格不受设置页那十档约束（真图可能要 40 GiB），但它仍然会
+/// 被乘成字节数当磁盘预算用，`gib * GiB` 必须不溢出 u64。取 1 EiB 这个量级：
+/// 远大于任何一张图能要的缓存（48000×32000 的 PNG 也才 4.5 GiB），
+/// 又离 `u64::MAX / GIB_BYTES ≈ 1.7e10` 有十个数量级的余量。
+const THIS_BUILD_GIB_MAX: u64 = 1024 * 1024;
+
+/// 磁盘上限（GiB）：`PIXSTRIDE_TILE_CACHE_GIB` > **本次专用** > 用户选的上限 > 默认 2 GiB。
+///
+/// env 排最前是有意的：门禁的 17 条探针靠 `PIXSTRIDE_TILE_CACHE_GIB` 钉死预算，
+/// 探针进程里对话框不生效是可以接受的（探针不开真图），反过来让一次对话盖掉探针
+/// 会让门禁变得不确定。「本次专用」排在设置值之前，是因为它代表用户对**这一张图**
+/// 的显式同意，而设置值是他之前对**所有图**定的默认。
 ///
 /// env 的校验语义与改动前一字不差：必须 parse 成正整数、必须落在 1..=10，
 /// 报错文案也不改（探针脚本与既有台账按这两句话判读）。
@@ -385,6 +438,10 @@ fn resolve_root(env: &EnvOverrides, settings: &CacheSettings) -> Result<PathBuf>
 /// 设置值也再校一次——它正常来路（`settings::decode` / `set_large_cache_gib`）已经保证
 /// 在范围内，但 `Preferences` 是 `pub(crate)` 结构体，任何一处直接写字段都能绕过校验；
 /// 预算是磁盘写入量的闸，闸门前多一道检查不亏。
+///
+/// 「本次专用」那一格用的是另一把尺：不受 `1..=10` 约束（对话框答应的就是超出设置档位
+/// 的那个数），但仍拒绝 0 与溢出量级——0 GiB 的预算会让下一张图立刻再次超限，
+/// 弹一个永远点不动的对话框。
 fn resolve_gib(env: &EnvOverrides, settings: &CacheSettings) -> Result<u64> {
     if let Some(value) = &env.gib {
         let gib: u64 = value
@@ -396,6 +453,13 @@ fn resolve_gib(env: &EnvOverrides, settings: &CacheSettings) -> Result<u64> {
             // 已经不成立：上限现在是用户在「设置 → 大图缓存」里显式选的，
             // 留着一句指向已废除流程的话只会让人以为还要走审批。
             "磁盘缓存上限必须在 1–10 GiB 之间"
+        );
+        return Ok(gib);
+    }
+    if let Some(gib) = settings.this_build_gib {
+        anyhow::ensure!(
+            (1..=THIS_BUILD_GIB_MAX).contains(&gib),
+            "本次构建上限 {gib} GiB 不在 1–{THIS_BUILD_GIB_MAX} GiB 的合法范围内"
         );
         return Ok(gib);
     }
@@ -567,13 +631,21 @@ fn run(control: &Control) {
                             },
                         );
                     }
-                    Err(e) => control.publish(
-                        job.generation,
-                        Reply::Error {
-                            generation: job.generation,
-                            message: format!("{e:#}"),
-                        },
-                    ),
+                    Err(e) => {
+                        // 只有「超限拒绝构建」这一种失败带结构化事实：downcast 拿到就用，
+                        // 拿不到（磁盘满、源文件读不出来、被取消……）就是 None，
+                        // UI 侧照旧只显示 `message`，不会去猜。
+                        let over_budget =
+                            e.downcast_ref::<cache::OverBudget>().cloned().map(Arc::new);
+                        control.publish(
+                            job.generation,
+                            Reply::Error {
+                                generation: job.generation,
+                                message: format!("{e:#}"),
+                                over_budget,
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -719,6 +791,8 @@ fn run(control: &Control) {
                                 Reply::Error {
                                     generation: job.generation,
                                     message: format!("{e:#}"),
+                                    // 读瓦片失败不是超限：缓存已经建好了，没有可抬的上限。
+                                    over_budget: None,
                                 },
                             );
                             aborted = true;
@@ -749,6 +823,7 @@ mod tests {
                 Reply::Error {
                     generation: 1,
                     message: String::new(),
+                    over_budget: None,
                 },
             );
         }
@@ -762,6 +837,7 @@ mod tests {
                 Reply::Error {
                     generation: 1,
                     message: String::new(),
+                    over_budget: None,
                 },
             )
         });
@@ -786,6 +862,7 @@ mod tests {
             Reply::Error {
                 generation: 1,
                 message: String::new(),
+                over_budget: None,
             },
         );
         assert!(control.lock().replies.is_empty());
@@ -931,6 +1008,7 @@ mod tests {
             Reply::Error {
                 generation: 1,
                 message: "old".into(),
+                over_budget: None,
             },
         );
         for generation in 2..=100 {
@@ -953,6 +1031,7 @@ mod tests {
             Reply::Error {
                 generation: 1,
                 message: "late".into(),
+                over_budget: None,
             },
         );
         assert!(worker.drain().is_empty());
@@ -1000,7 +1079,11 @@ mod tests {
         };
         // 逐个上限档都要落到对应的字节数，不是只测一个点。
         for gib in crate::settings::LARGE_CACHE_GIB_RANGE {
-            let settings = CacheSettings { dir: None, gib };
+            let settings = CacheSettings {
+                dir: None,
+                gib,
+                this_build_gib: None,
+            };
             let (_, budget) = resolve(&env, &settings)?;
             assert_eq!(
                 budget.disk_bytes,
@@ -1015,11 +1098,13 @@ mod tests {
             &CacheSettings {
                 dir: Some(chosen.clone()),
                 gib: 4,
+                this_build_gib: None,
             },
         )?;
         assert_eq!(root, chosen);
 
-        // 从设置快照构造：`Preferences` 的两个字段必须原样搬过来。
+        // 从设置快照构造：`Preferences` 的两个字段必须原样搬过来，
+        // 而「本次专用上限」不是偏好，恒为 None（它由对话框答复另外填）。
         let preferences = crate::settings::Preferences {
             large_cache_dir: Some(chosen.clone()),
             large_cache_gib: 8,
@@ -1030,6 +1115,7 @@ mod tests {
             CacheSettings {
                 dir: Some(chosen),
                 gib: 8,
+                this_build_gib: None,
             }
         );
         Ok(())
@@ -1042,6 +1128,7 @@ mod tests {
         let settings = CacheSettings {
             dir: Some(PathBuf::from(concat!("E:", r"\user-chosen"))),
             gib: 8,
+            this_build_gib: None,
         };
 
         // 两个都注入：env 全赢。
@@ -1133,14 +1220,70 @@ mod tests {
             local_appdata: Some(PathBuf::from(concat!("C:", r"\local"))),
         };
         for gib in [0u64, 11, u64::MAX] {
-            let error = resolve(&env, &CacheSettings { dir: None, gib })
-                .err()
-                .unwrap_or_else(|| panic!("设置上限 {gib} 应当被拒绝"));
+            let error = resolve(
+                &env,
+                &CacheSettings {
+                    dir: None,
+                    gib,
+                    this_build_gib: None,
+                },
+            )
+            .err()
+            .unwrap_or_else(|| panic!("设置上限 {gib} 应当被拒绝"));
             assert!(
                 format!("{error:#}").contains("1–10 GiB"),
                 "报错没说清合法范围：{error:#}"
             );
         }
+    }
+
+    /// 「本次专用上限」的优先级：**env > 本次 > 设置 > 默认**。
+    ///
+    /// 三件事各自钉一条：
+    /// - 本次能盖掉设置值，而且**不受 1..=10 约束**——40 GiB 正是设置页下拉里
+    ///   根本没有、真图却可能要的那一档；塞进 `gib` 会被那条 `ensure!` 当场打回。
+    /// - env 仍然最高：门禁的 17 条探针靠 `PIXSTRIDE_TILE_CACHE_GIB` 钉死预算，
+    ///   一次对话盖掉它会让门禁变得不确定。
+    /// - 本次这一格也有闸：0 与溢出量级都拒，且报错点出这是「本次构建上限」，
+    ///   不与设置值那条「1–10 GiB」混为一谈。
+    #[test]
+    fn this_build_limit_beats_settings_but_not_the_environment() -> Result<()> {
+        let no_env = EnvOverrides {
+            dir: None,
+            gib: None,
+            local_appdata: Some(PathBuf::from(concat!("C:", r"\local"))),
+        };
+        let settings = CacheSettings {
+            dir: None,
+            gib: 2,
+            this_build_gib: None,
+        };
+        // 没填本次上限：走设置值。
+        assert_eq!(resolve(&no_env, &settings)?.1.disk_bytes, 2 * GIB);
+        // 填了本次上限：盖掉设置值，并且越过设置档位的天花板。
+        let raised = settings.clone().for_this_build(40);
+        assert_eq!(raised.this_build_gib, Some(40));
+        assert_eq!(resolve(&no_env, &raised)?.1.disk_bytes, 40 * GIB);
+        // 设置值本身没被动过：这一格只活在这一个 Request 里，不落盘。
+        assert_eq!(settings.gib, 2);
+        // env 仍然最高，探针预算钉得死。
+        let probe = EnvOverrides {
+            gib: Some("3".into()),
+            ..no_env.clone()
+        };
+        assert_eq!(resolve(&probe, &raised)?.1.disk_bytes, 3 * GIB);
+        // 本次上限的闸：0 会让下一张图立刻再超限（弹一个永远点不动的对话框），
+        // 溢出量级会让 `gib * GIB_BYTES` 回绕成一个极小的预算。
+        for broken in [0u64, THIS_BUILD_GIB_MAX + 1] {
+            let error = resolve(&no_env, &settings.clone().for_this_build(broken))
+                .err()
+                .unwrap_or_else(|| panic!("本次上限 {broken} GiB 应当被拒绝"));
+            assert!(
+                format!("{error:#}").contains("本次构建上限"),
+                "报错没点出这是本次专用上限：{error:#}"
+            );
+        }
+        Ok(())
     }
 
     /// 启动清理计划跟着「自动清理」偏好走：从不清理时 `max_age` 为 `None`，

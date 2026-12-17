@@ -499,6 +499,8 @@ impl Renderer {
                                 shared.publish_gpu_probe_reply(GpuProbeReply::LargeError {
                                     generation,
                                     message: format!("{error:#}"),
+                                    // 请求入队失败（Worker 已停/已失败），不是超限拒绝构建。
+                                    over_budget: None,
                                 });
                             }
                         }

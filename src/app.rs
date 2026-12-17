@@ -256,10 +256,24 @@ pub(crate) struct ResolvedSelection {
 
 /// 渲染线程只返回缓存判断，不把 GPU 接口交给 UI；单槽邮箱允许过期答复被较新的答复覆盖。
 pub(crate) enum GpuProbeReply {
-    AnimationError { generation: u64, message: String },
-    Hit { generation: u64, path: PathBuf },
+    AnimationError {
+        generation: u64,
+        message: String,
+    },
+    Hit {
+        generation: u64,
+        path: PathBuf,
+    },
     Miss(ResolvedSelection),
-    LargeError { generation: u64, message: String },
+    LargeError {
+        generation: u64,
+        message: String,
+        /// 「缓存超过上限、拒绝构建」时那份结构化事实；其余大图失败为 `None`。
+        /// 只有它是 `Some`，UI 才可能弹首开对话框——对话框要的数字（该把本次上限
+        /// 提到多少 GiB、建议哪块盘）全在这里，不从 `message` 里 parse。
+        /// 由 `large::worker::Reply::Error` 原样转发，见 `renderer/tiles.rs`。
+        over_budget: Option<Arc<crate::large::cache::OverBudget>>,
+    },
 }
 
 impl Shared {
@@ -3632,6 +3646,7 @@ fn process_gpu_probe_reply(
         GpuProbeReply::LargeError {
             generation,
             message,
+            over_budget,
         } => {
             if context.shared.is_image_generation_current(generation) {
                 let subject = loading_subject(&context.navigation);
@@ -3645,12 +3660,21 @@ fn process_gpu_probe_reply(
                         crate::page_text::p(crate::page_text::PageKey::ErrorLargeImageFailed)
                     )
                 };
+                // 超限这一档的详情**在显示这一刻**按当前语言重拼，不用 `message`：
+                // `message` 是 I/O 线程在构建失败那一刻就格式化好的字符串，
+                // 它与用户看到卡片之间可能隔着一次语言切换，于是英文界面上留着
+                // 一句中文（或反过来）。结构化事实没有这个问题——它只带字节数、
+                // 盘符与介质，句子由 `page_text` 现场拼。取不到事实（不是超限的失败）
+                // 才回落到 `message`，那条路的行为与改动前一字不差。
+                let detail = over_budget
+                    .as_ref()
+                    .map_or(message, |facts| crate::page_text::over_budget_text(facts));
                 report_failure(
                     context,
                     hwnd,
                     crate::page_text::PageKey::ErrorLargeImageFailed,
                     summary,
-                    Some(message),
+                    Some(detail),
                 );
             }
         }
