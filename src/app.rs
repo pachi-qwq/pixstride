@@ -451,6 +451,16 @@ impl Shared {
         self.pending().animation_control.dialog = value;
         self.wake_render_thread();
     }
+
+    /// UI 线程此刻是否被一个模态框占着（跳转框、设置窗、恢复默认与清缓存的确认框、
+    /// 首开超限询问本身）。
+    ///
+    /// 全仓每一处模态都用 `animation_dialog(true)` … `end_dialog` 括起来，所以这一个 bool
+    /// 就是完整答案。刻意不另开一个「弹窗进行中」状态：两处状态早晚会漂移，而漂移的后果是
+    /// 在一个已经有人在看你窗口的时刻再压一层模态。
+    pub(crate) fn dialog_active(&self) -> bool {
+        self.pending().animation_control.dialog
+    }
     fn pending(&self) -> MutexGuard<'_, PendingState> {
         self.pending
             .lock()
@@ -1337,7 +1347,9 @@ pub(crate) enum WindowAction {
     ToggleAnimation,
     Open,
     /// 设置：从菜单条、Alt+S 或画布上的入口打开**同一个**设置窗口。
-    OpenSettings,
+    /// 打开设置窗，并停在指定那一页。菜单与快捷键走 `Tab::General`；
+    /// 首开超限询问里的「打开设置」直接带 `Tab::LargeCache`，免得用户在四页里找额度在哪。
+    OpenSettings(window::settings::Tab),
     FileAssociations,
     SetExplorerOpenCommand(bool),
     TogglePreference(Preference),
@@ -1480,6 +1492,10 @@ struct UiNavigation {
     large_stage: Option<(u64, crate::large::progress::Stage)>,
     /// 每次独立失败提示的单调序号，供 `Notice::Alert` 区分同一错误文案的先后两次触发。
     alert_sequence: u64,
+    /// 已经为「缓存超过磁盘上限」问过用户的那一次：`(代际, 路径)`。
+    /// 一次超限构建可能连着回多条失败答复，不记这一笔就会连环弹框；换图或重新打开同一张
+    /// （新代际）都会再问。判定在 `window::large_prompt::should_prompt`。
+    large_prompted: Option<(u64, PathBuf)>,
     direction: Option<isize>,
     progress_floor: Option<u64>,
 }
@@ -2259,11 +2275,11 @@ fn process_window_action(
     match action {
         // 设置：菜单条、Alt+S、画布入口三条路都落到同一个窗口。窗口内改主题/语言即刻自绘，
         // 主窗口的菜单与标题在窗口关闭后按返回结果刷新（模态期间主循环本就不在跑）。
-        WindowAction::OpenSettings => {
+        WindowAction::OpenSettings(tab) => {
             window::cancel_drag(context);
             stop_navigation(context, loader);
             context.shared.animation_dialog(true);
-            let outcome = window::settings::show(hwnd, &mut context.preferences);
+            let outcome = window::settings::show(hwnd, &mut context.preferences, tab);
             end_dialog(context, hwnd);
             match outcome {
                 Ok(outcome) => {
@@ -3649,6 +3665,17 @@ fn process_gpu_probe_reply(
             over_budget,
         } => {
             if context.shared.is_image_generation_current(generation) {
+                // 超限这一档先问一次再收尾。返回 true 表示询问流程接管了这次答复：
+                // 用户要么同意为这张图抬高本次上限（立刻重发同一个代际），要么去了设置，
+                // 这两种情况下都不该记一次失败、复位导航、再压一张「构建失败」的卡片上去
+                // ——`restore_navigation` 会 bump 代际，而 `request_large` 要求代际与请求一致，
+                // 先复位就等于把「按推荐建立」自己判死的请求静默丢掉。
+                let handled = over_budget
+                    .as_ref()
+                    .is_some_and(|facts| ask_about_over_budget(context, hwnd, generation, facts));
+                if handled {
+                    return;
+                }
                 let subject = loading_subject(&context.navigation);
                 context.shared.increment(Counter::ImageLoadFailed);
                 restore_navigation(context, hwnd);
@@ -3686,6 +3713,97 @@ fn process_gpu_probe_reply(
                 loader.request_decode(selection);
             }
         }
+    }
+}
+
+/// 首次遇到「缓存超过磁盘上限」时那一次询问，以及三条支路的收尾。
+///
+/// 返回 `true` = 这次答复已由询问接管，调用方不得再按失败收尾；返回 `false` = 没弹或用户
+/// 选了「这次不用」，调用方照常走失败卡片。
+///
+/// 四种不弹的情形都交回 `false`，行为与改动前一字不差：用户关过询问、UI 线程此刻被别的
+/// 模态占着、这张图（同一代际同一路径）已经问过、以及需要量提不出可用档位或对话框创建失败。
+/// 后两种尤其重要——**弹不出对话框绝不能当成「用户同意」或「用户拒绝」**，否则同样的超限
+/// 之后会一直静默。
+fn ask_about_over_budget(
+    context: &mut WindowContext,
+    hwnd: windows::Win32::Foundation::HWND,
+    generation: u64,
+    facts: &crate::large::cache::OverBudget,
+) -> bool {
+    use crate::window::large_prompt::{self, Choice};
+
+    // 路径取当前那张图：答复里的代际已经过 `is_image_generation_current` 校验，
+    // 但路径必须自己核对——用户在构建期间翻走了图，这张询问就没有意义。
+    let Some(path) = context.navigation.current_path.clone() else {
+        return false;
+    };
+    let prompted = context
+        .navigation
+        .large_prompted
+        .as_ref()
+        .map(|(seen, seen_path)| (*seen, seen_path.as_path()));
+    if !large_prompt::should_prompt(
+        context.preferences.ask_before_large_cache,
+        context.shared.dialog_active(),
+        prompted,
+        generation,
+        &path,
+    ) {
+        return false;
+    }
+    // 问过就记账，与用户选了什么无关：一次超限构建可能连着回多条答复，
+    // 同一张图同一代际不追第二次。
+    context.navigation.large_prompted = Some((generation, path.clone()));
+    let Some(raise) = large_prompt::raise_gib(facts.needed_bytes) else {
+        return false;
+    };
+    context.shared.animation_dialog(true);
+    let outcome = large_prompt::show(hwnd, facts, raise);
+    end_dialog(context, hwnd);
+    let Some(outcome) = outcome else {
+        return false;
+    };
+    if outcome.dont_ask {
+        // 只有勾了「以后不再询问」才落盘。落盘失败不影响本次选择，但必须说出来，
+        // 否则用户会以为这个开关没生效，下次又被问一遍。
+        if let Err(error) = context.preferences.set_ask_before_large_cache(false) {
+            show_error(
+                hwnd,
+                &crate::page_text::formatted(
+                    crate::page_text::PageKey::ErrorPreferenceSaveFailed,
+                    &[&format!("{error:#}")],
+                ),
+            );
+        }
+    }
+    match outcome.choice {
+        Choice::Build { gib } => {
+            // 重发同一个代际、同一张图，只把**本次**上限抬到够用的整数 GiB；
+            // `large_cache_gib` 一个字都不写，所以这张图建完，下一张超限图照旧会问。
+            let started = std::time::Instant::now();
+            begin_loading_wait(&mut context.navigation, started);
+            context.shared.request_large(crate::large::worker::Request {
+                generation,
+                path,
+                started,
+                settings: crate::large::worker::CacheSettings::from_preferences(
+                    &context.preferences,
+                )
+                .for_this_build(gib),
+            });
+            true
+        }
+        Choice::OpenSettings => {
+            // 交回消息泵开窗：这里已经在一次模态结束的位置上，直接再开一层模态会让
+            // 「设置窗 → 关闭 → 回到主窗」的焦点次序变得不可预期。
+            context.action = Some(WindowAction::OpenSettings(
+                crate::window::settings::Tab::LargeCache,
+            ));
+            true
+        }
+        // 「这次不用」与 Esc 同义：不改任何东西，让调用方按失败卡片收尾。
+        Choice::Skip => false,
     }
 }
 

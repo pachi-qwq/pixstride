@@ -230,7 +230,7 @@ const SETTINGS: &[&[MenuItem]] = &[
     &[(
         OPEN_SETTINGS,
         TextKey::SettingsTitle,
-        WindowAction::OpenSettings,
+        WindowAction::OpenSettings(crate::window::settings::Tab::General),
     )],
     &[(
         ASSOCIATIONS,
@@ -534,7 +534,10 @@ mod tests {
             .and_then(|group| group.first())
             .expect("设置菜单不能为空");
         assert_eq!(first.0, OPEN_SETTINGS);
-        assert_eq!(first.2, WindowAction::OpenSettings);
+        assert_eq!(
+            first.2,
+            WindowAction::OpenSettings(crate::window::settings::Tab::General)
+        );
     }
 
     /// 每条标签在中英两种语言下都取得到词，且同一分区内不重名——重名等于把菜单变成谜面。

@@ -76,11 +76,9 @@ impl CacheSettings {
     /// 用消耗 `self` 的写法而不是一个 setter，是为了让调用点读起来就是一句话：
     /// 「拿当前偏好，这一张按 N GiB 建」。
     ///
-    /// 临时 `#[allow(dead_code)]`：生产调用方是首开对话框「按推荐建立」那一格，
-    /// 尚未接线（本轮只落了预算这一侧的地基），目前只有单测在用。
-    /// 接线后必须摘掉这个 allow，与 `page_text::over_budget_prompt_body`、
-    /// `settings::set_ask_before_large_cache` 上那两颗同一处理方式。
-    #[allow(dead_code)]
+    /// 生产调用点是首开超限对话框的「按推荐建立」（`src/app.rs` 的 `ask_about_over_budget`）：
+    /// 它只给这一张图、这一次构建抬上限，从不写 `large_cache_gib`，
+    /// 所以下一张超限图仍然会照常问。
     pub(crate) fn for_this_build(mut self, gib: u64) -> Self {
         self.this_build_gib = Some(gib);
         self
@@ -423,7 +421,8 @@ fn resolve_root(env: &EnvOverrides, settings: &CacheSettings) -> Result<PathBuf>
 /// 被乘成字节数当磁盘预算用，`gib * GiB` 必须不溢出 u64。取 1 EiB 这个量级：
 /// 远大于任何一张图能要的缓存（48000×32000 的 PNG 也才 4.5 GiB），
 /// 又离 `u64::MAX / GIB_BYTES ≈ 1.7e10` 有十个数量级的余量。
-const THIS_BUILD_GIB_MAX: u64 = 1024 * 1024;
+/// 「本次专用上限」允许的档位上界（GiB）。首开对话框用它判断能不能给出一个可用档位。
+pub(crate) const THIS_BUILD_GIB_MAX: u64 = 1024 * 1024;
 
 /// 磁盘上限（GiB）：`PIXSTRIDE_TILE_CACHE_GIB` > **本次专用** > 用户选的上限 > 默认 2 GiB。
 ///

@@ -1,6 +1,6 @@
 [English](viewer.md) | [简体中文](../zh-CN/viewer.md)
 
-<!-- doc-id: viewer; revision: 2; status: active -->
+<!-- doc-id: viewer; revision: 3; status: active -->
 
 # Viewer UI
 
@@ -71,13 +71,15 @@ written by a dedicated single-key update path (`src/settings.rs:391-399`) that d
 require the caller to hold the full `Preferences` struct.
 
 The dialog has four tabs: General, Large-image cache, Default apps, and About. The cache tab was
-added between General and Default apps, and About stays last. Tab order is not persisted, so the
-dialog always opens on General and reordering tabs cannot read back a stale index.
+added between General and Default apps, and About stays last. Tab order is not persisted; the dialog
+opens on whichever tab its caller passes (`show` in `src/window/settings.rs`), which is General for
+the menu, Alt+S and the canvas entry, and the cache tab for the over-budget prompt. Reordering tabs
+therefore cannot read back a stale index.
 
-The Large-image cache tab has four rows: a read-only cache location with a Browse button
+The Large-image cache tab has five rows: a read-only cache location with a Browse button
 (`IFileOpenDialog` with `FOS_PICKFOLDERS`), a limit dropdown offering 2, 4, 8 and 10 GiB, a
-cleanup dropdown offering never, 30, 90 and 180 days, and a current-usage readout next to a Clear
-cache button. The location box shows the root that is actually in effect, not merely the one you
+cleanup dropdown offering never, 30, 90 and 180 days, a checkbox asking before an oversized image
+builds its cache, and a current-usage readout next to a Clear cache button. The location box shows the root that is actually in effect, not merely the one you
 picked: when `PIXSTRIDE_TILE_CACHE` is set the two differ, and showing a path the program is not
 using would be a lie. The limit dropdown inserts the current value when it is valid but not one of
 the four offered steps, because a dropdown showing 4 GiB while 3 GiB is in effect is worse than a

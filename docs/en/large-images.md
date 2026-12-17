@@ -1,6 +1,6 @@
 [English](large-images.md) | [简体中文](../zh-CN/large-images.md)
 
-<!-- doc-id: large-images; revision: 2; status: active -->
+<!-- doc-id: large-images; revision: 3; status: active -->
 
 # Large images
 
@@ -88,7 +88,7 @@ Three settings control the on-disk pyramid. They live in
 | --- | --- | --- | --- |
 | `large_cache_dir` | absolute path, or absent | absent | Cache root. Absent means `%LOCALAPPDATA%\Pixstride\tiles-v1`. The line is only written once you pick a folder, so the default keeps following your Windows account. |
 | `large_cache_gib` | 1 to 10 | 2 | Disk budget for the whole cache root. |
-| `cache_expiry` | `never`, `30d`, `90d`, `180d` | `90d` | How long an unused cache entry is kept. |
+| `cache_expiry` | `never`, `30d`, `90d`, `180d` | `90d` | How long a cache entry is kept, counted from the moment it was built. |
 
 Invalid values are treated as unset rather than clamped: a relative path, a path containing a
 character Windows forbids, a non-numeric or out-of-range limit, and an unrecognised expiry key all
@@ -105,6 +105,22 @@ When an image needs more than the current limit, the error names the four number
 bytes needed, current limit, cache root, and free space on that volume — plus which volume would
 fit it and where to change the setting. An earlier wording reported only the budget and told the
 reader that caches above 2 GiB required maintainer approval, which is no longer true.
+
+The first time an image is rejected this way, the viewer asks instead of only failing. The dialog
+states both GiB figures, names the disk it would suggest and how much is free there, and offers
+Build as suggested, Open settings and Not this time, plus a Do not ask again checkbox.
+Build as suggested raises the budget for **this image only**: it never writes `large_cache_gib` and
+never moves the cache folder, so the next oversized image asks again. Open settings jumps straight
+to the Large-image cache tab. Esc and Not this time change nothing and leave the failure card up.
+The card and the dialog render the same `OverBudget` facts, so their numbers cannot drift apart.
+
+Three cases do not ask: the checkbox has been cleared, another modal dialog already owns the UI
+thread, or this image at this generation was already asked about, because a rejected build can
+report twice and a second copy of the same question is noise. A skip caused by a modal is not
+recorded, so the next time you actually look at that image it still asks. A dialog that could not
+be created is not treated as an answer either: the card stays and the next attempt asks again.
+Turning the question back on lives in Settings to the Large-image cache tab, where the same option
+is a checkbox row; a switch that only turns one way would be a trap.
 
 ### Choosing a volume
 

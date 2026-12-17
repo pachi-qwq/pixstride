@@ -269,9 +269,6 @@ pub(crate) enum PageKey {
     SettingsCacheDefaultDir,
     SettingsCacheExpiryNever,
     SettingsCacheExpiryDays,
-    /// 「自动清理」那一行下面的说明。存在的理由见 `SettingsCacheExpiry` 的注释：
-    /// 这一档按缓存**建成**的时间判定，不是最后打开的时间，短标签说不清。
-    SettingsCacheExpiryNote,
     SettingsCacheUsageValue,
     SettingsCacheUsageEmpty,
     SettingsCacheUsageFailed,
@@ -530,7 +527,6 @@ pub(crate) const ALL: &[PageKey] = &[
     PageKey::SettingsCacheDefaultDir,
     PageKey::SettingsCacheExpiryNever,
     PageKey::SettingsCacheExpiryDays,
-    PageKey::SettingsCacheExpiryNote,
     PageKey::SettingsCacheUsageValue,
     PageKey::SettingsCacheUsageEmpty,
     PageKey::SettingsCacheUsageFailed,
@@ -1024,13 +1020,10 @@ impl PageKey {
             P::SettingsCacheExpiryDays => {
                 ("建成超过 {0} 天就清掉", "Clear {0} days after it was built")
             }
-            P::SettingsCacheExpiryNote => (
-                "按缓存建成的时间判定，不是最后打开的时间：Windows 默认不更新文件的最后访问时间，\
-                 读不出可信的「上次使用」。",
-                "Counted from when the cache was built, not from when you last opened the image: \
-                 Windows leaves file last-access times off by default, so there is no \
-                 trustworthy \u{201c}last used\u{201d} to read.",
-            ),
+            // 「按建成时间判定、不是最后打开时间」这句原来单列成一行说明控件，但那一行
+            // 始终没有渲染点（本仓库没有 tooltip 基础设施），成了一个只有文案没有出口的键。
+            // 现在这句话由上面的标签与下拉项措辞承担，完整的判定口径写在
+            // `docs/{en,zh-CN}/large-images.md` 的「自动清理」一节。
             P::SettingsCacheUsageValue => ("{0} · 共 {1} 份缓存", "{0} in {1} caches"),
             P::SettingsCacheUsageEmpty => ("还没有缓存", "Nothing cached yet"),
             P::SettingsCacheUsageFailed => ("读不出来：{0}", "Could not read it: {0}"),
@@ -1216,14 +1209,23 @@ pub(crate) fn over_budget_text(facts: &crate::large::cache::OverBudget) -> Strin
     )
 }
 
-/// 首开超限对话框的正文。与 [`over_budget_text`] 用同一批键、同一组数字，
-/// 只是按行排（对话框正文分行读得清），并多一句「按推荐建立到底会做什么」——
-/// 那颗按钮只抬本次这张图的上限，既不改设置也不换缓存位置，不写清楚就是让用户猜。
+/// 首开对话框的主标题行：把「要多少」和「现在允许多少」两个 GiB 数一次说全。
 ///
-/// 临时 `#[allow(dead_code)]`：消费方是首开对话框（`TaskDialogIndirect`）那一格，
-/// 本提交只落了结构化事实与文案层，对话框本体未接线。接线后必须摘掉这个 allow，
-/// 与 `set_ask_before_large_cache` 上那颗同一处理方式。
-#[allow(dead_code)]
+/// 与失败卡片共用同一份 `OverBudget`，所以卡片上的数字和对话框里的数字不可能对不上——
+/// 数字只在 `page_text` 这一层格式化，缓存层一个字都不写。
+pub(crate) fn over_budget_prompt_heading(facts: &crate::large::cache::OverBudget) -> String {
+    formatted(
+        PageKey::LargePromptHeading,
+        &[
+            &gib_value(facts.needed_bytes),
+            &(facts.limit_bytes / GIB).to_string(),
+        ],
+    )
+}
+
+/// 首开对话框的正文。与 [`over_budget_text`] 用同一批键、同一组数字，只是按行排
+/// （对话框里分行读得清），并多一句「按推荐建立到底会做什么」——那颗按钮只抬本次
+/// 这张图的上限，既不改设置也不换缓存位置，不写清楚就是让用户猜。
 pub(crate) fn over_budget_prompt_body(
     facts: &crate::large::cache::OverBudget,
     raise_gib: u64,

@@ -122,8 +122,15 @@ pub(crate) struct SettingsOutcome {
     pub(crate) open_input_dialog: bool,
 }
 
-/// 打开同步模态设置对话框。
-pub(crate) fn show(owner: HWND, preferences: &mut Preferences) -> Result<SettingsOutcome> {
+/// 打开同步模态设置对话框，停在 `initial` 那一页。
+///
+/// 页参数是给「首开超限大图 → 打开设置」那条路用的：从对话框跳过来的人已经知道要改什么，
+/// 把他丢在「常规」页等于让他再找一遍。菜单与快捷键那两条入口传 `Tab::General`，行为不变。
+pub(crate) fn show(
+    owner: HWND,
+    preferences: &mut Preferences,
+    initial: Tab,
+) -> Result<SettingsOutcome> {
     ensure_common_controls();
     // 只留四个标量的初值用于事后比对。`Preferences` 里有 `Option<PathBuf>`，
     // 不再是 `Copy`；为了读四个 bool/枚举把整份偏好连路径一起克隆不值当。
@@ -133,7 +140,7 @@ pub(crate) fn show(owner: HWND, preferences: &mut Preferences) -> Result<Setting
         preferences.nearest,
         preferences.info_file_default,
     );
-    let session = RefCell::new(Session::new(owner, preferences));
+    let session = RefCell::new(Session::new(owner, preferences, initial));
     let sheet = DialogTemplate::new(t(TextKey::SettingsTitle), 260, 200);
     // SAFETY: owner 属于当前 UI 线程；`session` 存活在当前栈帧直到模态调用完全结束，
     // 且仅由当前 UI 线程通过 `RefCell::try_borrow_mut` 访问。
@@ -194,9 +201,10 @@ fn ensure_common_controls() {
 /// 「大图缓存」插在「常规」之后、「默认应用」之前——前两页是本产品自己的偏好，
 /// 后两页一个讲 Windows 集成、一个是关于，把它们排在后面。「关于」永远最后。
 ///
-/// 这个顺序没有落盘（每次打开都从「常规」开始），所以调整它不会读坏任何用户配置。
+/// 这个顺序没有落盘（每次打开都从调用方给的页开始，默认「常规」），所以调整它不会读坏任何用户配置。
+/// 首开超限大图的对话框里那颗「打开设置」会把这里定位到「大图缓存」页，因此它对 `crate::app` 可见。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Tab {
+pub(crate) enum Tab {
     General = 0,
     LargeCache = 1,
     Defaults = 2,
@@ -288,6 +296,9 @@ const SEP_CACHE_2: u16 = 509;
 const LBL_CACHE_USAGE: u16 = 510;
 const LBL_CACHE_USAGE_VAL: u16 = 511;
 const BTN_CACHE_CLEAR: u16 = 512;
+// 「首次打开超限大图时先询问」的开关行。它必须在这一页：对话框里那颗
+// 「以后不再询问」只能关掉询问，没有这一行用户就再也打不开它。
+const CHK_CACHE_ASK: u16 = 513;
 
 // 关于页控件（400..=419）
 const LBL_ABOUT_NAME: u16 = 400;
@@ -338,6 +349,7 @@ const LARGE_CACHE_CONTROLS: &[u16] = &[
     CMB_CACHE_LIMIT,
     LBL_CACHE_EXPIRY,
     CMB_CACHE_EXPIRY,
+    CHK_CACHE_ASK,
     SEP_CACHE_2,
     LBL_CACHE_USAGE,
     LBL_CACHE_USAGE_VAL,
@@ -842,7 +854,12 @@ fn layout_page_slots(
                 (PAGE_PAD, y + (COMBO_H - line_h) / 2, label_w, line_h),
             ));
             page_slots.push((CMB_CACHE_EXPIRY, (field_x, y, combo_w, COMBO_H)));
-            y += COMBO_H + 12;
+            y += COMBO_H + 8;
+
+            // 第 4 行：超限先询问。复选框占整行宽度，与常规页那四条勾选行同一排法，
+            // 所以它不需要挤进左列标签的宽度账里。
+            page_slots.push((CHK_CACHE_ASK, (PAGE_PAD, y, inner_w, ROW_H)));
+            y += ROW_H + 12;
 
             page_slots.push((SEP_CACHE_2, (PAGE_PAD, y, inner_w, SEP_H)));
             y += SEP_H + 10;
@@ -1160,7 +1177,7 @@ struct Session<'a> {
 }
 
 impl<'a> Session<'a> {
-    fn new(owner: HWND, preferences: &'a mut Preferences) -> Self {
+    fn new(owner: HWND, preferences: &'a mut Preferences, initial: Tab) -> Self {
         // 先在还只持有不可变借用的时候把缓存根目录与占用读出来：
         // 下面 `Self { preferences, .. }` 会把这个 `&mut` 移进结构体，
         // 之后再想读 `preferences` 就是「同时可变与不可变借用」，编译不过。
@@ -1169,7 +1186,7 @@ impl<'a> Session<'a> {
         Self {
             owner,
             preferences,
-            tab: Tab::General,
+            tab: initial,
             page_host: HWND::default(),
             tab_hwnd: HWND::default(),
             fonts: None,
@@ -1855,6 +1872,15 @@ fn init_dialog(dialog: HWND, session: &mut Session<'_>) -> Result<()> {
         CMB_CACHE_EXPIRY,
         "",
         WS_CHILD.0 | WS_TABSTOP.0 | WS_VSCROLL.0 | CBS_DROPDOWNLIST as u32,
+        WINDOW_EX_STYLE::default(),
+    )?;
+    create_control(
+        page_host,
+        instance,
+        w!("BUTTON"),
+        CHK_CACHE_ASK,
+        p(PageKey::SettingsAskBeforeLargeCache),
+        WS_CHILD.0 | WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
         WINDOW_EX_STYLE::default(),
     )?;
     create_control(
@@ -2939,6 +2965,11 @@ fn sync_preference_controls(session: &Session<'_>) {
         CHK_CONFIRM_RECYCLE,
         prefs.confirm_recycle,
     );
+    set_check(
+        session.page_host,
+        CHK_CACHE_ASK,
+        prefs.ask_before_large_cache,
+    );
     populate_language_combo(session.page_host, prefs.language);
     populate_boundary_combo(session.page_host, prefs.boundary);
     populate_info_file_default_combo(session.page_host, prefs.info_file_default);
@@ -3083,6 +3114,11 @@ fn refresh_all_texts(dialog: HWND, session: &mut Session<'_>) {
     );
     set_text(
         session.page_host,
+        CHK_CACHE_ASK,
+        p(PageKey::SettingsAskBeforeLargeCache),
+    );
+    set_text(
+        session.page_host,
         LBL_CACHE_USAGE,
         p(PageKey::SettingsCacheUsageShort),
     );
@@ -3201,6 +3237,7 @@ fn handle_command(
         (CHK_CONFIRM_RECYCLE, BN_CLICKED) => {
             (true, toggle_pref(session, Preference::ConfirmRecycle))
         }
+        (CHK_CACHE_ASK, BN_CLICKED) => (true, toggle_ask_before_large_cache(session)),
         (BTN_CONFIG_OPEN_FOLDER, BN_CLICKED) => {
             if let Some(path) = session.config_path.as_deref() {
                 if let Some(dir) = Path::new(path).parent() {
@@ -3278,6 +3315,25 @@ fn handle_command(
 fn toggle_pref(session: &mut Session<'_>, preference: Preference) -> DeferredAction {
     let result = session.preferences.toggle(preference);
     // 无论成功或写盘失败，一律按内存真值回写控件状态，避免界面与磁盘分叉。
+    sync_preference_controls(session);
+    match result {
+        Ok(()) => DeferredAction::None,
+        Err(error) => DeferredAction::ShowWarning(formatted(
+            PageKey::ErrorPreferenceSaveFailed,
+            &[&format!("{error:#}")],
+        )),
+    }
+}
+
+/// 勾选「首次打开超限大图时先询问」。
+///
+/// 这条不走 `toggle_pref`：那个函数吃的是 `Preference` 枚举（对应 `enabled()` 那一组开关），
+/// 而超限询问有自己的一对读写方法（`ask_before_large_cache` 与
+/// `set_ask_before_large_cache`），落盘键也不同。行为与 `toggle_pref` 一致：
+/// 先改内存再落盘，无论写盘成没成都按内存真值回刷控件，避免界面与磁盘分叉。
+fn toggle_ask_before_large_cache(session: &mut Session<'_>) -> DeferredAction {
+    let next = !session.preferences.ask_before_large_cache;
+    let result = session.preferences.set_ask_before_large_cache(next);
     sync_preference_controls(session);
     match result {
         Ok(()) => DeferredAction::None,

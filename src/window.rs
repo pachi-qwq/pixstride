@@ -8,6 +8,7 @@ pub(crate) mod font;
 pub(crate) mod fullscreen;
 pub(crate) mod info;
 pub(crate) mod input_bindings;
+pub(crate) mod large_prompt;
 mod menu_bar;
 pub(crate) mod notice;
 pub(crate) mod settings;

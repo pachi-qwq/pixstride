@@ -603,9 +603,9 @@ impl Preferences {
 
     /// 「首次打开超限大图先问一次」的开关立即落盘。
     ///
-    /// 唯一把它设成 `false` 的生产路径是决策对话框里那颗「以后不再询问」勾选框；
-    /// 「按推荐建立」只提高本次任务的预算，不顺手关掉这个开关（见 `src/large/worker.rs`）。
-    #[allow(dead_code)]
+    /// 把它设成 `false` 的唯一生产路径是决策对话框里那颗「以后不再询问」勾选框
+    /// （`src/app.rs` 的 `ask_about_over_budget`）；「按推荐建立」只抬本次任务的预算，
+    /// 不顺手关掉这个开关。反悔的路在设置窗「大图缓存」页的同名复选行。
     pub(crate) fn set_ask_before_large_cache(&mut self, ask: bool) -> Result<()> {
         if self.ask_before_large_cache != ask {
             if let Some(state) = user_state_dir() {
