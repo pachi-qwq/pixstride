@@ -120,7 +120,10 @@ report twice and a second copy of the same question is noise. A skip caused by a
 recorded, so the next time you actually look at that image it still asks. A dialog that could not
 be created is not treated as an answer either: the card stays and the next attempt asks again.
 Turning the question back on lives in Settings to the Large-image cache tab, where the same option
-is a checkbox row; a switch that only turns one way would be a trap.
+is a checkbox row; a switch that only turns one way would be a trap. With the question switched off,
+later oversized images are cached on their own at the recommended size, but only when the free space
+on that volume can be read and covers 1.25 times the need: an uncountable disk must not be written
+to blindly, and in that case the card with the numbers is shown instead.
 
 ### Choosing a volume
 

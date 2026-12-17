@@ -1494,7 +1494,7 @@ struct UiNavigation {
     alert_sequence: u64,
     /// 已经为「缓存超过磁盘上限」问过用户的那一次：`(代际, 路径)`。
     /// 一次超限构建可能连着回多条失败答复，不记这一笔就会连环弹框；换图或重新打开同一张
-    /// （新代际）都会再问。判定在 `window::large_prompt::should_prompt`。
+    /// （新代际）都会再问。判定在 `window::large_prompt::ask_enabled_and_not_spent`。
     large_prompted: Option<(u64, PathBuf)>,
     direction: Option<isize>,
     progress_floor: Option<u64>,
@@ -3738,12 +3738,15 @@ fn ask_about_over_budget(
     let Some(path) = context.navigation.current_path.clone() else {
         return false;
     };
+    let Some(raise) = large_prompt::raise_gib(facts.needed_bytes) else {
+        return false;
+    };
     let prompted = context
         .navigation
         .large_prompted
         .as_ref()
         .map(|(seen, seen_path)| (*seen, seen_path.as_path()));
-    if !large_prompt::should_prompt(
+    if !large_prompt::ask_enabled_and_not_spent(
         context.preferences.ask_before_large_cache,
         context.shared.dialog_active(),
         prompted,
@@ -3753,11 +3756,27 @@ fn ask_about_over_budget(
         return false;
     }
     // 问过就记账，与用户选了什么无关：一次超限构建可能连着回多条答复，
-    // 同一张图同一代际不追第二次。
+    // 同一张图同一代际不追第二次，也不该重发第二个构建任务。
     context.navigation.large_prompted = Some((generation, path.clone()));
-    let Some(raise) = large_prompt::raise_gib(facts.needed_bytes) else {
-        return false;
-    };
+    if !context.preferences.ask_before_large_cache {
+        // 用户关掉了询问。这一档的语义是「别打断我，按你建议的来」，
+        // 所以直接按推荐上限建，而不是把每张超限图都变成一次静默失败。
+        // 前提是那一卷确实装得下（留 1.25 倍余量），装不下就交回失败卡片：
+        // 那种情况下建到一半失败比先说清楚更糟。
+        if !large_prompt::auto_build_fits(facts) {
+            return false;
+        }
+        let started = std::time::Instant::now();
+        begin_loading_wait(&mut context.navigation, started);
+        context.shared.request_large(crate::large::worker::Request {
+            generation,
+            path,
+            started,
+            settings: crate::large::worker::CacheSettings::from_preferences(&context.preferences)
+                .for_this_build(raise),
+        });
+        return true;
+    }
     context.shared.animation_dialog(true);
     let outcome = large_prompt::show(hwnd, facts, raise);
     end_dialog(context, hwnd);

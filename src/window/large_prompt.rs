@@ -77,25 +77,43 @@ pub(crate) fn raise_gib(needed_bytes: u64) -> Option<u64> {
         .then_some(raised)
 }
 
-/// 该不该弹这一次。三个条件缺一不可，顺序就是判断顺序。
+/// 关掉询问以后，能不能按推荐上限自动建。
 ///
-/// - `ask_before` 为假：用户在对话框里勾过「以后不再询问」，或在设置页取消了那一行。
-/// - `modal_active` 为真：UI 线程此刻已经有模态框在跑（跳转框、设置窗内的确认框…）。
-///   此时**不弹也不记账**——构建是异步的，等那个模态关掉时这张图很可能已经翻走，
-///   弹一个关于不在看的图的框比不弹更糟；而失败卡片同源同数字，信息一个字不少。
-/// - 同一 `(generation, path)` 已经弹过：一次构建可能连着回多条失败答复，
-///   或者用户在没换图的情况下重试，不能因此连环弹框。
-pub(crate) fn should_prompt(
+/// 条件是「那一卷确实装得下，而且留得出一成半余量」。读不到可用空间时算**不满足**：
+/// 我们不知道会不会写到一半盘满，那种失败比先在卡片上写清数字更难解释。
+pub(crate) fn auto_build_fits(facts: &OverBudget) -> bool {
+    let Some(free) = facts.volume_free_bytes else {
+        return false;
+    };
+    // 需要量 × 1.25，全程 checked，避免极大值回绕成一个小数把闸门打开。
+    let margin = facts.needed_bytes / 4;
+    let Some(need) = facts.needed_bytes.checked_add(margin) else {
+        return false;
+    };
+    free >= need
+}
+
+/// 这条超限答复要不要由询问流程接管：要么弹窗，要么（用户已关掉询问时）直接按推荐建。
+///
+/// 关掉询问那一支不看 `modal_active`：它不弹任何窗口，只是补发一个构建任务，
+/// 不会跟别的模态框抢焦点。
+pub(crate) fn ask_enabled_and_not_spent(
     ask_before: bool,
     modal_active: bool,
     prompted: Option<(u64, &Path)>,
     generation: u64,
     path: &Path,
 ) -> bool {
-    if !ask_before || modal_active {
+    let already =
+        matches!(prompted, Some((seen, seen_path)) if seen == generation && seen_path == path);
+    if already {
         return false;
     }
-    !matches!(prompted, Some((seen, seen_path)) if seen == generation && seen_path == path)
+    if ask_before {
+        // 有别的模态在跑就先不弹，也**不记入已问过**（调用方只在真接管时才记账）。
+        return !modal_active;
+    }
+    true
 }
 
 /// 把 `TaskDialogIndirect` 按下的按钮号翻成决策。
@@ -232,21 +250,40 @@ mod tests {
     }
 
     #[test]
-    fn prompt_is_suppressed_by_opt_out_modal_or_repeat() {
+    fn taking_over_is_decided_by_opt_out_and_not_by_modality_when_auto() {
         let path = Path::new(concat!("C:", "\\images\\big.png"));
-        // 正常情形：开询问、无模态、没弹过。
-        assert!(should_prompt(true, false, None, 7, path));
-        // 用户关掉了询问。
-        assert!(!should_prompt(false, false, None, 7, path));
-        // 有别的模态框在跑：不弹，且调用方不会记「已弹过」（见下面那条）。
-        assert!(!should_prompt(true, true, None, 7, path));
-        // 同一代际同一条路径重复答复（构建重试、或一次失败回多条答复）。
-        assert!(!should_prompt(true, false, Some((7, path)), 7, path));
-        // 换了代际（真的又开了一次这张图）要再问。
-        assert!(should_prompt(true, false, Some((7, path)), 8, path));
-        // 换了图片也要问，即使代际相同。
+        // 开着询问、无模态、没问过：接管（会弹窗）。
+        assert!(ask_enabled_and_not_spent(true, false, None, 7, path));
+        // 开着询问但有模态：不接管，也轮不到记账。
+        assert!(!ask_enabled_and_not_spent(true, true, None, 7, path));
+        // 同一代际同一路径问过第二次：两条路都不再接管，避免重复弹窗与重复建任务。
+        let spent = Some((7, path));
+        assert!(!ask_enabled_and_not_spent(true, false, spent, 7, path));
+        assert!(!ask_enabled_and_not_spent(false, false, spent, 7, path));
+        // 关掉询问后第一张超限图仍要接管，此时不弹窗、不记账之外不再看模态状态。
+        assert!(ask_enabled_and_not_spent(false, true, None, 7, path));
+        // 真又开了一次这张图（新代际）要再接管；换图也是。
+        assert!(ask_enabled_and_not_spent(true, false, spent, 8, path));
         let other = Path::new(concat!("C:", "\\images\\other.png"));
-        assert!(should_prompt(true, false, Some((7, path)), 7, other));
+        assert!(ask_enabled_and_not_spent(true, false, spent, 7, other));
+    }
+
+    #[test]
+    fn auto_build_needs_room_it_can_count() {
+        let mut sample = facts(8 * GIB, 2 * GIB);
+        // 装得下且留出一成半余量：可以自动建。
+        sample.volume_free_bytes = Some(20 * GIB);
+        assert!(auto_build_fits(&sample));
+        // 刚好等于需要量（余量不足）：不自动建。
+        sample.volume_free_bytes = Some(8 * GIB);
+        assert!(!auto_build_fits(&sample));
+        // 读不出来：不算「有空间」，交回失败卡片把数字说清楚。
+        sample.volume_free_bytes = None;
+        assert!(!auto_build_fits(&sample));
+        // 需要量大到乘 1.25 会溢出时也不得放行。
+        sample.needed_bytes = u64::MAX - 1;
+        sample.volume_free_bytes = Some(u64::MAX);
+        assert!(!auto_build_fits(&sample));
     }
 
     #[test]
