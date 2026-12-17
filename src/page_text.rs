@@ -254,6 +254,11 @@ pub(crate) enum PageKey {
     JumpPathDriveTag,
     /// 「恢复默认」确认框里代表 `jump_window` 这一项的行名（设置页上没有对应的行）。
     SettingsJumpWindowSize,
+    // 设置 · 大图缓存（「恢复默认」确认框按这四条列出将要改回默认值的项）
+    SettingsLargeCacheDir,
+    SettingsLargeCacheLimit,
+    SettingsCacheExpiry,
+    SettingsAskBeforeLargeCache,
 }
 
 /// 页面键的全部成员，供文案自检遍历。
@@ -468,6 +473,10 @@ pub(crate) const ALL: &[PageKey] = &[
     PageKey::JumpPathFolderTag,
     PageKey::JumpPathDriveTag,
     PageKey::SettingsJumpWindowSize,
+    PageKey::SettingsLargeCacheDir,
+    PageKey::SettingsLargeCacheLimit,
+    PageKey::SettingsCacheExpiry,
+    PageKey::SettingsAskBeforeLargeCache,
 ];
 
 impl PageKey {
@@ -898,6 +907,13 @@ impl PageKey {
             P::JumpPathFolderTag => ("文件夹", "Folder"),
             P::JumpPathDriveTag => ("磁盘", "Drive"),
             P::SettingsJumpWindowSize => ("跳转窗口尺寸", "Jump window size"),
+            P::SettingsLargeCacheDir => ("大图缓存位置", "Large-image cache location"),
+            P::SettingsLargeCacheLimit => ("大图缓存上限", "Large-image cache limit"),
+            P::SettingsCacheExpiry => ("自动清理", "Automatic cleanup"),
+            P::SettingsAskBeforeLargeCache => (
+                "首次打开超限大图时先询问",
+                "Ask before caching an oversized image",
+            ),
         }
     }
 }

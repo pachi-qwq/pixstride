@@ -125,7 +125,14 @@ pub(crate) struct SettingsOutcome {
 /// 打开同步模态设置对话框。
 pub(crate) fn show(owner: HWND, preferences: &mut Preferences) -> Result<SettingsOutcome> {
     ensure_common_controls();
-    let before = *preferences;
+    // 只留四个标量的初值用于事后比对。`Preferences` 里有 `Option<PathBuf>`，
+    // 不再是 `Copy`；为了读四个 bool/枚举把整份偏好连路径一起克隆不值当。
+    let before = (
+        preferences.language,
+        preferences.startup_view,
+        preferences.nearest,
+        preferences.info_file_default,
+    );
     let session = RefCell::new(Session::new(owner, preferences));
     let sheet = DialogTemplate::new(t(TextKey::SettingsTitle), 260, 200);
     // SAFETY: owner 属于当前 UI 线程；`session` 存活在当前栈帧直到模态调用完全结束，
@@ -147,10 +154,10 @@ pub(crate) fn show(owner: HWND, preferences: &mut Preferences) -> Result<Setting
         let state = session.borrow();
         (
             state.open_input_dialog,
-            state.preferences.language != before.language,
-            state.preferences.startup_view != before.startup_view,
-            state.preferences.nearest != before.nearest,
-            state.preferences.info_file_default != before.info_file_default,
+            state.preferences.language != before.0,
+            state.preferences.startup_view != before.1,
+            state.preferences.nearest != before.2,
+            state.preferences.info_file_default != before.3,
         )
     };
     // 在此释放 Session 与其中的 FontSet：所有子控件早已在模态返回前销毁完毕。
@@ -2387,7 +2394,9 @@ fn populate_info_file_default_combo(page: HWND, current: InfoFileDefault) {
 }
 
 fn sync_preference_controls(session: &Session<'_>) {
-    let prefs = *session.preferences;
+    // 借用而不是拷贝：`Preferences` 里有 `Option<PathBuf>`，不再是 `Copy`，
+    // 而这里只读四个标志位，没必要为刷一次控件状态克隆一条路径。
+    let prefs = &*session.preferences;
     set_check(
         session.page_host,
         CHK_REMEMBER_WINDOW,
@@ -2738,6 +2747,10 @@ fn field_label(field: PrefField) -> &'static str {
         PrefField::Boundary => p(PageKey::SettingsGroupBoundary),
         PrefField::InfoFileDefault => p(PageKey::SettingsInfoFileDefault),
         PrefField::JumpWindow => p(PageKey::SettingsJumpWindowSize),
+        PrefField::LargeCacheDir => p(PageKey::SettingsLargeCacheDir),
+        PrefField::LargeCacheGib => p(PageKey::SettingsLargeCacheLimit),
+        PrefField::CacheExpiry => p(PageKey::SettingsCacheExpiry),
+        PrefField::AskBeforeLargeCache => p(PageKey::SettingsAskBeforeLargeCache),
         PrefField::Sort => "",
     }
 }
@@ -3448,6 +3461,10 @@ mod tests {
                 width: 700,
                 height: 520,
             }),
+            large_cache_dir: Some(std::path::PathBuf::from(r"E:\pixstride-tiles")),
+            large_cache_gib: 10,
+            cache_expiry: crate::settings::CacheExpiry::Never,
+            ask_before_large_cache: false,
         };
         let snapshot = dirty.encode();
 

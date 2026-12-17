@@ -19,7 +19,11 @@ use crate::{
     view_transform::ViewMode,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// 只有 `Clone`、没有 `Copy`：`large_cache_dir` 是 `Option<PathBuf>`，
+/// 拥有堆上的路径字节，语言层面就不可能是 `Copy`。原先按值传 `Preferences` 的地方
+/// 一律改成 `clone()` 或借用，别为了留住 `Copy` 把路径塞进定长数组——
+/// 那会把「用户选了个长路径」变成一个静默截断。
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Preferences {
     pub(crate) remember_window: bool,
     pub(crate) startup_view: ViewMode,
@@ -35,6 +39,18 @@ pub(crate) struct Preferences {
     /// 跳转对话框上一次用完时的尺寸（DIP），落盘键 `jump_window`。
     /// `None` = 没记住过（或存的是坏值），跳转框按默认尺寸打开。
     pub(crate) jump_window: Option<JumpWindow>,
+    /// 大图缓存根目录，落盘键 `large_cache_dir`。`None` = 用户没显式选过（或存的是坏值），
+    /// 走默认目录 `%LOCALAPPDATA%\Pixstride\tiles-v1`。坏值判定见 [`parse_large_cache_dir`]。
+    pub(crate) large_cache_dir: Option<PathBuf>,
+    /// 大图缓存磁盘上限（GiB），落盘键 `large_cache_gib`，范围 [`LARGE_CACHE_GIB_RANGE`]。
+    /// 默认 [`LARGE_CACHE_GIB_DEFAULT`]，与 `CacheBudget::default()` 同一条线。
+    pub(crate) large_cache_gib: u64,
+    /// 大图缓存的自动清理档位，落盘键 `cache_expiry`。默认 90 天。
+    pub(crate) cache_expiry: CacheExpiry,
+    /// 首次打开超限大图时是否先问一次，落盘键 `ask_before_large_cache`。默认问。
+    /// **只有用户在决策对话框里勾了「以后不再询问」才会被写成 `false`**；
+    /// 任何一次「按推荐建立」都只对本次生效，不顺手把这个开关关掉。
+    pub(crate) ask_before_large_cache: bool,
 }
 
 /// 跳转对话框的记住尺寸，单位是 DIP（96 DPI 设计像素），不是物理像素：
@@ -110,6 +126,88 @@ impl InfoFileDefault {
     }
 }
 
+/// 大图缓存的自动清理策略，落盘键 `cache_expiry`。
+///
+/// 判定口径是**缓存目录自身的最后使用时间**（见 `src/large/cache.rs` 的 `purge_expired`），
+/// 不是源图的修改时间：用户半年没看过这张图，缓存就该让位给还在看的那些。
+///
+/// 键名会写进用户的 settings.ini，只能新增不能重命名。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CacheExpiry {
+    /// 从不清理。缓存只受磁盘预算淘汰（`clean_for_build`），不因时间过期。
+    Never,
+    /// 超过给定天数未使用就清掉。
+    Days(u32),
+}
+
+impl CacheExpiry {
+    /// 产品提供的四档。`Days` 的档位数字同时就是落盘值，加档位只往这张表里加一行。
+    pub(crate) const VALUES: [(CacheExpiry, &'static str); 4] = [
+        (CacheExpiry::Never, "never"),
+        (CacheExpiry::Days(30), "30d"),
+        (CacheExpiry::Days(90), "90d"),
+        (CacheExpiry::Days(180), "180d"),
+    ];
+
+    pub(crate) fn key(self) -> &'static str {
+        Self::VALUES
+            .iter()
+            .find(|(expiry, _)| *expiry == self)
+            // 不在表里的档位（例如将来某个只读来源给的 45 天）按默认的 90 天落盘，
+            // 不写一个读不回来的值。
+            .map_or("90d", |(_, key)| *key)
+    }
+
+    pub(crate) fn from_key(key: &str) -> Option<Self> {
+        Self::VALUES
+            .iter()
+            .find(|(_, value)| *value == key)
+            .map(|(expiry, _)| *expiry)
+    }
+}
+
+/// 大图缓存目录的合法上限档（GiB）。与 `PIXSTRIDE_TILE_CACHE_GIB` 的既有校验语义一致：
+/// 1..=10，超过 2 GiB 的部分原本要负责人批准，现在由用户在设置页显式选择。
+pub(crate) const LARGE_CACHE_GIB_RANGE: std::ops::RangeInclusive<u64> = 1..=10;
+
+/// 大图缓存目录的默认上限（GiB）。保持与 `CacheBudget::default()` 的 2 GiB 一致：
+/// 这一档不是新政策，只是把原来藏在代码里的默认值搬到用户看得见的地方。
+pub(crate) const LARGE_CACHE_GIB_DEFAULT: u64 = 2;
+
+/// 解析落盘键 `large_cache_dir` 的值。**坏值一律当「没设」**，回 `None`，
+/// 由调用方退回默认目录（`%LOCALAPPDATA%\Pixstride\tiles-v1`）。
+///
+/// `settings.ini` 的既有读写规矩是「按第一个 `=` 切、两侧 `trim()`、反斜杠不转义」
+/// （见 `decode`/`encode`），所以这里不另发明一套转义：Windows 路径里的 `\` 原样进出，
+/// 含 `=` 的路径也不会被切坏（`split_once` 只切第一个）。
+///
+/// 认定为坏值的四种，每一种都有具体理由：
+/// - 空串：等于没写。
+/// - 含控制字符或 Windows 路径非法字符（`" < > | * ?`）：这种路径建不出目录，
+///   留着只会在每次开大图时失败一次。
+/// - 不是绝对路径：相对的缓存根会跟着进程的当前目录漂，同一份配置在不同启动方式下
+///   指向不同地方，等于把缓存写到用户没同意的盘上。
+/// - 带前后空白：`decode` 的 `trim()` 已经吃掉了两侧空白，能走到这里还带空白的
+///   只可能是路径**内部**的怪写法；不过这一条其实由 `trim()` 保证不会发生，
+///   真正的风险是「写出去带尾随空格、读回来被 trim 掉」——那种路径会被判成
+///   另一个目录，所以这里显式拒绝含前后空白的原值，宁可当没设。
+pub(crate) fn parse_large_cache_dir(value: &str) -> Option<PathBuf> {
+    if value.is_empty() || value != value.trim() {
+        return None;
+    }
+    // Windows 路径非法字符集：`" < > | * ?` 加上全部控制字符（含 NUL）。
+    // `:` 与 `/` `\` 都合法，不能一并拒掉，否则 `E:\cache` 这种正常路径进不来。
+    if value
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '"' | '<' | '>' | '|' | '*' | '?'))
+    {
+        return None;
+    }
+    let path = PathBuf::from(value);
+    // 必须能认出盘符或 UNC 前缀，也就是 `Path::is_absolute` 在 Windows 上的含义。
+    path.is_absolute().then_some(path)
+}
+
 /// 到目录首尾时的做法，落盘键 `boundary`。三档都是"以后怎么办"，不改变这一次的按键契约：
 /// 弹窗出现时 `F` 仍是回绕、`D` 仍是换夹、`Esc` 仍是留下。
 ///
@@ -177,6 +275,16 @@ pub(crate) enum PrefField {
     /// 跳转框记住的尺寸（落盘键 `jump_window`）。它没有设置界面行，但「恢复默认」必须把它
     /// 一起清掉——否则用户把窗口拖到屏幕外之后，恢复默认也救不回来。
     JumpWindow,
+    /// 大图缓存根目录（落盘键 `large_cache_dir`）。
+    LargeCacheDir,
+    /// 大图缓存磁盘上限（落盘键 `large_cache_gib`）。
+    LargeCacheGib,
+    /// 大图缓存自动清理档位（落盘键 `cache_expiry`）。
+    CacheExpiry,
+    /// 首次打开超限大图是否先问（落盘键 `ask_before_large_cache`）。恢复它等于把
+    /// 「以后不再询问」撤销回「再问一次」——用户当初勾掉它往往是因为不懂，
+    /// 留一条能反悔的路比让他去手改配置文件好。
+    AskBeforeLargeCache,
     /// 没有恢复范围的字段：`sort` 不在设置窗口上（改它走菜单与键位），恢复它等于趁用户不看
     /// 时改掉他正在用的浏览顺序。保留变体让「字段表」与「范围表」的差集可由单测穷举断言。
     #[allow(dead_code)]
@@ -197,6 +305,10 @@ impl PrefField {
             PrefField::Boundary => "boundary",
             PrefField::InfoFileDefault => "info_file_default",
             PrefField::JumpWindow => "jump_window",
+            PrefField::LargeCacheDir => "large_cache_dir",
+            PrefField::LargeCacheGib => "large_cache_gib",
+            PrefField::CacheExpiry => "cache_expiry",
+            PrefField::AskBeforeLargeCache => "ask_before_large_cache",
         }
     }
 
@@ -212,6 +324,13 @@ impl PrefField {
             PrefField::Boundary => target.boundary = from.boundary,
             PrefField::InfoFileDefault => target.info_file_default = from.info_file_default,
             PrefField::JumpWindow => target.jump_window = from.jump_window,
+            // 路径拥有堆字节，只能 clone；`Preferences` 不再是 `Copy` 也是这个原因。
+            PrefField::LargeCacheDir => target.large_cache_dir = from.large_cache_dir.clone(),
+            PrefField::LargeCacheGib => target.large_cache_gib = from.large_cache_gib,
+            PrefField::CacheExpiry => target.cache_expiry = from.cache_expiry,
+            PrefField::AskBeforeLargeCache => {
+                target.ask_before_large_cache = from.ask_before_large_cache
+            }
         }
     }
 
@@ -228,12 +347,18 @@ impl PrefField {
             PrefField::Boundary => left.boundary == right.boundary,
             PrefField::InfoFileDefault => left.info_file_default == right.info_file_default,
             PrefField::JumpWindow => left.jump_window == right.jump_window,
+            PrefField::LargeCacheDir => left.large_cache_dir == right.large_cache_dir,
+            PrefField::LargeCacheGib => left.large_cache_gib == right.large_cache_gib,
+            PrefField::CacheExpiry => left.cache_expiry == right.cache_expiry,
+            PrefField::AskBeforeLargeCache => {
+                left.ask_before_large_cache == right.ask_before_large_cache
+            }
         }
     }
 
     /// 全部字段。加了变体没加到这里，源码比对那条用例立刻红。
     #[cfg(test)]
-    pub(crate) const ALL: [PrefField; 9] = [
+    pub(crate) const ALL: [PrefField; 13] = [
         PrefField::RememberWindow,
         PrefField::StartupView,
         PrefField::Nearest,
@@ -243,14 +368,25 @@ impl PrefField {
         PrefField::Boundary,
         PrefField::InfoFileDefault,
         PrefField::JumpWindow,
+        PrefField::LargeCacheDir,
+        PrefField::LargeCacheGib,
+        PrefField::CacheExpiry,
+        PrefField::AskBeforeLargeCache,
     ];
 }
 
-/// 页脚「恢复默认」的恢复范围，对应设置窗口「常规」页。
+/// 页脚「恢复默认」的恢复范围，一页一个：按的是哪一页的按钮，就只恢复哪一页的键。
 /// 「默认应用」与「关于」两页没有可恢复的持久偏好键，因此不设恢复范围。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RestoreScope {
     General,
+    /// 「大图缓存」页：四个键全在这一页上显示，恢复按钮也在这一页的页脚。
+    /// 不并进 `General`——那样「常规」页的确认框会列出四个该页根本看不见的项，
+    /// 用户点下去等于在没看见的情况下改掉了另一页的配置。
+    ///
+    /// 暂时放过 dead_code：设置页那一页与它的页脚按钮随后接上，届时本 allow 必须摘掉。
+    #[allow(dead_code)]
+    LargeCache,
 }
 
 const GENERAL_FIELDS: [PrefField; 8] = [
@@ -264,10 +400,18 @@ const GENERAL_FIELDS: [PrefField; 8] = [
     PrefField::JumpWindow,
 ];
 
+const LARGE_CACHE_FIELDS: [PrefField; 4] = [
+    PrefField::LargeCacheDir,
+    PrefField::LargeCacheGib,
+    PrefField::CacheExpiry,
+    PrefField::AskBeforeLargeCache,
+];
+
 impl RestoreScope {
     pub(crate) fn fields(self) -> &'static [PrefField] {
         match self {
             RestoreScope::General => &GENERAL_FIELDS,
+            RestoreScope::LargeCache => &LARGE_CACHE_FIELDS,
         }
     }
 
@@ -278,7 +422,7 @@ impl RestoreScope {
     }
 
     #[cfg(test)]
-    pub(crate) const ALL: [RestoreScope; 1] = [RestoreScope::General];
+    pub(crate) const ALL: [RestoreScope; 2] = [RestoreScope::General, RestoreScope::LargeCache];
 }
 
 /// 不属于任何恢复范围的字段。**加字段时要往这里或某个范围里登记一条**，
@@ -302,6 +446,10 @@ impl Default for Preferences {
             boundary: BoundaryMode::Ask,
             info_file_default: InfoFileDefault::Auto,
             jump_window: None,
+            large_cache_dir: None,
+            large_cache_gib: LARGE_CACHE_GIB_DEFAULT,
+            cache_expiry: CacheExpiry::Days(90),
+            ask_before_large_cache: true,
         }
     }
 }
@@ -401,6 +549,70 @@ impl Preferences {
         Ok(())
     }
 
+    // 下面四个 setter 暂时放过 dead_code：它们的生产调用方是设置窗口「大图缓存」页
+    // 与首开决策对话框，随后接上。接线完成后这四条 allow 必须一起摘掉。
+    /// 大图缓存根目录立即落盘。`None` 表示「回到默认目录」，此时整行从 settings.ini 消失，
+    /// 默认目录继续跟着 `%LOCALAPPDATA%` 走，不会被钉死在某个旧路径上。
+    #[allow(dead_code)]
+    pub(crate) fn set_large_cache_dir(&mut self, dir: Option<PathBuf>) -> Result<()> {
+        if self.large_cache_dir != dir {
+            if let Some(state) = user_state_dir() {
+                Self::save_change(&state, |next| next.large_cache_dir = dir.clone())?;
+            }
+            self.large_cache_dir = dir;
+        }
+        Ok(())
+    }
+
+    /// 大图缓存磁盘上限（GiB）立即落盘。**越界值直接拒绝并报错**，不静默夹到边界：
+    /// 界面上的下拉只给 2/4/8/10 四档，能走到越界的只有代码写错或配置被改坏，
+    /// 夹一下就把这个 bug 藏起来了。
+    #[allow(dead_code)]
+    pub(crate) fn set_large_cache_gib(&mut self, gib: u64) -> Result<()> {
+        anyhow::ensure!(
+            LARGE_CACHE_GIB_RANGE.contains(&gib),
+            "{}",
+            localized(
+                "大图缓存上限必须在 1–10 GiB 之间",
+                "The large-image cache limit must be between 1 and 10 GiB"
+            )
+        );
+        if self.large_cache_gib != gib {
+            if let Some(state) = user_state_dir() {
+                Self::save_change(&state, |next| next.large_cache_gib = gib)?;
+            }
+            self.large_cache_gib = gib;
+        }
+        Ok(())
+    }
+
+    /// 自动清理档位立即落盘。
+    #[allow(dead_code)]
+    pub(crate) fn set_cache_expiry(&mut self, expiry: CacheExpiry) -> Result<()> {
+        if self.cache_expiry != expiry {
+            if let Some(state) = user_state_dir() {
+                Self::save_change(&state, |next| next.cache_expiry = expiry)?;
+            }
+            self.cache_expiry = expiry;
+        }
+        Ok(())
+    }
+
+    /// 「首次打开超限大图先问一次」的开关立即落盘。
+    ///
+    /// 唯一把它设成 `false` 的生产路径是决策对话框里那颗「以后不再询问」勾选框；
+    /// 「按推荐建立」只提高本次任务的预算，不顺手关掉这个开关（见 `src/large/worker.rs`）。
+    #[allow(dead_code)]
+    pub(crate) fn set_ask_before_large_cache(&mut self, ask: bool) -> Result<()> {
+        if self.ask_before_large_cache != ask {
+            if let Some(state) = user_state_dir() {
+                Self::save_change(&state, |next| next.ask_before_large_cache = ask)?;
+            }
+            self.ask_before_large_cache = ask;
+        }
+        Ok(())
+    }
+
     /// 恢复某一页负责的几项到默认值：走既有的 `save_change` 读—改—写，**一次落盘**
     /// （不是逐字段各写一遍——三次写之间任何一次失败都会留下半套值），落盘成功后才改内存。
     /// 写盘失败时内存值保持不变并把错误交回调用侧：界面按内存值回读，用户看到的仍是旧值，
@@ -456,7 +668,7 @@ impl Preferences {
         Ok(())
     }
 
-    pub(crate) fn enabled(self, preference: Preference) -> bool {
+    pub(crate) fn enabled(&self, preference: Preference) -> bool {
         match preference {
             Preference::RememberWindow => self.remember_window,
             Preference::NativePixels => self.startup_view == ViewMode::NativePixels,
@@ -509,6 +721,26 @@ impl Preferences {
                 }
                 // 读不懂的 jump_window（缺字段、非数字、负数、越界）当「没记住」，回默认尺寸。
                 ("jump_window", value) => preferences.jump_window = JumpWindow::parse(value),
+                // 坏路径一律当「没设」，退回默认目录。判定理由见 parse_large_cache_dir：
+                // 一条建不出目录的相对路径留着，只会在每次开大图时失败一次。
+                ("large_cache_dir", value) => {
+                    preferences.large_cache_dir = parse_large_cache_dir(value)
+                }
+                // 非数字或超出 1..=10 都保持默认 2 GiB。上限语义与 PIXSTRIDE_TILE_CACHE_GIB 一致：
+                // 手改配置文件写个 9999 不该让缓存把盘吃满。
+                ("large_cache_gib", value) => {
+                    if let Ok(gib) = value.parse::<u64>()
+                        && LARGE_CACHE_GIB_RANGE.contains(&gib)
+                    {
+                        preferences.large_cache_gib = gib;
+                    }
+                }
+                ("cache_expiry", value) => {
+                    preferences.cache_expiry =
+                        CacheExpiry::from_key(value).unwrap_or(CacheExpiry::Days(90));
+                }
+                ("ask_before_large_cache", "true") => preferences.ask_before_large_cache = true,
+                ("ask_before_large_cache", "false") => preferences.ask_before_large_cache = false,
                 _ => {}
             }
             let Some((preference, _)) = KEYS.iter().find(|(_, name)| *name == key.trim()) else {
@@ -526,7 +758,7 @@ impl Preferences {
     /// 键名与顺序都是用户的既有配置格式，**不许改名**（见本文件顶部注释）。
     /// `pub(crate)` 只为一件事：让设置窗口的用例能直接比对「将要写进 settings.ini 的那份字节」，
     /// 从而断言「答否时一份都没变」。生产调用点仍然只有 `save_change`。
-    pub(crate) fn encode(self) -> String {
+    pub(crate) fn encode(&self) -> String {
         let sort = match self.sort.key {
             SortKey::Name => "name",
             SortKey::Modified => "modified",
@@ -534,16 +766,26 @@ impl Preferences {
             SortKey::Extension => "extension",
         };
         let mut output = format!(
-            "sort={sort}\nsort_reverse={}\nlanguage={}\nboundary={}\ninfo_file_default={}\n",
+            "sort={sort}\nsort_reverse={}\nlanguage={}\nboundary={}\ninfo_file_default={}\n\
+             large_cache_gib={}\ncache_expiry={}\nask_before_large_cache={}\n",
             self.sort.reverse,
             self.language.key(),
             self.boundary.key(),
-            self.info_file_default.key()
+            self.info_file_default.key(),
+            self.large_cache_gib,
+            self.cache_expiry.key(),
+            self.ask_before_large_cache
         );
         // 没记住尺寸时整行不写（老配置文件本来就没有这一行），记住了才写 `宽x高`。
         if let Some(size) = self.jump_window {
             use std::fmt::Write;
             let _ = writeln!(output, "jump_window={}", size.value());
+        }
+        // 缓存目录同理：用户没显式选过就不写这一行，让默认目录随 `%LOCALAPPDATA%` 走。
+        // 路径按 settings.ini 的既有规矩原样写出，反斜杠不转义（`decode` 也只按第一个 `=` 切）。
+        if let Some(dir) = &self.large_cache_dir {
+            use std::fmt::Write;
+            let _ = writeln!(output, "large_cache_dir={}", dir.display());
         }
         for (preference, key) in KEYS {
             use std::fmt::Write;
@@ -818,6 +1060,10 @@ mod tests {
                 width: 604,
                 height: 458,
             }),
+            large_cache_dir: Some(PathBuf::from(r"E:\pixstride-tiles")),
+            large_cache_gib: 8,
+            cache_expiry: CacheExpiry::Days(30),
+            ask_before_large_cache: false,
         };
         // 替身值必须每一项都真的与默认不同，否则下面的断言是空过。
         for field in PrefField::ALL {
@@ -850,7 +1096,8 @@ mod tests {
             }
 
             // 生产入口 `restore()`：没有可写目录时只动内存，动的也只有本范围。
-            let mut live = dirtied;
+            // clone 而不是 move：`Preferences` 不再是 `Copy`，而下一轮循环还要用同一份脏值。
+            let mut live = dirtied.clone();
             live.restore(scope).expect("恢复默认不该失败");
             for field in scope.fields() {
                 assert!(
@@ -869,6 +1116,314 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// 大图缓存的四个键都要能落盘再读回来，一个字不差；默认值也必须是指定的那四个。
+    #[test]
+    fn large_cache_preferences_round_trip_through_the_file() {
+        let defaults = Preferences::default();
+        assert_eq!(defaults.large_cache_dir, None);
+        assert_eq!(defaults.large_cache_gib, LARGE_CACHE_GIB_DEFAULT);
+        assert_eq!(defaults.large_cache_gib, 2);
+        assert_eq!(defaults.cache_expiry, CacheExpiry::Days(90));
+        assert!(defaults.ask_before_large_cache);
+
+        for gib in LARGE_CACHE_GIB_RANGE {
+            for (expiry, key) in CacheExpiry::VALUES {
+                for dir in [
+                    None,
+                    Some(PathBuf::from(r"E:\pixstride-tiles")),
+                    // 含空格、含反斜杠、含尾随反斜杠、UNC：都是 Windows 上的合法路径。
+                    Some(PathBuf::from(r"D:\My Cache\tiles-v1")),
+                    Some(PathBuf::from(r"C:\cache\")),
+                    Some(PathBuf::from(r"\\nas\pixstride\tiles")),
+                    // 含 `=` 的路径：settings.ini 只按**第一个** `=` 切，值里的 `=` 不该被切坏。
+                    Some(PathBuf::from(r"E:\cache=fast\tiles")),
+                ] {
+                    let preferences = Preferences {
+                        large_cache_dir: dir.clone(),
+                        large_cache_gib: gib,
+                        cache_expiry: expiry,
+                        ask_before_large_cache: false,
+                        ..Preferences::default()
+                    };
+                    let encoded = preferences.encode();
+                    let decoded = Preferences::decode(&encoded);
+                    assert_eq!(
+                        decoded.large_cache_dir, dir,
+                        "gib={gib} expiry={key} 路径没读回来：{encoded}"
+                    );
+                    assert_eq!(decoded.large_cache_gib, gib, "上限没读回来：{encoded}");
+                    assert_eq!(decoded.cache_expiry, expiry, "清理档位没读回来：{encoded}");
+                    assert!(
+                        !decoded.ask_before_large_cache,
+                        "询问开关没读回来：{encoded}"
+                    );
+                    assert_eq!(CacheExpiry::from_key(key), Some(expiry));
+                }
+            }
+        }
+    }
+
+    /// 没显式选过缓存目录时整行不写，默认目录才能继续跟着 `%LOCALAPPDATA%` 走；
+    /// 一旦写死，用户换了 Windows 账户或挪了 LOCALAPPDATA，缓存就指向一个不存在的地方。
+    #[test]
+    fn large_cache_dir_writes_no_line_until_the_user_chooses_one() {
+        assert!(
+            !Preferences::default().encode().contains("large_cache_dir"),
+            "默认状态不该往 settings.ini 写这一行：{:?}",
+            Preferences::default().encode()
+        );
+        // 其余三个键有具体默认值，必须写出来，用户才看得见当前生效的是什么。
+        let encoded = Preferences::default().encode();
+        assert!(encoded.contains("large_cache_gib=2\n"), "{encoded}");
+        assert!(encoded.contains("cache_expiry=90d\n"), "{encoded}");
+        assert!(
+            encoded.contains("ask_before_large_cache=true\n"),
+            "{encoded}"
+        );
+    }
+
+    /// 坏路径一律当「没设」。每一条都要退回默认目录，而且不能把别的键一起带崩。
+    #[test]
+    fn broken_large_cache_dir_values_fall_back_to_unset() {
+        for broken in [
+            "",                      // 空值
+            "   ",                   // 只有空白（decode 已 trim 成空）
+            "relative\\cache",       // 相对路径：会跟着进程当前目录漂
+            "cache/tiles",           // 同上，正斜杠写法
+            r#"E:\cache"name"#,      // Windows 路径非法字符
+            "E:<cache>",             // 同上
+            "E:|cache|",             // 同上
+            "E:\\cache\\*",          // 同上
+            "E:\\cache\\?",          // 同上
+            "E:\\cache\u{0}\\tiles", // NUL
+            "E:\\cache\u{1}tiles",   // 其它控制字符
+        ] {
+            let preferences = Preferences::decode(&format!(
+                "sort=size\nlarge_cache_dir={broken}\nboundary=wrap\n"
+            ));
+            assert_eq!(
+                preferences.large_cache_dir, None,
+                "坏值 {broken:?} 没退回默认目录，而是读成了 {:?}",
+                preferences.large_cache_dir
+            );
+            // 坏值不能把别的键一起带崩。
+            assert_eq!(preferences.sort.key, SortKey::Size);
+            assert_eq!(preferences.boundary, BoundaryMode::Wrap);
+        }
+        // parse 层单独钉一遍前后空白：写出去带尾随空格、读回来被 trim 掉，
+        // 那会指向**另一个**目录，所以原值带前后空白时宁可当没设。
+        assert_eq!(parse_large_cache_dir(" E:\\cache"), None);
+        assert_eq!(parse_large_cache_dir("E:\\cache "), None);
+        assert_eq!(
+            parse_large_cache_dir(r"E:\cache"),
+            Some(PathBuf::from(r"E:\cache"))
+        );
+    }
+
+    /// 上限的坏值与越界值都退回默认 2 GiB。上限语义与 `PIXSTRIDE_TILE_CACHE_GIB` 一致：
+    /// 手改配置写个 9999 不该让缓存把盘吃满。
+    #[test]
+    fn broken_large_cache_gib_values_fall_back_to_the_default() {
+        for broken in [
+            "0",
+            "11",
+            "9999",
+            "-2",
+            "abc",
+            "2.5",
+            "",
+            "2 GiB",
+            "99999999999999999999999",
+        ] {
+            let preferences =
+                Preferences::decode(&format!("large_cache_gib={broken}\nboundary=stay\n"));
+            assert_eq!(
+                preferences.large_cache_gib, LARGE_CACHE_GIB_DEFAULT,
+                "坏值 {broken:?} 没退回默认上限"
+            );
+            assert_eq!(preferences.boundary, BoundaryMode::Stay);
+        }
+        // 边界的两侧都要钉：1 与 10 合法，0 与 11 不合法。
+        assert_eq!(
+            Preferences::decode("large_cache_gib=1\n").large_cache_gib,
+            1
+        );
+        assert_eq!(
+            Preferences::decode("large_cache_gib=10\n").large_cache_gib,
+            10
+        );
+        assert_eq!(
+            Preferences::decode("large_cache_gib=11\n").large_cache_gib,
+            2
+        );
+    }
+
+    /// 清理档位的坏值退回 90 天；`key()` 对表外档位也退回 90 天，不写一个读不回来的值。
+    #[test]
+    fn broken_cache_expiry_values_fall_back_to_ninety_days() {
+        for broken in [
+            "",
+            "0",
+            "45d",
+            "NEVER",
+            "90",
+            "days",
+            "90days",
+            "never-ever",
+        ] {
+            let preferences = Preferences::decode(&format!("cache_expiry={broken}\n"));
+            assert_eq!(
+                preferences.cache_expiry,
+                CacheExpiry::Days(90),
+                "坏值 {broken:?} 没退回 90 天"
+            );
+        }
+        // 大小写敏感是刻意的：`from_key` 与既有的 `BoundaryMode`/`InfoFileDefault` 同一口径，
+        // 键名写进用户的 settings.ini，只认发布过的那几个字面值。
+        assert_eq!(CacheExpiry::from_key("NEVER"), None);
+        // 两侧空白由 `decode` 的 trim 吃掉，这是 settings.ini 的既有规矩，不是坏值。
+        assert_eq!(
+            Preferences::decode("cache_expiry=  never  \n").cache_expiry,
+            CacheExpiry::Never
+        );
+        // 表外档位落盘时收敛到 90 天：写出去的键必须能读回来。
+        assert_eq!(CacheExpiry::Days(45).key(), "90d");
+        assert_eq!(
+            Preferences::decode(
+                &Preferences {
+                    cache_expiry: CacheExpiry::Days(45),
+                    ..Preferences::default()
+                }
+                .encode()
+            )
+            .cache_expiry,
+            CacheExpiry::Days(90)
+        );
+        // 表内四档的键互不相同，且都能反查回来。
+        let keys: Vec<&str> = CacheExpiry::VALUES.iter().map(|(_, key)| *key).collect();
+        assert_eq!(keys, vec!["never", "30d", "90d", "180d"]);
+        for (expiry, key) in CacheExpiry::VALUES {
+            assert_eq!(CacheExpiry::from_key(key), Some(expiry));
+            assert_eq!(expiry.key(), key);
+        }
+    }
+
+    /// 询问开关只认 `true`/`false` 两个字面值，其余写法保持默认「问」。
+    /// 默认必须是问：静默改成不问，等于替用户批准了一次他不知道的磁盘写入。
+    #[test]
+    fn ask_before_large_cache_only_accepts_the_two_literals() {
+        assert!(Preferences::default().ask_before_large_cache);
+        assert!(!Preferences::decode("ask_before_large_cache=false\n").ask_before_large_cache);
+        assert!(Preferences::decode("ask_before_large_cache=true\n").ask_before_large_cache);
+        for broken in ["", "0", "1", "yes", "no", "TRUE", "False"] {
+            assert!(
+                Preferences::decode(&format!("ask_before_large_cache={broken}\n"))
+                    .ask_before_large_cache,
+                "坏值 {broken:?} 不该把默认改成不问"
+            );
+        }
+    }
+
+    /// 老配置文件里一个缓存键都没有：四个值全部回默认，其余键照常读出。
+    #[test]
+    fn legacy_settings_without_cache_keys_use_the_defaults() {
+        let legacy = "sort=name\nsort_reverse=false\nremember_window=true\n\
+                      startup_native_pixels=false\nnearest_sampling=false\nconfirm_recycle=false\n";
+        let preferences = Preferences::decode(legacy);
+        assert_eq!(preferences.large_cache_dir, None);
+        assert_eq!(preferences.large_cache_gib, LARGE_CACHE_GIB_DEFAULT);
+        assert_eq!(preferences.cache_expiry, CacheExpiry::Days(90));
+        assert!(preferences.ask_before_large_cache);
+        assert_eq!(preferences.sort.key, SortKey::Name);
+    }
+
+    /// 「大图缓存」页的恢复范围只管那四个键：恢复它不许碰常规页的任何一项，反之亦然。
+    /// 这条是 `restore_scope_round_trips_through_the_file` 的定向补充——那条遍历所有范围，
+    /// 但两页之间的边界值得单独钉一次，因为它们是这次新加的那条缝。
+    #[test]
+    fn large_cache_restore_scope_does_not_touch_general_fields() {
+        let defaults = Preferences::default();
+        let dirtied = Preferences {
+            remember_window: false,
+            language: LanguageChoice::En,
+            boundary: BoundaryMode::Wrap,
+            large_cache_dir: Some(PathBuf::from(r"E:\pixstride-tiles")),
+            large_cache_gib: 10,
+            cache_expiry: CacheExpiry::Never,
+            ask_before_large_cache: false,
+            ..Preferences::default()
+        };
+
+        let mut restored = dirtied.clone();
+        RestoreScope::LargeCache.apply(&mut restored, &defaults);
+        // 本范围的四个键回到默认。
+        assert_eq!(restored.large_cache_dir, None);
+        assert_eq!(restored.large_cache_gib, LARGE_CACHE_GIB_DEFAULT);
+        assert_eq!(restored.cache_expiry, CacheExpiry::Days(90));
+        assert!(restored.ask_before_large_cache);
+        // 常规页的键一个都不许动。
+        assert!(!restored.remember_window);
+        assert_eq!(restored.language, LanguageChoice::En);
+        assert_eq!(restored.boundary, BoundaryMode::Wrap);
+
+        let mut restored = dirtied.clone();
+        RestoreScope::General.apply(&mut restored, &defaults);
+        // 反过来：常规页恢复不许动缓存那四项。
+        assert!(restored.remember_window);
+        assert_eq!(restored.language, LanguageChoice::System);
+        assert_eq!(restored.boundary, BoundaryMode::Ask);
+        assert_eq!(
+            restored.large_cache_dir,
+            Some(PathBuf::from(r"E:\pixstride-tiles"))
+        );
+        assert_eq!(restored.large_cache_gib, 10);
+        assert_eq!(restored.cache_expiry, CacheExpiry::Never);
+        assert!(!restored.ask_before_large_cache);
+    }
+
+    /// 四个 setter 在无可写目录时（单测里 `user_state_dir()` 恒为 `None`）只改内存，
+    /// 且值没变时不写盘——这条钉的是「每挪一像素就刷一遍配置文件」那类回归。
+    #[test]
+    fn large_cache_setters_update_memory_and_reject_out_of_range_limits() {
+        let mut preferences = Preferences::default();
+        preferences
+            .set_large_cache_dir(Some(PathBuf::from(r"E:\pixstride-tiles")))
+            .expect("没有可写目录时不该失败");
+        assert_eq!(
+            preferences.large_cache_dir,
+            Some(PathBuf::from(r"E:\pixstride-tiles"))
+        );
+        preferences.set_large_cache_dir(None).unwrap();
+        assert_eq!(preferences.large_cache_dir, None);
+
+        preferences.set_large_cache_gib(8).unwrap();
+        assert_eq!(preferences.large_cache_gib, 8);
+        // 越界直接拒绝，不静默夹到 10：界面上只有 2/4/8/10 四档，
+        // 能走到越界的只有代码写错，夹一下就把 bug 藏起来了。
+        for gib in [0u64, 11, u64::MAX] {
+            let error = preferences
+                .set_large_cache_gib(gib)
+                .expect_err("越界上限必须被拒绝");
+            assert_eq!(
+                preferences.large_cache_gib, 8,
+                "被拒绝的写入不该改内存值（{gib}：{error}）"
+            );
+        }
+        // 1..=10 的边界两侧都合法。
+        preferences.set_large_cache_gib(1).unwrap();
+        preferences.set_large_cache_gib(10).unwrap();
+
+        preferences.set_cache_expiry(CacheExpiry::Days(30)).unwrap();
+        assert_eq!(preferences.cache_expiry, CacheExpiry::Days(30));
+        preferences.set_cache_expiry(CacheExpiry::Never).unwrap();
+        assert_eq!(preferences.cache_expiry, CacheExpiry::Never);
+
+        preferences.set_ask_before_large_cache(false).unwrap();
+        assert!(!preferences.ask_before_large_cache);
+        preferences.set_ask_before_large_cache(true).unwrap();
+        assert!(preferences.ask_before_large_cache);
     }
 
     #[test]

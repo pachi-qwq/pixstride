@@ -304,7 +304,13 @@ fn items() -> impl Iterator<Item = &'static MenuItem> {
     groups().flatten()
 }
 
-#[derive(Clone, Copy)]
+/// 建菜单与刷勾选时的状态快照。
+///
+/// 只有 `Clone`、没有 `Copy`：`Preferences` 里的 `large_cache_dir` 是 `Option<PathBuf>`，
+/// 拥有堆字节。因此本结构一律**按引用**传进 `install` / `append_sections` / `update_checks`
+/// ——`append_sections` 要在循环里多次用到同一份状态，按值传就得反复 clone 一个路径，
+/// 而刷勾选是 `WM_INITMENUPOPUP` 上的高频路径，不值得为省一个 `&` 付这个代价。
+#[derive(Clone)]
 pub(super) struct MenuState {
     preferences: Preferences,
     view: ViewMode,
@@ -320,7 +326,7 @@ impl From<&WindowContext> for MenuState {
     fn from(context: &WindowContext) -> Self {
         let snapshot = context.shared.current_snapshot();
         Self {
-            preferences: context.preferences,
+            preferences: context.preferences.clone(),
             view: snapshot.view_mode,
             lock_zoom: context.shared.zoom_locked(),
             nearest: snapshot.nearest,
@@ -411,7 +417,7 @@ impl OwnedMenu {
     }
 }
 
-fn settings_popup(state: MenuState) -> Result<OwnedMenu> {
+fn settings_popup(state: &MenuState) -> Result<OwnedMenu> {
     // SAFETY: 创建独立的菜单句柄，当前线程负责销毁或转交。
     let menu = OwnedMenu(unsafe { CreatePopupMenu() }?);
     append_items(menu.0, SETTINGS)?;
@@ -421,7 +427,7 @@ fn settings_popup(state: MenuState) -> Result<OwnedMenu> {
 
 /// 刷新勾选项。按**动作**判定状态，不按命令号硬编码：表里插一行、换一个空号都不影响已有判定。
 /// 传入的是某个子菜单句柄时，不在这份子菜单里的号会被系统忽略，所以整表扫一遍是安全的。
-pub(super) fn update_checks(menu: HMENU, state: MenuState) {
+pub(super) fn update_checks(menu: HMENU, state: &MenuState) {
     for (id, _, command) in items() {
         let checked = match *command {
             WindowAction::TogglePreference(preference) => state.preferences.enabled(preference),
@@ -449,7 +455,7 @@ fn update_check(menu: HMENU, id: u32, enabled: bool) {
     unsafe { CheckMenuItem(menu, id, (MF_BYCOMMAND | check).0) };
 }
 
-pub(super) fn append_sections(menu: HMENU, state: MenuState) -> Result<()> {
+pub(super) fn append_sections(menu: HMENU, state: &MenuState) -> Result<()> {
     OwnedMenu::append_popup(menu, t(TextKey::MenuSettings), settings_popup(state)?)?;
     for (title, groups) in SECTIONS {
         // SAFETY: 新建子菜单，当前线程持有，直到转交给调用方的菜单。
@@ -461,7 +467,7 @@ pub(super) fn append_sections(menu: HMENU, state: MenuState) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn install(hwnd: HWND, state: MenuState) -> Result<()> {
+pub(super) fn install(hwnd: HWND, state: &MenuState) -> Result<()> {
     // SAFETY: 这些新建菜单在转交前由当前线程持有。
     let bar = OwnedMenu(unsafe { CreateMenu() }?);
     // SAFETY: 新建子菜单，调用方负责转交或销毁。
@@ -619,7 +625,7 @@ mod tests {
         let check = |spread, gap, expected| {
             update_checks(
                 menu.0,
-                MenuState {
+                &MenuState {
                     preferences: Preferences::default(),
                     view: ViewMode::FitWidth,
                     lock_zoom: false,
@@ -679,7 +685,7 @@ mod tests {
             gap: false,
             slide_interval: None,
         };
-        update_checks(menu.0, state);
+        update_checks(menu.0, &state);
         // SAFETY: menu.0 归本测试持有，GetMenuState 只读取勾选位。
         assert_eq!(
             unsafe { GetMenuState(menu.0, sample_id, MF_BYCOMMAND) } & MF_CHECKED.0,
@@ -687,7 +693,7 @@ mod tests {
             "默认平滑模式下不应勾选像素格显示"
         );
         state.nearest = true;
-        update_checks(menu.0, state);
+        update_checks(menu.0, &state);
         // SAFETY: 同上。
         assert_eq!(
             unsafe { GetMenuState(menu.0, sample_id, MF_BYCOMMAND) } & MF_CHECKED.0,
