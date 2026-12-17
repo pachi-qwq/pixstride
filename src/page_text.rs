@@ -254,11 +254,30 @@ pub(crate) enum PageKey {
     JumpPathDriveTag,
     /// 「恢复默认」确认框里代表 `jump_window` 这一项的行名（设置页上没有对应的行）。
     SettingsJumpWindowSize,
-    // 设置 · 大图缓存（「恢复默认」确认框按这四条列出将要改回默认值的项）
+    // 设置 · 大图缓存（前四条同时是「恢复默认」确认框里代表各键的行名）
     SettingsLargeCacheDir,
     SettingsLargeCacheLimit,
     SettingsCacheExpiry,
     SettingsAskBeforeLargeCache,
+    SettingsTabLargeCache,
+    SettingsCacheGuide,
+    SettingsCacheDirShort,
+    SettingsCacheLimitShort,
+    SettingsCacheUsageShort,
+    SettingsCacheBrowse,
+    SettingsCacheClear,
+    SettingsCacheDefaultDir,
+    SettingsCacheExpiryNever,
+    SettingsCacheExpiryDays,
+    SettingsCacheUsageValue,
+    SettingsCacheUsageEmpty,
+    SettingsCacheUsageFailed,
+    SettingsCacheClearHeading,
+    SettingsCacheClearBody,
+    SettingsCacheCleared,
+    SettingsCacheClearFailed,
+    SettingsCachePickerTitle,
+    SettingsCacheDirFailed,
 }
 
 /// 页面键的全部成员，供文案自检遍历。
@@ -477,6 +496,25 @@ pub(crate) const ALL: &[PageKey] = &[
     PageKey::SettingsLargeCacheLimit,
     PageKey::SettingsCacheExpiry,
     PageKey::SettingsAskBeforeLargeCache,
+    PageKey::SettingsTabLargeCache,
+    PageKey::SettingsCacheGuide,
+    PageKey::SettingsCacheDirShort,
+    PageKey::SettingsCacheLimitShort,
+    PageKey::SettingsCacheUsageShort,
+    PageKey::SettingsCacheBrowse,
+    PageKey::SettingsCacheClear,
+    PageKey::SettingsCacheDefaultDir,
+    PageKey::SettingsCacheExpiryNever,
+    PageKey::SettingsCacheExpiryDays,
+    PageKey::SettingsCacheUsageValue,
+    PageKey::SettingsCacheUsageEmpty,
+    PageKey::SettingsCacheUsageFailed,
+    PageKey::SettingsCacheClearHeading,
+    PageKey::SettingsCacheClearBody,
+    PageKey::SettingsCacheCleared,
+    PageKey::SettingsCacheClearFailed,
+    PageKey::SettingsCachePickerTitle,
+    PageKey::SettingsCacheDirFailed,
 ];
 
 impl PageKey {
@@ -913,6 +951,50 @@ impl PageKey {
             P::SettingsAskBeforeLargeCache => (
                 "首次打开超限大图时先询问",
                 "Ask before caching an oversized image",
+            ),
+            P::SettingsTabLargeCache => ("大图缓存", "Large-image cache"),
+            P::SettingsCacheGuide => (
+                "打开超大图片时，Pixstride 会把解码结果缓存到磁盘，下次打开同一张就快得多。\
+                 缓存只放本产品自己写的目录，清空或改位置都不会碰到你的图片。",
+                "When you open a very large image, Pixstride caches the decoded result on disk \
+                 so the next open is much faster. The cache only ever touches folders this app \
+                 wrote itself; clearing it or moving it never affects your images.",
+            ),
+            P::SettingsCacheDirShort => ("缓存位置", "Cache location"),
+            P::SettingsCacheLimitShort => ("缓存上限", "Cache limit"),
+            P::SettingsCacheUsageShort => ("当前占用", "Current usage"),
+            P::SettingsCacheBrowse => ("浏览…", "Browse…"),
+            P::SettingsCacheClear => ("清空缓存", "Clear cache"),
+            P::SettingsCacheDefaultDir => (
+                "默认位置（跟随系统账户）",
+                "Default location (follows your Windows account)",
+            ),
+            P::SettingsCacheExpiryNever => ("从不清理", "Never"),
+            P::SettingsCacheExpiryDays => {
+                ("超过 {0} 天没用到就清掉", "Clear after {0} days unused")
+            }
+            P::SettingsCacheUsageValue => ("{0} · 共 {1} 份缓存", "{0} in {1} caches"),
+            P::SettingsCacheUsageEmpty => ("还没有缓存", "Nothing cached yet"),
+            P::SettingsCacheUsageFailed => ("读不出来：{0}", "Could not read it: {0}"),
+            P::SettingsCacheClearHeading => ("清空大图缓存", "Clear the large-image cache"),
+            P::SettingsCacheClearBody => (
+                "这会删掉 {0}（共 {1} 份缓存）。只删本产品自己写的目录，你的图片不受影响。\
+                 下次打开这些大图时需要重新构建，第一次会慢一些。",
+                "This deletes {0} across {1} caches. Only folders this app wrote are removed; \
+                 your images are untouched. These large images will be rebuilt the next time \
+                 you open them, which is slower the first time.",
+            ),
+            P::SettingsCacheCleared => (
+                "已清掉 {0}（{1} 份缓存）。{2}",
+                "Cleared {0} across {1} caches. {2}",
+            ),
+            P::SettingsCacheClearFailed => ("清空缓存失败：{0}", "Could not clear the cache: {0}"),
+            P::SettingsCachePickerTitle => {
+                ("选择大图缓存目录", "Choose a large-image cache folder")
+            }
+            P::SettingsCacheDirFailed => (
+                "无法保存缓存位置，已恢复为原先设置：{0}",
+                "Could not save the cache location; reverted to the previous setting: {0}",
             ),
         }
     }

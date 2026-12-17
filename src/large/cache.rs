@@ -1447,13 +1447,8 @@ fn clean_for_build(
                     if entry.path == target {
                         return Err(error.context("无效目标缓存无法安全替换"));
                     }
-                    let retained = error.downcast_ref::<io::Error>().is_some_and(|e| {
-                        e.kind() == io::ErrorKind::PermissionDenied
-                            || matches!(e.raw_os_error(), Some(32 | 33))
-                    }) || error.downcast_ref::<windows::core::Error>().is_some_and(
-                        |e| matches!(e.code().0 as u32, 0x80070005 | 0x80070020 | 0x80070021),
-                    );
-                    if !retained {
+                    // 与主动清理共用同一条「有人正占着」判定，避免两处口径漂移。
+                    if !is_busy(&error) {
                         return Err(error.context("缓存清理 I/O 失败"));
                     }
                     eprintln!("Tile 缓存保留未能安全清理的条目：{error:#}");
@@ -1476,6 +1471,112 @@ fn clean_for_build(
         "磁盘缓存容量不足，保留的自有缓存无法淘汰"
     );
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 缓存占用读数与主动清理（设置页「大图缓存」用）
+// ---------------------------------------------------------------------------
+
+/// 缓存占用读数。只统计**能证明归属**的成员：归属不明的目录既不计字节也不计条目，
+/// 否则界面上会显示一个包含了别人文件的数字，用户按它做决定就是错的。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CacheUsage {
+    pub(crate) entries: usize,
+    pub(crate) bytes: u64,
+}
+
+/// 一次清理的结果。删掉的与保留的分开报：保留不代表失败，
+/// 可能是归属不明（绝不删），也可能是正被活动 Reader 占着（删不掉，下次再说）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PurgeReport {
+    pub(crate) removed_entries: usize,
+    pub(crate) removed_bytes: u64,
+    pub(crate) retained_entries: usize,
+    pub(crate) retained_bytes: u64,
+}
+
+/// 读取缓存根目录的当前占用。目录还不存在时按空缓存算，**不报错**：
+/// 用户从没打开过大图时，设置页该显示「0 B」而不是一个错误提示。
+pub(crate) fn usage(root: &Path) -> Result<CacheUsage> {
+    let entries = match managed_entries(root, &|| true) {
+        Ok(entries) => entries,
+        // 根目录还没建出来：等价于空缓存。其它 I/O 失败仍然如实报错，
+        // 不把「读不到」伪装成「没占用」。
+        Err(error) if is_missing_root(&error, root) => return Ok(CacheUsage::default()),
+        Err(error) => return Err(error),
+    };
+    Ok(CacheUsage {
+        bytes: managed_bytes(&entries)?,
+        entries: entries.len(),
+    })
+}
+
+/// 清空缓存：删掉所有能证明归属的成员，归属不明的一律保留。
+///
+/// 正被活动 Reader 占用的条目会删不掉，那一条按「保留」计入报告并继续，
+/// 不让整个清空操作因为一张正在看的图而失败——与 `clean_for_build` 同一口径。
+pub(crate) fn purge_all(root: &Path) -> Result<PurgeReport> {
+    purge_matching(root, |_| false)
+}
+
+/// 清理内核：`keep` 返回 `true` 的成员保留，返回 `false` 的尝试删除。
+///
+/// **归属判定只有 `managed_entries` 一条路**，这里不另写一套：那条函数要求目录名以
+/// `cache-` / `.build-` 开头、是真实目录而非重解析点、且 `owner` 文件内容等于本产品的
+/// MAGIC。任何一条不满足就不进列表，于是永远删不到别人的东西。
+/// 这是既有安全性质，不为了「清得干净」绕过。
+fn purge_matching(root: &Path, keep: impl Fn(&ManagedEntry) -> bool) -> Result<PurgeReport> {
+    let entries = match managed_entries(root, &|| true) {
+        Ok(entries) => entries,
+        Err(error) if is_missing_root(&error, root) => return Ok(PurgeReport::default()),
+        Err(error) => return Err(error),
+    };
+    let mut report = PurgeReport::default();
+    for entry in entries {
+        if keep(&entry) {
+            report.retained_entries += 1;
+            report.retained_bytes += entry.bytes;
+            continue;
+        }
+        match remove_inactive(&entry.path) {
+            Ok(()) => {
+                report.removed_entries += 1;
+                report.removed_bytes += entry.bytes;
+            }
+            Err(error) => {
+                // 只把「别人正占着」当保留：活动 Reader、实时防护、备份软件都可能
+                // 在我们置删除位之前打开过成员。其余 I/O 失败如实报错，
+                // 否则一次磁盘故障会被静默当成「清完了」。
+                if is_busy(&error) {
+                    report.retained_entries += 1;
+                    report.retained_bytes += entry.bytes;
+                    eprintln!("Tile 缓存保留未能安全清理的条目：{error:#}");
+                } else {
+                    return Err(error.context("缓存清理 I/O 失败"));
+                }
+            }
+        }
+    }
+    Ok(report)
+}
+
+/// 根目录不存在（或它本身就停在删除收尾里）时按「空缓存」处理。
+fn is_missing_root(error: &anyhow::Error, root: &Path) -> bool {
+    if let Some(io_error) = error.downcast_ref::<io::Error>() {
+        return io_error.kind() == io::ErrorKind::NotFound
+            || io_error.raw_os_error() == Some(ERROR_PATH_PENDING_DELETE);
+    }
+    !root.exists()
+}
+
+/// 删除失败是否属于「有人正占着」。口径与 `clean_for_build` 里那段保留判定完全一致：
+/// Win32 侧的拒绝访问(5)/共享冲突(32)/锁定冲突(33)，以及对应的 HRESULT。
+fn is_busy(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<io::Error>().is_some_and(|e| {
+        e.kind() == io::ErrorKind::PermissionDenied || matches!(e.raw_os_error(), Some(32 | 33))
+    }) || error
+        .downcast_ref::<windows::core::Error>()
+        .is_some_and(|e| matches!(e.code().0 as u32, 0x80070005 | 0x80070020 | 0x80070021))
 }
 
 /// 一次源扫描建立所有层，最后复核源修订、同步文件并原子改名；失败仅清理本次临时目录。

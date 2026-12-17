@@ -383,9 +383,6 @@ pub(crate) enum RestoreScope {
     /// 「大图缓存」页：四个键全在这一页上显示，恢复按钮也在这一页的页脚。
     /// 不并进 `General`——那样「常规」页的确认框会列出四个该页根本看不见的项，
     /// 用户点下去等于在没看见的情况下改掉了另一页的配置。
-    ///
-    /// 暂时放过 dead_code：设置页那一页与它的页脚按钮随后接上，届时本 allow 必须摘掉。
-    #[allow(dead_code)]
     LargeCache,
 }
 
@@ -549,11 +546,8 @@ impl Preferences {
         Ok(())
     }
 
-    // 下面四个 setter 暂时放过 dead_code：它们的生产调用方是设置窗口「大图缓存」页
-    // 与首开决策对话框，随后接上。接线完成后这四条 allow 必须一起摘掉。
     /// 大图缓存根目录立即落盘。`None` 表示「回到默认目录」，此时整行从 settings.ini 消失，
     /// 默认目录继续跟着 `%LOCALAPPDATA%` 走，不会被钉死在某个旧路径上。
-    #[allow(dead_code)]
     pub(crate) fn set_large_cache_dir(&mut self, dir: Option<PathBuf>) -> Result<()> {
         if self.large_cache_dir != dir {
             if let Some(state) = user_state_dir() {
@@ -567,7 +561,6 @@ impl Preferences {
     /// 大图缓存磁盘上限（GiB）立即落盘。**越界值直接拒绝并报错**，不静默夹到边界：
     /// 界面上的下拉只给 2/4/8/10 四档，能走到越界的只有代码写错或配置被改坏，
     /// 夹一下就把这个 bug 藏起来了。
-    #[allow(dead_code)]
     pub(crate) fn set_large_cache_gib(&mut self, gib: u64) -> Result<()> {
         anyhow::ensure!(
             LARGE_CACHE_GIB_RANGE.contains(&gib),
@@ -587,7 +580,6 @@ impl Preferences {
     }
 
     /// 自动清理档位立即落盘。
-    #[allow(dead_code)]
     pub(crate) fn set_cache_expiry(&mut self, expiry: CacheExpiry) -> Result<()> {
         if self.cache_expiry != expiry {
             if let Some(state) = user_state_dir() {

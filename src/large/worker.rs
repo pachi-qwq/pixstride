@@ -329,6 +329,19 @@ fn resolve(env: &EnvOverrides, settings: &CacheSettings) -> Result<(PathBuf, Cac
     Ok((root, budget))
 }
 
+/// 当前**生效**的缓存根目录（env > 设置 > 默认）；三处都定不下来时回 `None`。
+///
+/// 给设置页「大图缓存 · 缓存位置」显示用。显示的必须是生效值而不是「用户选的那个」：
+/// 门禁探针会注入 `PIXSTRIDE_TILE_CACHE`，那时两者不一致，
+/// 界面上写一个程序其实没在用的路径等于撒谎。
+pub(crate) fn effective_cache_root(preferences: &crate::settings::Preferences) -> Option<PathBuf> {
+    resolve_root(
+        &EnvOverrides::from_process(),
+        &CacheSettings::from_preferences(preferences),
+    )
+    .ok()
+}
+
 /// 缓存根目录：`PIXSTRIDE_TILE_CACHE` > 用户选的目录 > `%LOCALAPPDATA%\Pixstride\tiles-v1`。
 fn resolve_root(env: &EnvOverrides, settings: &CacheSettings) -> Result<PathBuf> {
     if let Some(root) = &env.dir {
