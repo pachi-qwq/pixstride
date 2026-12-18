@@ -1730,6 +1730,10 @@ fn apply_settings_outcome(
         context
             .shared
             .set_view_mode(context.preferences.startup_view);
+        // 换启动视图就是换等效倍率，与 F/1 键同一条规矩：不重刷标题就停在旧数字上。
+        if let Some(path) = context.navigation.current_path.clone() {
+            refresh_image_title(context, hwnd, &path);
+        }
     }
     if outcome.nearest_changed {
         let nearest = context.preferences.nearest;
@@ -1738,6 +1742,10 @@ fn apply_settings_outcome(
             .publish(RequestOrigin::KeyInput, move |pending| {
                 pending.snapshot.nearest = nearest;
             });
+        // 采样档位只写在标题状态段（N 键就是这么要求的）：设置里改完不刷，用户无从确认。
+        if let Some(path) = context.navigation.current_path.clone() {
+            refresh_image_title(context, hwnd, &path);
+        }
     }
     if outcome.info_file_default_changed {
         reading::sync_info(context);
@@ -2562,6 +2570,11 @@ fn process_window_action(
             context
                 .shared
                 .rotate_view(matches!(action, WindowAction::RotateClockwise));
+            // 与镜像不同，转 90° 交换显示宽高，Fit 的等效倍率随之改变——标题必须跟上。
+            // （镜像不交换宽高、倍率不变，那条分支没有可刷的新数字，故意不刷。）
+            if let Some(path) = context.navigation.current_path.clone() {
+                refresh_image_title(context, hwnd, &path);
+            }
         }
         WindowAction::DeleteImage => {
             window::cancel_drag(context);
