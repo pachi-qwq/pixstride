@@ -475,6 +475,8 @@ impl Shared {
     }
 
     pub(crate) fn take_pending(&self) -> PendingRenderWork {
+        // 批次交接处先把视图对齐到"这一帧要画的那张像素源"，再把快照交出去（见方法注释）。
+        self.reconcile_preview_view();
         let mut pending = self.pending();
         let redraw = std::mem::take(&mut pending.redraw);
         PendingRenderWork {
@@ -793,6 +795,9 @@ impl Shared {
     ///
     /// 只读信箱与既有状态，不读文件、不碰像素、不上 GPU；普通图片与已建完的大图走不到这里
     /// （信箱在 Ready/换图/取消时被清空），缩放路径与历史逐字一致。
+    ///
+    /// 两个调用点各守一条线程：`zoom_at` 覆盖滚轮先于任何交接到达的那一步，`reconcile_preview_view`
+    /// 在渲染批次交接处把视图与像素源对齐，使粗览第一帧就属于这张图。
     fn register_preview_source(&self) {
         let generation = self.image_generation();
         let Some(frame) = self.read_overview(generation) else {
@@ -803,6 +808,37 @@ impl Shared {
             (frame.source.width, frame.source.height),
             frame.source.orientation(),
         );
+    }
+
+    /// 渲染批次交接时，把视图登记到已经在屏幕上的构建期粗览上；无需登记时只比一次代际。
+    ///
+    /// 缺陷现场：切图只走 `set_navigation_generation`，它按设计不复位视图，而大图路径过去只在
+    /// `Reply::Ready` 才 `activate_view`。于是整个冷建期里，渐进粗览都按**上一张图**的缩放、平移
+    /// 和方向绘制（竖拍的超大 JPEG 一直歪到建完），`reset_view` 也因为读不到这张图的 `Viewed`
+    /// 而把方向复位成恒等。`set_navigation_generation` 自己补不了：那一刻还没有任何原生几何可读。
+    ///
+    /// 为什么挂在 `take_pending` 而不是别处：
+    /// - `publish_overview`：Builder 写信箱只说明"字节已经存在"，而这里交出的正是渲染线程接下来
+    ///   要画的那份快照。放在交接处，"信箱里有当前代际的帧"与"视图属于它"由同一次读取闭合；写进
+    ///   `publish_overview` 会把这两件事拆到两条线程上各说一半。
+    /// - `Scene::pump` 的 `Reply::PreviewGrow` 分支：那一轮 `take_pending` 已经过去，本帧照旧画
+    ///   上一张图的视图，要再等下一次唤醒才纠偏；而且这条路径必须先有 Device，回归只能靠忽略态
+    ///   探针量，进不了快速回归。
+    ///
+    /// 幂等：登记成功后 `view_image.generation` 就等于当前代际，后续每批只剩一次整数比较，粗览
+    /// 生长的每一帧都不会复位用户已经缩放或旋转过的那一档（与 Ready 分支同一条规则，也正是
+    /// `Shared::register_preview_source` 要保住的东西）。普通图片与暖缓存走到这里也立刻返回——
+    /// 信箱在 Ready/换图/取消/失败时被清空，读不到帧就不动任何状态。
+    fn reconcile_preview_view(&self) {
+        let stale = {
+            let pending = self.pending();
+            pending
+                .view_image
+                .is_none_or(|viewed| viewed.generation != pending.image_generation)
+        };
+        if stale {
+            self.register_preview_source();
+        }
     }
 
     /// 锚点使用客户区物理像素；只做数学和状态发布，不读取文件或重新解码。

@@ -719,8 +719,9 @@ impl Tiles {
                     // 瓦片金字塔永远是**解码序**的原生像素，所以这里交出去的是原生尺寸配上
                     // 索引里的原生方向；静态路径（`renderer::d3d11`）相反，交出去的是已烘焙的
                     // 显示尺寸配恒等。两侧复合出来的画面必须相同，见 `app::Viewed` 的注释。
-                    // 冷建期用户缩放过时，`Shared::register_preview_source` 已按粗览帧里同一份
-                    // (原生尺寸, 原生方向) 登记过，这次登记因此不复位他放大的那一档。
+                    // 冷建期第一帧粗览在交接处（`Shared::take_pending` → `reconcile_preview_view`）
+                    // 就按同一份 (原生尺寸, 原生方向) 登记过像素源，Ready 这次登记因此不复位用户
+                    // 在构建期缩放与旋转过的那一档。
                     let size = (cache.plan.size.width, cache.plan.size.height);
                     let base = cache.plan.size.orientation();
                     let Some(view) = shared.activate_view(generation, size, base) else {
@@ -803,6 +804,8 @@ impl Tiles {
                     // Builder 先写信箱再发信号，因此信号里的 rows 只会 ≤ 帧行数，用于一致性断言。
                     // 构建中的预览帧绝不走 `changed` 激活通道：那条通道意味着"选择已被接受"，会提前
                     // 推进 presented_generation 并改变既有门禁语义；这里只置重绘标志。
+                    // 视图归属不在这个分支里补：`Shared::take_pending` 已经在本轮交接时按这帧的原生
+                    // 几何登记过像素源（`reconcile_preview_view`），本批次拿到的快照就是它要画的那份。
                     if let Some(frame) = shared.read_overview(generation) {
                         debug_assert!(frame.rows >= rows, "粗览信号晚于信箱帧，违反发布顺序");
                         match self.grow_build_preview(device, context, generation, &frame) {

@@ -196,6 +196,216 @@ fn wheel_zoom_lands_while_the_large_preview_is_still_growing() -> Result<()> {
     Ok(())
 }
 
+/// 冷建期间屏幕上那块渐进粗览必须由**这张图自己的**原生尺寸与原生方向 fit 出来。
+///
+/// 缺陷现象：切图只走 `set_navigation_generation`，它不复位视图；大图路径又只在 `Reply::Ready`
+/// 登记像素源，于是十几秒的构建期里粗览一直按上一张图的缩放、平移和方向画——竖拍的超大 JPEG
+/// 整段构建期都是歪的。这里走 Builder 的真实入口 `publish_overview`，再取渲染线程拿去画这一帧
+/// 的那份批次快照（`take_pending().snapshot`），判据落在带矩形上而不是字段被改过：
+/// 矩形用与 `renderer::tiles::preview_instance` 同一条 `ViewTransform::oriented` 算出。
+///
+/// 后半条同样重要：登记只在第一帧发生，粗览继续生长的每一帧都**不**得复位用户已经做过的
+/// 缩放与旋转，Ready 接管时那一档也必须活着（`Shared::activate_view` 对同世代同几何幂等）。
+#[test]
+fn the_cold_build_band_is_fit_to_its_own_image_not_to_the_previous_one() -> Result<()> {
+    use crate::large::{overview::OverviewFrame, stream::StreamSize};
+    use std::sync::Arc;
+
+    let (shared, _wake) = tests::test_shared()?;
+    shared.resize(1000, 700);
+    // 上一张图：普通 PNG（静态路径 base 恒为恒等），用户放大过、拖过、也按 R 转过。
+    shared.set_image_generation(6);
+    shared.activate_view(6, (400, 260), ViewOrientation::IDENTITY);
+    shared.zoom_at(2.0, (500.0, 350.0));
+    shared.pan_by(37.0, -19.0);
+    shared.rotate_view(true);
+    let previous = shared.current_snapshot();
+    assert!(
+        previous.zoom > 1.0
+            && previous.pan != (0.0, 0.0)
+            && previous.orientation != ViewOrientation::IDENTITY,
+        "前置条件不成立：上一张图的视图没有被用户改过，这条用例量不到东西"
+    );
+
+    // 切到一张 EXIF 8 的超大 JPEG：金字塔还在冷建，画面上只有自顶向下生长的粗览。
+    let source = StreamSize::oriented(4800, 3200, 8)?;
+    let (factor, columns, rows, total) = (8u32, 600u32, 200u32, 400u32);
+    let frame = |rows: u32| {
+        Arc::new(OverviewFrame {
+            source,
+            factor,
+            width: columns,
+            height: total,
+            rows,
+            bytes: vec![0; columns as usize * rows as usize * 4],
+        })
+    };
+    shared.set_image_generation(7);
+    shared.publish_overview(7, frame(rows));
+    // Builder 先写信箱、再发 `Reply::PreviewGrow`；渲染线程本轮唤醒做的第一件事就是取批次快照，
+    // 所以这里取到的就是接下来 `draw_build_preview` 要用的那一份。
+    let drawn = shared.take_pending().snapshot;
+
+    assert_eq!(
+        shared.viewed_image(),
+        Some((7, (4800, 3200))),
+        "冷建期粗览已经上屏，像素源却没按这张图的原生几何登记：视图还属于代际 {:?}",
+        shared.viewed_image().map(|(generation, _)| generation)
+    );
+    assert_eq!(
+        (drawn.zoom, drawn.pan),
+        (1.0, (0.0, 0.0)),
+        "冷建期粗览沿用了上一张图的缩放与平移：zoom={} pan={:?}",
+        drawn.zoom,
+        drawn.pan
+    );
+    assert_eq!(
+        drawn.orientation,
+        source.orientation(),
+        "冷建期粗览沿用了上一张图的方向：显示 EXIF {}，这张图的原生方向是 EXIF {}",
+        drawn.orientation.exif_code(),
+        source.exif_orientation()
+    );
+
+    // 带矩形必须落在这张图原生方向的 fit 上：期望值由原生几何独立算出，不读 `drawn` 的字段。
+    let band = |view: &RenderSnapshot| {
+        ViewTransform::oriented(
+            (source.width, source.height),
+            (view.width, view.height),
+            view.view_mode,
+            view.zoom,
+            view.pan,
+            view.orientation,
+        )
+        .expect("客户区与源尺寸都非零，视图变换必须有效")
+        .ndc_rect([
+            0.0,
+            0.0,
+            f64::from(source.width),
+            f64::from(rows) * f64::from(factor),
+        ])
+    };
+    let expected = ViewTransform::oriented(
+        (source.width, source.height),
+        (1000, 700),
+        ViewMode::Fit,
+        1.0,
+        (0.0, 0.0),
+        source.orientation(),
+    )
+    .expect("原生方向的 fit 必须有效")
+    .ndc_rect([
+        0.0,
+        0.0,
+        f64::from(source.width),
+        f64::from(rows) * f64::from(factor),
+    ]);
+    assert_eq!(
+        band(&drawn),
+        expected,
+        "构建期带矩形不在原生 fit 上：{:#?} ≠ {:#?}",
+        band(&drawn),
+        expected
+    );
+    assert_ne!(
+        band(&drawn),
+        band(&previous),
+        "登记后带矩形仍停在上一张图视图下的位置，屏幕上看不出任何变化"
+    );
+
+    // 粗览生长的后续帧不得复位用户手势：登记一次之后就是幂等读取。
+    shared.zoom_at(1.8, (500.0, 350.0));
+    shared.rotate_view(true);
+    let mine = shared.current_snapshot();
+    assert_ne!((mine.zoom, mine.pan), (1.0, (0.0, 0.0)));
+    for grown in [260u32, 320, 400] {
+        shared.publish_overview(7, frame(grown));
+        let kept = shared.take_pending().snapshot;
+        assert_eq!(
+            (kept.zoom, kept.pan, kept.orientation),
+            (mine.zoom, mine.pan, mine.orientation),
+            "粗览长到第 {grown} 行时把用户构建期的手势复位了"
+        );
+    }
+    // Ready 分支交同一份 (原生尺寸, 原生方向)：登记幂等，那一档活到瓦片接管之后。
+    shared.activate_view(7, (4800, 3200), source.orientation());
+    let ready = shared.current_snapshot();
+    assert_eq!(
+        (ready.zoom, ready.pan, ready.orientation),
+        (mine.zoom, mine.pan, mine.orientation),
+        "瓦片接管抹掉了构建期里的缩放与方向"
+    );
+    Ok(())
+}
+
+/// 冷建期间按 `0`，方向要复位到**这张图**的原生方向，而不是恒等或上一张图的方向。
+///
+/// `reset_view` 的复位值取自 `Viewed::base`；构建期还没有任何登记时它读到的仍是上一张图
+/// （普通图的 base 就是恒等），于是竖拍的超大 JPEG 按 0 之后被拍回横图。这条只按 `pan_by`
+/// 与 `rotate_view` 制造偏移——不调 `zoom_at`，否则 `register_preview_source` 会先把像素源
+/// 补上，用例就量不到"构建期没登记"这个现场。
+#[test]
+fn reset_key_during_a_cold_build_lands_on_this_image_s_native_direction() -> Result<()> {
+    use crate::large::{overview::OverviewFrame, stream::StreamSize};
+    use std::sync::Arc;
+
+    let (shared, _wake) = tests::test_shared()?;
+    shared.resize(900, 600);
+    let native = StreamSize::oriented(3000, 2000, 8)?;
+    let band_rows = 120u32;
+    let frame = Arc::new(OverviewFrame {
+        source: native,
+        factor: 4,
+        width: 750,
+        height: 500,
+        rows: band_rows,
+        bytes: vec![0; 750 * band_rows as usize * 4],
+    });
+    // 上一张普通图：base 恒为恒等，用户按了一次 R 并拖动画面的 pan。
+    shared.set_image_generation(6);
+    shared.activate_view(6, (500, 300), ViewOrientation::IDENTITY);
+    shared.rotate_view(true);
+    shared.pan_by(-60.0, 25.0);
+    // 冷建期：EXIF 8 的大图粗览已发布，渲染线程已经取走批次快照。
+    shared.set_image_generation(7);
+    shared.publish_overview(7, Arc::clone(&frame));
+    shared.take_pending();
+    // 用户在构建期又转了一档、拖了一段，画面彻底离开原生方向。
+    shared.rotate_view(true);
+    shared.pan_by(80.0, -40.0);
+    let before = shared.current_snapshot();
+    assert_ne!(
+        before.orientation,
+        native.orientation(),
+        "前置条件不成立：按 0 之前画面已经停在原生方向上，复位与否都看不出区别"
+    );
+
+    shared.reset_view();
+    let reset = shared.current_snapshot();
+    assert_eq!(
+        reset.orientation,
+        native.orientation(),
+        "冷建期按 0 把方向复位成 EXIF {}，而这张图的原生方向是 EXIF {}",
+        reset.orientation.exif_code(),
+        native.exif_orientation()
+    );
+    assert_eq!((reset.zoom, reset.pan), (1.0, (0.0, 0.0)));
+    assert_eq!(reset.view_mode, ViewMode::Fit);
+
+    // 对照：普通图片（静态路径 base = 恒等）按 0 的落点与历史逐字相同，不被这次改动带偏。
+    shared.clear_overview();
+    shared.set_image_generation(8);
+    shared.activate_view(8, (640, 480), ViewOrientation::IDENTITY);
+    shared.rotate_view(true);
+    shared.reset_view();
+    assert_eq!(
+        shared.current_snapshot().orientation,
+        ViewOrientation::IDENTITY,
+        "普通图片按 0 仍应回到恒等"
+    );
+    Ok(())
+}
+
 #[test]
 #[ignore = "Windows Release：生产鼠标坐标、GIF 视口持续性、普通图/Tile 导航与空闲"]
 fn release_view_transform_input_and_playback() -> Result<()> {
