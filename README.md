@@ -1,6 +1,6 @@
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-<!-- doc-id: readme; revision: 22; status: active -->
+<!-- doc-id: readme; revision: 23; status: active -->
 
 # Pixstride
 

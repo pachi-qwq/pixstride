@@ -1,6 +1,6 @@
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-<!-- doc-id: readme; revision: 22; status: active -->
+<!-- doc-id: readme; revision: 23; status: active -->
 
 # Pixstride
 
@@ -14,6 +14,7 @@ DXGI Flip Model 交换链。没有 Electron，没有 WebView，没有跨平台�
 - JPEG、PNG、BMP 浏览：后台 WIC 解码、目录导航、CPU 与 GPU 缓存、相邻文件预载。
 - 大图行流式解码：PNG、JPEG、TIFF。磁盘瓦片金字塔存储已解码区域，视口渲染瓦片，
   支持缩放与平移。
+- 能打开万萝图。
 - GIF、动图 WebP、APNG 播放：自动播放、`Space` 暂停/恢复、`.` / `,` 逐帧步进。
 - 静态 WebP、ICO、TIFF 走有上限的 WIC 路径。
 - 瓦片路径的 EXIF 方向校正。
