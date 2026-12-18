@@ -579,6 +579,9 @@ unsafe extern "system" fn window_proc(
                             (f64::from(point.x), f64::from(point.y)),
                         );
                     }
+                    // 滚轮这条不走 `process_window_action`（键盘与菜单走那条），标题必须在这里
+                    // 自己跟上：画面变了、标题栏的百分数原地不动，用户就没法确认滚到了哪一档。
+                    crate::app::refresh_title_if_image(context, hwnd);
                 }
                 Wheel::Browse => {
                     let by = context.input.wheel_navigation_delta(delta);
@@ -652,6 +655,9 @@ unsafe extern "system" fn window_proc(
                     );
                     // 画布反馈层是贴在客户区边角的子窗口，尺寸一变就要重新量位置。
                     context.notices.relayout(hwnd);
+                    // Fit 的等效倍率随视口变（双击最大化、拖边框、进出全屏都落在这条消息上），
+                    // 标题栏的百分数跟着换；最小化分支上面已单独走 resize(0,0)，不刷假数据。
+                    crate::app::refresh_title_if_image(context, hwnd);
                 }
             }
             LRESULT(0)

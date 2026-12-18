@@ -1465,6 +1465,19 @@ fn align_reading_page(pending: &mut PendingState) {
 }
 
 impl WindowContext {
+    /// 仅测试：把导航上下文设成「第 generation 代已经落到 path 这张图」，供窗口模块的
+    /// 标题用例使用——`WM_MOUSEWHEEL` / `WM_SIZE` 分支要从这里读当前路径与代际。
+    /// 生产构建不编译此函数，也不改任何判分逻辑。
+    #[cfg(test)]
+    pub(crate) fn set_image_navigation_for_test(
+        &mut self,
+        generation: u64,
+        path: &std::path::Path,
+    ) {
+        self.navigation.generation = generation;
+        self.navigation.current_path = Some(path.to_path_buf());
+    }
+
     pub(crate) fn orient_input_action(&self, action: WindowAction) -> WindowAction {
         if self.reader.mode != reading::ReadingMode::RightToLeft {
             return action;
@@ -2505,18 +2518,32 @@ fn process_window_action(
         WindowAction::Fit => {
             window::cancel_drag(context);
             context.shared.set_view_mode(ViewMode::Fit);
+            // 换模式直接改等效倍率（Fit 的基座是适配比），不重刷标题就停在上一档数字上。
+            if let Some(path) = context.navigation.current_path.clone() {
+                refresh_image_title(context, hwnd, &path);
+            }
         }
         WindowAction::NativePixels => {
             window::cancel_drag(context);
             context.shared.set_view_mode(ViewMode::NativePixels);
+            if let Some(path) = context.navigation.current_path.clone() {
+                refresh_image_title(context, hwnd, &path);
+            }
         }
         WindowAction::ZoomIn => {
             window::cancel_drag(context);
             context.shared.zoom_centered(1.25);
+            // 标题栏那个百分数就是这里的倍率；键盘 `+`、菜单「放大」与滚轮必须同一时刻可见。
+            if let Some(path) = context.navigation.current_path.clone() {
+                refresh_image_title(context, hwnd, &path);
+            }
         }
         WindowAction::ZoomOut => {
             window::cancel_drag(context);
             context.shared.zoom_centered(0.8);
+            if let Some(path) = context.navigation.current_path.clone() {
+                refresh_image_title(context, hwnd, &path);
+            }
         }
         WindowAction::ResetView => {
             window::cancel_drag(context);
@@ -3202,6 +3229,17 @@ fn image_title_location(
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
         (name, position)
+    }
+}
+
+/// 窗口过程侧的唯一入口：**有**当前图片才刷标题，没图（路径为空）一律不动。
+/// `navigation` 字段不外泄给 `window.rs`，标题的组装规则也只留在这一个模块里。
+pub(crate) fn refresh_title_if_image(
+    context: &WindowContext,
+    hwnd: windows::Win32::Foundation::HWND,
+) {
+    if let Some(path) = context.navigation.current_path.as_ref() {
+        refresh_image_title(context, hwnd, path);
     }
 }
 

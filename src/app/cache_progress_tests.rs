@@ -228,6 +228,90 @@ fn feedback_stays_clean_when_empty_tracks_large_stage_and_clears_alert_on_naviga
     Ok(())
 }
 
+/// 第一件（动作层）：视图倍率与视图模式变化后，标题栏的缩放百分数必须立刻跟随。
+///
+/// 归属要写清：这条钉的是 `process_window_action` 的动作分支——键盘 `+`/`-`、
+/// 菜单「放大/缩小」、右键「适配窗口/原始大小」全部收口到同几个分支（键与菜单 ID
+/// 的映射表由 `menu_command_table_is_the_single_source_of_action_meaning` 等既有
+/// 用例钉住，这里不重复钉映射）。滚轮走窗口过程另一条分支，见
+/// `crate::window::fullscreen::tests::title_zoom_percent_follows_wheel_message`；
+/// 视口尺寸变化见 `title_zoom_percent_follows_viewport_resize`。
+#[test]
+fn title_zoom_percent_follows_view_actions_immediately() -> Result<()> {
+    let (shared, _wake) = tests::test_shared()?;
+    let mut loader = ImageLoader::start(ImageBudget::default(), Arc::clone(&shared))?;
+    let window = TestWindow::new()?;
+    let mut context = tests::window_context(Arc::clone(&shared));
+    context.navigation.generation = 7;
+    context.navigation.current_path = Some(PathBuf::from("zoom-me.png"));
+    shared.set_image_generation(7);
+    shared.resize(1200, 800);
+    shared.activate_view(7, (1000, 500), ViewOrientation::IDENTITY);
+    shared.set_view_mode(ViewMode::Fit);
+    let path = context
+        .navigation
+        .current_path
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("zoom-me.png"));
+    refresh_image_title(&context, window.0, &path);
+    // fit = min(1200/1000, 800/500) = 1.2，先把基线标题钉住，后面每一步只动倍率。
+    assert_eq!(
+        window.title(),
+        "Pixstride — zoom-me.png | 1000 × 500 | 120%"
+    );
+
+    // 键盘 `+` / 菜单「放大」：×1.25 → 150%。
+    context.action = Some(WindowAction::ZoomIn);
+    process_window_action(&mut context, &loader, window.0);
+    assert_eq!(
+        window.title(),
+        "Pixstride — zoom-me.png | 1000 × 500 | 150%",
+        "ZoomIn 之后标题必须跟着换档（改动前会停在 120%）"
+    );
+
+    // 键盘 `-` / 菜单「缩小」：×0.8 → 回到 120%。
+    context.action = Some(WindowAction::ZoomOut);
+    process_window_action(&mut context, &loader, window.0);
+    assert_eq!(
+        window.title(),
+        "Pixstride — zoom-me.png | 1000 × 500 | 120%"
+    );
+
+    // 右键「原始大小」：模式切到 NativePixels 并把额外 zoom 复位 → 100%。
+    context.action = Some(WindowAction::NativePixels);
+    process_window_action(&mut context, &loader, window.0);
+    assert_eq!(
+        window.title(),
+        "Pixstride — zoom-me.png | 1000 × 500 | 100%"
+    );
+
+    // 右键「适配窗口」回到 Fit → 120%（与双击默认动作同一条分支）。
+    context.action = Some(WindowAction::Fit);
+    process_window_action(&mut context, &loader, window.0);
+    assert_eq!(
+        window.title(),
+        "Pixstride — zoom-me.png | 1000 × 500 | 120%"
+    );
+
+    // 回归锚：ResetView 本来就在刷标题，这次改动不许把它弄丢。
+    context.action = Some(WindowAction::ZoomIn);
+    process_window_action(&mut context, &loader, window.0);
+    assert_eq!(
+        window.title(),
+        "Pixstride — zoom-me.png | 1000 × 500 | 150%"
+    );
+    context.action = Some(WindowAction::ResetView);
+    process_window_action(&mut context, &loader, window.0);
+    assert_eq!(
+        window.title(),
+        "Pixstride — zoom-me.png | 1000 × 500 | 120%"
+    );
+
+    loader.request_stop();
+    loader.join()?;
+    Ok(())
+}
+
 /// B1：空目录、损坏压缩包和异步大图/动图探测失败必须立即清掉等待态，
 /// 即使推进到 400 ms 之后也绝不弹出加载条，且英文模式下错误摘要不混入中文。
 #[test]
