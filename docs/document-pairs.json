@@ -104,7 +104,7 @@
       "id": "large-images",
       "en": "docs/en/large-images.md",
       "zh-CN": "docs/zh-CN/large-images.md",
-      "revision": 3,
+      "revision": 4,
       "shared_literals": [
         "PXSTILE1",
         "1024",

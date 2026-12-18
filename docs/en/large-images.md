@@ -1,6 +1,6 @@
 [English](large-images.md) | [简体中文](../zh-CN/large-images.md)
 
-<!-- doc-id: large-images; revision: 3; status: active -->
+<!-- doc-id: large-images; revision: 4; status: active -->
 
 # Large images
 
@@ -87,7 +87,7 @@ Three settings control the on-disk pyramid. They live in
 | Key | Values | Default | Meaning |
 | --- | --- | --- | --- |
 | `large_cache_dir` | absolute path, or absent | absent | Cache root. Absent means `%LOCALAPPDATA%\Pixstride\tiles-v1`. The line is only written once you pick a folder, so the default keeps following your Windows account. |
-| `large_cache_gib` | 1 to 10 | 2 | Disk budget for the whole cache root. |
+| `large_cache_gib` | 1 to 10 | 2 | Disk budget for the whole cache root. It gates new builds and further writes. A cache that is already on disk still opens. |
 | `cache_expiry` | `never`, `30d`, `90d`, `180d` | `90d` | How long a cache entry is kept, counted from the moment it was built. |
 
 Invalid values are treated as unset rather than clamped: a relative path, a path containing a
@@ -105,6 +105,12 @@ When an image needs more than the current limit, the error names the four number
 bytes needed, current limit, cache root, and free space on that volume — plus which volume would
 fit it and where to change the setting. An earlier wording reported only the budget and told the
 reader that caches above 2 GiB required maintainer approval, which is no longer true.
+
+A smaller limit does not make an existing cache unreadable. The limit gates new work. Build as
+suggested raises it for one image and never writes `large_cache_gib`, so the next launch is back at
+2 GiB while that same image still reads its 8 GiB pyramid from disk. Lowering the limit frees
+nothing by itself. To reclaim space, use Clear cache on the same tab, or let the next build evict
+old entries until the numbers fit.
 
 The first time an image is rejected this way, the viewer asks instead of only failing. The dialog
 states both GiB figures, names the disk it would suggest and how much is free there, and offers

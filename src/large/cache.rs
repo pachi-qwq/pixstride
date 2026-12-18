@@ -1809,11 +1809,21 @@ fn build_reporting(
         .context("缓存 Builder 正忙，请稍后重试")?;
     // 命中与否由 `open_cache` 判定：MAGIC/VERSION、几何与原生方向、Stamp、逐瓦片几何任一不符
     // 都返回 Err，这里就当成未命中继续往下冷重建——旧格式的缓存因此是"重建"而不是"画错"。
-    if let Ok(cache) = open_cache(&target, &stamp, size) {
-        ensure!(
-            cache.plan.edge == budget.tile_edge && cache.plan.bytes <= budget.disk_bytes,
-            "缓存配置超过当前预算"
-        );
+    //
+    // **`budget.disk_bytes` 不参与这里的判定**。它管的是"还要不要再写下去"，不是"已经写好
+    // 的这一份还能不能读"。首开对话框抬的那一次性上限从不写回设置，下次启动预算就回到默认
+    // 2 GiB；拿它去作废一条完整缓存，用户看到的就是"建一次、第二次打不开"：这里报错 →
+    // 落下去重建 → `needed > disk_bytes` → `OverBudget` → 界面「大图缓存构建失败」
+    // （48000×32000 那张约 8.2 GiB 的缓存配默认 2 GiB 预算，真进程里优雅退出与硬杀之后各复现一次）。
+    // 要缩小用量有两条正路：设置页的清理，或把上限调低之后由 `clean_for_build` 在下一次构建时
+    // 逐出——都不该在读取通路上给一份已经成功的缓存判死刑。
+    //
+    // 瓦片边长不符则确实不能复用：索引与像素全按旧边长排。这里也不报错，按未命中往下重建，
+    // `clean_for_build` 会先把这份旧缓存替换掉。
+    if let Some(cache) = open_cache(&target, &stamp, size)
+        .ok()
+        .filter(|cache| cache.plan.edge == budget.tile_edge)
+    {
         return Ok((
             cache,
             CacheReport {
@@ -2306,6 +2316,56 @@ mod tests {
             let (_, report) = build_or_open(&image, &cache_root, CacheBudget::default(), || true)?;
             assert!(!report.cache_hit, "{file} 重建不应命中被清掉的缓存");
         }
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// 回归：一份**已经建好**的缓存不许因为当前预算变小就读不出来。
+    ///
+    /// 现场形状＝首开对话框按推荐建完（那一次性上限约 10 GiB，从不写回设置），下次启动预算回到
+    /// 默认 2 GiB。修之前这条通路是：命中检查报「缓存配置超过当前预算」→ 落下去重建 →
+    /// `needed > disk_bytes` → `OverBudget` → 界面「大图缓存构建失败」，用户看到的就是
+    /// 「建一次，第二次打不开」。
+    #[test]
+    fn a_cache_bigger_than_the_current_budget_still_hits_instead_of_failing() -> Result<()> {
+        let root = root("budget-shrank");
+        let image = root.join("own.png");
+        // 只借两条性质，不靠具体字节数：默认预算装得下这份金字塔，而它自身一定大于下面压小后的上限。
+        generate(&image, 600, 400)?;
+        let cache_root = root.join("tiles");
+        let (cache, report) = build_or_open(&image, &cache_root, CacheBudget::default(), || true)?;
+        assert!(!report.cache_hit, "首次构建不应命中缓存");
+        let bytes = cache.plan.bytes;
+        drop(cache);
+        let tight = CacheBudget {
+            disk_bytes: bytes / 2,
+            ..CacheBudget::default()
+        };
+        let (cache, report) = build_or_open(&image, &cache_root, tight, || true)?;
+        assert!(
+            report.cache_hit,
+            "上限调小后重开一份完整缓存应当照读，实际却走了重建"
+        );
+        assert_eq!(cache.plan.bytes, bytes, "命中不该改写已缓存的用量");
+        assert!(report.scan.is_none(), "暖命中不应重新扫描");
+        assert!(
+            cache.read_tile(0).is_ok(),
+            "命中的缓存必须真能读出瓦片，否则命中只是个旗标"
+        );
+        drop(cache);
+        // 瓦片边长不符才是真不能复用：索引与像素全按旧边长排。这种要当未命中重建，不许报错。
+        let other_edge = CacheBudget {
+            disk_bytes: bytes * 4,
+            tile_edge: 512,
+            ..CacheBudget::default()
+        };
+        let (cache, report) = build_or_open(&image, &cache_root, other_edge, || true)?;
+        assert!(
+            !report.cache_hit,
+            "瓦片边长变了还当命中，交出去的索引就与几何不符"
+        );
+        assert_eq!(cache.plan.edge, 512);
+        drop(cache);
         std::fs::remove_dir_all(root)?;
         Ok(())
     }
