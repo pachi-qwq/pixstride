@@ -1076,7 +1076,23 @@ impl PartialBuild {
 impl Drop for PartialBuild {
     fn drop(&mut self) {
         // 只回收有 owner 的平面半成品；失败留待下一次 miss，不递归删除外来内容。
-        let _ = remove_inactive(&self.0);
+        // owner 的排他打开（share_mode 0）在负载下会被外部扫描句柄瞬时拒绝
+        // （os error 5/32，2026-12-19 全量并行复现）：同一预算内重试，
+        // 超预算或非瞬时错误仍按「留待下一次 miss」吞掉。
+        for attempt in 0..TRANSIENT_IO_ATTEMPTS {
+            match remove_inactive(&self.0) {
+                Ok(()) => return,
+                Err(error)
+                    if attempt + 1 < TRANSIENT_IO_ATTEMPTS
+                        && error
+                            .downcast_ref::<io::Error>()
+                            .is_some_and(is_transient_io) =>
+                {
+                    std::thread::sleep(TRANSIENT_IO_DELAY);
+                }
+                Err(_) => return,
+            }
+        }
     }
 }
 
@@ -1952,7 +1968,7 @@ fn build_reporting(
     drop(index);
     phases.index_sync = at.elapsed();
     let at = Instant::now();
-    fs::rename(&temporary, &target).context("原子发布 Tile Cache 失败")?;
+    rename_cache_directory(&temporary, &target).context("原子发布 Tile Cache 失败")?;
     drop(guard);
     let cache = open_cache(&target, &stamp, size)?;
     phases.publish = at.elapsed();
@@ -1967,6 +1983,48 @@ fn build_reporting(
             preview_publishes: overview.as_ref().map_or(0, |c| c.publishes()),
         },
     ))
+}
+
+/// 瞬时拒绝预算：外部扫描/索引句柄会把刚创建或刚写完的缓存目录挡几十毫秒。
+/// 改名那一刻产品侧不持有 `temporary` 的任何句柄（pin 已在 `PartialBuild::create`
+/// 返回时关闭，pixels/index 都已 drop），真进程在负载下实测到 os error 5
+/// （2026-12-15 登记、2026-12-19 全量并行复现）。与回收站删除的 25ms 有限重试
+/// 同族同先例：只对 5/32 重试到预算，其余错误原样返回，绝不无限等。
+const TRANSIENT_IO_ATTEMPTS: u32 = 8;
+const TRANSIENT_IO_DELAY: std::time::Duration = std::time::Duration::from_millis(25);
+
+fn is_transient_io(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(5) | Some(32))
+}
+
+/// 测试收尾删根目录：与产品侧同一预算扛外部扫描句柄的瞬时拒绝（os 5/32）。
+/// 只兜时序，不改任何判分断言——判分不过仍然照红。
+#[cfg(test)]
+fn cleanup_root(root: std::path::PathBuf) -> Result<()> {
+    for attempt in 0..TRANSIENT_IO_ATTEMPTS {
+        match fs::remove_dir_all(&root) {
+            Ok(()) => return Ok(()),
+            Err(error) if attempt + 1 < TRANSIENT_IO_ATTEMPTS && is_transient_io(&error) => {
+                std::thread::sleep(TRANSIENT_IO_DELAY);
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    unreachable!("预算内每一轮要么返回成功、要么在末轮交回错误")
+}
+
+/// 半成品目录改名成正式缓存（`build_or_open` 的发布点）。
+fn rename_cache_directory(temporary: &Path, target: &Path) -> io::Result<()> {
+    for attempt in 0..TRANSIENT_IO_ATTEMPTS {
+        match fs::rename(temporary, target) {
+            Ok(()) => return Ok(()),
+            Err(error) if is_transient_io(&error) && attempt + 1 < TRANSIENT_IO_ATTEMPTS => {
+                std::thread::sleep(TRANSIENT_IO_DELAY);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!("预算内每一轮要么返回成功、要么在末轮交回错误")
 }
 
 fn pad_tile_row(row: &[u8], x_origin: usize, tile_width: usize, dst: &mut [u8]) {
@@ -2484,7 +2542,78 @@ mod tests {
             e.file_name().to_string_lossy().starts_with(".build-") && e.path() != unknown
         }));
         drop(cache);
-        fs::remove_dir_all(root)?;
+        cleanup_root(root)?;
+        Ok(())
+    }
+
+    /// 真进程偶发红的定罪复现（2026-12-19 单子）：负载下外部扫描句柄挡住
+    /// `.build-* → cache-*` 的改名，`fs::rename` 报 os error 5，整趟十几秒的构建白丢。
+    /// 这里用 `pin_directory` 拿产品同款「不共享删除」的目录句柄做**确定性**阻挡：
+    /// ① 短暂阻挡（80ms 后放）必须最终改名成功；② 持续阻挡必须在有限预算内
+    /// 放弃并原样交回 os error 5，且不许留下半成品被当成正式缓存。
+    #[test]
+    fn publish_rename_survives_transient_denial_and_stops_at_budget() -> Result<()> {
+        let root = root("rename-retry");
+        // ① 短暂阻挡：改名必须成功。
+        let from = root.join(".build-transient");
+        let to = root.join("cache-transient");
+        fs::create_dir(&from)?;
+        fs::write(from.join("payload"), b"x")?;
+        let blocker = pin_directory(&from, false)?;
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            drop(blocker);
+        });
+        rename_cache_directory(&from, &to).context("短暂阻挡后改名必须成功")?;
+        assert_eq!(fs::read(to.join("payload"))?, b"x");
+        assert!(!from.exists());
+        // ② 持续阻挡：预算内放弃，错误原文可辨，目标位置不得凭空出现目录。
+        let stuck = root.join(".build-stuck");
+        let stuck_to = root.join("cache-stuck");
+        fs::create_dir(&stuck)?;
+        let _pinned = pin_directory(&stuck, false)?;
+        let at = Instant::now();
+        let error = rename_cache_directory(&stuck, &stuck_to).unwrap_err();
+        let waited = at.elapsed();
+        // 阻挡句柄的类型决定具体码（目录占用=32，扫描拒绝=5）；两者都在瞬时集内，
+        // 真进程实测到的是 5。断言只要求「交回瞬时拒绝原文」，不过拟合某一种。
+        assert!(
+            is_transient_io(&error),
+            "放弃后必须交回瞬时拒绝原文：{error}"
+        );
+        assert!(!stuck_to.exists());
+        assert!(
+            waited < std::time::Duration::from_secs(2),
+            "重试必须有界，实测等待 {waited:?}"
+        );
+        drop(_pinned);
+        cleanup_root(root)?;
+        Ok(())
+    }
+
+    /// 同族第二处：`PartialBuild::drop` 的半成品回收。owner 用 share_mode 0 排他打开，
+    /// 外部句柄压着 owner 时 `remove_inactive` 报 5/32——旧实现一次失败就放弃，
+    /// 目录留在原地（真进程红名 `write_failure_propagates...` 的 `!temporary.exists()`
+    /// 就是这么断的）。这里用产品同款排他打开做确定性阻挡：80ms 后放，drop 必须收干净。
+    #[test]
+    fn partial_build_drop_retries_through_transient_owner_denial() -> Result<()> {
+        let root = root("drop-retry");
+        let temporary = root.join(".build-dropped");
+        let guard = PartialBuild::create(&temporary, |owner| owner.write_all(MAGIC))?;
+        let blocker = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(temporary.join("owner"))?;
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            drop(blocker);
+        });
+        drop(guard);
+        assert!(
+            !temporary.exists(),
+            "瞬时阻挡解除后 PartialBuild 的 drop 必须把半成品收干净"
+        );
+        cleanup_root(root)?;
         Ok(())
     }
 
@@ -2517,7 +2646,7 @@ mod tests {
             );
         }
         assert!(!temporary.exists());
-        fs::remove_dir_all(root)?;
+        cleanup_root(root)?;
         Ok(())
     }
 
