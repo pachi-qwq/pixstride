@@ -15,10 +15,6 @@ DXGI Flip Model swap chain. No Electron, no web view, no cross-platform layer.
   caches, and adjacent-file preloading.
 - Large-image row streaming for PNG, JPEG, and TIFF. A disk tile pyramid stores decoded
   regions. The viewport renders tiles with zoom and pan.
-- Opens a 48000x32000 PNG (2,071,102,933 bytes, about 1.93 GiB; the test image we call
-  Wanluo). The first time it asks before spending disk on a cache, and while the pyramid is
-  still growing you can zoom and pan the coarse preview. `docs/en/large-images.md` carries
-  the measured timings and the checks behind them.
 - GIF, animated WebP, and APNG playback with autoplay, `Space` pause and resume, and `.` / `,`
   frame stepping.
 - Static WebP, ICO, and TIFF through the bounded WIC path.
