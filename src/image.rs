@@ -1379,21 +1379,44 @@ mod tests {
         assert_eq!(&out[4..], &[30, 20, 10, 255]);
     }
 
+    /// 命名规则定死：同一 pid/tick 下 64 个序号必须互不相同（与 navigation 同款闸）。
+    #[test]
+    fn unique_test_dir_names_are_unique_within_one_clock_tick() {
+        let names: std::collections::HashSet<_> = (0..64)
+            .map(|seq| unique_test_dir_name("pixstride-img", 4242, 7_777, seq))
+            .collect();
+        assert_eq!(names.len(), 64, "同一 pid/tick 下目录名必须互不相同");
+    }
+
+    /// 与 `image::navigation::TestDirectory` 同一教训：墙钟按 100ns（甚至更粗）前进，
+    /// pid 又拦不住同进程并发的两条用例，`create_dir(...).unwrap()` 会在同一 tick
+    /// 撞出 `AlreadyExists (os error 183)`。加进程内序号与碰撞重试（2026-12-19）。
+    static NEXT_UNIQUE_DIR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    const UNIQUE_DIR_RETRY_BUDGET: u32 = 64;
+
+    fn unique_test_dir_name(prefix: &str, pid: u32, tick: u128, seq: u64) -> String {
+        format!("{prefix}-{pid}-{tick}-{seq}")
+    }
+
     fn unique_test_dir(prefix: &str) -> PathBuf {
         let root = std::env::var_os("PIXSTRIDE_TEST_ROOT")
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
         std::fs::create_dir_all(&root).unwrap();
-        let path = root.join(format!(
-            "{prefix}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
+        for _ in 0..UNIQUE_DIR_RETRY_BUDGET {
+            let seq = NEXT_UNIQUE_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tick = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir(&path).unwrap();
-        path
+                .as_nanos();
+            let path = root.join(unique_test_dir_name(prefix, std::process::id(), tick, seq));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return path,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("无法创建独占测试目录 {path:?}：{error}"),
+            }
+        }
+        panic!("测试目录连续 {UNIQUE_DIR_RETRY_BUDGET} 次独占创建都撞到已存在路径");
     }
 
     /// 对自行生成的 JPEG 比较原尺寸与解码器原生缩小，不读取用户图片。

@@ -472,19 +472,38 @@ mod tests {
 
     struct TestDirectory(PathBuf);
 
+    /// 本进程内单调递增的暂存目录序号。墙钟在 Windows 上按 100ns 甚至更粗的粒度
+    /// 前进，只拿时间戳当唯一名，同一时钟 tick 里的两个线程会拿到同名目录——
+    /// 2026-12-19 门禁负载 A/B 里 main 就红在 `create_dir(...).unwrap()` 的
+    /// `AlreadyExists (os error 183)`（round07.log）。与 `stream::tests::root` 同口径。
+    static NEXT_SCRATCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    const SCRATCH_RETRY_BUDGET: u32 = 64;
+
+    /// 命名规则单独成函数，让「同一墙钟 tick 也必须拿到不同目录」可被逐字断言。
+    fn scratch_dir_name(pid: u32, tick: u128, seq: u64) -> String {
+        format!("pixstride-nav-{pid}-{tick}-{seq}")
+    }
+
     impl TestDirectory {
         fn new() -> Self {
-            let unique = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
             let root = std::env::var_os("PIXSTRIDE_TEST_ROOT")
                 .map(PathBuf::from)
                 .unwrap_or_else(std::env::temp_dir);
             fs::create_dir_all(&root).unwrap();
-            let path = root.join(format!("pixstride-nav-{unique}"));
-            fs::create_dir(&path).unwrap();
-            Self(path)
+            for _ in 0..SCRATCH_RETRY_BUDGET {
+                let seq = NEXT_SCRATCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let tick = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos();
+                let path = root.join(scratch_dir_name(std::process::id(), tick, seq));
+                match fs::create_dir(&path) {
+                    Ok(()) => return Self(path),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => panic!("无法创建独占暂存目录 {path:?}：{error}"),
+                }
+            }
+            panic!("暂存目录连续 {SCRATCH_RETRY_BUDGET} 次独占创建都撞到已存在路径");
         }
 
         fn file(&self, name: &str) -> PathBuf {
@@ -498,6 +517,59 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// 负面对照钉旧形状：旧命名只含墙钟，同一 tick 的两次申请必然同名——
+    /// 2026-12-19 门禁负载 A/B 里 main 的 `selected_image_survives_...` 就红在
+    /// 这个 `AlreadyExists (os error 183)`（gate-load-ab/round07.log）。
+    /// 新命名靠进程内序号，同 tick 也必须 64 个名字互不相同。
+    #[test]
+    fn scratch_names_are_unique_within_one_clock_tick() {
+        assert_eq!(
+            format!("pixstride-nav-{}", 7_777u128),
+            format!("pixstride-nav-{}", 7_777u128),
+            "旧规则的形状记录：同 tick 同名（这正是撞车源）"
+        );
+        let names: std::collections::HashSet<_> = (0..64)
+            .map(|seq| scratch_dir_name(4242, 7_777, seq))
+            .collect();
+        assert_eq!(
+            names.len(),
+            64,
+            "同一 pid/tick 下 64 个序号必须给出 64 个不同目录名"
+        );
+    }
+
+    /// 回归闸：64 线程栅栏同刻放行 × 8 个目录独占创建。旧规则在这种撞车下偶发红
+    /// （同 tick → 同名 → `create_dir(...).unwrap()` panic，round07 现场即此形状）；
+    /// 序号 + 重试后必须恒绿。
+    #[test]
+    fn concurrent_scratch_directories_never_collide() {
+        // 栅栏把 64 个线程摁在同一时刻放行，让读钟动作挤进同一个 100ns tick——
+        // 散着循环时线程读钟时刻天然错开，抓不住旧命名的撞车（64×8 三轮全绿实证过）。
+        let gate = std::sync::Arc::new(std::sync::Barrier::new(65));
+        let handles: Vec<_> = (0..64)
+            .map(|_| {
+                let gate = std::sync::Arc::clone(&gate);
+                std::thread::spawn(move || {
+                    gate.wait();
+                    std::panic::catch_unwind(|| {
+                        (0..8).map(|_| TestDirectory::new()).collect::<Vec<_>>()
+                    })
+                })
+            })
+            .collect();
+        gate.wait();
+        let mut all: Vec<TestDirectory> = Vec::new();
+        for handle in handles {
+            let created = handle
+                .join()
+                .expect("建目录线程不应崩")
+                .expect("TestDirectory 并发创建不得 panic");
+            all.extend(created);
+        }
+        let unique: std::collections::HashSet<&PathBuf> = all.iter().map(|d| &d.0).collect();
+        assert_eq!(unique.len(), all.len(), "64 个暂存目录路径不得有任何重合");
     }
 
     #[test]

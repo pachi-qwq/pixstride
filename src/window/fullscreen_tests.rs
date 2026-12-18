@@ -53,6 +53,62 @@ impl Window {
             )
         };
     }
+    fn wheel(&self, client_point: (i32, i32), delta: i32) {
+        // WM_MOUSEWHEEL 的打包规矩：wParam **高 16 位**是 delta、低 16 位是按键态，
+        // lParam 是**屏幕坐标**。产品读法见 window.rs 的 `wparam.0 >> 16`——
+        // 上一轮真进程取证工具把这两半装反，实测只缩放 1.0015 倍，把量具错记成了产品行为。
+        // 这条注入与修好的取证工具同布局：产品若读错上下半部，下面的用例当场红。
+        let mut point = windows::Win32::Foundation::POINT {
+            x: client_point.0,
+            y: client_point.1,
+        };
+        // SAFETY: 自有存活 HWND，POINT 为栈上可写缓冲区，ClientToScreen 只做坐标换算。
+        assert!(
+            unsafe { windows::Win32::Graphics::Gdi::ClientToScreen(self.hwnd, &mut point) }
+                .as_bool()
+        );
+        let lparam = (((point.y as usize) & 0xFFFF) << 16) | ((point.x as usize) & 0xFFFF);
+        // 低 16 位按键态取 0（没有键按下），delta 只进高 16 位。
+        let wparam = ((delta as u16) as usize) << 16;
+        // SAFETY: 自有存活 HWND，值类型消息，调用线程与窗口一致。
+        unsafe {
+            SendMessageW(
+                self.hwnd,
+                WM_MOUSEWHEEL,
+                Some(WPARAM(wparam)),
+                Some(LPARAM(lparam as isize)),
+            )
+        };
+    }
+    fn resize_to(&self, width: i32, height: i32) -> Result<()> {
+        // SAFETY: 自有存活 HWND；只改本测试窗口的位置尺寸，不动 Z 序、不抢激活。
+        unsafe {
+            SetWindowPos(
+                self.hwnd,
+                None,
+                0,
+                0,
+                width,
+                height,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        }?;
+        Ok(())
+    }
+    fn client_size(&self) -> Result<(i32, i32)> {
+        let mut client = RECT::default();
+        // SAFETY: 自有存活 HWND，RECT 为栈上可写缓冲区，调用后立即读取。
+        unsafe {
+            GetClientRect(self.hwnd, &mut client)?;
+        }
+        Ok((client.right - client.left, client.bottom - client.top))
+    }
+    fn title(&self) -> String {
+        let mut text = [0u16; 1024];
+        // SAFETY: 自有存活 HWND，输出数组可写且长度由绑定传入。
+        let len = unsafe { GetWindowTextW(self.hwnd, &mut text) };
+        String::from_utf16_lossy(&text[..len.max(0) as usize])
+    }
 }
 impl Drop for Window {
     fn drop(&mut self) {
@@ -381,5 +437,64 @@ fn release_fullscreen_window_lifecycle() -> Result<()> {
         target.rect
     );
     // Drop 在全屏状态销毁窗口，Box 随后释放。
+    Ok(())
+}
+
+/// 第一件（滚轮通道）：真窗口过程收到 `WM_MOUSEWHEEL` 缩放后，标题栏百分数必须同步。
+/// 归属：这条只钉窗口过程的 `Wheel::Zoom` 分支；动作层（键盘/菜单）见
+/// `crate::app::cache_progress_tests::title_zoom_percent_follows_view_actions_immediately`。
+/// 消息打包与 `winprobe.post_wheel` 修正后逐位一致，同时反向钉住取证工具的修法。
+#[test]
+fn title_zoom_percent_follows_wheel_message() -> Result<()> {
+    let mut w = Window::new()?;
+    let shared = Arc::clone(&w.context.shared);
+    shared.set_image_generation(9);
+    shared.activate_view(
+        9,
+        (1000, 500),
+        crate::view_transform::ViewOrientation::IDENTITY,
+    );
+    shared.set_view_mode(crate::app::ViewMode::Fit);
+    w.context
+        .set_image_navigation_for_test(9, std::path::Path::new("wheel-title.png"));
+    let (cw, ch) = w.client_size()?;
+    let fit = ((cw as f64) / 1000.0).min((ch as f64) / 500.0);
+    // 一格滚轮 delta=120 → 产品按 1.2^(120/120) = 1.2 缩放。
+    w.wheel((cw / 2, ch / 2), 120);
+    // `{:.0}%` 自带百分号，与 window_title 同一格式化，别再补一个 %。
+    let expected = format!("{:.0}%", fit * 1.2 * 100.0);
+    let title = w.title();
+    assert!(
+        title.contains("wheel-title.png") && title.contains(&format!("| {expected}")),
+        "滚轮放大后标题应含「| {expected}」，实到 {title:?}（改动前停在默认标题）"
+    );
+    Ok(())
+}
+
+/// 第一件（视口通道）：改窗口尺寸（双击最大化、拖边框、进出全屏都落在这条 `WM_SIZE`）
+/// 之后，Fit 模式的等效倍率变了，标题栏百分数必须同步。归属：只钉 `WM_SIZE` 处理分支。
+#[test]
+fn title_zoom_percent_follows_viewport_resize() -> Result<()> {
+    let mut w = Window::new()?;
+    let shared = Arc::clone(&w.context.shared);
+    shared.set_image_generation(11);
+    shared.activate_view(
+        11,
+        (1000, 500),
+        crate::view_transform::ViewOrientation::IDENTITY,
+    );
+    shared.set_view_mode(crate::app::ViewMode::Fit);
+    w.context
+        .set_image_navigation_for_test(11, std::path::Path::new("resize-title.png"));
+    w.resize_to(1600, 1000)?;
+    let (cw, ch) = w.client_size()?;
+    let fit = ((cw as f64) / 1000.0).min((ch as f64) / 500.0);
+    // `{:.0}%` 自带百分号，与 window_title 同一格式化，别再补一个 %。
+    let expected = format!("{:.0}%", fit * 100.0);
+    let title = w.title();
+    assert!(
+        title.contains("resize-title.png") && title.contains(&format!("| {expected}")),
+        "改尺寸后标题应含「| {expected}」（按改完后的真实客户区算），实到 {title:?}"
+    );
     Ok(())
 }

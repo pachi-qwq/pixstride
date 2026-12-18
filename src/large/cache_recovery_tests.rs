@@ -159,7 +159,7 @@ fn a1_bad_header_payload_is_charged_and_evicted_under_test_cap() -> Result<()> {
         budget.disk_bytes
     );
     drop(cache);
-    fs::remove_dir_all(test)?;
+    cleanup_root(test)?;
     Ok(())
 }
 
@@ -304,7 +304,7 @@ fn a1_active_reader_and_delete_denial_remain_charged() -> Result<()> {
     check_tiles(&cache)?;
     assert!(!bad.exists());
     drop(cache);
-    fs::remove_dir_all(test)?;
+    cleanup_root(test)?;
     Ok(())
 }
 
