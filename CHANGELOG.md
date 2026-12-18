@@ -1,8 +1,60 @@
 [English](CHANGELOG.md) | [简体中文](CHANGELOG.zh-CN.md)
 
-<!-- doc-id: changelog; revision: 2; status: active -->
+<!-- doc-id: changelog; revision: 3; status: active -->
 
 # Changelog
+
+## 0.3.0 - 2026-12-19
+
+### New in this release
+
+- The big-image cache became something you can see and change. A settings page carries the cache location
+  (folder picker, showing the root actually in effect), the size budget (2/4/8/10 GiB, default 2, with any
+  out-of-band configured value still displayed honestly), an age-based auto-clean (never/30/90/180 days,
+  judged by build time), the current owned-cache usage, and a clear-cache button behind a confirmation that
+  defaults to No. Clearing and auto-clean only ever touch directories this product can prove it owns;
+  foreign members are left alone and counted in the report.
+- The first time an image needs more cache than the budget allows, a task dialog asks instead of failing:
+  build at a recommended one-shot budget, open the settings page, or skip this time, with a don't-ask-again
+  checkbox. With asking off, the app builds on its own at the recommended volume instead of returning a
+  failure card for every oversized image. Budget resolution is environment > this build > settings >
+  default, so gate probes keep their environment injection.
+- Every volume is probed for media type (solid state, spinning disk, external bus) and free space through
+  storage IOCTLs - no admin rights, no guessing from RemovableMedia, which misses USB SSDs. Ranking prefers
+  a solid-state LOCALAPPDATA disk first, needs 1.25x the required free space, and never calls an unknown
+  medium "SSD". The over-budget dialog and the failure card share one set of facts, and both quote your own
+  numbers: needed bytes, current limit, cache directory, remaining free space.
+
+### Fixed in this release
+
+- Reopening a cached oversized image could fail with "big image cache build failed" purely because the
+  current budget was smaller than the finished cache on disk - lowering the limit used to invalidate a
+  working cache ("build once, cannot open the second time"). A finished cache now still hits; the budget
+  only decides new builds. Verified end to end against the real 48000x32000 image with its ~8.2 GiB cache,
+  after both a graceful exit and a hard kill.
+- While a pyramid was still cold-building, the progressive overview was drawn with the previous image's
+  zoom, pan and orientation, and pressing `0` reset to identity instead of this image's native direction.
+  The overview now registers against this image's own fit geometry - measured 0 px off the Ready frame on
+  every edge - and gestures made during the build survive tile takeover.
+- The title bar's zoom percentage went stale on every path except switching images: `+`/`-`, wheel zoom,
+  Fit, 100%, rotation, window resize, and the settings page's startup view and pixel-grid choices now all
+  refresh it. Mirroring intentionally does not change the number, because mirroring does not change the
+  effective scale.
+- Publishing a finished tile cache could lose a whole multi-second build to a momentary `Access is denied
+  (os error 5)` when an external scanner handle briefly sat on the just-written build directory. The rename
+  and the half-build cleanup now ride out transient denials (os error 5/32) with a bounded 8 x 25 ms retry
+  and still report the original error after the budget.
+- Tests: two helpers still named their scratch directories from the bare wall clock, so suites whose tests
+  started inside one 100 ns tick collided on `AlreadyExists (os error 183)` and turned the run
+  intermittently red. This is the remaining part of the class documented under 0.2.0; both helpers now use
+  the same pid + tick + sequence discipline with exclusive creation.
+
+### Verification
+
+The default suite is 561 passed, 0 failed, 68 ignored. The PR gate runs 23 steps, of which 17 are named GPU
+probes pinned to `running 1 test`. The fixes above carry per-site mutation evidence recorded in the branch
+commits: each refresh site, each retry loop, and each renamed helper was removed or reverted on its own and
+made exactly its own test fail.
 
 ## 0.2.0 - 2026-12-17
 
