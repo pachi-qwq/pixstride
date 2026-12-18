@@ -499,6 +499,8 @@ impl Renderer {
                                 shared.publish_gpu_probe_reply(GpuProbeReply::LargeError {
                                     generation,
                                     message: format!("{error:#}"),
+                                    // 请求入队失败（Worker 已停/已失败），不是超限拒绝构建。
+                                    over_budget: None,
                                 });
                             }
                         }
@@ -1977,6 +1979,7 @@ mod tests {
             generation: 1,
             path: source,
             started: Instant::now(),
+            settings: Default::default(),
         })?;
         let desc = D3D11_TEXTURE2D_DESC {
             Width: 1025,
@@ -2217,6 +2220,7 @@ mod tests {
             generation: 1,
             path: source,
             started: Instant::now(),
+            settings: Default::default(),
         })?;
         let sampler = create_sampler(&device)?;
         let blend = create_alpha_blend(&device)?;
@@ -2568,6 +2572,7 @@ mod tests {
                 generation: 1,
                 path: source.clone(),
                 started: Instant::now(),
+                settings: Default::default(),
             })?;
             let sampler = create_sampler(&device)?;
             let blend = create_alpha_blend(&device)?;
@@ -2859,6 +2864,7 @@ mod tests {
             generation: 1,
             path: source,
             started: Instant::now(),
+            settings: Default::default(),
         })?;
         let desc = D3D11_TEXTURE2D_DESC {
             Width: CLIENT_W as u32,

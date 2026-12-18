@@ -563,10 +563,13 @@ fn assoc_string(kind: ASSOCSTR, extension: &str) -> Option<String> {
 
 /// COM 套间守卫。`AssocCreate` 是 OLE 对象工厂，未初始化套间时创建直接失败，
 /// 于是友好名整条兜底链都会落到「未知」——那是假阴性，必须先把套间初始化好。
-struct Apartment;
+///
+/// `pub(super)`：设置窗口的文件夹选择器（`IFileOpenDialog`）同样需要套间，
+/// 两边共用一个守卫，免得同一件事在 `window` 下写两遍、哪天只改了一边。
+pub(super) struct Apartment;
 
 impl Apartment {
-    fn initialize() -> Option<Self> {
+    pub(super) fn initialize() -> Option<Self> {
         use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
         // SAFETY: 本函数只在工作线程入口调用一次；pvreserved 必须为 None。
         let status = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };

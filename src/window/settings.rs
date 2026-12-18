@@ -24,14 +24,14 @@
 use std::{
     cell::RefCell,
     ffi::c_void,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
 };
 
 use anyhow::{Context, Result};
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, RECT, WPARAM},
+        Foundation::{ERROR_CANCELLED, HWND, LPARAM, RECT, WPARAM},
         Graphics::Gdi::{
             COLOR_BTNFACE, DT_CALCRECT, DT_EDITCONTROL, DT_NOPREFIX, DT_WORDBREAK, DrawTextW,
             GetDC, GetMonitorInfoW, GetStockObject, GetSysColorBrush, HDC, HFONT, HGDIOBJ,
@@ -62,15 +62,15 @@ use windows::{
                 CreateDialogIndirectParamW, CreateWindowExW, DS_CONTROL, ES_AUTOHSCROLL,
                 ES_READONLY, EndDialog, GWL_STYLE, GWLP_USERDATA, GetClientRect, GetDlgCtrlID,
                 GetDlgItem, GetParent, GetWindowLongPtrW, GetWindowRect, HMENU, IDCANCEL, IDNO,
-                IDYES, KillTimer, MB_ICONWARNING, MB_OK, MessageBoxW, PostMessageW, SB_BOTTOM,
-                SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK,
-                SB_TOP, SB_VERT, SCROLLINFO, SIF_ALL, SW_HIDE, SW_SHOW, SW_SHOWNORMAL,
-                SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-                SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
-                ShowWindow, WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_APP,
-                WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED,
-                WM_GETTEXTLENGTH, WM_INITDIALOG, WM_MOUSEWHEEL, WM_NCDESTROY, WM_NOTIFY,
-                WM_SETFONT, WM_TIMER, WM_VSCROLL, WS_BORDER, WS_CHILD, WS_CLIPSIBLINGS,
+                IDYES, KillTimer, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MESSAGEBOX_STYLE,
+                MessageBoxW, PostMessageW, SB_BOTTOM, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN,
+                SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, SB_VERT, SCROLLINFO, SIF_ALL,
+                SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+                SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos,
+                SetWindowTextW, ShowWindow, WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE,
+                WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY,
+                WM_DPICHANGED, WM_GETTEXTLENGTH, WM_INITDIALOG, WM_MOUSEWHEEL, WM_NCDESTROY,
+                WM_NOTIFY, WM_SETFONT, WM_TIMER, WM_VSCROLL, WS_BORDER, WS_CHILD, WS_CLIPSIBLINGS,
                 WS_EX_CONTROLPARENT, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
             },
         },
@@ -82,8 +82,8 @@ use crate::{
     i18n::{self, LanguageChoice, Locale, TextKey, WideString, t},
     page_text::{PageKey, formatted, p},
     settings::{
-        BoundaryMode, InfoFileDefault, PrefField, Preference, Preferences, RestoreScope,
-        settings_path,
+        BoundaryMode, CacheExpiry, InfoFileDefault, PrefField, Preference, Preferences,
+        RestoreScope, settings_path,
     },
     window::{
         associations::{self, AssociationProbe, ExplorerVerbConflict},
@@ -122,11 +122,25 @@ pub(crate) struct SettingsOutcome {
     pub(crate) open_input_dialog: bool,
 }
 
-/// 打开同步模态设置对话框。
-pub(crate) fn show(owner: HWND, preferences: &mut Preferences) -> Result<SettingsOutcome> {
+/// 打开同步模态设置对话框，停在 `initial` 那一页。
+///
+/// 页参数是给「首开超限大图 → 打开设置」那条路用的：从对话框跳过来的人已经知道要改什么，
+/// 把他丢在「常规」页等于让他再找一遍。菜单与快捷键那两条入口传 `Tab::General`，行为不变。
+pub(crate) fn show(
+    owner: HWND,
+    preferences: &mut Preferences,
+    initial: Tab,
+) -> Result<SettingsOutcome> {
     ensure_common_controls();
-    let before = *preferences;
-    let session = RefCell::new(Session::new(owner, preferences));
+    // 只留四个标量的初值用于事后比对。`Preferences` 里有 `Option<PathBuf>`，
+    // 不再是 `Copy`；为了读四个 bool/枚举把整份偏好连路径一起克隆不值当。
+    let before = (
+        preferences.language,
+        preferences.startup_view,
+        preferences.nearest,
+        preferences.info_file_default,
+    );
+    let session = RefCell::new(Session::new(owner, preferences, initial));
     let sheet = DialogTemplate::new(t(TextKey::SettingsTitle), 260, 200);
     // SAFETY: owner 属于当前 UI 线程；`session` 存活在当前栈帧直到模态调用完全结束，
     // 且仅由当前 UI 线程通过 `RefCell::try_borrow_mut` 访问。
@@ -147,10 +161,10 @@ pub(crate) fn show(owner: HWND, preferences: &mut Preferences) -> Result<Setting
         let state = session.borrow();
         (
             state.open_input_dialog,
-            state.preferences.language != before.language,
-            state.preferences.startup_view != before.startup_view,
-            state.preferences.nearest != before.nearest,
-            state.preferences.info_file_default != before.info_file_default,
+            state.preferences.language != before.0,
+            state.preferences.startup_view != before.1,
+            state.preferences.nearest != before.2,
+            state.preferences.info_file_default != before.3,
         )
     };
     // 在此释放 Session 与其中的 FontSet：所有子控件早已在模态返回前销毁完毕。
@@ -183,21 +197,29 @@ fn ensure_common_controls() {
 // 标签页与控件 ID（分页严格隔离，互不重叠）
 // ---------------------------------------------------------------------------
 
+/// 设置窗口的四页。顺序即 `SysTabControl32` 的下标，也是 `from_index` 的映射：
+/// 「大图缓存」插在「常规」之后、「默认应用」之前——前两页是本产品自己的偏好，
+/// 后两页一个讲 Windows 集成、一个是关于，把它们排在后面。「关于」永远最后。
+///
+/// 这个顺序没有落盘（每次打开都从调用方给的页开始，默认「常规」），所以调整它不会读坏任何用户配置。
+/// 首开超限大图的对话框里那颗「打开设置」会把这里定位到「大图缓存」页，因此它对 `crate::app` 可见。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Tab {
+pub(crate) enum Tab {
     General = 0,
-    Defaults = 1,
-    About = 2,
+    LargeCache = 1,
+    Defaults = 2,
+    About = 3,
 }
 
 impl Tab {
-    const ALL: [Tab; 3] = [Tab::General, Tab::Defaults, Tab::About];
+    const ALL: [Tab; 4] = [Tab::General, Tab::LargeCache, Tab::Defaults, Tab::About];
 
     fn from_index(index: isize) -> Option<Self> {
         match index {
             0 => Some(Self::General),
-            1 => Some(Self::Defaults),
-            2 => Some(Self::About),
+            1 => Some(Self::LargeCache),
+            2 => Some(Self::Defaults),
+            3 => Some(Self::About),
             _ => None,
         }
     }
@@ -205,8 +227,19 @@ impl Tab {
     fn label(self) -> &'static str {
         match self {
             Self::General => p(PageKey::SettingsTabGeneral),
+            Self::LargeCache => p(PageKey::SettingsTabLargeCache),
             Self::Defaults => t(TextKey::SettingsPageDefaults),
             Self::About => p(PageKey::SettingsTabAbout),
+        }
+    }
+
+    /// 这一页的「恢复默认」管哪个范围。`None` 表示该页没有可恢复的持久偏好键，
+    /// 页脚也就不放这颗按钮——放一颗点了没反应的按钮比不放更糟。
+    fn restore_scope(self) -> Option<RestoreScope> {
+        match self {
+            Self::General => Some(RestoreScope::General),
+            Self::LargeCache => Some(RestoreScope::LargeCache),
+            Self::Defaults | Self::About => None,
         }
     }
 }
@@ -248,6 +281,25 @@ const BTN_EXPLORER_ADD: u16 = 312;
 const BTN_EXPLORER_REMOVE: u16 = 313;
 const LBL_EXPLORER_STATUS: u16 = 314;
 
+// 大图缓存页控件（500..=519）。号段与其余三页严格不重叠，
+// `page_control_sets_are_disjoint_and_complete` 会穷举比对。
+const LBL_CACHE_GUIDE: u16 = 500;
+const SEP_CACHE_1: u16 = 501;
+const LBL_CACHE_DIR: u16 = 502;
+const EDT_CACHE_DIR: u16 = 503;
+const BTN_CACHE_BROWSE: u16 = 504;
+const LBL_CACHE_LIMIT: u16 = 505;
+const CMB_CACHE_LIMIT: u16 = 506;
+const LBL_CACHE_EXPIRY: u16 = 507;
+const CMB_CACHE_EXPIRY: u16 = 508;
+const SEP_CACHE_2: u16 = 509;
+const LBL_CACHE_USAGE: u16 = 510;
+const LBL_CACHE_USAGE_VAL: u16 = 511;
+const BTN_CACHE_CLEAR: u16 = 512;
+// 「首次打开超限大图时先询问」的开关行。它必须在这一页：对话框里那颗
+// 「以后不再询问」只能关掉询问，没有这一行用户就再也打不开它。
+const CHK_CACHE_ASK: u16 = 513;
+
 // 关于页控件（400..=419）
 const LBL_ABOUT_NAME: u16 = 400;
 const LBL_ABOUT_VERSION: u16 = 401;
@@ -287,6 +339,23 @@ const DEFAULTS_CONTROLS: &[u16] = &[
     LBL_EXPLORER_STATUS,
 ];
 
+const LARGE_CACHE_CONTROLS: &[u16] = &[
+    LBL_CACHE_GUIDE,
+    SEP_CACHE_1,
+    LBL_CACHE_DIR,
+    EDT_CACHE_DIR,
+    BTN_CACHE_BROWSE,
+    LBL_CACHE_LIMIT,
+    CMB_CACHE_LIMIT,
+    LBL_CACHE_EXPIRY,
+    CMB_CACHE_EXPIRY,
+    CHK_CACHE_ASK,
+    SEP_CACHE_2,
+    LBL_CACHE_USAGE,
+    LBL_CACHE_USAGE_VAL,
+    BTN_CACHE_CLEAR,
+];
+
 const ABOUT_CONTROLS: &[u16] = &[
     LBL_ABOUT_NAME,
     LBL_ABOUT_VERSION,
@@ -298,12 +367,17 @@ const ABOUT_CONTROLS: &[u16] = &[
 ];
 
 const FOOTER_GENERAL: &[u16] = &[BTN_INPUT_BINDINGS, BTN_RESTORE_DEFAULTS];
+/// 「大图缓存」页的页脚只有一颗「恢复默认」：这一页没有别的全局动作，
+/// 硬凑第二颗按钮只会让用户猜它干什么。按钮本身复用外壳号段的 `BTN_RESTORE_DEFAULTS`，
+/// 与「常规」页是同一颗控件，只是两页从不同时显示它。
+const FOOTER_LARGE_CACHE: &[u16] = &[BTN_RESTORE_DEFAULTS];
 const FOOTER_DEFAULTS: &[u16] = &[BTN_OPEN_WINDOWS_DEFAULTS, BTN_REFRESH_DEFAULTS];
 const FOOTER_ABOUT: &[u16] = &[BTN_OPEN_REPO, BTN_OPEN_LICENSE];
 
 fn page_controls(tab: Tab) -> &'static [u16] {
     match tab {
         Tab::General => GENERAL_CONTROLS,
+        Tab::LargeCache => LARGE_CACHE_CONTROLS,
         Tab::Defaults => DEFAULTS_CONTROLS,
         Tab::About => ABOUT_CONTROLS,
     }
@@ -312,6 +386,7 @@ fn page_controls(tab: Tab) -> &'static [u16] {
 fn footer_controls(tab: Tab) -> &'static [u16] {
     match tab {
         Tab::General => FOOTER_GENERAL,
+        Tab::LargeCache => FOOTER_LARGE_CACHE,
         Tab::Defaults => FOOTER_DEFAULTS,
         Tab::About => FOOTER_ABOUT,
     }
@@ -343,6 +418,64 @@ enum ExplorerStatus {
     Removed,
     BlockedByOther(&'static str),
     Failed(String),
+}
+
+/// 「当前占用」那一格的读数。三种状态分得很开：还没缓存、有缓存、读不出来。
+///
+/// 把「读不出来」显示成 `0 B` 是最坏的选择——用户会以为缓存是空的，
+/// 于是既不明白磁盘为什么被占着，也不敢点「清空」。宁可如实说读不出来。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CacheUsageReading {
+    /// 连缓存根目录都定不下来（`%LOCALAPPDATA%` 缺失等），无从统计。
+    NoRoot,
+    Empty,
+    Value {
+        bytes: u64,
+        entries: usize,
+    },
+    Failed(String),
+}
+
+impl CacheUsageReading {
+    /// 同步读一次占用。缓存根目录不存在时按空缓存算（`cache::usage` 已经把
+    /// 「目录还没建出来」和「真的没缓存」归成一类），其余 I/O 失败如实记下来。
+    fn read(root: Option<&Path>) -> Self {
+        let Some(root) = root else {
+            return Self::NoRoot;
+        };
+        match crate::large::cache::usage(root) {
+            Ok(usage) if usage.entries == 0 && usage.bytes == 0 => Self::Empty,
+            Ok(usage) => Self::Value {
+                bytes: usage.bytes,
+                entries: usage.entries,
+            },
+            Err(error) => Self::Failed(format!("{error:#}")),
+        }
+    }
+
+    fn text(&self) -> String {
+        match self {
+            Self::NoRoot | Self::Empty => p(PageKey::SettingsCacheUsageEmpty).to_owned(),
+            Self::Value { bytes, entries } => formatted(
+                PageKey::SettingsCacheUsageValue,
+                &[
+                    &crate::window::info::file_size_label(*bytes),
+                    &entries.to_string(),
+                ],
+            ),
+            Self::Failed(reason) => formatted(PageKey::SettingsCacheUsageFailed, &[reason]),
+        }
+    }
+
+    /// 是否**确定**没有东西可清。`handle_clear_cache` 据此决定要不要弹确认框：
+    /// 确定是空的就直接回一句「还没有缓存」，别让用户在「这将删除 0 B」上点是或否。
+    ///
+    /// `Failed` 刻意不算空——读不出来的时候我们并不知道有没有缓存，
+    /// 那种情况仍然要走确认框，由用户自己决定。按钮本身不灰掉：
+    /// 灰掉会让人觉得功能坏了，而且读数是切页时取的，可能已经过时。
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::NoRoot | Self::Empty)
+    }
 }
 
 fn explorer_status_text(status: &ExplorerStatus) -> String {
@@ -529,6 +662,13 @@ struct LayoutInputs {
     lang_label_w: i32,
     boundary_label_w: i32,
     info_file_label_w: i32,
+    /// 「大图缓存」页左列四个行标签里最宽的那个。四行共用一个左列宽度，
+    /// 否则下拉框与路径框的左边缘对不齐，看起来像排版坏了。
+    cache_label_w: i32,
+    cache_browse_w: i32,
+    cache_clear_w: i32,
+    cache_guide_h: i32,
+    cache_guide_narrow_h: i32,
     open_folder_w: i32,
     add_btn_w: i32,
     remove_btn_w: i32,
@@ -662,6 +802,87 @@ fn layout_page_slots(
             }
             y + PAGE_PAD
         }
+        Tab::LargeCache => {
+            // 顶部说明与「默认应用」页同一套写法：按当前内容宽度算折行高度，
+            // 滚动条出现导致内容宽度变窄时会用 narrow 那一档重算，不会被裁掉最后一行。
+            let guide_h = if inner_w < BASE_INNER_W {
+                inputs.cache_guide_narrow_h
+            } else {
+                inputs.cache_guide_h
+            }
+            .max(line_h);
+
+            let mut y = PAGE_PAD;
+            page_slots.push((LBL_CACHE_GUIDE, (PAGE_PAD, y, inner_w, guide_h)));
+            y += guide_h + 10;
+
+            page_slots.push((SEP_CACHE_1, (PAGE_PAD, y, inner_w, SEP_H)));
+            y += SEP_H + 10;
+
+            // 左列四行共用一个标签宽度，右边缘因此对齐；夹在 [72, 152] 与常规页同一口径。
+            let label_w = inputs.cache_label_w.clamp(72, 152);
+            let field_x = PAGE_PAD + label_w + 10;
+
+            // 第 1 行：缓存位置。只读路径框 + 浏览按钮，排布与垂直居中写法
+            // 直接照常规页「配置文件」那一行（EDT_CONFIG_PATH / BTN_CONFIG_OPEN_FOLDER）：
+            // 单行 EDIT 从上边框排字，多给的高度只会留在字下方，所以按中心对齐按钮。
+            let browse_w = inputs.cache_browse_w.clamp(BTN_MIN_W, 160);
+            let dir_w = (inner_w - label_w - 10 - browse_w - BTN_GAP).max(120);
+            let dir_y = y + (BTN_H - EDIT_H + 1) / 2;
+            page_slots.push((
+                LBL_CACHE_DIR,
+                (PAGE_PAD, y + (BTN_H - line_h) / 2, label_w, line_h),
+            ));
+            page_slots.push((EDT_CACHE_DIR, (field_x, dir_y, dir_w, EDIT_H)));
+            page_slots.push((
+                BTN_CACHE_BROWSE,
+                (field_x + dir_w + BTN_GAP, y, browse_w, BTN_H),
+            ));
+            y += BTN_H + 8;
+
+            // 第 2、3 行：两个下拉。与常规页的下拉行同宽同高，切页时右边缘不跳。
+            let combo_w = (inner_w - label_w - 10).max(160);
+            page_slots.push((
+                LBL_CACHE_LIMIT,
+                (PAGE_PAD, y + (COMBO_H - line_h) / 2, label_w, line_h),
+            ));
+            page_slots.push((CMB_CACHE_LIMIT, (field_x, y, combo_w, COMBO_H)));
+            y += COMBO_H + 8;
+
+            page_slots.push((
+                LBL_CACHE_EXPIRY,
+                (PAGE_PAD, y + (COMBO_H - line_h) / 2, label_w, line_h),
+            ));
+            page_slots.push((CMB_CACHE_EXPIRY, (field_x, y, combo_w, COMBO_H)));
+            y += COMBO_H + 8;
+
+            // 第 4 行：超限先询问。复选框占整行宽度，与常规页那四条勾选行同一排法，
+            // 所以它不需要挤进左列标签的宽度账里。
+            page_slots.push((CHK_CACHE_ASK, (PAGE_PAD, y, inner_w, ROW_H)));
+            y += ROW_H + 12;
+
+            page_slots.push((SEP_CACHE_2, (PAGE_PAD, y, inner_w, SEP_H)));
+            y += SEP_H + 10;
+
+            // 第 4 行：当前占用读数 + 清空按钮。读数在左、按钮在右，
+            // 按钮宽度按文案量出来，读数占掉剩下的全部宽度。
+            let clear_w = inputs.cache_clear_w.max(BTN_MIN_W);
+            let value_w = (inner_w - label_w - 10 - clear_w - BTN_GAP).max(80);
+            page_slots.push((
+                LBL_CACHE_USAGE,
+                (PAGE_PAD, y + (BTN_H - line_h) / 2, label_w, line_h),
+            ));
+            page_slots.push((
+                LBL_CACHE_USAGE_VAL,
+                (field_x, y + (BTN_H - line_h) / 2, value_w, line_h),
+            ));
+            page_slots.push((
+                BTN_CACHE_CLEAR,
+                (PAGE_PAD + inner_w - clear_w, y, clear_w, BTN_H),
+            ));
+            y += BTN_H;
+            y + PAGE_PAD
+        }
         Tab::Defaults => {
             let guide_h = if inner_w < BASE_INNER_W {
                 inputs.defaults_guide_narrow_h
@@ -786,6 +1007,14 @@ fn layout_tab(tab: Tab, inputs: LayoutInputs, budget_h: i32) -> Layout {
             let left_w = inputs.footer_left_w.max(BTN_MIN_W);
             let right_w = inputs.footer_right_w.max(BTN_MIN_W);
             footer_slots.push((BTN_INPUT_BINDINGS, (OUTER_PAD, footer_y, left_w, BTN_H)));
+            footer_slots.push((
+                BTN_RESTORE_DEFAULTS,
+                (client_w - OUTER_PAD - right_w, footer_y, right_w, BTN_H),
+            ));
+        }
+        Tab::LargeCache => {
+            // 只有右侧一颗「恢复默认」，与常规页同一颗控件、同一个位置，切页时不跳。
+            let right_w = inputs.footer_right_w.max(BTN_MIN_W);
             footer_slots.push((
                 BTN_RESTORE_DEFAULTS,
                 (client_w - OUTER_PAD - right_w, footer_y, right_w, BTN_H),
@@ -925,6 +1154,12 @@ struct Session<'a> {
     positioned: bool,
     open_input_dialog: bool,
     config_path: Option<String>,
+    /// 当前**生效**的缓存根目录（env > 设置 > 默认），`None` = 三处都定不下来。
+    /// 显示的是生效值而不是「用户选的那个」：探针注入 `PIXSTRIDE_TILE_CACHE` 时
+    /// 两者不一致，给用户看一个程序其实没在用的路径等于撒谎。
+    cache_root: Option<PathBuf>,
+    /// 「当前占用」那一格的读数。
+    cache_usage: CacheUsageReading,
     windows_build: Option<u32>,
     rows: Vec<AssociationRow>,
     probing: bool,
@@ -942,11 +1177,16 @@ struct Session<'a> {
 }
 
 impl<'a> Session<'a> {
-    fn new(owner: HWND, preferences: &'a mut Preferences) -> Self {
+    fn new(owner: HWND, preferences: &'a mut Preferences, initial: Tab) -> Self {
+        // 先在还只持有不可变借用的时候把缓存根目录与占用读出来：
+        // 下面 `Self { preferences, .. }` 会把这个 `&mut` 移进结构体，
+        // 之后再想读 `preferences` 就是「同时可变与不可变借用」，编译不过。
+        let cache_root = crate::large::worker::effective_cache_root(preferences);
+        let cache_usage = CacheUsageReading::read(cache_root.as_deref());
         Self {
             owner,
             preferences,
-            tab: Tab::General,
+            tab: initial,
             page_host: HWND::default(),
             tab_hwnd: HWND::default(),
             fonts: None,
@@ -955,6 +1195,8 @@ impl<'a> Session<'a> {
             positioned: false,
             open_input_dialog: false,
             config_path: settings_path(),
+            cache_root,
+            cache_usage,
             windows_build: associations::windows_build(),
             rows: unknown_rows(),
             probing: false,
@@ -981,6 +1223,11 @@ enum DeferredAction {
     ConfirmRestore,
     ExplorerAdd,
     ExplorerRemove,
+    /// 打开文件夹选择器挑缓存目录。必须在释放 `RefCell<Session>` 借用之后跑：
+    /// 它是一个嵌套模态循环，期间本对话框还会收消息，持着可变借用会撞重入。
+    PickCacheFolder,
+    /// 弹「清空缓存」确认框，答是之后才真删。同样必须延迟到借用释放之后。
+    ConfirmClearCache,
 }
 
 fn with_session<R>(dialog: HWND, action: impl FnOnce(&mut Session<'_>) -> R) -> Option<R> {
@@ -1303,6 +1550,40 @@ fn execute_deferred(dialog: HWND, action: DeferredAction) {
                 apply_tab(dialog, session);
             });
         }
+        DeferredAction::PickCacheFolder => {
+            // 嵌套模态在这里跑，此刻没有持 Session 借用。
+            let picked = pick_cache_folder(dialog);
+            let failure = match picked {
+                Ok(None) => None,
+                Ok(Some(dir)) => with_session(dialog, |session| {
+                    match session.preferences.set_large_cache_dir(Some(dir)) {
+                        Ok(()) => {
+                            // 生效根目录可能因 env 注入而不等于刚选的目录，
+                            // 所以整页重读一次，路径框显示的始终是真正在用的那个。
+                            refresh_cache_page(session);
+                            apply_tab(dialog, session);
+                            None
+                        }
+                        Err(error) => {
+                            refresh_cache_page(session);
+                            Some(formatted(
+                                PageKey::SettingsCacheDirFailed,
+                                &[&format!("{error:#}")],
+                            ))
+                        }
+                    }
+                })
+                .flatten(),
+                Err(error) => Some(formatted(
+                    PageKey::SettingsCacheDirFailed,
+                    &[&format!("{error:#}")],
+                )),
+            };
+            if let Some(message) = failure {
+                show_warning(dialog, &message);
+            }
+        }
+        DeferredAction::ConfirmClearCache => handle_clear_cache(dialog),
     }
 }
 
@@ -1503,6 +1784,129 @@ fn init_dialog(dialog: HWND, session: &mut Session<'_>) -> Result<()> {
         w!("BUTTON"),
         BTN_CONFIG_OPEN_FOLDER,
         p(PageKey::SettingsOpenFolderShort),
+        WS_CHILD.0 | WS_TABSTOP.0 | BS_PUSHBUTTON as u32,
+        WINDOW_EX_STYLE::default(),
+    )?;
+
+    // 4b. 大图缓存页控件（顶部说明 + 路径行 + 两个下拉 + 占用读数与清空按钮）
+    create_control(
+        page_host,
+        instance,
+        w!("STATIC"),
+        LBL_CACHE_GUIDE,
+        p(PageKey::SettingsCacheGuide),
+        WS_CHILD.0,
+        WINDOW_EX_STYLE::default(),
+    )?;
+    for id in [SEP_CACHE_1, SEP_CACHE_2] {
+        create_control(
+            page_host,
+            instance,
+            w!("STATIC"),
+            id,
+            "",
+            WS_CHILD.0 | SS_ETCHEDHORZ,
+            WINDOW_EX_STYLE::default(),
+        )?;
+    }
+    create_control(
+        page_host,
+        instance,
+        w!("STATIC"),
+        LBL_CACHE_DIR,
+        p(PageKey::SettingsCacheDirShort),
+        WS_CHILD.0,
+        WINDOW_EX_STYLE::default(),
+    )?;
+    // 路径框只读：缓存位置靠「浏览…」选，不靠手打。手打的路径写错了，
+    // 下一次开大图才失败，用户根本联想不到是这里输错了一个字母。
+    create_control(
+        page_host,
+        instance,
+        w!("EDIT"),
+        EDT_CACHE_DIR,
+        "",
+        WS_CHILD.0 | WS_TABSTOP.0 | WS_BORDER.0 | (ES_READONLY | ES_AUTOHSCROLL) as u32,
+        WINDOW_EX_STYLE::default(),
+    )?;
+    create_control(
+        page_host,
+        instance,
+        w!("BUTTON"),
+        BTN_CACHE_BROWSE,
+        p(PageKey::SettingsCacheBrowse),
+        WS_CHILD.0 | WS_TABSTOP.0 | BS_PUSHBUTTON as u32,
+        WINDOW_EX_STYLE::default(),
+    )?;
+    create_control(
+        page_host,
+        instance,
+        w!("STATIC"),
+        LBL_CACHE_LIMIT,
+        p(PageKey::SettingsCacheLimitShort),
+        WS_CHILD.0,
+        WINDOW_EX_STYLE::default(),
+    )?;
+    create_control(
+        page_host,
+        instance,
+        w!("COMBOBOX"),
+        CMB_CACHE_LIMIT,
+        "",
+        WS_CHILD.0 | WS_TABSTOP.0 | WS_VSCROLL.0 | CBS_DROPDOWNLIST as u32,
+        WINDOW_EX_STYLE::default(),
+    )?;
+    create_control(
+        page_host,
+        instance,
+        w!("STATIC"),
+        LBL_CACHE_EXPIRY,
+        p(PageKey::SettingsCacheExpiry),
+        WS_CHILD.0,
+        WINDOW_EX_STYLE::default(),
+    )?;
+    create_control(
+        page_host,
+        instance,
+        w!("COMBOBOX"),
+        CMB_CACHE_EXPIRY,
+        "",
+        WS_CHILD.0 | WS_TABSTOP.0 | WS_VSCROLL.0 | CBS_DROPDOWNLIST as u32,
+        WINDOW_EX_STYLE::default(),
+    )?;
+    create_control(
+        page_host,
+        instance,
+        w!("BUTTON"),
+        CHK_CACHE_ASK,
+        p(PageKey::SettingsAskBeforeLargeCache),
+        WS_CHILD.0 | WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
+        WINDOW_EX_STYLE::default(),
+    )?;
+    create_control(
+        page_host,
+        instance,
+        w!("STATIC"),
+        LBL_CACHE_USAGE,
+        p(PageKey::SettingsCacheUsageShort),
+        WS_CHILD.0,
+        WINDOW_EX_STYLE::default(),
+    )?;
+    create_control(
+        page_host,
+        instance,
+        w!("STATIC"),
+        LBL_CACHE_USAGE_VAL,
+        "",
+        WS_CHILD.0,
+        WINDOW_EX_STYLE::default(),
+    )?;
+    create_control(
+        page_host,
+        instance,
+        w!("BUTTON"),
+        BTN_CACHE_CLEAR,
+        p(PageKey::SettingsCacheClear),
         WS_CHILD.0 | WS_TABSTOP.0 | BS_PUSHBUTTON as u32,
         WINDOW_EX_STYLE::default(),
     )?;
@@ -1863,6 +2267,13 @@ fn layout_inputs(session: &Session<'_>) -> LayoutInputs {
             0,
             button_dip(session, p(PageKey::SettingsRestoreDefaults)),
         ),
+        // 这一页页脚只有右侧一颗「恢复默认」，左侧留空（宽度 0 会被 max(BTN_MIN_W) 兜住，
+        // 但该页的 footer_slots 根本不排左按钮，所以这里给 0 就够）。
+        Tab::LargeCache => (
+            0,
+            0,
+            button_dip(session, p(PageKey::SettingsRestoreDefaults)),
+        ),
         Tab::Defaults => (
             button_dip(session, p(PageKey::SettingsConfirmInWindows)),
             0,
@@ -1879,12 +2290,21 @@ fn layout_inputs(session: &Session<'_>) -> LayoutInputs {
     let guide_text = p(PageKey::DefaultsGuide);
     let defaults_guide_h = measure_wrapped_dip(session, guide_text, BASE_INNER_W, line_h);
     let defaults_guide_narrow_h = measure_wrapped_dip(session, guide_text, NARROW_INNER_W, line_h);
+    let cache_guide = p(PageKey::SettingsCacheGuide);
     LayoutInputs {
         has_config_path: session.config_path.is_some(),
         has_explorer_status: session.explorer_status.is_some(),
         lang_label_w: measure_dip(session, p(PageKey::SettingsDisplayLanguage)),
         boundary_label_w: measure_dip(session, p(PageKey::SettingsGroupBoundary)),
         info_file_label_w: measure_dip(session, p(PageKey::SettingsInfoFileDefault)),
+        cache_label_w: measure_dip(session, p(PageKey::SettingsCacheDirShort))
+            .max(measure_dip(session, p(PageKey::SettingsCacheLimitShort)))
+            .max(measure_dip(session, p(PageKey::SettingsCacheExpiry)))
+            .max(measure_dip(session, p(PageKey::SettingsCacheUsageShort))),
+        cache_browse_w: button_dip(session, p(PageKey::SettingsCacheBrowse)),
+        cache_clear_w: button_dip(session, p(PageKey::SettingsCacheClear)),
+        cache_guide_h: measure_wrapped_dip(session, cache_guide, BASE_INNER_W, line_h),
+        cache_guide_narrow_h: measure_wrapped_dip(session, cache_guide, NARROW_INNER_W, line_h),
         open_folder_w: button_dip(session, p(PageKey::SettingsOpenFolderShort)),
         add_btn_w: button_dip(session, t(TextKey::SettingsExplorerAdd)),
         remove_btn_w: button_dip(session, t(TextKey::SettingsExplorerRemove)),
@@ -1945,6 +2365,7 @@ fn apply_tab(dialog: HWND, session: &mut Session<'_>) {
     let active_page = page_controls(session.tab);
     for id in GENERAL_CONTROLS
         .iter()
+        .chain(LARGE_CACHE_CONTROLS)
         .chain(DEFAULTS_CONTROLS)
         .chain(ABOUT_CONTROLS)
     {
@@ -1954,6 +2375,13 @@ fn apply_tab(dialog: HWND, session: &mut Session<'_>) {
                     session.config_path.is_some()
                 }
                 LBL_EXPLORER_STATUS => session.explorer_status.is_some(),
+                // 缓存根目录定不下来时，路径行与占用行都藏起来，只留两个下拉：
+                // 显示一个空路径框和一个「还没有缓存」会把「压根不知道缓存在哪」
+                // 伪装成「缓存是空的」，那是两件完全不同的事。
+                LBL_CACHE_DIR | EDT_CACHE_DIR | BTN_CACHE_BROWSE => session.cache_root.is_some(),
+                SEP_CACHE_2 | LBL_CACHE_USAGE | LBL_CACHE_USAGE_VAL | BTN_CACHE_CLEAR => {
+                    session.cache_root.is_some()
+                }
                 _ => true,
             };
         show_control(session.page_host, *id, visible);
@@ -1961,10 +2389,17 @@ fn apply_tab(dialog: HWND, session: &mut Session<'_>) {
     let active_footer = footer_controls(session.tab);
     for id in FOOTER_GENERAL
         .iter()
+        .chain(FOOTER_LARGE_CACHE)
         .chain(FOOTER_DEFAULTS)
         .chain(FOOTER_ABOUT)
     {
         show_control(dialog, *id, active_footer.contains(id));
+    }
+    // 切到这一页时重读一次占用：用户可能刚在别处清过缓存，
+    // 或者另一个 Pixstride 实例正在建。读数很便宜（一次目录列举 + 若干次属性查询），
+    // 不值得为省它显示一个可能已经过时的数字。
+    if session.tab == Tab::LargeCache {
+        refresh_cache_page(session);
     }
     relayout(dialog, session);
 }
@@ -2197,7 +2632,13 @@ fn dlg_item(parent: HWND, id: u16) -> Option<HWND> {
 /// 将只读配置文件路径框滚动到末尾，保证 `...\Pixstride\settings.ini` 直接可见，
 /// 同时保留完整路径供用户选中和复制。
 fn scroll_config_path_to_tail(page: HWND) {
-    let Some(edit) = dlg_item(page, EDT_CONFIG_PATH) else {
+    scroll_edit_to_tail(page, EDT_CONFIG_PATH);
+}
+
+/// 把只读单行路径框滚到末尾。两个路径框（配置文件、缓存位置）共用这一条：
+/// 路径通常比框宽，不滚到末尾用户看到的就是盘符，而盘符恰恰是最没信息量的一段。
+fn scroll_edit_to_tail(page: HWND, id: u16) {
+    let Some(edit) = dlg_item(page, id) else {
         return;
     };
     // SAFETY: edit 为当前对话框只读编辑框；必须传真实 UTF-16 长度（不能传 usize::MAX/isize::MAX，
@@ -2386,8 +2827,128 @@ fn populate_info_file_default_combo(page: HWND, current: InfoFileDefault) {
     let _ = unsafe { SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(selected)), None) };
 }
 
+/// 缓存上限下拉提供的档位。合法范围是 1..=10（与 `PIXSTRIDE_TILE_CACHE_GIB` 同一口径），
+/// 但界面上只摆这四档：给用户 10 个选项去猜「多大才够」没有意义，
+/// 2 GiB 是既有默认，4/8/10 覆盖「我确实要开更大的图」这三档真实需求。
+const CACHE_LIMIT_CHOICES: [u64; 4] = [2, 4, 8, 10];
+
+/// 纯函数：当前上限对应的那份档位表。当前值不在提供的四档里时（手改配置文件写成
+/// 3、5 之类，解析层认，因为它在 1..=10 内），把它按序插进去——下拉必须显示
+/// **真实生效**的值，只显示最近的合法档位会让用户以为自己是 4 GiB 而实际是 3 GiB。
+///
+/// 单独拆出来是因为 `CBN_SELCHANGE` 的处理也要用它反查下标：那里绝不能再调
+/// 「填下拉」那一份，在处理下拉自己的通知时重填它会把选区抹掉、甚至再触发一次通知。
+fn cache_limit_choices(current: u64) -> Vec<u64> {
+    let mut choices: Vec<u64> = CACHE_LIMIT_CHOICES.into();
+    if !choices.contains(&current) {
+        choices.push(current);
+        choices.sort_unstable();
+    }
+    choices
+}
+
+/// 填缓存上限下拉，档位取自 [`cache_limit_choices`]。
+fn populate_cache_limit_combo(page: HWND, current: u64) {
+    let choices = cache_limit_choices(current);
+    let Some(combo) = dlg_item(page, CMB_CACHE_LIMIT) else {
+        return;
+    };
+    // SAFETY: 清空并重填缓存上限下拉项，顺序与 `choices` 一致。
+    unsafe {
+        let _ = SendMessageW(combo, CB_RESETCONTENT, None, None);
+    }
+    let mut selected = 0usize;
+    for (index, gib) in choices.iter().enumerate() {
+        // 单位符号 GiB 是 IEC 二进制前缀，两种语言写法相同，因此不走文案键——
+        // 与 `info::file_size_label` 里 B/KiB/MiB/GiB 的既有处理一致。
+        let label = format!("{gib} GiB");
+        let wide = WideString::new(&label);
+        // SAFETY: wide 活到同步 CB_ADDSTRING 返回。
+        let _ = unsafe {
+            SendMessageW(
+                combo,
+                CB_ADDSTRING,
+                None,
+                Some(LPARAM(wide.pcwstr().0 as isize)),
+            )
+        };
+        if *gib == current {
+            selected = index;
+        }
+    }
+    // SAFETY: 设置下拉当前选中下标。
+    let _ = unsafe { SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(selected)), None) };
+}
+
+/// 填自动清理下拉，顺序与 `CacheExpiry::VALUES` 一致；返回该顺序，
+/// 供命令处理按下标反查档位（不靠硬编码下标，表里加档位时两边一起动）。
+fn populate_cache_expiry_combo(page: HWND, current: CacheExpiry) {
+    let Some(combo) = dlg_item(page, CMB_CACHE_EXPIRY) else {
+        return;
+    };
+    // SAFETY: 清空并重填自动清理下拉项。
+    unsafe {
+        let _ = SendMessageW(combo, CB_RESETCONTENT, None, None);
+    }
+    let mut selected = 0usize;
+    for (index, (expiry, _key)) in CacheExpiry::VALUES.iter().enumerate() {
+        let label = match expiry {
+            CacheExpiry::Never => p(PageKey::SettingsCacheExpiryNever).to_owned(),
+            CacheExpiry::Days(days) => {
+                formatted(PageKey::SettingsCacheExpiryDays, &[&days.to_string()])
+            }
+        };
+        let wide = WideString::new(&label);
+        // SAFETY: wide 活到同步 CB_ADDSTRING 返回。
+        let _ = unsafe {
+            SendMessageW(
+                combo,
+                CB_ADDSTRING,
+                None,
+                Some(LPARAM(wide.pcwstr().0 as isize)),
+            )
+        };
+        // 当前档位不在表里时（理论上 decode 已经挡掉，这里兜一层）选中默认的 90 天，
+        // 而不是停在第 0 项「从不清理」——那会让用户以为自己选了永不清理。
+        if *expiry == current || (current.key() == "90d" && *expiry == CacheExpiry::Days(90)) {
+            selected = index;
+        }
+    }
+    // SAFETY: 设置下拉当前选中下标。
+    let _ = unsafe { SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(selected)), None) };
+}
+
+/// 刷新「大图缓存」页上会变的三格：路径框、两个下拉、占用读数。
+///
+/// 每次切到这一页、改完任何一项、以及清空缓存之后都走这里，保证界面与
+/// `Preferences`／磁盘上的真实占用不分叉。
+fn refresh_cache_page(session: &mut Session<'_>) {
+    session.cache_root = crate::large::worker::effective_cache_root(session.preferences);
+    session.cache_usage = CacheUsageReading::read(session.cache_root.as_deref());
+    let page = session.page_host;
+    let (gib, expiry) = (
+        session.preferences.large_cache_gib,
+        session.preferences.cache_expiry,
+    );
+    // 路径框显示生效目录；定不下来时该整行已被 apply_tab 藏起来，这里退回一句说明。
+    let text = session.cache_root.as_ref().map_or_else(
+        || p(PageKey::SettingsCacheDefaultDir).to_owned(),
+        |root| root.display().to_string(),
+    );
+    let usage = session.cache_usage.text();
+    set_text(page, EDT_CACHE_DIR, &text);
+    // 与常规页「配置文件」那一格同一条处理：不滚到末尾用户看到的就是盘符，
+    // 而盘符恰恰是路径里最没信息量的一段。
+    scroll_edit_to_tail(page, EDT_CACHE_DIR);
+    populate_cache_limit_combo(page, gib);
+    populate_cache_expiry_combo(page, expiry);
+    set_text(page, LBL_CACHE_USAGE_VAL, &usage);
+}
+
 fn sync_preference_controls(session: &Session<'_>) {
-    let prefs = *session.preferences;
+    // 借用而不是拷贝：`Preferences` 里有 `Option<PathBuf>`，不再是 `Copy`，
+    // 而这里只读四个标志位，没必要为刷一次控件状态克隆一条路径。
+    let prefs = &*session.preferences;
     set_check(
         session.page_host,
         CHK_REMEMBER_WINDOW,
@@ -2403,6 +2964,11 @@ fn sync_preference_controls(session: &Session<'_>) {
         session.page_host,
         CHK_CONFIRM_RECYCLE,
         prefs.confirm_recycle,
+    );
+    set_check(
+        session.page_host,
+        CHK_CACHE_ASK,
+        prefs.ask_before_large_cache,
     );
     populate_language_combo(session.page_host, prefs.language);
     populate_boundary_combo(session.page_host, prefs.boundary);
@@ -2523,6 +3089,50 @@ fn refresh_all_texts(dialog: HWND, session: &mut Session<'_>) {
 
     set_text(
         session.page_host,
+        LBL_CACHE_GUIDE,
+        p(PageKey::SettingsCacheGuide),
+    );
+    set_text(
+        session.page_host,
+        LBL_CACHE_DIR,
+        p(PageKey::SettingsCacheDirShort),
+    );
+    set_text(
+        session.page_host,
+        BTN_CACHE_BROWSE,
+        p(PageKey::SettingsCacheBrowse),
+    );
+    set_text(
+        session.page_host,
+        LBL_CACHE_LIMIT,
+        p(PageKey::SettingsCacheLimitShort),
+    );
+    set_text(
+        session.page_host,
+        LBL_CACHE_EXPIRY,
+        p(PageKey::SettingsCacheExpiry),
+    );
+    set_text(
+        session.page_host,
+        CHK_CACHE_ASK,
+        p(PageKey::SettingsAskBeforeLargeCache),
+    );
+    set_text(
+        session.page_host,
+        LBL_CACHE_USAGE,
+        p(PageKey::SettingsCacheUsageShort),
+    );
+    set_text(
+        session.page_host,
+        BTN_CACHE_CLEAR,
+        p(PageKey::SettingsCacheClear),
+    );
+    // 路径、两个下拉与占用读数都跟着语言走（下拉项与占用文案都是本地化字符串），
+    // 所以热切换语言时要整页重填一次，不能只改静态标签。
+    refresh_cache_page(session);
+
+    set_text(
+        session.page_host,
         LBL_DEFAULTS_GUIDE,
         p(PageKey::DefaultsGuide),
     );
@@ -2627,6 +3237,7 @@ fn handle_command(
         (CHK_CONFIRM_RECYCLE, BN_CLICKED) => {
             (true, toggle_pref(session, Preference::ConfirmRecycle))
         }
+        (CHK_CACHE_ASK, BN_CLICKED) => (true, toggle_ask_before_large_cache(session)),
         (BTN_CONFIG_OPEN_FOLDER, BN_CLICKED) => {
             if let Some(path) = session.config_path.as_deref() {
                 if let Some(dir) = Path::new(path).parent() {
@@ -2635,6 +3246,37 @@ fn handle_command(
             }
             (true, DeferredAction::None)
         }
+        (CMB_CACHE_LIMIT, CBN_SELCHANGE) => {
+            if let Some(combo) = dlg_item(session.page_host, CMB_CACHE_LIMIT) {
+                // SAFETY: 读取下拉框当前选中下标。
+                let index = unsafe { SendMessageW(combo, CB_GETCURSEL, None, None) }.0;
+                // 下标要对着**填下拉时那份**档位表反查，不能硬编码 0..=3：
+                // 当前值不在四档里时 `cache_limit_choices` 会把它插进去，表就变长了。
+                // 这里只算表、不碰下拉本身——正在处理它自己的通知，重填会抹掉选区。
+                let choices = cache_limit_choices(session.preferences.large_cache_gib);
+                if index >= 0
+                    && let Some(&gib) = choices.get(index as usize)
+                {
+                    return (true, set_large_cache_gib(session, gib));
+                }
+            }
+            (true, DeferredAction::None)
+        }
+        (CMB_CACHE_EXPIRY, CBN_SELCHANGE) => {
+            if let Some(combo) = dlg_item(session.page_host, CMB_CACHE_EXPIRY) {
+                // SAFETY: 读取下拉框当前选中下标。
+                let index = unsafe { SendMessageW(combo, CB_GETCURSEL, None, None) }.0;
+                // 顺序与 `CacheExpiry::VALUES` 一致，由 `populate_cache_expiry_combo` 保证。
+                if index >= 0
+                    && let Some(&(expiry, _)) = CacheExpiry::VALUES.get(index as usize)
+                {
+                    return (true, set_cache_expiry(session, expiry));
+                }
+            }
+            (true, DeferredAction::None)
+        }
+        (BTN_CACHE_BROWSE, BN_CLICKED) => (true, DeferredAction::PickCacheFolder),
+        (BTN_CACHE_CLEAR, BN_CLICKED) => (true, DeferredAction::ConfirmClearCache),
         (BTN_INPUT_BINDINGS, BN_CLICKED) => {
             session.open_input_dialog = true;
             (true, DeferredAction::EndDialog(1))
@@ -2683,6 +3325,25 @@ fn toggle_pref(session: &mut Session<'_>, preference: Preference) -> DeferredAct
     }
 }
 
+/// 勾选「首次打开超限大图时先询问」。
+///
+/// 这条不走 `toggle_pref`：那个函数吃的是 `Preference` 枚举（对应 `enabled()` 那一组开关），
+/// 而超限询问有自己的一对读写方法（`ask_before_large_cache` 与
+/// `set_ask_before_large_cache`），落盘键也不同。行为与 `toggle_pref` 一致：
+/// 先改内存再落盘，无论写盘成没成都按内存真值回刷控件，避免界面与磁盘分叉。
+fn toggle_ask_before_large_cache(session: &mut Session<'_>) -> DeferredAction {
+    let next = !session.preferences.ask_before_large_cache;
+    let result = session.preferences.set_ask_before_large_cache(next);
+    sync_preference_controls(session);
+    match result {
+        Ok(()) => DeferredAction::None,
+        Err(error) => DeferredAction::ShowWarning(formatted(
+            PageKey::ErrorPreferenceSaveFailed,
+            &[&format!("{error:#}")],
+        )),
+    }
+}
+
 fn set_boundary(session: &mut Session<'_>, mode: BoundaryMode) -> DeferredAction {
     let result = session.preferences.set_boundary_mode(mode);
     sync_preference_controls(session);
@@ -2698,6 +3359,33 @@ fn set_boundary(session: &mut Session<'_>, mode: BoundaryMode) -> DeferredAction
 fn set_info_file_default(session: &mut Session<'_>, mode: InfoFileDefault) -> DeferredAction {
     let result = session.preferences.set_info_file_default(mode);
     sync_preference_controls(session);
+    match result {
+        Ok(()) => DeferredAction::None,
+        Err(error) => DeferredAction::ShowWarning(formatted(
+            PageKey::ErrorPreferenceSaveFailed,
+            &[&format!("{error:#}")],
+        )),
+    }
+}
+
+/// 改缓存上限。无论写盘成功与否都按内存真值回刷整页：
+/// 失败时下拉要弹回原值，用户看到的必须始终是「实际生效的那个」。
+fn set_large_cache_gib(session: &mut Session<'_>, gib: u64) -> DeferredAction {
+    let result = session.preferences.set_large_cache_gib(gib);
+    refresh_cache_page(session);
+    match result {
+        Ok(()) => DeferredAction::None,
+        Err(error) => DeferredAction::ShowWarning(formatted(
+            PageKey::ErrorPreferenceSaveFailed,
+            &[&format!("{error:#}")],
+        )),
+    }
+}
+
+/// 改自动清理档位。同上，失败也要回刷。
+fn set_cache_expiry(session: &mut Session<'_>, expiry: CacheExpiry) -> DeferredAction {
+    let result = session.preferences.set_cache_expiry(expiry);
+    refresh_cache_page(session);
     match result {
         Ok(()) => DeferredAction::None,
         Err(error) => DeferredAction::ShowWarning(formatted(
@@ -2738,6 +3426,10 @@ fn field_label(field: PrefField) -> &'static str {
         PrefField::Boundary => p(PageKey::SettingsGroupBoundary),
         PrefField::InfoFileDefault => p(PageKey::SettingsInfoFileDefault),
         PrefField::JumpWindow => p(PageKey::SettingsJumpWindowSize),
+        PrefField::LargeCacheDir => p(PageKey::SettingsLargeCacheDir),
+        PrefField::LargeCacheGib => p(PageKey::SettingsLargeCacheLimit),
+        PrefField::CacheExpiry => p(PageKey::SettingsCacheExpiry),
+        PrefField::AskBeforeLargeCache => p(PageKey::SettingsAskBeforeLargeCache),
         PrefField::Sort => "",
     }
 }
@@ -2769,11 +3461,13 @@ fn run_restore_flow(
     }
 }
 
-fn confirm_restore_dialog(owner: HWND, scope: RestoreScope) -> Result<bool> {
+/// 确认框标题要点名**当前页**：从「大图缓存」页按下去却说「恢复常规页的默认值」，
+/// 用户会以为自己要丢的是语言、取样那些设置，从而点错。
+fn confirm_restore_dialog(owner: HWND, scope: RestoreScope, page_label: &str) -> Result<bool> {
     let title = WideString::new(t(TextKey::SettingsTitle));
     let heading = WideString::new(&formatted(
         PageKey::SettingsRestoreConfirmHeading,
-        &[Tab::General.label()],
+        &[page_label],
     ));
     let content = WideString::new(&restore_confirm_body(scope));
     let config = TASKDIALOGCONFIG {
@@ -2795,9 +3489,20 @@ fn confirm_restore_dialog(owner: HWND, scope: RestoreScope) -> Result<bool> {
 }
 
 fn handle_restore_defaults(dialog: HWND) {
-    let scope = RestoreScope::General;
+    // 恢复的是**当前页**那一套：「常规」页的按钮恢复常规项，「大图缓存」页的按钮
+    // 恢复缓存那四项。读不到当前页（会话已销毁）时什么都不做，
+    // 绝不退回 `General` 兜底——那会在用户看着缓存页时把常规页的配置改掉。
+    let Some((scope, page_label)) = with_session(dialog, |session| {
+        session
+            .tab
+            .restore_scope()
+            .map(|scope| (scope, session.tab.label()))
+    })
+    .flatten() else {
+        return;
+    };
     // 先在未持有 RefCell 借用时运行嵌套模态确认框，彻底杜绝消息重入冲突。
-    let confirmed = match confirm_restore_dialog(dialog, scope) {
+    let confirmed = match confirm_restore_dialog(dialog, scope, page_label) {
         Ok(yes) => yes,
         Err(error) => {
             let msg = formatted(PageKey::SettingsRestoreNoDialog, &[&format!("{error:#}")]);
@@ -2828,17 +3533,202 @@ fn handle_restore_defaults(dialog: HWND) {
     }
 }
 
+/// 弹出系统的文件夹选择器挑缓存目录。`Ok(None)` = 用户取消，不是错误。
+///
+/// 用 `IFileOpenDialog` + `FOS_PICKFOLDERS` 而不是老的 `SHBrowseForFolder`：
+/// 后者只能给一个树状视图，没有地址栏、不能粘路径，也不会跟着 Per-Monitor DPI 走。
+fn pick_cache_folder(owner: HWND) -> Result<Option<PathBuf>> {
+    use windows::Win32::{
+        System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree},
+        UI::Shell::{
+            FOS_DONTADDTORECENT, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PICKFOLDERS,
+            FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
+        },
+    };
+
+    // 套间必须先初始化，否则 CoCreateInstance 直接失败。守卫在函数返回时收敛。
+    let _apartment = associations::Apartment::initialize()
+        .context("初始化 COM 套间失败，无法打开文件夹选择器")?;
+
+    // SAFETY: FileOpenDialog 是已注册的 CLSID；本线程刚初始化好套间；
+    // punkOuter 传 None 表示不做聚合；返回的接口对象由 `dialog` 持有，离开作用域自动 Release。
+    let dialog: IFileOpenDialog =
+        unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) }
+            .context("创建文件夹选择器失败")?;
+
+    // FORCEFILESYSTEM：缓存必须是真实文件系统路径，`\\.\` 设备或 shell 虚拟文件夹
+    //   （「此电脑」「库」）写不进去，选了就等于给自己埋一个下次开图必失败的坑。
+    // PICKFOLDERS：选目录而不是文件。
+    // NOCHANGEDIR：别让对话框改掉进程的当前目录——缓存的相对路径判定与
+    //   原图路径都可能是相对的，进程 CWD 被悄悄换掉会造成极难复现的错位。
+    // DONTADDTORECENT：缓存目录不是用户"打开过的文档"，不该进最近使用列表。
+    // SAFETY: 只设置本对话框自己的选项位。
+    unsafe {
+        dialog.SetOptions(
+            FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR | FOS_DONTADDTORECENT,
+        )
+    }
+    .context("设置文件夹选择器选项失败")?;
+
+    let title = WideString::new(p(PageKey::SettingsCachePickerTitle));
+    // SAFETY: title 活到同步 SetTitle 返回，该方法内部会复制字符串。
+    unsafe { dialog.SetTitle(title.pcwstr()) }.context("设置文件夹选择器标题失败")?;
+
+    // Show 返回 HRESULT_FROM_WIN32(ERROR_CANCELLED) 表示用户取消，这是正常出口，不是失败。
+    // SAFETY: owner 归当前 UI 线程所有，模态循环期间本对话框的消息由它自己泵。
+    let shown = unsafe { dialog.Show(Some(owner)) };
+    if let Err(error) = shown {
+        if error.code() == ERROR_CANCELLED.to_hresult() {
+            return Ok(None);
+        }
+        return Err(error).context("打开文件夹选择器失败");
+    }
+
+    // SAFETY: Show 成功后 GetResult 返回一个 IShellItem，由 `item` 持有并自动 Release。
+    let item = unsafe { dialog.GetResult() }.context("读取所选文件夹失败")?;
+    // SAFETY: GetDisplayName 返回的 PWSTR 由 CoTaskMemFree 释放，下面无论走哪条分支都会释放；
+    // 指针在释放前一直有效。
+    let raw =
+        unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }.context("读取所选文件夹路径失败")?;
+    // 先把宽字符拷成 Rust 字符串，再释放 COM 分配的内存：释放之后 raw 就悬空了。
+    let text = unsafe { raw.display() }.to_string();
+    // SAFETY: raw 由本次 GetDisplayName 分配、尚未释放，且只释放一次。
+    unsafe { CoTaskMemFree(Some(raw.0 as *const c_void)) };
+
+    let path = PathBuf::from(text);
+    // 拿到路径后再过一遍设置层的校验：选择器给的一般是绝对文件系统路径，
+    // 但"一般是"不等于"一定是"，而这条路径接下来会被当成缓存根目录写进配置文件。
+    crate::settings::parse_large_cache_dir(&path.display().to_string())
+        .map(Some)
+        .context("所选目录不是可用的缓存位置")
+}
+
+/// 「清空缓存」确认框。走与「恢复默认」同一套 `TaskDialogIndirect` 范式，
+/// **默认落点是「否」**：这是一次不可撤销的删除，回车不该等于确认。
+fn confirm_clear_cache(owner: HWND, reading: &CacheUsageReading) -> Result<bool> {
+    let title = WideString::new(t(TextKey::SettingsTitle));
+    let heading = WideString::new(p(PageKey::SettingsCacheClearHeading));
+    let (bytes, entries) = match reading {
+        CacheUsageReading::Value { bytes, entries } => (*bytes, *entries),
+        // 空缓存或读不出来时按 0 / 0 报：确认框仍然要弹，
+        // 让用户自己看到「这里没东西可清」，而不是按钮点了没反应。
+        _ => (0, 0),
+    };
+    let body_text = formatted(
+        PageKey::SettingsCacheClearBody,
+        &[
+            &crate::window::info::file_size_label(bytes),
+            &entries.to_string(),
+        ],
+    );
+    let body = WideString::new(&body_text);
+    let config = TASKDIALOGCONFIG {
+        cbSize: std::mem::size_of::<TASKDIALOGCONFIG>() as u32,
+        hwndParent: owner,
+        pszWindowTitle: title.pcwstr(),
+        pszMainInstruction: heading.pcwstr(),
+        pszContent: body.pcwstr(),
+        dwCommonButtons: TDCBF_YES_BUTTON | TDCBF_NO_BUTTON,
+        // 默认落在「否」。删除类操作的默认值必须是那个不改任何东西的选项。
+        nDefaultButton: IDNO.0,
+        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION,
+        ..Default::default()
+    };
+    let mut pressed = 0i32;
+    // SAFETY: config 及其所有字符串指针在同步 TaskDialogIndirect 期间保持有效。
+    let hr = unsafe { TaskDialogIndirect(&raw const config, Some(&raw mut pressed), None, None) };
+    hr.context("TaskDialogIndirect 调用失败")?;
+    Ok(pressed == IDYES.0)
+}
+
+/// 清空缓存的完整流程：确认 → 删除 → 回刷读数 → 报结果。
+///
+/// 与 `handle_restore_defaults` 同一形状：嵌套模态框一律在**没有**持 `RefCell<Session>`
+/// 借用时运行，否则确认框泵消息重入本对话框就会撞可变借用。
+fn handle_clear_cache(dialog: HWND) {
+    // 读数取自会话里那份（切到本页时刚刷过），确认框上显示的就是用户此刻看到的数字。
+    let reading = match with_session(dialog, |session| session.cache_usage.clone()) {
+        Some(reading) => reading,
+        None => return,
+    };
+    // 本来就没东西可清时不弹确认框：让用户在「这将删除 0 B / 共 0 份缓存」上点是或否，
+    // 是在拿一次模态打断换一句废话。直接如实回一句「还没有缓存」。
+    // 注意 `Failed`（读不出来）**不算**空——那种情况下我们不知道有没有东西，
+    // 仍然要走确认框，让用户自己决定。
+    if reading.is_empty() {
+        show_notice(dialog, p(PageKey::SettingsCacheUsageEmpty));
+        return;
+    }
+    let confirmed = match confirm_clear_cache(dialog, &reading) {
+        Ok(yes) => yes,
+        Err(error) => {
+            let msg = formatted(PageKey::SettingsRestoreNoDialog, &[&format!("{error:#}")]);
+            show_warning(dialog, &msg);
+            return;
+        }
+    };
+    if !confirmed {
+        return;
+    }
+    // 再取一次根目录：确认框期间用户可能改了缓存位置（不会，但读一遍比假设便宜）。
+    let Some(root) = with_session(dialog, |session| session.cache_root.clone()).flatten() else {
+        return;
+    };
+    let outcome = crate::large::cache::purge_all(&root);
+    with_session(dialog, |session| {
+        refresh_cache_page(session);
+    });
+    match outcome {
+        Ok(report) => {
+            // 有东西没删掉时必须说出来：正被占用或归属不明的条目会留在盘上，
+            // 只报「已清空」会让用户以为磁盘该立刻空出来。
+            let retained = if report.retained_entries == 0 {
+                String::new()
+            } else {
+                format!(
+                    "{} · {}",
+                    report.retained_entries,
+                    crate::window::info::file_size_label(report.retained_bytes)
+                )
+            };
+            let message = formatted(
+                PageKey::SettingsCacheCleared,
+                &[
+                    &crate::window::info::file_size_label(report.removed_bytes),
+                    &report.removed_entries.to_string(),
+                    &retained,
+                ],
+            );
+            // 有残留时用警告图标：那件事没完全做成，用户该知道。
+            if report.retained_entries == 0 {
+                show_notice(dialog, &message);
+            } else {
+                show_warning(dialog, &message);
+            }
+        }
+        Err(error) => show_warning(
+            dialog,
+            &formatted(PageKey::SettingsCacheClearFailed, &[&format!("{error:#}")]),
+        ),
+    }
+}
+
 fn show_warning(owner: HWND, message: &str) {
+    show_message(owner, message, MB_ICONWARNING);
+}
+
+/// 报告一件**做成了**的事。与 `show_warning` 分开是因为图标语义不同：
+/// 「已清掉 1.4 GiB」配一个黄色警告三角，用户会以为自己刚做错了什么。
+fn show_notice(owner: HWND, message: &str) {
+    show_message(owner, message, MB_ICONINFORMATION);
+}
+
+fn show_message(owner: HWND, message: &str, icon: MESSAGEBOX_STYLE) {
     let text = WideString::new(message);
     let title = WideString::new(t(TextKey::SettingsTitle));
     // SAFETY: text/title 活到同步 MessageBoxW 返回，owner 归当前 UI 线程所有。
     unsafe {
-        let _ = MessageBoxW(
-            Some(owner),
-            text.pcwstr(),
-            title.pcwstr(),
-            MB_OK | MB_ICONWARNING,
-        );
+        let _ = MessageBoxW(Some(owner), text.pcwstr(), title.pcwstr(), MB_OK | icon);
     }
 }
 
@@ -3102,6 +3992,11 @@ mod tests {
             lang_label_w: 84,
             boundary_label_w: 96,
             info_file_label_w: 96,
+            cache_label_w: 96,
+            cache_browse_w: 96,
+            cache_clear_w: 96,
+            cache_guide_h: 48,
+            cache_guide_narrow_h: 64,
             open_folder_w: 96,
             add_btn_w: 92,
             remove_btn_w: 92,
@@ -3118,12 +4013,11 @@ mod tests {
     #[test]
     fn page_control_sets_are_disjoint_and_complete() {
         let mut seen = Vec::new();
+        // 页内控件号段必须两两不重叠，否则一页显示控件会把另一页的同号控件一起带出来。
         for group in [
             &[TAB_CONTROL][..],
-            FOOTER_GENERAL,
-            FOOTER_DEFAULTS,
-            FOOTER_ABOUT,
             GENERAL_CONTROLS,
+            LARGE_CACHE_CONTROLS,
             DEFAULTS_CONTROLS,
             ABOUT_CONTROLS,
         ] {
@@ -3132,12 +4026,58 @@ mod tests {
                 seen.push(*id);
             }
         }
+        // 页脚按钮允许**恰好一处**重叠：`BTN_RESTORE_DEFAULTS` 同时属于「常规」与
+        // 「大图缓存」两页，因为它本来就是同一颗控件，两页从不同时显示它
+        // （`apply_tab` 按 `footer_controls(tab)` 决定谁可见）。除此之外不许再有第二处重叠，
+        // 否则就是真的把一颗按钮分给了两页。
+        let mut footer_seen = Vec::new();
+        let mut shared = Vec::new();
+        for group in [
+            FOOTER_GENERAL,
+            FOOTER_LARGE_CACHE,
+            FOOTER_DEFAULTS,
+            FOOTER_ABOUT,
+        ] {
+            for id in group {
+                if footer_seen.contains(id) {
+                    shared.push(*id);
+                } else {
+                    footer_seen.push(*id);
+                }
+            }
+        }
+        assert_eq!(
+            shared,
+            vec![BTN_RESTORE_DEFAULTS],
+            "页脚重叠的按钮应当只有「恢复默认」这一颗"
+        );
+
         assert!(DEFAULTS_CONTROLS.contains(&LBL_DEFAULTS_GUIDE));
-        assert_eq!(Tab::ALL.len(), 3);
+        assert_eq!(Tab::ALL.len(), 4);
         assert_eq!(Tab::from_index(0), Some(Tab::General));
-        assert_eq!(Tab::from_index(1), Some(Tab::Defaults));
-        assert_eq!(Tab::from_index(2), Some(Tab::About));
-        assert_eq!(Tab::from_index(3), None);
+        assert_eq!(Tab::from_index(1), Some(Tab::LargeCache));
+        assert_eq!(Tab::from_index(2), Some(Tab::Defaults));
+        assert_eq!(Tab::from_index(3), Some(Tab::About));
+        assert_eq!(Tab::from_index(4), None);
+
+        // 每一页的控件集合与页脚都能按 Tab 取到，且 `page_controls` 覆盖全部四页。
+        for tab in Tab::ALL {
+            assert!(!page_controls(tab).is_empty(), "{tab:?} 一个页内控件都没有");
+            assert!(
+                !footer_controls(tab).is_empty(),
+                "{tab:?} 页脚一个按钮都没有"
+            );
+        }
+        // 「恢复默认」按钮只出现在有恢复范围的那两页，其余页不许有——
+        // 一颗点了没反应的按钮比没有按钮更糟。
+        for tab in Tab::ALL {
+            let has_button = footer_controls(tab).contains(&BTN_RESTORE_DEFAULTS);
+            assert_eq!(
+                has_button,
+                tab.restore_scope().is_some(),
+                "{tab:?} 的恢复默认按钮与它的恢复范围对不上"
+            );
+        }
     }
 
     #[test]
@@ -3165,6 +4105,286 @@ mod tests {
             .map(|(_, rect)| rect.3)
             .unwrap();
         assert!((LIST_MIN_H..LIST_IDEAL_H).contains(&list_h));
+    }
+
+    /// 「大图缓存」页的排版：四行按顺序、不重叠、左列对齐，路径行的编辑框与按钮
+    /// 垂直居中方式与常规页「配置文件」那一行一致。
+    ///
+    /// 这条用例盯的是**既有防线不退化**：分页隔离、自适应高度、工作区夹紧、
+    /// DPI 变化重排都建立在「每页的槽位由 `layout_page_slots` 算出来」这个前提上，
+    /// 新页只要槽位算错，那四道防线在它身上就都是空的。
+    #[test]
+    fn large_cache_page_lays_out_four_rows_in_order_without_overlap() {
+        let inputs = sample_inputs();
+        let layout = layout_tab(Tab::LargeCache, inputs, MAX_SHEET_H);
+
+        // 正常预算下不该需要滚动：这一页只有四行加一段说明，内容高度远小于 640 DIP。
+        assert!(
+            !layout.page_scrollable,
+            "常规预算下大图缓存页不该出现滚动条"
+        );
+        assert!(layout.client_h <= MAX_SHEET_H);
+        assert!(!layout.list_clamped, "这一页没有 ListView，不该报压缩");
+
+        // 页内每个登记的控件都必须拿到槽位，否则它在界面上就是一个看不见也点不着的幽灵。
+        let slot = |id: u16| -> DipRect {
+            layout
+                .page_slots
+                .iter()
+                .find(|(slot_id, _)| *slot_id == id)
+                .map(|(_, rect)| *rect)
+                .unwrap_or_else(|| panic!("控件 {id} 没有槽位"))
+        };
+        for id in LARGE_CACHE_CONTROLS {
+            let rect = slot(*id);
+            assert!(
+                rect.2 > 0 && rect.3 > 0,
+                "控件 {id} 的槽位宽高非正：{rect:?}"
+            );
+        }
+        assert_eq!(
+            layout.page_slots.len(),
+            LARGE_CACHE_CONTROLS.len(),
+            "槽位数与登记控件数不一致：多出来的槽位不属于这一页"
+        );
+
+        // 四行自上而下：路径行 → 上限行 → 清理行 → 占用行。
+        let rows = [
+            (BTN_CACHE_BROWSE, "缓存位置"),
+            (CMB_CACHE_LIMIT, "缓存上限"),
+            (CMB_CACHE_EXPIRY, "自动清理"),
+            (BTN_CACHE_CLEAR, "当前占用"),
+        ];
+        for window in rows.windows(2) {
+            let (upper_id, upper_name) = window[0];
+            let (lower_id, lower_name) = window[1];
+            let upper = slot(upper_id);
+            let lower = slot(lower_id);
+            assert!(
+                upper.1 + upper.3 <= lower.1,
+                "「{upper_name}」行与「{lower_name}」行重叠：{upper:?} vs {lower:?}"
+            );
+        }
+
+        // 左列四个标签共用一个 x 与宽度，右边缘因此对齐。
+        let labels = [
+            LBL_CACHE_DIR,
+            LBL_CACHE_LIMIT,
+            LBL_CACHE_EXPIRY,
+            LBL_CACHE_USAGE,
+        ];
+        let first = slot(labels[0]);
+        for id in labels.iter().skip(1) {
+            let rect = slot(*id);
+            assert_eq!(rect.0, first.0, "标签 {id} 的左边缘与第一行不齐");
+            assert_eq!(rect.2, first.2, "标签 {id} 的宽度与第一行不齐");
+        }
+
+        // 路径行：编辑框与浏览按钮按中心对齐，与常规页 EDT_CONFIG_PATH 同一套写法。
+        // 单行 EDIT 从上边框排字，多给的高度只会留在字下方，所以必须显式居中而不是顶对齐。
+        let edit = slot(EDT_CACHE_DIR);
+        let browse = slot(BTN_CACHE_BROWSE);
+        assert_eq!(edit.3, EDIT_H, "路径框高度应当是单行 EDIT 的高度");
+        assert_eq!(browse.3, BTN_H);
+        assert_eq!(
+            edit.1,
+            browse.1 + (BTN_H - EDIT_H + 1) / 2,
+            "路径框没有与浏览按钮垂直居中"
+        );
+        assert_eq!(
+            edit.0 + edit.2 + BTN_GAP,
+            browse.0,
+            "路径框与浏览按钮之间应当正好留 BTN_GAP"
+        );
+
+        // 占用行：读数在左、按钮贴右边缘。
+        let usage = slot(LBL_CACHE_USAGE_VAL);
+        let clear = slot(BTN_CACHE_CLEAR);
+        assert_eq!(
+            clear.0 + clear.2,
+            PAGE_PAD + (SHEET_W - 2 * OUTER_PAD - 8 - 2 * PAGE_PAD),
+            "清空按钮应当贴住页面内容右边缘"
+        );
+        assert!(
+            usage.0 + usage.2 <= clear.0,
+            "占用读数与清空按钮重叠：{usage:?} vs {clear:?}"
+        );
+
+        // 页脚只有一颗「恢复默认」，位置与常规页那颗一致（切页时不跳）。
+        assert_eq!(layout.footer_slots.len(), 1);
+        let (footer_id, footer_rect) = layout.footer_slots[0];
+        assert_eq!(footer_id, BTN_RESTORE_DEFAULTS);
+        let general = layout_tab(Tab::General, inputs, MAX_SHEET_H);
+        let general_restore = general
+            .footer_slots
+            .iter()
+            .find(|(id, _)| *id == BTN_RESTORE_DEFAULTS)
+            .map(|(_, rect)| *rect)
+            .expect("常规页页脚必须有恢复默认按钮");
+        assert_eq!(
+            footer_rect.0, general_restore.0,
+            "两页的恢复默认按钮 x 不一致，切页时按钮会横向跳动"
+        );
+        assert_eq!(footer_rect.2, general_restore.2);
+    }
+
+    /// 顶部说明在窄内容宽度下必须用 narrow 那一档高度重算，否则滚动条一出现
+    /// 就会把说明的最后一行裁掉。这是「默认应用」页已有的防线，新页同样要有。
+    #[test]
+    fn large_cache_guide_reflows_when_the_page_becomes_scrollable() {
+        let mut inputs = sample_inputs();
+        inputs.cache_guide_h = 32;
+        inputs.cache_guide_narrow_h = 64;
+
+        let wide = layout_tab(Tab::LargeCache, inputs, MAX_SHEET_H);
+        assert!(!wide.page_scrollable);
+        let wide_guide = wide
+            .page_slots
+            .iter()
+            .find(|(id, _)| *id == LBL_CACHE_GUIDE)
+            .map(|(_, rect)| rect.3)
+            .expect("必须有说明标签");
+        assert_eq!(wide_guide, 32);
+
+        // 预算压到内容装不下：滚动条出现，内容宽度收窄，说明改用 narrow 高度。
+        let narrow = layout_tab(Tab::LargeCache, inputs, 200);
+        assert!(narrow.page_scrollable, "极短预算下必须启用垂直滚动");
+        assert!(narrow.client_h <= 200, "客户区高度顶出预算");
+        let narrow_guide = narrow
+            .page_slots
+            .iter()
+            .find(|(id, _)| *id == LBL_CACHE_GUIDE)
+            .map(|(_, rect)| rect.3)
+            .expect("必须有说明标签");
+        assert_eq!(narrow_guide, 64, "滚动条出现后说明没有按窄宽度重排");
+
+        // 页脚必须仍在客户区内——滚动是页面的事，页脚不参与滚动。
+        for (_, (_, fy, _, fh)) in &narrow.footer_slots {
+            assert!(fy + fh <= narrow.client_h, "页脚按钮顶出客户区下边界");
+        }
+    }
+
+    /// DPI 变化时整页按同一套 DIP 槽位放大一次，不重复缩放。
+    /// 这条钉的是既有的 `sc()` 单次换算约定在新页上同样成立。
+    #[test]
+    fn large_cache_layout_scales_once_across_dpi() {
+        let inputs = sample_inputs();
+        let layout = layout_tab(Tab::LargeCache, inputs, MAX_SHEET_H);
+        for dpi in [96u32, 120, 144, 192] {
+            let scale = dpi.max(96) as i32;
+            for (id, (x, y, w, h)) in &layout.page_slots {
+                let px = (sc(dpi, *x), sc(dpi, *y), sc(dpi, *w), sc(dpi, *h));
+                // 每个值都应当等于「DIP 乘一次比例」，而不是乘两次。
+                assert_eq!(
+                    px.0,
+                    (*x * scale + 48) / 96,
+                    "控件 {id} 的 x 在 {dpi} DPI 下缩放异常"
+                );
+                assert_eq!(
+                    px.2,
+                    (*w * scale + 48) / 96,
+                    "控件 {id} 的宽在 {dpi} DPI 下缩放异常"
+                );
+                assert!(px.2 > 0 && px.3 > 0, "控件 {id} 在 {dpi} DPI 下宽高非正");
+            }
+        }
+    }
+
+    /// 缓存上限下拉的档位表：四档之内原样给出；表外但合法的值（1..=10 内的 3、5 等）
+    /// 必须按序插进去，否则下拉会显示一个与真实生效值不符的档位。
+    #[test]
+    fn cache_limit_choices_insert_off_table_but_valid_values() {
+        assert_eq!(cache_limit_choices(2), vec![2, 4, 8, 10]);
+        assert_eq!(cache_limit_choices(4), vec![2, 4, 8, 10]);
+        assert_eq!(cache_limit_choices(10), vec![2, 4, 8, 10]);
+        // 手改配置文件写成 3：解析层认（在 1..=10 内），下拉也必须显示 3。
+        assert_eq!(cache_limit_choices(3), vec![2, 3, 4, 8, 10]);
+        assert_eq!(cache_limit_choices(1), vec![1, 2, 4, 8, 10]);
+        assert_eq!(cache_limit_choices(7), vec![2, 4, 7, 8, 10]);
+        // 表内档位时列表长度不变，命令处理按下标反查才不会错位。
+        for gib in CACHE_LIMIT_CHOICES {
+            assert_eq!(cache_limit_choices(gib).len(), CACHE_LIMIT_CHOICES.len());
+        }
+    }
+
+    /// 「当前占用」三种状态的读数必须彼此可区分：空缓存、有缓存、读不出来。
+    /// 把「读不出来」显示成 0 B 是最坏的选择——用户会以为缓存是空的。
+    #[test]
+    fn cache_usage_reading_distinguishes_empty_from_unreadable() {
+        i18n::with_locale(Locale::ZhCn, || {
+            assert_eq!(
+                CacheUsageReading::NoRoot.text(),
+                p(PageKey::SettingsCacheUsageEmpty)
+            );
+            assert_eq!(
+                CacheUsageReading::Empty.text(),
+                p(PageKey::SettingsCacheUsageEmpty)
+            );
+            let value = CacheUsageReading::Value {
+                bytes: 3 * 1024 * 1024 * 1024 / 2,
+                entries: 7,
+            }
+            .text();
+            assert!(
+                value.contains("1.5 GiB"),
+                "读数应当用与信息窗同一个格式化：{value}"
+            );
+            assert!(value.contains('7'), "读数应当带上缓存份数：{value}");
+            let failed = CacheUsageReading::Failed("拒绝访问".to_owned()).text();
+            assert!(
+                failed.contains("拒绝访问"),
+                "失败原因必须出现在读数里：{failed}"
+            );
+            assert_ne!(
+                failed,
+                CacheUsageReading::Empty.text(),
+                "读不出来不能与「还没有缓存」显示成同一句话"
+            );
+        });
+        // 英文侧同样要三态可分。
+        i18n::with_locale(Locale::En, || {
+            assert_ne!(
+                CacheUsageReading::Failed("denied".to_owned()).text(),
+                CacheUsageReading::Empty.text()
+            );
+            assert!(
+                CacheUsageReading::Value {
+                    bytes: 1024,
+                    entries: 1
+                }
+                .text()
+                .contains("1.0 KiB")
+            );
+        });
+        assert!(CacheUsageReading::NoRoot.is_empty());
+        assert!(CacheUsageReading::Empty.is_empty());
+        assert!(!CacheUsageReading::Failed("x".to_owned()).is_empty());
+    }
+
+    /// 占用读数走的是 `cache::usage`，而它只统计**能证明归属**的成员。
+    /// 目录还不存在时按空缓存算，不报错；里面放着别人的目录时也不算进读数。
+    #[test]
+    fn cache_usage_ignores_missing_root_and_foreign_entries() {
+        // 还不存在的根目录：空缓存，不是错误。
+        let missing = crate::large::stream::tests::root("settings-usage-missing").join("nope");
+        assert_eq!(
+            CacheUsageReading::read(Some(&missing)),
+            CacheUsageReading::Empty
+        );
+        assert_eq!(CacheUsageReading::read(None), CacheUsageReading::NoRoot);
+
+        // 根目录存在，但里面只有一个归属不明的目录（没有 owner 文件、名字也不合规）：
+        // 读数必须仍然是「空」，绝不能把别人的文件算成我们的缓存。
+        let root = crate::large::stream::tests::root("settings-usage-foreign");
+        let foreign = root.join("someone-elses-folder");
+        std::fs::create_dir_all(&foreign).expect("建测试目录失败");
+        std::fs::write(foreign.join("pixels.bin"), vec![0u8; 4096]).expect("写测试文件失败");
+        assert_eq!(
+            CacheUsageReading::read(Some(&root)),
+            CacheUsageReading::Empty,
+            "归属不明的目录被算进了缓存占用"
+        );
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
@@ -3222,7 +4442,8 @@ mod tests {
     fn tight_work_area_enables_vertical_scrolling_and_keeps_footer_in_budget() {
         let inputs = sample_inputs();
         let very_short = 240;
-        for tab in [Tab::General, Tab::Defaults] {
+        // 「关于」页内容本来就短，极短预算下不必滚动；其余三页都必须能滚。
+        for tab in [Tab::General, Tab::LargeCache, Tab::Defaults] {
             let layout = layout_tab(tab, inputs, very_short);
             assert!(
                 layout.page_scrollable,
@@ -3448,6 +4669,10 @@ mod tests {
                 width: 700,
                 height: 520,
             }),
+            large_cache_dir: Some(std::path::PathBuf::from(concat!("E:", r"\pixstride-tiles"))),
+            large_cache_gib: 10,
+            cache_expiry: crate::settings::CacheExpiry::Never,
+            ask_before_large_cache: false,
         };
         let snapshot = dirty.encode();
 

@@ -236,6 +236,13 @@ pub(crate) struct Shared {
     /// GPU 纹理缓存是否至少装过一张图片。只由 Render Thread 在写入 `image_cache` 后置真，
     /// UI 只读：冷启动首图据此跳过必然未命中的 GPU 探测往返。
     gpu_cache_ever_warm: AtomicBool,
+    /// 启动后要做的那一次过期缓存清理。UI 线程在启动时按当前偏好装填，
+    /// 大图 I/O 线程在 `run()` 开头**取走一次**（`take`，不是 `clone`）后执行。
+    ///
+    /// 放在这里而不是新开一个线程：清理是纯文件 I/O，大图线程本来就是干这个的，
+    /// 而且它启动时正好空闲。单槽 + take 保证一个进程生命周期里最多清一次，
+    /// 不会每次开大图都重新扫一遍缓存根目录。
+    startup_cache_purge: Mutex<Option<crate::large::worker::CachePurgePlan>>,
 }
 
 /// 后台已校验的选择请求；只携带源修订和路径，不跨线程传递任何 COM 对象。
@@ -249,10 +256,24 @@ pub(crate) struct ResolvedSelection {
 
 /// 渲染线程只返回缓存判断，不把 GPU 接口交给 UI；单槽邮箱允许过期答复被较新的答复覆盖。
 pub(crate) enum GpuProbeReply {
-    AnimationError { generation: u64, message: String },
-    Hit { generation: u64, path: PathBuf },
+    AnimationError {
+        generation: u64,
+        message: String,
+    },
+    Hit {
+        generation: u64,
+        path: PathBuf,
+    },
     Miss(ResolvedSelection),
-    LargeError { generation: u64, message: String },
+    LargeError {
+        generation: u64,
+        message: String,
+        /// 「缓存超过上限、拒绝构建」时那份结构化事实；其余大图失败为 `None`。
+        /// 只有它是 `Some`，UI 才可能弹首开对话框——对话框要的数字（该把本次上限
+        /// 提到多少 GiB、建议哪块盘）全在这里，不从 `message` 里 parse。
+        /// 由 `large::worker::Reply::Error` 原样转发，见 `renderer/tiles.rs`。
+        over_budget: Option<Arc<crate::large::cache::OverBudget>>,
+    },
 }
 
 impl Shared {
@@ -429,6 +450,16 @@ impl Shared {
     pub(crate) fn animation_dialog(&self, value: bool) {
         self.pending().animation_control.dialog = value;
         self.wake_render_thread();
+    }
+
+    /// UI 线程此刻是否被一个模态框占着（跳转框、设置窗、恢复默认与清缓存的确认框、
+    /// 首开超限询问本身）。
+    ///
+    /// 全仓每一处模态都用 `animation_dialog(true)` … `end_dialog` 括起来，所以这一个 bool
+    /// 就是完整答案。刻意不另开一个「弹窗进行中」状态：两处状态早晚会漂移，而漂移的后果是
+    /// 在一个已经有人在看你窗口的时刻再压一层模态。
+    pub(crate) fn dialog_active(&self) -> bool {
+        self.pending().animation_control.dialog
     }
     fn pending(&self) -> MutexGuard<'_, PendingState> {
         self.pending
@@ -1257,6 +1288,22 @@ impl Shared {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error);
     }
 
+    /// 装填启动后那一次过期缓存清理。只由 UI 线程在启动路径上调用一次。
+    pub(crate) fn arm_startup_cache_purge(&self, plan: crate::large::worker::CachePurgePlan) {
+        *self
+            .startup_cache_purge
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(plan);
+    }
+
+    /// 取走启动清理计划。取走即清空，所以一个进程生命周期里最多执行一次。
+    pub(crate) fn take_startup_cache_purge(&self) -> Option<crate::large::worker::CachePurgePlan> {
+        self.startup_cache_purge
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
     fn fatal_error(&self) -> Option<String> {
         self.fatal_error
             .lock()
@@ -1300,7 +1347,9 @@ pub(crate) enum WindowAction {
     ToggleAnimation,
     Open,
     /// 设置：从菜单条、Alt+S 或画布上的入口打开**同一个**设置窗口。
-    OpenSettings,
+    /// 打开设置窗，并停在指定那一页。菜单与快捷键走 `Tab::General`；
+    /// 首开超限询问里的「打开设置」直接带 `Tab::LargeCache`，免得用户在四页里找额度在哪。
+    OpenSettings(window::settings::Tab),
     FileAssociations,
     SetExplorerOpenCommand(bool),
     TogglePreference(Preference),
@@ -1443,6 +1492,10 @@ struct UiNavigation {
     large_stage: Option<(u64, crate::large::progress::Stage)>,
     /// 每次独立失败提示的单调序号，供 `Notice::Alert` 区分同一错误文案的先后两次触发。
     alert_sequence: u64,
+    /// 已经为「缓存超过磁盘上限」问过用户的那一次：`(代际, 路径)`。
+    /// 一次超限构建可能连着回多条失败答复，不记这一笔就会连环弹框；换图或重新打开同一张
+    /// （新代际）都会再问。判定在 `window::large_prompt::ask_enabled_and_not_spent`。
+    large_prompted: Option<(u64, PathBuf)>,
     direction: Option<isize>,
     progress_floor: Option<u64>,
 }
@@ -1833,7 +1886,14 @@ pub(crate) fn run() -> Result<()> {
         animation_completion: Mutex::new(None),
         retired_animation_worker: Mutex::new(None),
         gpu_cache_ever_warm: AtomicBool::new(false),
+        startup_cache_purge: Mutex::new(None),
     });
+
+    // 必须在渲染线程起来（也就是大图 I/O 线程被创建）之前装填：那条线程一启动就会
+    // 把计划 take 走，装填晚了就等于这次启动不清理。
+    if let Some(plan) = crate::large::worker::startup_purge_plan(&preferences) {
+        shared.arm_startup_cache_purge(plan);
+    }
 
     let mut loader = ImageLoader::start(ImageBudget::default(), Arc::clone(&shared))?;
     shared.set_ui_ready_event(loader.ready_handle());
@@ -2215,11 +2275,11 @@ fn process_window_action(
     match action {
         // 设置：菜单条、Alt+S、画布入口三条路都落到同一个窗口。窗口内改主题/语言即刻自绘，
         // 主窗口的菜单与标题在窗口关闭后按返回结果刷新（模态期间主循环本就不在跑）。
-        WindowAction::OpenSettings => {
+        WindowAction::OpenSettings(tab) => {
             window::cancel_drag(context);
             stop_navigation(context, loader);
             context.shared.animation_dialog(true);
-            let outcome = window::settings::show(hwnd, &mut context.preferences);
+            let outcome = window::settings::show(hwnd, &mut context.preferences, tab);
             end_dialog(context, hwnd);
             match outcome {
                 Ok(outcome) => {
@@ -3602,8 +3662,20 @@ fn process_gpu_probe_reply(
         GpuProbeReply::LargeError {
             generation,
             message,
+            over_budget,
         } => {
             if context.shared.is_image_generation_current(generation) {
+                // 超限这一档先问一次再收尾。返回 true 表示询问流程接管了这次答复：
+                // 用户要么同意为这张图抬高本次上限（立刻重发同一个代际），要么去了设置，
+                // 这两种情况下都不该记一次失败、复位导航、再压一张「构建失败」的卡片上去
+                // ——`restore_navigation` 会 bump 代际，而 `request_large` 要求代际与请求一致，
+                // 先复位就等于把「按推荐建立」自己判死的请求静默丢掉。
+                let handled = over_budget
+                    .as_ref()
+                    .is_some_and(|facts| ask_about_over_budget(context, hwnd, generation, facts));
+                if handled {
+                    return;
+                }
                 let subject = loading_subject(&context.navigation);
                 context.shared.increment(Counter::ImageLoadFailed);
                 restore_navigation(context, hwnd);
@@ -3615,12 +3687,21 @@ fn process_gpu_probe_reply(
                         crate::page_text::p(crate::page_text::PageKey::ErrorLargeImageFailed)
                     )
                 };
+                // 超限这一档的详情**在显示这一刻**按当前语言重拼，不用 `message`：
+                // `message` 是 I/O 线程在构建失败那一刻就格式化好的字符串，
+                // 它与用户看到卡片之间可能隔着一次语言切换，于是英文界面上留着
+                // 一句中文（或反过来）。结构化事实没有这个问题——它只带字节数、
+                // 盘符与介质，句子由 `page_text` 现场拼。取不到事实（不是超限的失败）
+                // 才回落到 `message`，那条路的行为与改动前一字不差。
+                let detail = over_budget
+                    .as_ref()
+                    .map_or(message, |facts| crate::page_text::over_budget_text(facts));
                 report_failure(
                     context,
                     hwnd,
                     crate::page_text::PageKey::ErrorLargeImageFailed,
                     summary,
-                    Some(message),
+                    Some(detail),
                 );
             }
         }
@@ -3632,6 +3713,116 @@ fn process_gpu_probe_reply(
                 loader.request_decode(selection);
             }
         }
+    }
+}
+
+/// 首次遇到「缓存超过磁盘上限」时那一次询问，以及三条支路的收尾。
+///
+/// 返回 `true` = 这次答复已由询问接管，调用方不得再按失败收尾；返回 `false` = 没弹或用户
+/// 选了「这次不用」，调用方照常走失败卡片。
+///
+/// 四种不弹的情形都交回 `false`，行为与改动前一字不差：用户关过询问、UI 线程此刻被别的
+/// 模态占着、这张图（同一代际同一路径）已经问过、以及需要量提不出可用档位或对话框创建失败。
+/// 后两种尤其重要——**弹不出对话框绝不能当成「用户同意」或「用户拒绝」**，否则同样的超限
+/// 之后会一直静默。
+fn ask_about_over_budget(
+    context: &mut WindowContext,
+    hwnd: windows::Win32::Foundation::HWND,
+    generation: u64,
+    facts: &crate::large::cache::OverBudget,
+) -> bool {
+    use crate::window::large_prompt::{self, Choice};
+
+    // 路径取当前那张图：答复里的代际已经过 `is_image_generation_current` 校验，
+    // 但路径必须自己核对——用户在构建期间翻走了图，这张询问就没有意义。
+    let Some(path) = context.navigation.current_path.clone() else {
+        return false;
+    };
+    let Some(raise) = large_prompt::raise_gib(facts.needed_bytes) else {
+        return false;
+    };
+    let prompted = context
+        .navigation
+        .large_prompted
+        .as_ref()
+        .map(|(seen, seen_path)| (*seen, seen_path.as_path()));
+    if !large_prompt::ask_enabled_and_not_spent(
+        context.preferences.ask_before_large_cache,
+        context.shared.dialog_active(),
+        prompted,
+        generation,
+        &path,
+    ) {
+        return false;
+    }
+    // 问过就记账，与用户选了什么无关：一次超限构建可能连着回多条答复，
+    // 同一张图同一代际不追第二次，也不该重发第二个构建任务。
+    context.navigation.large_prompted = Some((generation, path.clone()));
+    if !context.preferences.ask_before_large_cache {
+        // 用户关掉了询问。这一档的语义是「别打断我，按你建议的来」，
+        // 所以直接按推荐上限建，而不是把每张超限图都变成一次静默失败。
+        // 前提是那一卷确实装得下（留 1.25 倍余量），装不下就交回失败卡片：
+        // 那种情况下建到一半失败比先说清楚更糟。
+        if !large_prompt::auto_build_fits(facts) {
+            return false;
+        }
+        let started = std::time::Instant::now();
+        begin_loading_wait(&mut context.navigation, started);
+        context.shared.request_large(crate::large::worker::Request {
+            generation,
+            path,
+            started,
+            settings: crate::large::worker::CacheSettings::from_preferences(&context.preferences)
+                .for_this_build(raise),
+        });
+        return true;
+    }
+    context.shared.animation_dialog(true);
+    let outcome = large_prompt::show(hwnd, facts, raise);
+    end_dialog(context, hwnd);
+    let Some(outcome) = outcome else {
+        return false;
+    };
+    if outcome.dont_ask {
+        // 只有勾了「以后不再询问」才落盘。落盘失败不影响本次选择，但必须说出来，
+        // 否则用户会以为这个开关没生效，下次又被问一遍。
+        if let Err(error) = context.preferences.set_ask_before_large_cache(false) {
+            show_error(
+                hwnd,
+                &crate::page_text::formatted(
+                    crate::page_text::PageKey::ErrorPreferenceSaveFailed,
+                    &[&format!("{error:#}")],
+                ),
+            );
+        }
+    }
+    match outcome.choice {
+        Choice::Build { gib } => {
+            // 重发同一个代际、同一张图，只把**本次**上限抬到够用的整数 GiB；
+            // `large_cache_gib` 一个字都不写，所以这张图建完，下一张超限图照旧会问。
+            let started = std::time::Instant::now();
+            begin_loading_wait(&mut context.navigation, started);
+            context.shared.request_large(crate::large::worker::Request {
+                generation,
+                path,
+                started,
+                settings: crate::large::worker::CacheSettings::from_preferences(
+                    &context.preferences,
+                )
+                .for_this_build(gib),
+            });
+            true
+        }
+        Choice::OpenSettings => {
+            // 交回消息泵开窗：这里已经在一次模态结束的位置上，直接再开一层模态会让
+            // 「设置窗 → 关闭 → 回到主窗」的焦点次序变得不可预期。
+            context.action = Some(WindowAction::OpenSettings(
+                crate::window::settings::Tab::LargeCache,
+            ));
+            true
+        }
+        // 「这次不用」与 Esc 同义：不改任何东西，让调用方按失败卡片收尾。
+        Choice::Skip => false,
     }
 }
 
@@ -3751,6 +3942,11 @@ fn process_loader_messages(
                         generation,
                         path,
                         started: requested_at,
+                        // 在发布请求这一刻抄一份设置快照：用户在设置页改了缓存位置或上限，
+                        // 下一张大图就按新值建，不用重启。
+                        settings: crate::large::worker::CacheSettings::from_preferences(
+                            &context.preferences,
+                        ),
                     });
                 }
             }
@@ -4227,6 +4423,7 @@ pub(crate) mod tests {
             animation_completion: Mutex::new(None),
             retired_animation_worker: Mutex::new(None),
             gpu_cache_ever_warm: AtomicBool::new(false),
+            startup_cache_purge: Mutex::new(None),
         });
         Ok((shared, event))
     }
@@ -4244,12 +4441,14 @@ pub(crate) mod tests {
             generation: 3,
             path: "old.png".into(),
             started: Instant::now(),
+            settings: Default::default(),
         });
         assert!(shared.take_pending().large_request.is_none());
         shared.request_large(crate::large::worker::Request {
             generation: 4,
             path: "new.png".into(),
             started: Instant::now(),
+            settings: Default::default(),
         });
         // 请求尚未就绪时保留旧画面；接受新预览的同一入口才重置普通图/Tile 的视图。
         assert_eq!(shared.current_snapshot().pan, (20.0, 40.0));
@@ -5633,6 +5832,7 @@ pub(crate) mod tests {
                 generation: 1,
                 path: image,
                 started: Instant::now(),
+                settings: Default::default(),
             });
             pump(&mut context, &loader, hwnd, || n(Metric::TileViewport) > 0)?;
             shared.set_view_mode(super::ViewMode::NativePixels);
@@ -6470,6 +6670,7 @@ pub(crate) mod tests {
                 generation: 1,
                 path: source,
                 started: Instant::now(),
+                settings: Default::default(),
             });
             pump(&mut context, &loader, hwnd, || n(Metric::LargePreview) > 0)?;
             pump(&mut context, &loader, hwnd, || n(Metric::TileViewport) > 0)?;

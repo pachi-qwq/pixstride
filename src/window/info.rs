@@ -2441,7 +2441,12 @@ fn ev_label(ev: f64) -> String {
 }
 
 /// 摘要与设计稿同口径：一位小数加单位（`110.1 KiB`）。
-fn file_size_label(bytes: u64) -> String {
+///
+/// `pub(crate)` 是为了让设置页「大图缓存 · 当前占用」用**同一个**格式化函数：
+/// 两处各写一份，早晚会出现信息窗说 `1.4 GiB`、设置页说 `1.5 GB` 这种对不上的读数。
+/// 单位符号（B / KiB / MiB / GiB）是 IEC 二进制前缀，两种语言下写法相同，不走文案键——
+/// 与本函数既有写法一致。
+pub(crate) fn file_size_label(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
     let value = bytes as f64;
     if value < KIB {

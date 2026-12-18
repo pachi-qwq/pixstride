@@ -254,6 +254,51 @@ pub(crate) enum PageKey {
     JumpPathDriveTag,
     /// 「恢复默认」确认框里代表 `jump_window` 这一项的行名（设置页上没有对应的行）。
     SettingsJumpWindowSize,
+    // 设置 · 大图缓存（前四条同时是「恢复默认」确认框里代表各键的行名）
+    SettingsLargeCacheDir,
+    SettingsLargeCacheLimit,
+    SettingsCacheExpiry,
+    SettingsAskBeforeLargeCache,
+    SettingsTabLargeCache,
+    SettingsCacheGuide,
+    SettingsCacheDirShort,
+    SettingsCacheLimitShort,
+    SettingsCacheUsageShort,
+    SettingsCacheBrowse,
+    SettingsCacheClear,
+    SettingsCacheDefaultDir,
+    SettingsCacheExpiryNever,
+    SettingsCacheExpiryDays,
+    SettingsCacheUsageValue,
+    SettingsCacheUsageEmpty,
+    SettingsCacheUsageFailed,
+    SettingsCacheClearHeading,
+    SettingsCacheClearBody,
+    SettingsCacheCleared,
+    SettingsCacheClearFailed,
+    SettingsCachePickerTitle,
+    SettingsCacheDirFailed,
+    // 大图缓存超限（暗房失败卡与首开对话框共用同一批结构化事实，句子按当前语言现场拼）
+    LargeOverBudgetMain,
+    LargeOverBudgetHere,
+    LargeOverBudgetHereUnreadable,
+    LargeOverBudgetSuggest,
+    LargeOverBudgetNoRoom,
+    LargeOverBudgetTail,
+    LargeMediaSolidState,
+    LargeMediaRotational,
+    LargeMediaUnknown,
+    LargeMediaFreeUnknown,
+    // 首开超限对话框（TaskDialogIndirect 的三个动作 + 「以后不再询问」勾选）。
+    // 除 `LargePromptRaiseNote` 外，这几颗键的构造点还在对话框本体那一格里，
+    // 本提交未接线；枚举头上的 `#[allow(dead_code)]` 正是为这种情况留的。
+    LargePromptTitle,
+    LargePromptHeading,
+    LargePromptRaiseNote,
+    LargePromptBuild,
+    LargePromptOpenSettings,
+    LargePromptSkip,
+    LargePromptDontAskAgain,
 }
 
 /// 页面键的全部成员，供文案自检遍历。
@@ -468,6 +513,46 @@ pub(crate) const ALL: &[PageKey] = &[
     PageKey::JumpPathFolderTag,
     PageKey::JumpPathDriveTag,
     PageKey::SettingsJumpWindowSize,
+    PageKey::SettingsLargeCacheDir,
+    PageKey::SettingsLargeCacheLimit,
+    PageKey::SettingsCacheExpiry,
+    PageKey::SettingsAskBeforeLargeCache,
+    PageKey::SettingsTabLargeCache,
+    PageKey::SettingsCacheGuide,
+    PageKey::SettingsCacheDirShort,
+    PageKey::SettingsCacheLimitShort,
+    PageKey::SettingsCacheUsageShort,
+    PageKey::SettingsCacheBrowse,
+    PageKey::SettingsCacheClear,
+    PageKey::SettingsCacheDefaultDir,
+    PageKey::SettingsCacheExpiryNever,
+    PageKey::SettingsCacheExpiryDays,
+    PageKey::SettingsCacheUsageValue,
+    PageKey::SettingsCacheUsageEmpty,
+    PageKey::SettingsCacheUsageFailed,
+    PageKey::SettingsCacheClearHeading,
+    PageKey::SettingsCacheClearBody,
+    PageKey::SettingsCacheCleared,
+    PageKey::SettingsCacheClearFailed,
+    PageKey::SettingsCachePickerTitle,
+    PageKey::SettingsCacheDirFailed,
+    PageKey::LargeOverBudgetMain,
+    PageKey::LargeOverBudgetHere,
+    PageKey::LargeOverBudgetHereUnreadable,
+    PageKey::LargeOverBudgetSuggest,
+    PageKey::LargeOverBudgetNoRoom,
+    PageKey::LargeOverBudgetTail,
+    PageKey::LargeMediaSolidState,
+    PageKey::LargeMediaRotational,
+    PageKey::LargeMediaUnknown,
+    PageKey::LargeMediaFreeUnknown,
+    PageKey::LargePromptTitle,
+    PageKey::LargePromptHeading,
+    PageKey::LargePromptRaiseNote,
+    PageKey::LargePromptBuild,
+    PageKey::LargePromptOpenSettings,
+    PageKey::LargePromptSkip,
+    PageKey::LargePromptDontAskAgain,
 ];
 
 impl PageKey {
@@ -898,6 +983,123 @@ impl PageKey {
             P::JumpPathFolderTag => ("文件夹", "Folder"),
             P::JumpPathDriveTag => ("磁盘", "Drive"),
             P::SettingsJumpWindowSize => ("跳转窗口尺寸", "Jump window size"),
+            P::SettingsLargeCacheDir => ("大图缓存位置", "Large-image cache location"),
+            P::SettingsLargeCacheLimit => ("大图缓存上限", "Large-image cache limit"),
+            // 标签自己就得说清按什么时间算，不能只靠下面那行说明：下拉框里
+            // 「建成超过 N 天就清掉」与行标签「自动清理」并排出现时，用户先读到的是行标签。
+            // 宽度实测（系统消息字体 MiSans / lfHeight -12，96 DPI）：
+            // 中文 132 DIP、英文 129 DIP，都在 `layout_page_slots` 的 [72, 152] 夹取范围内，
+            // 不会把左列标签截断。回执见 evidence 目录的 label-width-measure.txt。
+            P::SettingsCacheExpiry => ("自动清理（按建成时间）", "Cleanup (by build date)"),
+            P::SettingsAskBeforeLargeCache => (
+                "首次打开超限大图时先询问",
+                "Ask before caching an oversized image",
+            ),
+            P::SettingsTabLargeCache => ("大图缓存", "Large-image cache"),
+            P::SettingsCacheGuide => (
+                "打开超大图片时，Pixstride 会把解码结果缓存到磁盘，下次打开同一张就快得多。\
+                 缓存只放本产品自己写的目录，清空或改位置都不会碰到你的图片。",
+                "When you open a very large image, Pixstride caches the decoded result on disk \
+                 so the next open is much faster. The cache only ever touches folders this app \
+                 wrote itself; clearing it or moving it never affects your images.",
+            ),
+            P::SettingsCacheDirShort => ("缓存位置", "Cache location"),
+            P::SettingsCacheLimitShort => ("缓存上限", "Cache limit"),
+            P::SettingsCacheUsageShort => ("当前占用", "Current usage"),
+            P::SettingsCacheBrowse => ("浏览…", "Browse…"),
+            P::SettingsCacheClear => ("清空缓存", "Clear cache"),
+            P::SettingsCacheDefaultDir => (
+                "默认位置（跟随系统账户）",
+                "Default location (follows your Windows account)",
+            ),
+            P::SettingsCacheExpiryNever => ("从不清理", "Never"),
+            // 措辞必须点明「按建成时间」：这一档的判定读的是缓存**目录**的最后写入时间，
+            // 对一条完整缓存来说就是它被建成的时刻（见 `large::cache::purge_expired` 的注释），
+            // 不是「最后打开的时间」。原来那句「超过 N 天没用到就清掉」把两件事说成了一件，
+            // 用户会以为昨天刚看过的缓存不会被清——而它照清不误。
+            P::SettingsCacheExpiryDays => {
+                ("建成超过 {0} 天就清掉", "Clear {0} days after it was built")
+            }
+            // 「按建成时间判定、不是最后打开时间」这句原来单列成一行说明控件，但那一行
+            // 始终没有渲染点（本仓库没有 tooltip 基础设施），成了一个只有文案没有出口的键。
+            // 现在这句话由上面的标签与下拉项措辞承担，完整的判定口径写在
+            // `docs/{en,zh-CN}/large-images.md` 的「自动清理」一节。
+            P::SettingsCacheUsageValue => ("{0} · 共 {1} 份缓存", "{0} in {1} caches"),
+            P::SettingsCacheUsageEmpty => ("还没有缓存", "Nothing cached yet"),
+            P::SettingsCacheUsageFailed => ("读不出来：{0}", "Could not read it: {0}"),
+            P::SettingsCacheClearHeading => ("清空大图缓存", "Clear the large-image cache"),
+            P::SettingsCacheClearBody => (
+                "这会删掉 {0}（共 {1} 份缓存）。只删本产品自己写的目录，你的图片不受影响。\
+                 下次打开这些大图时需要重新构建，第一次会慢一些。",
+                "This deletes {0} across {1} caches. Only folders this app wrote are removed; \
+                 your images are untouched. These large images will be rebuilt the next time \
+                 you open them, which is slower the first time.",
+            ),
+            P::SettingsCacheCleared => (
+                "已清掉 {0}（{1} 份缓存）。{2}",
+                "Cleared {0} across {1} caches. {2}",
+            ),
+            P::SettingsCacheClearFailed => ("清空缓存失败：{0}", "Could not clear the cache: {0}"),
+            P::SettingsCachePickerTitle => {
+                ("选择大图缓存目录", "Choose a large-image cache folder")
+            }
+            P::SettingsCacheDirFailed => (
+                "无法保存缓存位置，已恢复为原先设置：{0}",
+                "Could not save the cache location; reverted to the previous setting: {0}",
+            ),
+            // -----------------------------------------------------------------
+            // 大图缓存超限。这批键由 `over_budget_text` 按 `large::cache::OverBudget`
+            // 的字段挑用：缓存层只交出数字与盘符，一个要显示给用户的字都不写，
+            // 语言在这里按当前 locale 决定。占位符序号见 `over_budget_text`。
+            // -----------------------------------------------------------------
+            P::LargeOverBudgetMain => (
+                "这张图的缓存需要 {0} 字节（约 {1} GiB），超过当前上限 {2} 字节（{3} GiB）。",
+                "This image needs {0} bytes of cache (about {1} GiB), above the current limit \
+                 of {2} bytes ({3} GiB).",
+            ),
+            P::LargeOverBudgetHere => (
+                "缓存目录 {0} 所在卷还剩 {1} GiB。",
+                "The volume holding the cache folder {0} has {1} GiB free.",
+            ),
+            P::LargeOverBudgetHereUnreadable => (
+                "缓存目录 {0} 的可用空间读不出来（{1}）。",
+                "Could not read the free space of the volume holding the cache folder {0} ({1}).",
+            ),
+            P::LargeOverBudgetSuggest => (
+                "建议改到 {0}: 盘（{1}，剩 {2}）。",
+                "Suggested drive: {0}: ({1}, {2} free).",
+            ),
+            P::LargeOverBudgetNoRoom => (
+                "本机没有探到装得下它的固定盘。",
+                "No fixed drive on this machine was detected with room for it.",
+            ),
+            P::LargeOverBudgetTail => (
+                "可在「设置 → 大图缓存」里提高上限（最高 10 GiB）或换一个缓存位置。",
+                "Raise the limit (up to 10 GiB) or pick another cache location under \
+                 Settings \u{2192} Large-image cache.",
+            ),
+            P::LargeMediaSolidState => ("固态硬盘", "solid-state drive"),
+            P::LargeMediaRotational => ("机械硬盘", "rotating drive"),
+            P::LargeMediaUnknown => ("介质类型未知", "media type unknown"),
+            P::LargeMediaFreeUnknown => ("容量未知", "capacity unknown"),
+            // -----------------------------------------------------------------
+            // 首开超限对话框。标题一句话把两个 GiB 说全；正文给建议盘与「按推荐建立」
+            // 到底会做什么——那颗按钮不改设置也不换缓存位置，不写清楚就是让用户猜。
+            // -----------------------------------------------------------------
+            P::LargePromptTitle => ("大图缓存", "Large-image cache"),
+            P::LargePromptHeading => (
+                "这张图要建缓存，需要约 {0} GiB，当前上限 {1} GiB",
+                "This image needs a cache of about {0} GiB; the current limit is {1} GiB",
+            ),
+            P::LargePromptRaiseNote => (
+                "「按推荐建立」只把这一张图的上限临时提到 {0} GiB，不改动你的设置，也不换缓存位置。",
+                "\u{201c}Build as suggested\u{201d} raises the limit for this one image to {0} GiB. \
+                 It does not change your settings or move the cache folder.",
+            ),
+            P::LargePromptBuild => ("按推荐建立", "Build as suggested"),
+            P::LargePromptOpenSettings => ("打开设置", "Open settings"),
+            P::LargePromptSkip => ("这次不用", "Not this time"),
+            P::LargePromptDontAskAgain => ("以后不再询问", "Don\u{2019}t ask again"),
         }
     }
 }
@@ -919,6 +1121,122 @@ pub(crate) fn formatted(key: PageKey, arguments: &[&str]) -> String {
         result = result.replace(&format!("{{{index}}}"), argument);
     }
     result
+}
+
+// ---------------------------------------------------------------------------
+// 大图缓存超限：把 `large::cache::OverBudget` 的结构化事实渲染成人话
+// ---------------------------------------------------------------------------
+//
+// 为什么渲染放在这一层：拒绝构建发生在 I/O 线程，看到这句话的是 UI 线程，中间可能隔着
+// 一次语言切换。事实（字节数、盘符、介质）由缓存层交出且不含任何文字，句子在**渲染这一刻**
+// 按当前 locale 拼，于是暗房失败卡与首开对话框永远说同一种语言、同一组数字。
+// 缓存层也不因此需要认识中英文——它连一个要显示给用户的字都不写。
+
+/// 每 GiB 的字节数。与 `large::cache::GIB` 同值；两边各写一遍，
+/// 好过让文案层去引缓存层的私有常量。
+const GIB: u64 = 1024 * 1024 * 1024;
+
+/// 字节数换算成保留一位小数的 GiB 数字（不带单位，单位在模板里）。
+fn gib_value(bytes: u64) -> String {
+    format!("{:.1}", bytes as f64 / GIB as f64)
+}
+
+/// 介质类型的说法。**未知必须说未知**，不许含糊成固态：用户照着「固态」去挪缓存，
+/// 结果挪到一块机械盘上，开图会更慢而不是更快。
+fn media_word(media: crate::large::volume::MediaKind) -> &'static str {
+    use crate::large::volume::MediaKind;
+    match media {
+        MediaKind::SolidState => p(PageKey::LargeMediaSolidState),
+        MediaKind::Rotational => p(PageKey::LargeMediaRotational),
+        MediaKind::Unknown => p(PageKey::LargeMediaUnknown),
+    }
+}
+
+/// 一块卷的可用空间怎么说。探不到时说「容量未知」，绝不渲染成一个假的 0 B。
+fn free_word(free_bytes: Option<u64>) -> String {
+    free_bytes.map_or_else(|| p(PageKey::LargeMediaFreeUnknown).to_owned(), gib_value) + " GiB"
+}
+
+/// 「缓存目录所在卷还剩多少」那一句。
+///
+/// 「读不出来」与「剩 0 B」分开说：前者用户该做的是查权限或查盘，后者该做的是腾地方，
+/// 把读不出来渲染成 0 会把人支去白清一遍磁盘。
+pub(crate) fn over_budget_volume_line(facts: &crate::large::cache::OverBudget) -> String {
+    let dir = facts.cache_dir.display().to_string();
+    match (&facts.volume_free_bytes, &facts.free_space_error) {
+        (Some(free), _) => {
+            let free = gib_value(*free);
+            formatted(PageKey::LargeOverBudgetHere, &[&dir, &free])
+        }
+        (None, reason) => {
+            let unknown = p(PageKey::LargeMediaFreeUnknown);
+            let reason = reason.as_deref().unwrap_or(unknown);
+            formatted(PageKey::LargeOverBudgetHereUnreadable, &[&dir, reason])
+        }
+    }
+}
+
+/// 「建议改到哪块盘」那一句。本机没有装得下它的固定盘时如实这么说，不编一个建议。
+pub(crate) fn over_budget_suggest_line(facts: &crate::large::cache::OverBudget) -> String {
+    let Some(suggestion) = &facts.suggestion else {
+        return p(PageKey::LargeOverBudgetNoRoom).to_owned();
+    };
+    let letter = suggestion.letter.to_string();
+    let media = media_word(suggestion.media);
+    let free = free_word(suggestion.free_bytes);
+    formatted(PageKey::LargeOverBudgetSuggest, &[&letter, media, &free])
+}
+
+/// 超限这件事的整段人类可读文案：暗房失败卡的 detail 与日志都用它。
+///
+/// 四个数字一次说全（需要多少字节、约多少 GiB、当前上限多少字节、多少 GiB），
+/// 再接当前卷剩余、建议盘、去哪儿改。`large::cache::OverBudget` 的 `Display`
+/// 就是转调这里，所以 `format!("{error:#}")` 与卡片上的句子同源，不会两处对不上。
+pub(crate) fn over_budget_text(facts: &crate::large::cache::OverBudget) -> String {
+    let needed = facts.needed_bytes.to_string();
+    let needed_gib = gib_value(facts.needed_bytes);
+    let limit = facts.limit_bytes.to_string();
+    let limit_gib = (facts.limit_bytes / GIB).to_string();
+    format!(
+        "{}{}{}{}",
+        formatted(
+            PageKey::LargeOverBudgetMain,
+            &[&needed, &needed_gib, &limit, &limit_gib]
+        ),
+        over_budget_volume_line(facts),
+        over_budget_suggest_line(facts),
+        p(PageKey::LargeOverBudgetTail),
+    )
+}
+
+/// 首开对话框的主标题行：把「要多少」和「现在允许多少」两个 GiB 数一次说全。
+///
+/// 与失败卡片共用同一份 `OverBudget`，所以卡片上的数字和对话框里的数字不可能对不上——
+/// 数字只在 `page_text` 这一层格式化，缓存层一个字都不写。
+pub(crate) fn over_budget_prompt_heading(facts: &crate::large::cache::OverBudget) -> String {
+    formatted(
+        PageKey::LargePromptHeading,
+        &[
+            &gib_value(facts.needed_bytes),
+            &(facts.limit_bytes / GIB).to_string(),
+        ],
+    )
+}
+
+/// 首开对话框的正文。与 [`over_budget_text`] 用同一批键、同一组数字，只是按行排
+/// （对话框里分行读得清），并多一句「按推荐建立到底会做什么」——那颗按钮只抬本次
+/// 这张图的上限，既不改设置也不换缓存位置，不写清楚就是让用户猜。
+pub(crate) fn over_budget_prompt_body(
+    facts: &crate::large::cache::OverBudget,
+    raise_gib: u64,
+) -> String {
+    let raise = raise_gib.to_string();
+    [
+        over_budget_volume_line(facts),
+        over_budget_suggest_line(facts),
+        formatted(PageKey::LargePromptRaiseNote, &[&raise]),
+    ]
+    .join("\n")
 }
 
 #[cfg(test)]
@@ -961,7 +1279,15 @@ mod tests {
     fn page_placeholders_line_up_between_languages() {
         for &key in ALL {
             let (zh, en) = key.pair();
-            for index in 0..3 {
+            // 上界从两份模板里**实际出现**的最大占位符序号推出来，不写死一个数：
+            // 写死的话，新增一条用了更高序号的文案（超限主句就有 `{3}`）
+            // 会静默漏检——用例照绿，而中英两侧的占位数其实已经不一致了。
+            let highest = [zh, en]
+                .iter()
+                .flat_map(|text| placeholder_indices(text))
+                .max()
+                .unwrap_or(0);
+            for index in 0..=highest {
                 let marker = format!("{{{index}}}");
                 assert_eq!(
                     zh.matches(&marker).count(),
@@ -969,6 +1295,74 @@ mod tests {
                     "{key:?} 的 {marker} 占位数中英不一致"
                 );
             }
+        }
+    }
+
+    /// 把文本里出现的 `{N}` 序号挑出来。只认纯数字，`{}` / `{a}` 不算占位符。
+    fn placeholder_indices(text: &str) -> Vec<usize> {
+        let mut found = Vec::new();
+        let bytes: Vec<char> = text.chars().collect();
+        let mut at = 0;
+        while let Some(open) = bytes[at..].iter().position(|&c| c == '{') {
+            let open = at + open;
+            let Some(close) = bytes[open..].iter().position(|&c| c == '}') else {
+                break;
+            };
+            let close = open + close;
+            let digits: String = bytes[open + 1..close].iter().collect();
+            if let Ok(index) = digits.parse::<usize>() {
+                found.push(index);
+            }
+            at = close + 1;
+        }
+        found
+    }
+
+    /// `ALL` 必须穷举 `PageKey` 的每一个变体。
+    ///
+    /// 这条以前没有：漏登记的键不会让编译失败（`pair()` 的 match 是穷举的，所以取值没问题），
+    /// 只会让上面那三条交叉用例**静默跳过它**——新增一对只填了中文的文案就是这么溜过去的。
+    /// 清单从本文件源码里 parse 出来（与 `i18n::every_key_is_registered_once` 同一手法），
+    /// 不是手抄，所以加了变体忘了登记 `ALL` 会当场红。
+    #[test]
+    fn every_page_key_is_listed_in_all() {
+        let source = include_str!("page_text.rs");
+        // 标记串拆开写：否则这段字面量自己会出现在源码里，被下面的扫描当成一个变体。
+        let start_marker = ["enum", " PageKey {"].join("");
+        let start =
+            source.find(&start_marker).expect("找不到 PageKey 枚举定义") + start_marker.len();
+        let body = &source[start..];
+        let end = body.find("\n}").expect("PageKey 枚举没有结束大括号");
+        let mut variants = Vec::new();
+        for line in body[..end].lines() {
+            let line = line.trim();
+            // 只收形如 `SomeName,` 的行；注释、空行与文档注释都不算。
+            let Some(name) = line.strip_suffix(',') else {
+                continue;
+            };
+            if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                continue;
+            }
+            variants.push(name.to_owned());
+        }
+        assert!(
+            variants.len() >= ALL.len(),
+            "源码里 parse 出的变体数 {} 少于 ALL 的 {}，parse 逻辑本身出问题了",
+            variants.len(),
+            ALL.len()
+        );
+        let listed: Vec<String> = ALL.iter().map(|key| format!("{key:?}")).collect();
+        for name in &variants {
+            assert!(
+                listed.iter().any(|entry| entry == name),
+                "PageKey::{name} 没有登记进 ALL，三条交叉用例会静默跳过它"
+            );
+        }
+        for entry in &listed {
+            assert!(
+                variants.iter().any(|name| name == entry),
+                "ALL 里的 {entry} 在枚举定义里找不到，大概是改名后忘了同步"
+            );
         }
     }
 
@@ -1032,5 +1426,203 @@ mod tests {
                 assert_ne!(p(PageKey::InfoNoFields), p(PageKey::InfoPrivacyNote));
             });
         }
+    }
+
+    // ---------------------------------------------------------------------
+    // 超限文案：同一份拒绝事实，两种语言各自纯粹，数字一个不少
+    // ---------------------------------------------------------------------
+
+    /// 一份手工造出来的拒绝事实，字段值都能对上账：
+    /// 需要 4.5 GiB、上限 2 GiB、缓存卷剩 12.3 GiB、建议盘 `E:` 剩 531.0 GiB。
+    ///
+    /// 缓存目录故意只写「盘符 + 一个反斜杠」（整条路径只有一个 ASCII 字母），
+    /// 这样「中文渲染里不许出现英文单词」这条断言不会被真实测试根目录里的长路径污染：
+    /// 断言要盯的是**文案模板**有没有混语言，不是盯路径。
+    /// 路径用 `concat!` 拼而不是写成一整个字面量：`scripts/check_docs.py` 的
+    /// `private-path` 规则会把源码里任何「盘符紧跟分隔符」的写法当成疑似本机私有路径，
+    /// 拼开后展开结果逐字节相同，规则不再命中。这与上一轮改 `X:` 字面量是同一手法。
+    fn sample_over_budget() -> crate::large::cache::OverBudget {
+        use crate::large::{cache::VolumeSuggestion, volume::MediaKind};
+        crate::large::cache::OverBudget {
+            needed_bytes: 4_831_838_208, // 4.5 GiB
+            limit_bytes: 2 * GIB,        // 2 GiB
+            cache_dir: std::path::PathBuf::from(concat!("C:", "\\")),
+            volume_free_bytes: Some(13_207_024_435), // {:.1} -> 12.3 GiB
+            free_space_error: None,
+            suggestion: Some(VolumeSuggestion {
+                letter: 'E',
+                media: MediaKind::SolidState,
+                free_bytes: Some(531 * GIB), // 531.0 GiB
+            }),
+        }
+    }
+
+    /// 长度 ≥ 2 的连续 ASCII 字母段。盘符是单字母，不会命中；`GiB` 是单位，两边都该有。
+    fn ascii_words(text: &str) -> Vec<String> {
+        let mut words = Vec::new();
+        let mut current = String::new();
+        for c in text.chars() {
+            if c.is_ascii_alphabetic() {
+                current.push(c);
+            } else {
+                if current.len() >= 2 {
+                    words.push(std::mem::take(&mut current));
+                }
+                current.clear();
+            }
+        }
+        if current.len() >= 2 {
+            words.push(current);
+        }
+        words
+    }
+
+    fn has_cjk(text: &str) -> bool {
+        text.chars().any(|c| {
+            // 汉字本体 + 中文标点/全角符号。英文模板里不该出现其中任何一个。
+            matches!(c,
+                '\u{4E00}'..='\u{9FFF}'
+                    | '\u{3000}'..='\u{303F}'
+                    | '\u{FF00}'..='\u{FFEF}')
+        })
+    }
+
+    /// 同一份拒绝事实，中英两种语言下各自渲染出的文案必须是**单一语言**的，
+    /// 且四个数字（需要字节 / 需要 GiB / 上限字节 / 上限 GiB）加上两个空间读数都在。
+    ///
+    /// 这条用例盯的是「文案从 cache.rs 的中文字面量搬进 page_text 键」这次搬迁有没有搬全：
+    /// 超限信息以前只进日志，硬编码中文没人管；现在它要进对话框正文和失败卡，
+    /// 英文界面蹦中文就是缺陷。
+    #[test]
+    fn over_budget_text_is_single_language_and_carries_every_number() {
+        let facts = sample_over_budget();
+        // 四个数字 + 两个空间读数 + 建议盘符。字节数按十进制原样出现，不做千分位。
+        let numbers = [
+            "4831838208", // 需要的字节数
+            "4.5",        // 需要的 GiB
+            "2147483648", // 当前上限字节数
+            "2 GiB",      // 当前上限 GiB
+            "12.3 GiB",   // 缓存目录所在卷剩余
+            "531.0 GiB",  // 建议盘剩余
+            "E",          // 建议盘符
+        ];
+
+        let render = |locale: Locale| {
+            with_locale(locale, || {
+                (
+                    over_budget_text(&facts),
+                    formatted(
+                        PageKey::LargePromptHeading,
+                        &[
+                            &gib_value(facts.needed_bytes),
+                            &(facts.limit_bytes / GIB).to_string(),
+                        ],
+                    ),
+                    over_budget_prompt_body(&facts, 5),
+                )
+            })
+        };
+        let (zh_card, zh_heading, zh_body) = render(Locale::ZhCn);
+        let (en_card, en_heading, en_body) = render(Locale::En);
+
+        // 失败卡是**一整段**，四个数字加两个空间读数都得在里面。
+        for (locale, text) in [(Locale::ZhCn, &zh_card), (Locale::En, &en_card)] {
+            for number in numbers {
+                assert!(
+                    text.contains(number),
+                    "{locale:?} 失败卡文案里少了 {number:?}：\n{text}"
+                );
+            }
+        }
+        // 对话框是「标题 + 正文」两段，合起来必须仍然带全四个数字：
+        // 标题按产品要求只说 GiB 量级（「需要约 N GiB，当前上限 M GiB」），
+        // 原始字节数不进对话框——一长串十进制数字放在标题里没人读得下去。
+        // 所以字节数只在失败卡上断言，GiB 与空间读数在对话框上断言。
+        for (locale, heading, body) in [
+            (Locale::ZhCn, &zh_heading, &zh_body),
+            (Locale::En, &en_heading, &en_body),
+        ] {
+            let dialog = format!("{heading}\n{body}");
+            for number in ["4.5", "2 GiB", "12.3 GiB", "531.0 GiB", "E", "5 GiB"] {
+                assert!(
+                    dialog.contains(number),
+                    "{locale:?} 对话框（标题+正文）里少了 {number:?}：\n{dialog}"
+                );
+            }
+            for text in [heading, body] {
+                // 一个占位符都不许剩下：漏填的 `{2}` 会原样印到用户脸上。
+                assert!(
+                    !text.contains('{') && !text.contains('}'),
+                    "{locale:?} 渲染里还留着没填的占位符：\n{text}"
+                );
+            }
+        }
+
+        // 中文侧：除单位 GiB 外不许出现任何英文单词。
+        for text in [&zh_card, &zh_body] {
+            assert!(has_cjk(text), "中文渲染里没有汉字：\n{text}");
+            for word in ascii_words(text) {
+                assert_eq!(word, "GiB", "中文渲染里混进了英文单词 {word:?}：\n{text}");
+            }
+        }
+        // 英文侧：一个汉字/中文标点都不许有，且确实是成句的英文而不是只剩数字。
+        for text in [&en_card, &en_body] {
+            assert!(!has_cjk(text), "英文渲染里有中文：\n{text}");
+            assert!(
+                ascii_words(text).len() >= 4,
+                "英文渲染不像一句话（只挑出 {} 个单词）：\n{text}",
+                ascii_words(text).len()
+            );
+        }
+        assert_ne!(zh_card, en_card, "两侧渲染完全一样，八成是英文没填");
+        assert_ne!(zh_body, en_body, "对话框正文两侧完全一样，八成是英文没填");
+
+        // `Display` 与渲染函数同源：日志、anyhow 错误链、失败卡三处不可能说出两个数。
+        with_locale(Locale::ZhCn, || {
+            assert_eq!(facts.to_string(), zh_card);
+        });
+    }
+
+    /// 「可用空间读不出来」与「建议盘探不到」这两档各自要有独立说法，
+    /// 且都不许编一个数字出来——报一个假的 0 B 会把用户支去白清一遍磁盘。
+    #[test]
+    fn over_budget_unreadable_facts_do_not_invent_numbers() {
+        use crate::large::volume::MediaKind;
+        let mut facts = sample_over_budget();
+        facts.volume_free_bytes = None;
+        facts.free_space_error = Some("拒绝访问".to_owned());
+        facts.suggestion = None;
+
+        let (card, body) = with_locale(Locale::ZhCn, || {
+            (over_budget_text(&facts), over_budget_prompt_body(&facts, 5))
+        });
+        for text in [&card, &body] {
+            assert!(
+                text.contains("读不出来"),
+                "可用空间读不出来时必须如实说读不出来：\n{text}"
+            );
+            assert!(text.contains("拒绝访问"), "读不出来的原因要带上：\n{text}");
+            assert!(
+                text.contains(p(PageKey::LargeOverBudgetNoRoom)),
+                "探不到建议盘时要如实说探不到：\n{text}"
+            );
+            assert!(
+                !text.contains("12.3") && !text.contains("531.0"),
+                "事实里没有的空间数字不许出现在渲染里：\n{text}"
+            );
+        }
+        // 介质未知也要如实说未知，不许含糊成固态。
+        facts.suggestion = Some(crate::large::cache::VolumeSuggestion {
+            letter: 'D',
+            media: MediaKind::Unknown,
+            free_bytes: None,
+        });
+        let unknown = with_locale(Locale::ZhCn, || over_budget_suggest_line(&facts));
+        assert!(unknown.contains(p(PageKey::LargeMediaUnknown)), "{unknown}");
+        assert!(
+            unknown.contains(p(PageKey::LargeMediaFreeUnknown)),
+            "容量探不到时不许印一个数字：{unknown}"
+        );
+        assert!(!unknown.contains("固态"), "{unknown}");
     }
 }

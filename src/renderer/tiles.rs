@@ -552,6 +552,8 @@ impl Scene {
                 shared.publish_gpu_probe_reply(GpuProbeReply::LargeError {
                     generation: self.generation,
                     message: "Tile GPU 预算不足，保留低分辨率预览".into(),
+                    // GPU 图集预算与磁盘上限是两件事，没有可交给对话框的数字。
+                    over_budget: None,
                 });
             }
             return Ok(None);
@@ -818,6 +820,7 @@ impl Tiles {
                 Reply::Error {
                     generation,
                     message,
+                    over_budget,
                 } if shared.is_image_generation_current(generation) => {
                     // 构建失败且尚未 Ready：回收粗览槽，避免继续显示停在半程的预览。
                     if self.scene.is_none() {
@@ -825,9 +828,13 @@ impl Tiles {
                         self.preview_grown = false;
                         shared.clear_overview();
                     }
+                    // 结构化事实在这里**原样转发**，渲染线程既不解读也不改它：
+                    // 超限的处置是 UI 线程的事（要不要弹对话框、把上限提到多少），
+                    // 而 `Arc` 让这一跳不复制里面的路径与数字。
                     shared.publish_gpu_probe_reply(GpuProbeReply::LargeError {
                         generation,
                         message,
+                        over_budget,
                     });
                 }
                 _ => {}
@@ -1285,6 +1292,8 @@ fn report_upload_error(
     shared.publish_gpu_probe_reply(GpuProbeReply::LargeError {
         generation,
         message: format!("Tile 上传失败，保留已显示内容：{error:#}"),
+        // 上传失败发生在缓存已经建成之后，抬磁盘上限解决不了它。
+        over_budget: None,
     });
     Ok(())
 }

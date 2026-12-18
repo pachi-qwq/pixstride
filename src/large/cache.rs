@@ -13,7 +13,7 @@ use std::{
         io::AsRawHandle,
     },
     path::{Path, PathBuf},
-    time::{Duration, Instant, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const MAGIC: &[u8; 8] = b"PXSTILE1";
@@ -33,7 +33,11 @@ const RUN_ENTRY: usize = 8 + 4;
 /// + 源长度 + 修改时间 + 三处采样。`orientation` 是 v3 新增的原生 EXIF 方向（1..=8）。
 const INDEX_HEADER_FIXED: usize = 8 + 7 * 4 + 8 + 16 + 3 * 4;
 
-/// 磁盘和 Builder 有独立预算；超过 2 GiB 的覆盖值只能在负责人批准后配置。
+/// 磁盘和 Builder 有独立预算。
+///
+/// `disk_bytes` 的取值来源见 `src/large/worker.rs` 的 `resolve`，优先级
+/// **env（`PIXSTRIDE_TILE_CACHE_GIB`）> 用户在设置页选的上限 > 默认 2 GiB**，
+/// 合法范围 1..=10 GiB。这里只负责按拿到的预算准入，不重新决定预算是多少。
 ///
 /// builder_bytes 的口径（`price_build` 计费与 `CacheReport::builder_owned_bytes` 同一条线）：
 /// 解码器 allowance（`StreamBudget::decoder_bytes`）+ 行/瓦片自有缓冲 + index 与 run 表 +
@@ -1443,13 +1447,8 @@ fn clean_for_build(
                     if entry.path == target {
                         return Err(error.context("无效目标缓存无法安全替换"));
                     }
-                    let retained = error.downcast_ref::<io::Error>().is_some_and(|e| {
-                        e.kind() == io::ErrorKind::PermissionDenied
-                            || matches!(e.raw_os_error(), Some(32 | 33))
-                    }) || error.downcast_ref::<windows::core::Error>().is_some_and(
-                        |e| matches!(e.code().0 as u32, 0x80070005 | 0x80070020 | 0x80070021),
-                    );
-                    if !retained {
+                    // 与主动清理共用同一条「有人正占着」判定，避免两处口径漂移。
+                    if !is_busy(&error) {
                         return Err(error.context("缓存清理 I/O 失败"));
                     }
                     eprintln!("Tile 缓存保留未能安全清理的条目：{error:#}");
@@ -1472,6 +1471,251 @@ fn clean_for_build(
         "磁盘缓存容量不足，保留的自有缓存无法淘汰"
     );
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 缓存占用读数与主动清理（设置页「大图缓存」用）
+// ---------------------------------------------------------------------------
+
+/// 缓存占用读数。只统计**能证明归属**的成员：归属不明的目录既不计字节也不计条目，
+/// 否则界面上会显示一个包含了别人文件的数字，用户按它做决定就是错的。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CacheUsage {
+    pub(crate) entries: usize,
+    pub(crate) bytes: u64,
+}
+
+/// 一次清理的结果。删掉的与保留的分开报：保留不代表失败，
+/// 可能是归属不明（绝不删），也可能是正被活动 Reader 占着（删不掉，下次再说）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PurgeReport {
+    pub(crate) removed_entries: usize,
+    pub(crate) removed_bytes: u64,
+    pub(crate) retained_entries: usize,
+    pub(crate) retained_bytes: u64,
+}
+
+/// 每 GiB 的字节数。**只在测试里用**：把注入的可用空间写成「1234 GiB」这种好核对的数。
+///
+/// 生产路径上不再需要它——字节数换算成 GiB 是文案层的事（`page_text::gib_value`），
+/// 本模块只交出原始字节数。让换算留在缓存层的话，中英文两侧就得各自再写一遍格式化。
+#[cfg(test)]
+const GIB: u64 = 1024 * 1024 * 1024;
+
+/// 建议改到哪块盘。只留界面真正要用的三样，`volume::Ranked` 里那些排序理由码
+/// 不外泄：调用方要的是「落哪儿」，不是「为什么别的盘没被选上」。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct VolumeSuggestion {
+    /// 盘符（大写，如 `'E'`）。
+    pub(crate) letter: char,
+    /// 介质类型。**`Unknown` 必须如实说未知**，不许含糊成固态：
+    /// 用户照着「固态」去挪缓存，结果挪到一块机械盘上，开图会更慢而不是更快。
+    pub(crate) media: super::volume::MediaKind,
+    /// 该卷可用空间；探不到为 `None`，界面说「容量未知」，不编一个数字。
+    pub(crate) free_bytes: Option<u64>,
+}
+
+/// 一次「缓存超过上限、拒绝构建」的**结构化事实**。
+///
+/// 为什么要有这个结构，而不是继续只给一条字符串：这条事实有两个消费者，
+/// 一个要**句子**（暗房失败卡、日志），一个要**数字**（首开对话框的三个动作——
+/// 「按推荐建立」得知道该把本次上限提到多少，「打开设置」得知道建议哪块盘）。
+/// 只给句子的话，对话框那边就得反过来 parse 一段人类文案，而那件事注定做不牢：
+/// 文案一改、语言一切，parse 就崩。所以这里交出的是字段，句子由 `page_text`
+/// 按当前语言现场拼（见 [`std::fmt::Display`] 的实现）。
+///
+/// 本模块**不写任何一个要显示给用户的字**：语言归 `page_text`，
+/// 键名选择也在那边按这些字段决定。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OverBudget {
+    /// 这张图的缓存实际需要多少字节（层 0 像素 + 金字塔 + 索引）。
+    pub(crate) needed_bytes: u64,
+    /// 本次构建生效的磁盘上限（字节）。
+    pub(crate) limit_bytes: u64,
+    /// 缓存根目录（已 canonicalize）。
+    pub(crate) cache_dir: PathBuf,
+    /// 缓存目录所在卷的可用空间；读不出来为 `None`，此时 `free_space_error` 带原因。
+    /// 与 `None` 且不报错是两件事，所以两格分开：读不出来不该被当成「剩 0 B」。
+    pub(crate) volume_free_bytes: Option<u64>,
+    /// `volume_free_bytes` 为 `None` 时的失败原因（`{:#}` 形式的错误链）。
+    pub(crate) free_space_error: Option<String>,
+    /// 建议改到哪块盘；本机没有装得下它的固定盘时为 `None`。
+    pub(crate) suggestion: Option<VolumeSuggestion>,
+}
+
+impl std::fmt::Display for OverBudget {
+    /// 人类可读的那一段。**在渲染这一刻**按当前语言取键，不在拒绝构建那一刻定死：
+    /// 用户可能在构建失败与看到失败卡之间切了语言。
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&crate::page_text::over_budget_text(self))
+    }
+}
+
+impl std::error::Error for OverBudget {}
+
+/// 拒绝构建时把超限这件事读成结构化事实。
+///
+/// 卷探测只跑一次：`recommend` 要对每个盘符发 IOCTL，重复调用既慢，
+/// 又可能在两次之间读到不一致的数。
+///
+/// 探测本身失败时如实留 `None`，不编一个建议——编出来的建议会把用户
+/// 引到一块其实装不下的盘上，那比没有建议更糟。
+fn over_budget_facts(
+    root: &Path,
+    needed: u64,
+    limit_bytes: u64,
+    available: &impl Fn(&Path) -> Result<u64>,
+) -> OverBudget {
+    let (volume_free_bytes, free_space_error) = match available(root) {
+        Ok(free) => (Some(free), None),
+        Err(error) => (None, Some(format!("{error:#}"))),
+    };
+    let recommendation = super::volume::recommend(needed);
+    let suggestion = recommendation
+        .ranked
+        .iter()
+        .find(|entry| Some(entry.letter) == recommendation.best)
+        .map(|entry| VolumeSuggestion {
+            letter: entry.letter,
+            media: entry.media,
+            free_bytes: entry.free_bytes,
+        });
+    OverBudget {
+        needed_bytes: needed,
+        limit_bytes,
+        cache_dir: root.to_path_buf(),
+        volume_free_bytes,
+        free_space_error,
+        suggestion,
+    }
+}
+
+/// 读取缓存根目录的当前占用。目录还不存在时按空缓存算，**不报错**：
+/// 用户从没打开过大图时，设置页该显示「0 B」而不是一个错误提示。
+pub(crate) fn usage(root: &Path) -> Result<CacheUsage> {
+    let entries = match managed_entries(root, &|| true) {
+        Ok(entries) => entries,
+        // 根目录还没建出来：等价于空缓存。其它 I/O 失败仍然如实报错，
+        // 不把「读不到」伪装成「没占用」。
+        Err(error) if is_missing_root(&error, root) => return Ok(CacheUsage::default()),
+        Err(error) => return Err(error),
+    };
+    Ok(CacheUsage {
+        bytes: managed_bytes(&entries)?,
+        entries: entries.len(),
+    })
+}
+
+/// 清空缓存：删掉所有能证明归属的成员，归属不明的一律保留。
+///
+/// 正被活动 Reader 占用的条目会删不掉，那一条按「保留」计入报告并继续，
+/// 不让整个清空操作因为一张正在看的图而失败——与 `clean_for_build` 同一口径。
+pub(crate) fn purge_all(root: &Path) -> Result<PurgeReport> {
+    purge_matching(root, |_| false)
+}
+
+/// 纯函数：这一条缓存是否已过期。
+///
+/// 三种「不删」的情形分开说清，因为它们理由不同：
+/// - `max_age` 为 `None`：用户选了「从不清理」，什么都不该删。
+/// - `last_used` 晚于 `now`：时间戳不可信（系统时钟被往回拨过、或从别的机器拷来的缓存）。
+///   **取不到可信的时间戳就跳过这一条**，不删——按「很久以前」处理会把刚建的缓存删掉。
+/// - 未超过 `max_age`：还没到期。
+///
+/// 拆成纯函数是为了让判定可以单测而不必真睡觉等 90 天：
+/// `now` 与 `last_used` 都是入参，用例直接喂伪造的 `SystemTime`。
+fn is_expired(last_used: SystemTime, now: SystemTime, max_age: Option<Duration>) -> bool {
+    let Some(max_age) = max_age else {
+        return false;
+    };
+    // duration_since 在 last_used 晚于 now 时返回 Err，那正是「时间戳不可信」这一档。
+    match now.duration_since(last_used) {
+        Ok(age) => age >= max_age,
+        Err(_) => false,
+    }
+}
+
+/// 按最后使用时间清掉过期的自有缓存。`max_age` 为 `None` 时什么都不删（「从不清理」档）。
+///
+/// 归属判定与删除动作都复用 `purge_matching`，也就是 `managed_entries` + `remove_inactive`
+/// 那一条路：未知成员一律保留，正被占用的条目按「保留」计入报告并继续。
+///
+/// **时间口径**：`ManagedEntry::modified` 是缓存**目录**的最后写入时间，
+/// 对一条完整缓存来说就是它被建成（或成员被改动）的时刻。这与 `clean_for_build`
+/// 淘汰旧缓存用的是同一个时间戳，两条路径口径一致。
+/// 这里没有用 NTFS 的最后访问时间：自 Vista 起 last-access 更新默认是关掉的
+/// （`NtfsDisableLastAccessUpdate`），读它拿到的是一个可能几年不变的数字，
+/// 拿它当「最后使用」会比「建成时间」更不可信。
+pub(crate) fn purge_expired(
+    root: &Path,
+    now: SystemTime,
+    max_age: Option<Duration>,
+) -> Result<PurgeReport> {
+    // 「从不清理」时连目录都不读：一次也不必要的 I/O 都不做。
+    if max_age.is_none() {
+        return Ok(PurgeReport::default());
+    }
+    purge_matching(root, |entry| !is_expired(entry.modified, now, max_age))
+}
+
+/// 清理内核：`keep` 返回 `true` 的成员保留，返回 `false` 的尝试删除。
+///
+/// **归属判定只有 `managed_entries` 一条路**，这里不另写一套：那条函数要求目录名以
+/// `cache-` / `.build-` 开头、是真实目录而非重解析点、且 `owner` 文件内容等于本产品的
+/// MAGIC。任何一条不满足就不进列表，于是永远删不到别人的东西。
+/// 这是既有安全性质，不为了「清得干净」绕过。
+fn purge_matching(root: &Path, keep: impl Fn(&ManagedEntry) -> bool) -> Result<PurgeReport> {
+    let entries = match managed_entries(root, &|| true) {
+        Ok(entries) => entries,
+        Err(error) if is_missing_root(&error, root) => return Ok(PurgeReport::default()),
+        Err(error) => return Err(error),
+    };
+    let mut report = PurgeReport::default();
+    for entry in entries {
+        if keep(&entry) {
+            report.retained_entries += 1;
+            report.retained_bytes += entry.bytes;
+            continue;
+        }
+        match remove_inactive(&entry.path) {
+            Ok(()) => {
+                report.removed_entries += 1;
+                report.removed_bytes += entry.bytes;
+            }
+            Err(error) => {
+                // 只把「别人正占着」当保留：活动 Reader、实时防护、备份软件都可能
+                // 在我们置删除位之前打开过成员。其余 I/O 失败如实报错，
+                // 否则一次磁盘故障会被静默当成「清完了」。
+                if is_busy(&error) {
+                    report.retained_entries += 1;
+                    report.retained_bytes += entry.bytes;
+                    eprintln!("Tile 缓存保留未能安全清理的条目：{error:#}");
+                } else {
+                    return Err(error.context("缓存清理 I/O 失败"));
+                }
+            }
+        }
+    }
+    Ok(report)
+}
+
+/// 根目录不存在（或它本身就停在删除收尾里）时按「空缓存」处理。
+fn is_missing_root(error: &anyhow::Error, root: &Path) -> bool {
+    if let Some(io_error) = error.downcast_ref::<io::Error>() {
+        return io_error.kind() == io::ErrorKind::NotFound
+            || io_error.raw_os_error() == Some(ERROR_PATH_PENDING_DELETE);
+    }
+    !root.exists()
+}
+
+/// 删除失败是否属于「有人正占着」。口径与 `clean_for_build` 里那段保留判定完全一致：
+/// Win32 侧的拒绝访问(5)/共享冲突(32)/锁定冲突(33)，以及对应的 HRESULT。
+fn is_busy(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<io::Error>().is_some_and(|e| {
+        e.kind() == io::ErrorKind::PermissionDenied || matches!(e.raw_os_error(), Some(32 | 33))
+    }) || error
+        .downcast_ref::<windows::core::Error>()
+        .is_some_and(|e| matches!(e.code().0 as u32, 0x80070005 | 0x80070020 | 0x80070021))
 }
 
 /// 一次源扫描建立所有层，最后复核源修订、同步文件并原子改名；失败仅清理本次临时目录。
@@ -1596,11 +1840,23 @@ fn build_reporting(
         .bytes
         .checked_add(index_bytes)
         .context("缓存大小溢出")?;
-    ensure!(
-        needed <= budget.disk_bytes,
-        "预计缓存需要 {needed} 字节，超过磁盘预算 {}；大于 2 GiB 的首次缓存须负责人批准",
-        budget.disk_bytes
-    );
+    if needed > budget.disk_bytes {
+        // 这条报错必须一次把「要多少、上限多少、落在哪个盘、盘还剩多少、该去哪儿改」说全。
+        // 原来那句只有「超过磁盘预算」加一句「须负责人批准」，用户看不到任何一个自己的数字，
+        // 第一反应就是「程序坏了」（负责人自测时的原话是「坏了」）——而真实原因是
+        // 一条他自己在「设置 → 大图缓存」里就能改的配置。
+        //
+        // 交出去的是 `OverBudget` 这个**错误类型本身**，不是一条拼好的字符串：
+        // 上层用 `downcast_ref::<OverBudget>()` 就能拿到全部字段去开首开对话框，
+        // 而 `format!("{e:#}")` 仍然给出人类可读的那一段（暗房失败卡与日志用它）。
+        // 两条路同源，不存在「对话框读到的数字和卡片上的句子对不上」。
+        return Err(anyhow::Error::new(over_budget_facts(
+            &root,
+            needed,
+            budget.disk_bytes,
+            &available,
+        )));
+    }
     clean_for_build(&root, &target, needed, budget.disk_bytes, &valid)?;
     ensure!(
         available(&root)?
@@ -3218,6 +3474,231 @@ mod tests {
             }
         }
         let _ = fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    /// 把一个目录的最后写入时间改成指定时刻。只给过期清理的用例用：
+    /// 判定口径是 90 天，用例不能真睡 90 天，只能伪造时间戳。
+    fn set_dir_mtime(path: &Path, when: SystemTime) -> Result<()> {
+        let file = OpenOptions::new()
+            .read(true)
+            // 只请求「写属性」（FILE_WRITE_ATTRIBUTES = 0x100）：改时间戳不需要写数据的
+            // 权限，多请求只会在只读卷或被占用的目录上白白失败。
+            .access_mode(0x100)
+            // BACKUP_SEMANTICS 是打开目录句柄的必要标志。
+            .custom_flags(BACKUP_SEMANTICS)
+            .open(path)?;
+        // FILETIME 是 1601-01-01 起的 100 纳秒计数；UNIX_EPOCH 距它 11644473600 秒。
+        // 秒级精度足够：判定粒度是天。
+        let intervals = when
+            .duration_since(UNIX_EPOCH)?
+            .as_secs()
+            .checked_mul(10_000_000)
+            .context("时间戳换算溢出")?
+            .checked_add(11_644_473_600u64 * 10_000_000)
+            .context("时间戳换算溢出")?;
+        let ft = windows::Win32::Foundation::FILETIME {
+            dwLowDateTime: (intervals & 0xFFFF_FFFF) as u32,
+            dwHighDateTime: (intervals >> 32) as u32,
+        };
+        // SAFETY: file 持有该目录的有效句柄（以 BACKUP_SEMANTICS 打开），ft 在同步调用期间
+        // 存活于本栈帧；创建时间与最后访问时间传 None 表示不改，只写最后写入时间。
+        unsafe {
+            windows::Win32::Storage::FileSystem::SetFileTime(
+                windows::Win32::Foundation::HANDLE(file.as_raw_handle()),
+                None,
+                None,
+                Some(&raw const ft),
+            )
+        }?;
+        Ok(())
+    }
+
+    /// 造一个「能证明归属」的缓存成员：目录名合规 + owner 文件内容等于 MAGIC。
+    /// 这正是 `managed_entries` 认归属的两个条件，少一个都不算我们的缓存。
+    fn fake_owned_cache(
+        root: &Path,
+        name: &str,
+        payload: usize,
+        when: SystemTime,
+    ) -> Result<PathBuf> {
+        let dir = root.join(name);
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("owner"), MAGIC)?;
+        fs::write(dir.join("pixels.bin"), vec![0u8; payload])?;
+        fs::write(dir.join("index.bin"), vec![0u8; payload / 4])?;
+        set_dir_mtime(&dir, when)?;
+        Ok(dir)
+    }
+
+    /// 过期判定的纯函数表：从不清理、时间戳不可信、边界、未到期。
+    /// 用伪造的 `SystemTime`，不睡一秒。
+    #[test]
+    fn expiry_decision_never_deletes_on_untrusted_or_absent_evidence() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let day = Duration::from_secs(24 * 60 * 60);
+
+        // 「从不清理」：max_age 为 None 时什么都不算过期，哪怕缓存是一年前建的。
+        assert!(!is_expired(now - 400 * day, now, None));
+
+        let max_age = Some(90 * day);
+        // 明显过期。
+        assert!(is_expired(now - 91 * day, now, max_age));
+        // 正好到期算过期（>= 而不是 >）：第 90 天当天就该让位。
+        assert!(is_expired(now - 90 * day, now, max_age));
+        // 差一秒不算。
+        assert!(!is_expired(
+            now - 90 * day + Duration::from_secs(1),
+            now,
+            max_age
+        ));
+        assert!(!is_expired(now - day, now, max_age));
+        // 刚刚建的。
+        assert!(!is_expired(now, now, max_age));
+        // 时间戳在未来（时钟被往回拨过、或缓存从别的机器拷来）：不可信，跳过不删。
+        assert!(!is_expired(now + day, now, max_age));
+        assert!(!is_expired(now + 400 * day, now, max_age));
+    }
+
+    /// 端到端：只删「能证明归属 **且** 已过期」的条目。
+    ///
+    /// 四类目录各一个，断言各自的命运——这条用例的主要牙齿在后三类：
+    /// 归属不明的一律保留是既有安全性质，过期清理不许为了「清得干净」绕过它。
+    #[test]
+    fn purge_expired_deletes_only_owned_and_only_expired_entries() -> Result<()> {
+        let root = super::stream::tests::root("purge-expired");
+        let now = SystemTime::now();
+        let day = Duration::from_secs(24 * 60 * 60);
+
+        let old = fake_owned_cache(&root, "cache-old", 4096, now - 120 * day)?;
+        let fresh = fake_owned_cache(&root, "cache-fresh", 2048, now - 3 * day)?;
+        // 半成品也归我们管：名字以 .build- 开头且带 owner。它过期了同样该清掉，
+        // 否则一次崩溃留下的垃圾会永远占着盘。
+        let stale_build = fake_owned_cache(&root, ".build-stale", 1024, now - 200 * day)?;
+
+        // 归属不明的三类，全都不许删。
+        let foreign = root.join("someone-elses-folder");
+        fs::create_dir_all(&foreign)?;
+        fs::write(foreign.join("pixels.bin"), vec![0u8; 8192])?;
+        set_dir_mtime(&foreign, now - 400 * day)?;
+
+        // 名字合规但没有 owner 文件：证明不了归属。
+        let no_owner = root.join("cache-no-owner");
+        fs::create_dir_all(&no_owner)?;
+        fs::write(no_owner.join("pixels.bin"), vec![0u8; 8192])?;
+        set_dir_mtime(&no_owner, now - 400 * day)?;
+
+        // 名字不合规（哪怕里面放着 owner）：不是我们的命名，一律不碰。
+        let wrong_name = root.join("tiles-ancient");
+        fs::create_dir_all(&wrong_name)?;
+        fs::write(wrong_name.join("owner"), MAGIC)?;
+        fs::write(wrong_name.join("pixels.bin"), vec![0u8; 8192])?;
+        set_dir_mtime(&wrong_name, now - 400 * day)?;
+
+        let report = purge_expired(&root, now, Some(90 * day))?;
+        assert_eq!(
+            report.removed_entries, 2,
+            "应当只删掉过期的 cache-old 与 .build-stale"
+        );
+        assert_eq!(report.removed_bytes, 4096 + 1024 + (4096 + 1024) / 4);
+        // 保留计数只统计**自有**缓存：归属不明的三个目录压根没进 managed_entries 的列表，
+        // 把它们算成「我们看过并决定保留」是假的——我们从没声称拥有它们。
+        // 它们的命运由下面的 exists() 断言钉住。
+        assert_eq!(
+            report.retained_entries, 1,
+            "只有未过期的 cache-fresh 属于被保留的自有缓存"
+        );
+        assert_eq!(report.retained_bytes, 2048 + 512);
+
+        assert!(!old.exists(), "过期的自有缓存没被删掉");
+        assert!(!stale_build.exists(), "过期的自有半成品没被删掉");
+        assert!(fresh.exists(), "没过期的缓存被误删了");
+        assert!(
+            foreign.exists(),
+            "归属不明的目录被删了——这是安全性质，不许绕过"
+        );
+        assert!(no_owner.exists(), "没有 owner 的目录被删了");
+        assert!(wrong_name.exists(), "命名不合规的目录被删了");
+
+        // 「从不清理」档：一次也不该删，连目录都不必读。
+        let untouched = purge_expired(&root, now, None)?;
+        assert_eq!(untouched, PurgeReport::default());
+        assert!(fresh.exists());
+
+        // 再跑一次：已经清过的不再重复计入，剩下的都还没到期。
+        let again = purge_expired(&root, now, Some(90 * day))?;
+        assert_eq!(again.removed_entries, 0);
+        assert_eq!(again.retained_entries, 1, "只剩 cache-fresh 一条自有缓存");
+
+        // 占用读数与清理共用同一套归属判定：外来的三个目录不计入。
+        let usage = usage(&root)?;
+        assert_eq!(usage.entries, 1);
+        assert_eq!(usage.bytes, 2048 + 512);
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    /// 超限报错必须带上用户自己的四个数字（要多少、上限多少、缓存落在哪、那卷还剩多少）
+    /// 与「去哪儿改」。原来那句只有「超过磁盘预算」加一句「须负责人批准」，
+    /// 用户看不到任何一个自己的数字，第一反应就是程序坏了。
+    #[test]
+    fn over_budget_error_names_the_numbers_and_where_to_change_them() -> Result<()> {
+        let root = super::stream::tests::root("over-budget-message");
+        let image = root.join("source.png");
+        super::stream::tests::generate(&image, 4096, 2048)?;
+        let cache_root = root.join("tiles");
+        fs::create_dir_all(&cache_root)?;
+
+        // 上限压到 1 GiB，而 4096×2048 的 PBGRA8 层 0 就要 32 MiB 起、
+        // 加上金字塔各层与索引远超 1 GiB？不——所以把上限直接压到 1 字节，
+        // 保证一定超限，同时让「需要多少」这个数字是真实的而不是编的。
+        let budget = CacheBudget {
+            disk_bytes: 1,
+            ..CacheBudget::default()
+        };
+        let free = 1234 * GIB;
+        let error = build_with_space(&image, &cache_root, budget, || true, move |_| Ok(free))
+            .err()
+            .context("上限 1 字节时必须拒绝构建")?;
+        let message = format!("{error:#}");
+
+        // 1. 要多少：既给字节也给 GiB 量级。
+        assert!(message.contains("这张图的缓存需要 "), "{message}");
+        assert!(message.contains(" GiB）"), "{message}");
+        // 2. 上限多少：1 字节 / 0 GiB。
+        assert!(message.contains("超过当前上限 1 字节"), "{message}");
+        // 3. 落在哪个盘 + 那卷还剩多少：注入的 available 是 1234 GiB。
+        assert!(
+            message.contains("缓存目录 ") && message.contains("1234.0 GiB"),
+            "{message}"
+        );
+        // 4. 去哪儿改。
+        assert!(message.contains("设置 → 大图缓存"), "{message}");
+        assert!(message.contains("最高 10 GiB"), "{message}");
+        // 5. 那句已经废除的审批话不许再出现。
+        assert!(
+            !message.contains("负责人批准"),
+            "超限报错里还留着已废除的审批话：{message}"
+        );
+        // 6. 建议那一格必须给出盘符与介质说法；探不到时要如实说探不到，不编一个建议。
+        assert!(
+            message.contains("建议改到 ") || message.contains("本机没有探到装得下它的固定盘"),
+            "{message}"
+        );
+
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// 缓存根目录还不存在时，过期清理按「没东西可清」处理，不报错：
+    /// 启动后空闲触发那条路径会在用户从没打开过大图时跑到这里。
+    #[test]
+    fn purge_expired_on_a_missing_root_is_a_no_op() -> Result<()> {
+        let root = super::stream::tests::root("purge-expired-missing").join("not-created");
+        let report = purge_expired(&root, SystemTime::now(), Some(Duration::from_secs(86_400)))?;
+        assert_eq!(report, PurgeReport::default());
+        assert!(!root.exists(), "过期清理不该顺手把根目录建出来");
         Ok(())
     }
 }

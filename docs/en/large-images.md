@@ -1,6 +1,6 @@
 [English](large-images.md) | [简体中文](../zh-CN/large-images.md)
 
-<!-- doc-id: large-images; revision: 1; status: active -->
+<!-- doc-id: large-images; revision: 3; status: active -->
 
 # Large images
 
@@ -78,6 +78,80 @@ comparing published band geometry before and after the gesture, with the zoom an
 observed band centre. An earlier draft anchored at the client-area centre and went red, because at the
 first readable publish the band is 44 px tall against the top edge and a 2× zoom about the centre moves
 it off screen.
+
+## Disk cache location, limit and retention
+
+Three settings control the on-disk pyramid. They live in
+`%LOCALAPPDATA%\Pixstride\settings.ini` and are edited in Settings → Large-image cache.
+
+| Key | Values | Default | Meaning |
+| --- | --- | --- | --- |
+| `large_cache_dir` | absolute path, or absent | absent | Cache root. Absent means `%LOCALAPPDATA%\Pixstride\tiles-v1`. The line is only written once you pick a folder, so the default keeps following your Windows account. |
+| `large_cache_gib` | 1 to 10 | 2 | Disk budget for the whole cache root. |
+| `cache_expiry` | `never`, `30d`, `90d`, `180d` | `90d` | How long a cache entry is kept, counted from the moment it was built. |
+
+Invalid values are treated as unset rather than clamped: a relative path, a path containing a
+character Windows forbids, a non-numeric or out-of-range limit, and an unrecognised expiry key all
+fall back to the default. `parse_large_cache_dir` in `src/settings.rs` holds the rules and the
+reason for each.
+
+`PIXSTRIDE_TILE_CACHE` and `PIXSTRIDE_TILE_CACHE_GIB` still work and still win. Precedence is
+**environment, then settings, then default**, resolved per build task by `resolve` in
+`src/large/worker.rs`, so changing a setting takes effect on the next image without a restart.
+The environment variables keep their original validation (positive integer, 1 to 10) because the
+gate and benchmark scripts depend on injecting an isolated cache root and budget.
+
+When an image needs more than the current limit, the error names the four numbers you can act on —
+bytes needed, current limit, cache root, and free space on that volume — plus which volume would
+fit it and where to change the setting. An earlier wording reported only the budget and told the
+reader that caches above 2 GiB required maintainer approval, which is no longer true.
+
+The first time an image is rejected this way, the viewer asks instead of only failing. The dialog
+states both GiB figures, names the disk it would suggest and how much is free there, and offers
+Build as suggested, Open settings and Not this time, plus a Do not ask again checkbox.
+Build as suggested raises the budget for **this image only**: it never writes `large_cache_gib` and
+never moves the cache folder, so the next oversized image asks again. Open settings jumps straight
+to the Large-image cache tab. Esc and Not this time change nothing and leave the failure card up.
+The card and the dialog render the same `OverBudget` facts, so their numbers cannot drift apart.
+
+Three cases do not ask: the checkbox has been cleared, another modal dialog already owns the UI
+thread, or this image at this generation was already asked about, because a rejected build can
+report twice and a second copy of the same question is noise. A skip caused by a modal is not
+recorded, so the next time you actually look at that image it still asks. A dialog that could not
+be created is not treated as an answer either: the card stays and the next attempt asks again.
+Turning the question back on lives in Settings to the Large-image cache tab, where the same option
+is a checkbox row; a switch that only turns one way would be a trap. With the question switched off,
+later oversized images are cached on their own at the recommended size, but only when the free space
+on that volume can be read and covers 1.25 times the need: an uncountable disk must not be written
+to blindly, and in that case the card with the numbers is shown instead.
+
+### Choosing a volume
+
+`src/large/volume.rs` probes local volumes and ranks them. Probing opens `\\.\X:` and
+`\\.\PhysicalDriveN` with a desired access of 0, which queries device properties only and needs no
+elevation. Solid state is established from `IOCTL_STORAGE_QUERY_PROPERTY`: a `BusType` of
+`BusTypeNvme`, or `StorageDeviceSeekPenaltyProperty` reporting `IncursSeekPenalty == FALSE`.
+`STORAGE_DEVICE_DESCRIPTOR` has no rotation-rate field, so no such check exists. If any IOCTL
+fails the medium is recorded as unknown and is never guessed to be solid state.
+
+Ranking is a pure function, so the rules are unit-testable without that hardware: solid state
+before unknown before rotational; the volume holding `%LOCALAPPDATA%` first when it is already
+solid state, so an existing habit is not disturbed; within a tier, descending free space; and a
+volume only qualifies when its free space reaches 1.25 times what is needed. That headroom matches
+the extra 1 GiB the build path reserves on the volume. Removable media, network shares, and drives
+on a detachable bus (USB, SD, MMC, 1394) are rejected with their own reason. `GetDriveTypeW`
+reports a USB solid-state drive as `DRIVE_FIXED` and its descriptor reports `RemovableMedia` as
+false, so only `BusType` identifies it as external.
+
+### Expiry cleanup
+
+`purge_expired` runs once per process, on the large-image I/O thread before it waits for its first
+task, so it happens while that thread is idle and adds no thread. Ownership is decided by the same
+`managed_entries` rules the build path uses, and unknown members are always kept. An entry whose
+timestamp cannot be trusted — a last-write time later than now — is skipped rather than deleted.
+The timestamp is the cache directory's last-write time, the same one `clean_for_build` evicts by.
+NTFS last-access time is not used: updating it is off by default since Vista, so it can report a
+value that has not moved in years. A cleanup failure is logged and never blocks viewing an image.
 
 ## Known gaps
 
