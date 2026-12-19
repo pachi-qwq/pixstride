@@ -3,6 +3,9 @@
 pub(crate) mod animation;
 pub(crate) mod archive;
 mod cache;
+mod color;
+#[cfg(test)]
+mod color_tests;
 #[cfg(test)]
 pub(crate) mod dib_tests;
 pub(crate) mod exif;
@@ -763,14 +766,24 @@ pub(crate) fn decode_wic_reserved(
     check_decode_current(&is_current)?;
 
     let conversion_timer = timer(Metric::PixelFormatConversion);
-    // SAFETY: Factory 与 frame 属于当前 MTA 线程；始终按原始方向顺序解码，
+    let converted = if animation_poster.is_none() {
+        color::to_srgb(&factory, &frame)
+    } else {
+        None
+    };
+    // 转换器与上游色彩变换都在当前解码线程内存活到 CopyPixels 返回。
+    let source: &windows::Win32::Graphics::Imaging::IWICBitmapSource = match &converted {
+        Some(transform) => transform,
+        None => &frame,
+    };
+    // SAFETY: Factory 与 source 属于当前 MTA 线程；始终按原始方向顺序解码，
     // 避开 IWICBitmapFlipRotator 对流式 JPEG 90/270° 旋转触发的 O(W*H*W) 重复解码。
     let converter = unsafe { factory.CreateFormatConverter() }
         .context("创建 WIC Pixel Format Converter 失败")?;
-    // SAFETY: `frame` 在转换器初始化期间有效；输出 GUID 指向静态常量，palette=None 表示真彩色转换。
+    // SAFETY: source 在转换器初始化期间有效；输出 GUID 指向静态常量，palette=None 表示真彩色转换。
     unsafe {
         converter.Initialize(
-            &frame,
+            source,
             &GUID_WICPixelFormat32bppPBGRA,
             WICBitmapDitherTypeNone,
             None,
