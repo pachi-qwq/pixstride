@@ -3765,14 +3765,19 @@ mod tests {
     /// 同一份 `DecodedImage` → 同一个 `RenderSnapshot` → `draw_content`），全程不经过
     /// 任何重建。参照侧就是"用户刚打开程序看到的那一帧"。
     ///
-    /// 另外两件事同时做掉：
+    /// 另外还有几件事在同一次运行里做掉：
     /// - 打印重建前后的整进程内存（A/B，含驱动与 DXGI），用于判断重建是否漏了旧设备引用；
-    /// - 反向对照：在一条链**仍然活着**的 HWND 上直接再建一条 flip model 链，断言失败。
-    ///   依据是 MSDN `ID3D11DeviceContext::Flush` 的 "Deferred Destruction Issues with Flip
+    /// - 反向对照两条：① 一条链**仍然活着**的 HWND 上直接再建一条 flip model 链，必须失败；
+    ///   ② 本侧只是**多留一份旧链引用**（还没释放）时走同一条 `build_device_objects`，也必须失败。
+    ///   规范依据是 MSDN `ID3D11DeviceContext::Flush` 的 "Deferred Destruction Issues with Flip
     ///   Presentation Swap Chains"：一个 HWND 同时只能挂一条 flip model 链，必须
     ///   release → ClearState → Flush **之后**才能再调 `CreateSwapChainForHwnd`。
+    ///   第②条是 2026-12-19 量出来的（`CreateSwapChainForHwnd` 回 `0x80070005`），
+    ///   它推翻了上一轮由"某条变异没红"倒推出来的说法——那条说法是"留一份 COM 引用之后
+    ///   就不再阻塞新建"。为什么这条仍然只是**可观测的拒绝**而不是"为什么"：见下节文档。
     ///
-    /// 运行方式（需要真实窗口与 D3D11；按本轮任务边界**不在本机运行**）：
+    /// 运行方式（需要真实窗口与 D3D11；这条自 2026-12-19 起是 PR 门禁的
+    /// `probe-device-lost-rebuild` 一步，由门禁自己带上环境，所以本机每轮门禁都会跑它）：
     /// ```text
     /// PIXSTRIDE_TEST_DEVICE_LOST_AT_FRAME=1 \
     ///   cargo test --release -- --exact --ignored \

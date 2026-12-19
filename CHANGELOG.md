@@ -1,8 +1,59 @@
 [English](CHANGELOG.md) | [简体中文](CHANGELOG.zh-CN.md)
 
-<!-- doc-id: changelog; revision: 7; status: active -->
+<!-- doc-id: changelog; revision: 8; status: active -->
 
 # Changelog
+
+## 0.4.1 - 2026-12-19
+
+### Fixed in this release
+
+- A WIC open failure carrying `WINCODEC_ERR_COMPONENTINITIALIZEFAILURE 0x88982F8B` now gets its own
+  message. In 0.4.0 that code fell into the generic "could not open this image" hint, so on a machine
+  where the HEIF/AVIF package is installed but its component fails to start, the wording sent people to
+  install something they already had. The new text says the decode component failed to start and offers
+  installing **or reinstalling** it. It stays separate from `WINCODEC_ERR_COMPONENTNOTFOUND` and
+  `REGDB_E_CLASSNOTREG`, which keep the "missing system codec" wording: the SDK defines `0x88982F8B` as
+  an initialisation failure, and a component that is present but will not start returns it too, so the
+  evidence does not support narrowing the cause to "not installed".
+
+### Known limits carried over from 0.4.0
+
+- AVIF, HEIC and HEIF still depend on a system codec, and only on the single-frame path.
+- Device Lost recovery is still not verified against a real adapter removal or a driver reset. What
+  changed in this release is the evidence around it, not that boundary - see the verification notes.
+- Input-to-photon latency, PresentMon capture, the first launch after an actual reboot, and displays at
+  a DPI other than 168 remain unmeasured.
+
+### Verification
+
+One sentence of user-facing text changed. No behaviour, no dependency, no format support moved. The
+rest of this release is tests, gate steps and documentation:
+
+- The PR gate went from 23 steps to 25. Two probes that previously could not fail became gate steps.
+  The AVIF/HEIC codec probe now pins both shapes: with a codec installed it must report a decoder
+  identity (CLSID plus a non-empty friendly name) and the visible `64x48` geometry, and with none it
+  accepts only the three recorded failure codes - a fourth code fails the step instead of being
+  excused. The device-lost rebuild probe is gated with its own seam environment and six required
+  printed fields.
+- Wheel zoom, drag pan and the reset key now have published numbers, from a probe that fails closed
+  unless the picture really decoded: `wheel_in` 176 us, `wheel_out` 182 us, `pan_drag` 100 us,
+  `key_reset` 186 us - median across four independent runs, 400 samples per bucket, application-side
+  wall clock from delivering the input to the UI thread observing a new `Present`. That is not
+  input-to-photon, and it is not addable with cross-thread intervals.
+- A claim from 0.4.0 was withdrawn by measurement. While the old swap chain is still referenced,
+  `CreateSwapChainForHwnd` on the same window returns `0x80070005`; the earlier note that a retained
+  COM reference stops blocking creation after `ClearState`+`Flush` came from a surviving mutation whose
+  diff was never kept. It is now an asserted, printed negative control inside a gated probe.
+- The device-loss loop wiring, previously covered by no test at all, now has two default tests over a
+  two-constant decision type and a window probe that injects the loss, delivers no further input, and
+  waits for the redraw.
+- First launch was approximated on the only two axes reachable without rebooting: a brand-new
+  `%LOCALAPPDATA%`, and a fresh byte-identical copy of the same binary. In same-window alternating A/B
+  runs both deltas (+3.3 ms and +9.7 ms at the median) stayed inside the spread of a single arm, so no
+  difference is measurable here; the reboot-dependent parts stay listed as unmeasured.
+- Default suite: 580 passed, 0 failed, 72 ignored. The PR gate runs 25 steps, 19 of them named probes,
+  each pinned to `running 1 test`, green at this release commit.
 
 ## 0.4.0 - 2026-12-19
 
