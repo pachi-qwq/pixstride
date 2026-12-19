@@ -179,7 +179,7 @@ pub(crate) fn write_oriented_tiff(
 fn new_format_extensions_are_browsable() {
     for extension in [
         "webp", "WEBP", "apng", "APNG", "ico", "ICO", "cur", "tif", "TIFF", "tiff", "avif", "heic",
-        "heif",
+        "heif", "cr2", "DNG", "JxL", "qoi", "tga", "svg",
     ] {
         let path = PathBuf::from(format!("image.{extension}"));
         assert!(is_supported_path(&path), "{extension} 应可浏览");
@@ -188,7 +188,7 @@ fn new_format_extensions_are_browsable() {
     for extension in ["jpg", "jpeg", "png", "bmp", "gif"] {
         assert!(is_supported_path(&PathBuf::from(format!("a.{extension}"))));
     }
-    for extension in ["txt", "exe", "cr2", "pdf"] {
+    for extension in ["txt", "exe", "cr2.exe", "pdf"] {
         assert!(
             !is_supported_path(&PathBuf::from(format!("a.{extension}"))),
             "{extension} 不应进入图片目录"

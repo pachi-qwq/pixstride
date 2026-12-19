@@ -121,7 +121,7 @@ fn list_rejects_invalid_offsets_counts_strings_and_truncation() {
         "clip.avi",
         "disk.rar",
         "data.7z",
-        "vector.svg",
+        "vector.svgz",
     ] {
         assert!(
             matches!(parse_list(&list(name)), Some(EverythingEvent::Results{hits,..}) if hits.is_empty()),
@@ -130,6 +130,11 @@ fn list_rejects_invalid_offsets_counts_strings_and_truncation() {
     }
     for name in [
         "pic.AVIF",
+        "vector.svg",
+        "camera.CR2",
+        "photo.JXL",
+        "art.tga",
+        "file.qoi",
         "photo.heic",
         "still.HEIF",
         "comic.CBZ",

@@ -1115,8 +1115,10 @@ impl Shared {
     }
 
     pub(crate) fn invalidate_output(&self) {
-        self.output_changed.store(true, Ordering::Release);
-        self.redraw();
+        // 高精度图片绘制前才会读取标志。刷新请求仍在等待处理时，后续通知无需再发布一帧。
+        if !self.output_changed.swap(true, Ordering::AcqRel) {
+            self.redraw();
+        }
     }
 
     pub(crate) fn take_output_change(&self) -> bool {
@@ -4655,6 +4657,21 @@ pub(crate) mod tests {
             startup_cache_purge: Mutex::new(None),
         });
         Ok((shared, event))
+    }
+
+    #[test]
+    fn display_changes_request_one_redraw_until_the_renderer_checks_output() -> Result<()> {
+        let (shared, _event) = test_shared()?;
+        assert!(shared.take_output_change());
+        let before = shared.current_snapshot().sequence;
+        shared.invalidate_output();
+        shared.invalidate_output();
+        assert_eq!(shared.current_snapshot().sequence, before + 1);
+        assert!(shared.take_output_change());
+        assert!(!shared.take_output_change());
+        shared.invalidate_output();
+        assert_eq!(shared.current_snapshot().sequence, before + 2);
+        Ok(())
     }
 
     #[test]

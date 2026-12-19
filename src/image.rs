@@ -1803,10 +1803,11 @@ mod tests {
             "image.PnG",
             "scan.bmp",
             "poster.GiF",
+            "vector.SvG",
         ] {
             assert!(is_supported_path(Path::new(name)));
         }
-        for name in ["camera.raw", "vector.svg", "text.png.exe"] {
+        for name in ["camera.raw", "vector.svgz", "text.png.exe"] {
             assert!(!is_supported_path(Path::new(name)));
         }
     }
