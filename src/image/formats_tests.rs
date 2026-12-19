@@ -1291,3 +1291,77 @@ fn qoi_rejects_truncated_corrupt_and_oversized_data() -> Result<()> {
     ));
     Ok(())
 }
+
+fn tga_header(kind: u8, width: u16, height: u16, depth: u8, descriptor: u8) -> Vec<u8> {
+    let mut bytes = vec![0; 18];
+    bytes[2] = kind;
+    bytes[12..14].copy_from_slice(&width.to_le_bytes());
+    bytes[14..16].copy_from_slice(&height.to_le_bytes());
+    bytes[16..18].copy_from_slice(&[depth, descriptor]);
+    bytes
+}
+
+#[test]
+fn tga_browses_original_rle_gray_and_palette_pixels() -> Result<()> {
+    let scratch = Scratch::new("tga")?;
+    let path = scratch.path("image.TGA");
+    for descriptor in [0, 16, 32, 48] {
+        let source = [
+            [5, 7, 9, 255],
+            [11, 13, 15, 255],
+            [17, 19, 21, 255],
+            [23, 25, 27, 255],
+        ];
+        let mut file = tga_header(2, 2, 2, 24, descriptor);
+        for i in 0..4 {
+            let index = i
+                ^ (if descriptor & 32 == 0 { 2 } else { 0 })
+                ^ (if descriptor & 16 != 0 { 1 } else { 0 });
+            file.extend_from_slice(&source[index][..3]);
+        }
+        fs::write(&path, file)?;
+        let directory = super::navigation::ImageDirectory::scan(&scratch.0, &path)?;
+        let image = decode(&directory.files[directory.selected])?;
+        assert_eq!((image.width, image.height), (2, 2));
+        assert_eq!(image.pixels, source.concat());
+    }
+
+    let mut rle = tga_header(10, 3, 1, 32, 40);
+    rle.extend_from_slice(&[0x81, 200, 120, 40, 128, 0x00, 10, 20, 30, 255]);
+    fs::write(&path, rle)?;
+    assert_eq!(
+        decode(&path)?.pixels,
+        [100, 60, 20, 128, 100, 60, 20, 128, 10, 20, 30, 255]
+    );
+
+    let mut gray = tga_header(3, 2, 1, 16, 40);
+    gray.extend_from_slice(&[200, 128, 60, 255]);
+    fs::write(&path, gray)?;
+    assert_eq!(decode(&path)?.pixels, [100, 100, 100, 128, 60, 60, 60, 255]);
+
+    let mut palette = tga_header(1, 2, 1, 8, 32);
+    palette[1..8].copy_from_slice(&[1, 1, 4, 0, 2, 0, 16]);
+    palette.extend_from_slice(&[0x00, 0x7c, 0x1f, 0x00, 5, 4]);
+    fs::write(&path, palette)?;
+    assert_eq!(decode(&path)?.pixels, [255, 0, 0, 255, 0, 0, 255, 255]);
+    Ok(())
+}
+
+#[test]
+fn tga_rejects_truncation_bad_packets_and_oversized_dimensions() -> Result<()> {
+    let scratch = Scratch::new("tga-invalid")?;
+    let path = scratch.path("invalid.tga");
+    let mut complete = tga_header(10, 2, 1, 24, 32);
+    complete.extend_from_slice(&[0x81, 100, 60, 20]);
+    for end in 0..complete.len() {
+        fs::write(&path, &complete[..end])?;
+        assert!(decode(&path).is_err());
+    }
+    complete[18] = 0x82;
+    fs::write(&path, &complete)?;
+    assert!(decode(&path).is_err());
+    fs::write(&path, tga_header(2, u16::MAX, 1, 24, 32))?;
+    let error = decode(&path).expect_err("TGA 超限尺寸");
+    assert!(error.downcast_ref::<super::BudgetRejection>().is_some());
+    Ok(())
+}
