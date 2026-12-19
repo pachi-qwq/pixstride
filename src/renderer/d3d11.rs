@@ -4139,7 +4139,9 @@ mod tests {
         );
         // 防空转：两侧都只画出一块棋盘时上面的等式也会成立，所以必须证明图片块真的上屏了。
         let colors = rebuilt_pixels
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|pixel| [pixel[0], pixel[1], pixel[2], pixel[3]])
             .collect::<HashSet<_>>();
         anyhow::ensure!(

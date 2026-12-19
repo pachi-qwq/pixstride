@@ -127,7 +127,7 @@ fn decode_pixels(
 }
 
 fn premultiply_rgba(pixels: &mut [u8]) {
-    for pixel in pixels.chunks_exact_mut(4) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
         let alpha = pixel[3];
         for channel in &mut pixel[..3] {

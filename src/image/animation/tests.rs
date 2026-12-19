@@ -91,8 +91,8 @@ fn animation_pixels_raw_metadata_and_two_passes() -> Result<()> {
                 let frame = next(&worker, key)?;
                 let mut expected = reference[ordinal % 5].clone();
                 if matches!(background, RestoreBackground::Transparent) {
-                    for pixel in expected.chunks_exact_mut(4) {
-                        if pixel == [0, 0, 0, 255] {
+                    for pixel in expected.as_chunks_mut::<4>().0 {
+                        if *pixel == [0, 0, 0, 255] {
                             pixel.fill(0);
                         }
                     }

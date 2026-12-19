@@ -196,7 +196,7 @@ impl super::DecodedImage {
             return row.into();
         }
         let mut out = Vec::with_capacity(row.len() / 2);
-        for p in row.chunks_exact(8) {
+        for p in row.as_chunks::<8>().0 {
             if self.format != super::PixelFormat::Rgba16Srgb {
                 out.extend_from_slice(&wide_to_bgra(p, self.format));
                 continue;

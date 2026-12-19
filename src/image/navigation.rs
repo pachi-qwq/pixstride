@@ -435,7 +435,9 @@ impl RecentDirectories {
             .read_to_end(&mut bytes)
             .context("无法读取最近文件夹")?;
         let units: Vec<_> = bytes
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
             .collect();
         let entries = units

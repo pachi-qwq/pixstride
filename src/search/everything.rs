@@ -110,7 +110,13 @@ fn wide_string(bytes: &[u8], start: usize, table_end: usize) -> Option<String> {
         return None;
     }
     let mut units = Vec::new();
-    for pair in bytes.get(start..)?.chunks_exact(2).take(MAX_PATH_UNITS) {
+    for pair in bytes
+        .get(start..)?
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .take(MAX_PATH_UNITS)
+    {
         let unit = u16::from_le_bytes([pair[0], pair[1]]);
         if unit == 0 {
             return String::from_utf16(&units).ok();
@@ -136,7 +142,7 @@ fn parse_list(bytes: &[u8]) -> Option<EverythingEvent> {
     }
     let table_end = HEADER.checked_add((count as usize).checked_mul(ITEM)?)?;
     let mut hits = Vec::with_capacity(count as usize);
-    for item in bytes.get(HEADER..table_end)?.chunks_exact(ITEM) {
+    for item in bytes.get(HEADER..table_end)?.as_chunks::<ITEM>().0 {
         let flags = dword(item, 0)?;
         let file_name = wide_string(bytes, dword(item, 4)? as usize, table_end)?;
         let mut parent_dir =

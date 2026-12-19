@@ -96,7 +96,7 @@ pub(super) fn decode(
                 );
                 for (source, pixel) in samples
                     .chunks_exact(channels)
-                    .zip(block.chunks_exact_mut(4))
+                    .zip(block.as_chunks_mut::<4>().0)
                 {
                     let (r, g, b, a) = match *source {
                         [gray] => (gray, gray, gray, 255),

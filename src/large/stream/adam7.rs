@@ -109,7 +109,7 @@ pub(super) fn scan(
                 let line = u64::from((y - y0) / dy);
                 scratch.seek(SeekFrom::Start(offsets[pass] + line * row.len() as u64))?;
                 scratch.read_exact(row)?;
-                for (i, pixel) in row.chunks_exact(4).enumerate() {
+                for (i, pixel) in row.as_chunks::<4>().0.iter().enumerate() {
                     let x = x0 as usize + i * dx as usize;
                     complete[x * 4..x * 4 + 4].copy_from_slice(pixel);
                 }

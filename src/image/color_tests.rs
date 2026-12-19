@@ -13,7 +13,7 @@ pub(super) fn linear_profile() -> Vec<u8> {
     p[24..36].copy_from_slice(&[7, 232, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0]);
     p[36..40].copy_from_slice(b"acsp");
     let white = [0xf6d6_u32, 0x10000, 0xd32d];
-    for (slot, v) in p[68..80].chunks_exact_mut(4).zip(white) {
+    for (slot, v) in p[68..80].as_chunks_mut::<4>().0.iter_mut().zip(white) {
         slot.copy_from_slice(&v.to_be_bytes());
     }
     p[131] = 9;
@@ -113,7 +113,9 @@ fn png16_preserves_low_bits_and_alpha_and_charges_eight_bytes() -> Result<()> {
     assert_eq!(image.stride, 24);
     let values: Vec<_> = image
         .pixels
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|p| u16::from_le_bytes([p[0], p[1]]))
         .collect();
     assert_eq!(
@@ -219,10 +221,12 @@ fn png16_without_alpha_keeps_low_bits() -> Result<()> {
         writer.finish()?;
         let image = decode(&path)?;
         assert_eq!(image.stride, 16, "{color:?}");
-        for (i, pixel) in image.pixels.chunks_exact(8).enumerate() {
+        for (i, pixel) in image.pixels.as_chunks::<8>().0.iter().enumerate() {
             let value = 32768 + i as u16;
             let rgba: Vec<_> = pixel
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|p| u16::from_le_bytes([p[0], p[1]]))
                 .collect();
             assert_eq!(rgba, [value, value, value, 65535], "{color:?}");

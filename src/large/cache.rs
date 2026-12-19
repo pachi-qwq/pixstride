@@ -3613,7 +3613,9 @@ mod tests {
             reads.push(at.elapsed().as_micros());
             ensure!(
                 tile.bytes
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .all(|p| p[..3].iter().all(|&v| v <= p[3])),
                 "预乘通道大于 Alpha"
             );

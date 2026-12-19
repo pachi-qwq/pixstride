@@ -108,7 +108,7 @@ impl<'a> OverviewCollector<'a> {
         let stride = self.width as usize * 4;
         let step = (self.factor / sample_step) as usize * 4;
         let output = &mut self.buffer[row * stride..][..stride];
-        for (i, pixel) in output.chunks_exact_mut(4).enumerate() {
+        for (i, pixel) in output.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let src = i * step;
             pixel.copy_from_slice(&bgra[src..src + 4]);
         }
@@ -195,7 +195,7 @@ mod tests {
         .unwrap();
         for y in 0..3u32 {
             let mut row = vec![0u8; 5 * 4];
-            for (x, px) in row.chunks_exact_mut(4).enumerate() {
+            for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 px.copy_from_slice(&[(x as u32 * 10 + y) as u8, 7, 9, 255]);
             }
             collector.on_row(y, &row);

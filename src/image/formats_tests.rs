@@ -290,7 +290,7 @@ fn webp_fixtures_decode_and_keep_transparency() -> Result<()> {
         "无损 WebP 的透明条没有落到 alpha 0，棋盘透区语义无法验证"
     );
     // 预乘契约：alpha 0 的像素三通道必须也是 0，否则混合会把底色算进去。
-    for chunk in alpha.pixels.chunks_exact(4) {
+    for chunk in alpha.pixels.as_chunks::<4>().0 {
         if chunk[3] == 0 {
             assert_eq!(&chunk[..3], &[0, 0, 0], "预乘 Alpha 不一致");
         }

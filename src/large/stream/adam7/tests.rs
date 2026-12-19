@@ -184,7 +184,7 @@ fn adam7_cache_matches_pixels_publishes_early_and_charges_staging() -> Result<()
         let expected = &expected;
         Box::new(move |frame: Arc<crate::large::overview::OverviewFrame>| {
             preview_early.fetch_or(!rows_done.load(Ordering::Relaxed), Ordering::Relaxed);
-            for (i, pixel) in frame.bytes.chunks_exact(4).enumerate() {
+            for (i, pixel) in frame.bytes.as_chunks::<4>().0.iter().enumerate() {
                 let x = (i % frame.width as usize) * frame.factor as usize;
                 let y = (i / frame.width as usize) * frame.factor as usize;
                 let offset = (y * width as usize + x) * 4;

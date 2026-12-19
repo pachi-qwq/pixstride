@@ -203,7 +203,7 @@ impl Samples {
         let mut previous = [0u16; 4];
         for (src, dst) in raw
             .chunks_exact(self.channels * self.bytes)
-            .zip(out.chunks_exact_mut(4))
+            .zip(out.as_chunks_mut::<4>().0)
         {
             let mut components = [255; 4];
             for (i, s) in src.chunks_exact(self.bytes).enumerate() {

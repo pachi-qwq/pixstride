@@ -171,7 +171,7 @@ fn pq_gpu_preserves_hdr_white_and_maps_to_sdr() -> Result<()> {
     }
     assert!(half(16) > 0x4000 && half(17) > 0x8000 && half(18) > 0x8000);
     let sdr = readback(&image, DXGI_FORMAT_R8G8B8A8_UNORM)?;
-    for (p, code) in sdr.chunks_exact(4).zip([0, 188, 245, 254]) {
+    for (p, code) in sdr.as_chunks::<4>().0.iter().zip([0, 188, 245, 254]) {
         assert!(p[..3].iter().all(|v| v.abs_diff(code) <= 1), "{sdr:?}");
         assert_eq!(p[3], 255);
     }
@@ -192,7 +192,9 @@ fn srgb_on_linear_target_decodes_gamma_before_premultiplication() -> Result<()> 
     let image = ramp(None, &[[32768, 65535, 0, 32768], [65535, 0, 0, 0]])?;
     let data = readback(&image, DXGI_FORMAT_R16G16B16A16_FLOAT)?;
     let halves: Vec<_> = data
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|x| u16::from_le_bytes([x[0], x[1]]))
         .collect();
     // sRGB 0.5 在线性空间为 0.21404，半透明后约 0.10702。

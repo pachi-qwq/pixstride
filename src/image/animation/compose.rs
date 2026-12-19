@@ -82,7 +82,7 @@ impl Composer {
                 let target = &mut self.pixels.data[at..at + (rect[2] * 4) as usize];
                 match disposal {
                     2 => {
-                        for pixel in target.chunks_exact_mut(4) {
+                        for pixel in target.as_chunks_mut::<4>().0 {
                             pixel.copy_from_slice(&restore);
                         }
                     }
@@ -111,8 +111,10 @@ impl Composer {
                 saved.data[src..src + target.len()].copy_from_slice(target);
             }
             for (from, to) in patch.pixels.data[src..src + target.len()]
-                .chunks_exact(4)
-                .zip(target.chunks_exact_mut(4))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(target.as_chunks_mut::<4>().0)
             {
                 ensure!([0, 255].contains(&from[3]), "GIF Alpha 非二值");
                 if from[3] != 0 {

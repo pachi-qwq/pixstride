@@ -49,11 +49,11 @@ fn release_empty_startup_gpu_pixels() -> Result<()> {
     let pixels = renderer.target_pixels()?;
     assert_eq!(pixels.len(), 128 * 96 * 4);
     let mut light_pixels = 0;
-    for (index, pixel) in pixels.chunks_exact(4).enumerate() {
+    for (index, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
         let x = index % 128;
         let y = index / 128;
         let gray = crate::checker::byte_at(x as f32 + 0.5, y as f32 + 0.5);
-        assert_eq!(pixel, [gray, gray, gray, 255], "空窗像素 ({x}, {y})");
+        assert_eq!(*pixel, [gray, gray, gray, 255], "空窗像素 ({x}, {y})");
         light_pixels += usize::from(gray == crate::checker::CHECKER_LIGHT_BYTE);
     }
     assert!(light_pixels > 0 && light_pixels < pixels.len() / 4);
@@ -239,7 +239,7 @@ fn release_spread_gpu_pixels() -> Result<()> {
         std::fs::write(&path, [id])?;
         let mut pixels = vec![0; (width * height * 4) as usize];
         if id < 2 {
-            for (index, pixel) in pixels.chunks_exact_mut(4).enumerate() {
+            for (index, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let x = index as u32 % width;
                 let y = index as u32 / width;
                 let check = if (x / 3 + y / 2).is_multiple_of(2) {
@@ -382,7 +382,7 @@ fn release_spread_gpu_pixels() -> Result<()> {
             r.draw_content(&s)?;
             let pixels = r.target_pixels()?;
             assert_eq!(pixels.len(), 240 * 144 * 4);
-            for (index, pixel) in pixels.chunks_exact(4).enumerate() {
+            for (index, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
                 let x = (index % 240) as f64 + 0.5;
                 let y = (index / 240) as f64 + 0.5;
                 let u = (x - origin.0) / scale;
@@ -407,7 +407,7 @@ fn release_spread_gpu_pixels() -> Result<()> {
                         [b, b, b, 255]
                     };
                 assert_eq!(
-                    pixel, expected,
+                    *pixel, expected,
                     "({x},{y}) {mode:?} zoom={zoom} rtl={rtl} rotate={rotate}"
                 );
                 checked += 1;
@@ -595,8 +595,8 @@ fn release_view_transform_gpu_pixels() -> Result<()> {
         drop(frame);
         r.draw_content(&s)?;
         let mut expected = fixture::oracle()[ordinal % 5].clone();
-        for pixel in expected.chunks_exact_mut(4) {
-            if pixel == [0, 0, 0, 255] {
+        for pixel in expected.as_chunks_mut::<4>().0 {
+            if *pixel == [0, 0, 0, 255] {
                 pixel.fill(0);
             }
         }

@@ -1149,7 +1149,12 @@ unsafe fn convert_rgba_avx2(raw: &[u8], output: &mut [u8]) {
 }
 
 fn convert_rgba_scalar(raw: &[u8], output: &mut [u8]) {
-    for (src, dst) in raw.chunks_exact(4).zip(output.chunks_exact_mut(4)) {
+    for (src, dst) in raw
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(output.as_chunks_mut::<4>().0)
+    {
         let a = src[3];
         if a == 255 {
             dst[0] = src[2];
@@ -1191,7 +1196,12 @@ fn convert_row(raw: &[u8], output: &mut [u8], color: png::ColorType) -> Result<(
             convert_rgba_scalar(raw, output);
         }
         png::ColorType::Rgb => {
-            for (src, dst) in raw.chunks_exact(3).zip(output.chunks_exact_mut(4)) {
+            for (src, dst) in raw
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(output.as_chunks_mut::<4>().0)
+            {
                 dst[0] = src[2];
                 dst[1] = src[1];
                 dst[2] = src[0];
@@ -1199,7 +1209,7 @@ fn convert_row(raw: &[u8], output: &mut [u8], color: png::ColorType) -> Result<(
             }
         }
         png::ColorType::Grayscale => {
-            for (&g, dst) in raw.iter().zip(output.chunks_exact_mut(4)) {
+            for (&g, dst) in raw.iter().zip(output.as_chunks_mut::<4>().0) {
                 dst[0] = g;
                 dst[1] = g;
                 dst[2] = g;
@@ -1207,7 +1217,12 @@ fn convert_row(raw: &[u8], output: &mut [u8], color: png::ColorType) -> Result<(
             }
         }
         png::ColorType::GrayscaleAlpha => {
-            for (src, dst) in raw.chunks_exact(2).zip(output.chunks_exact_mut(4)) {
+            for (src, dst) in raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .zip(output.as_chunks_mut::<4>().0)
+            {
                 let a = src[1];
                 let v = premultiply_channel(src[0], a);
                 dst[0] = v;

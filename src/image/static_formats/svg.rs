@@ -64,7 +64,7 @@ pub(super) fn decode(
             let mut pixmap = tiny_skia::PixmapMut::from_bytes(pixels, width, height)
                 .context("SVG 像素缓冲大小无效")?;
             resvg::render(&tree, tiny_skia::Transform::identity(), &mut pixmap);
-            for pixel in pixels.chunks_exact_mut(4) {
+            for pixel in pixels.as_chunks_mut::<4>().0 {
                 // tiny-skia 已预乘 RGBA，交换 R 和 B 即可交给渲染线程。
                 pixel.swap(0, 2);
             }

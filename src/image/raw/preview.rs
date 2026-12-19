@@ -99,7 +99,7 @@ fn locate(file: &mut File) -> Result<Vec<Region>> {
             (0, 0, 0, 0, false);
         let mut children = Vec::new();
         let mut rgb8 = false;
-        for e in entries[..count * 12].chunks_exact(12) {
+        for e in entries[..count * 12].as_chunks::<12>().0 {
             let tag = short(e[..2].try_into()?);
             let kind = short(e[2..4].try_into()?);
             let count = long(e[4..8].try_into()?);

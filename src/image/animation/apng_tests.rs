@@ -73,7 +73,14 @@ fn letter(pixel: &[u8]) -> char {
 fn grid(pixels: &[u8], width: u32) -> String {
     pixels
         .chunks_exact(4 * width as usize)
-        .map(|row| row.chunks_exact(4).map(letter).collect::<String>())
+        .map(|row| {
+            row.as_chunks::<4>()
+                .0
+                .iter()
+                // `as_chunks` 交出的是 `&[u8; 4]`，在调用点上按未尺寸强制转成 `&[u8]`。
+                .map(|pixel| letter(pixel))
+                .collect::<String>()
+        })
         .collect::<Vec<_>>()
         .join("/")
 }
@@ -1490,7 +1497,7 @@ fn apng_reference_compositor_matches_the_pipeline() -> Result<()> {
         let (w, h) = (size[0] as usize, size[1] as usize);
         let mut canvas = vec![0u8; w * h * 4];
         if let Some(color) = bkgd {
-            for pixel in canvas.chunks_exact_mut(4) {
+            for pixel in canvas.as_chunks_mut::<4>().0 {
                 pixel.copy_from_slice(&color);
             }
         }
@@ -1533,7 +1540,7 @@ fn apng_reference_compositor_matches_the_pipeline() -> Result<()> {
             }
             // 展示的就是"画完之后、处置之前"的这块画面。
             let mut shown = Vec::with_capacity(canvas.len());
-            for pixel in canvas.chunks_exact(4) {
+            for pixel in canvas.as_chunks::<4>().0 {
                 // 直通过渡到预乘（全站像素契约），与本模块末尾的那次换算同式。
                 let a = pixel[3] as u16;
                 shown.push(((pixel[2] as u16 * a + 127) / 255) as u8);
@@ -1546,7 +1553,7 @@ fn apng_reference_compositor_matches_the_pipeline() -> Result<()> {
                 1 | 2 if snapshot.is_none() => {
                     for row in 0..fh {
                         let at = ((y + row) * w + x) * 4;
-                        for pixel in canvas[at..at + fw * 4].chunks_exact_mut(4) {
+                        for pixel in canvas[at..at + fw * 4].as_chunks_mut::<4>().0 {
                             pixel.copy_from_slice(&[0, 0, 0, 0]);
                         }
                     }
@@ -1605,7 +1612,9 @@ fn grid8(pixels: &[u8], width: u32) -> String {
     pixels
         .chunks_exact(4 * width as usize)
         .map(|row| {
-            row.chunks_exact(4)
+            row.as_chunks::<4>()
+                .0
+                .iter()
                 .map(|p| format!("[{},{},{},{}]", p[0], p[1], p[2], p[3]))
                 .collect::<Vec<_>>()
                 .join(" ")

@@ -838,7 +838,10 @@ impl Decoder {
 fn convert_into(source: &[u8], target: &mut [u8], samples: usize) {
     debug_assert_eq!(target.len() / 4 * 4, target.len());
     debug_assert_eq!(source.len() / samples * samples, source.len());
-    for (from, to) in source.chunks_exact(samples).zip(target.chunks_exact_mut(4)) {
+    for (from, to) in source
+        .chunks_exact(samples)
+        .zip(target.as_chunks_mut::<4>().0)
+    {
         let (red, green, blue, alpha) = match samples {
             4 => (from[0], from[1], from[2], from[3]),
             3 => (from[0], from[1], from[2], 255),
@@ -945,7 +948,12 @@ impl Composer {
                 saved.data[src..src + row_bytes].copy_from_slice(target);
             }
             let source = &layer.pixels.data[src..src + row_bytes];
-            for (from, to) in source.chunks_exact(4).zip(target.chunks_exact_mut(4)) {
+            for (from, to) in source
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(target.as_chunks_mut::<4>().0)
+            {
                 if layer.over {
                     // blend_op=OVER：预乘 source-over，out = src + dst × (255 - src.a) / 255。
                     // 两端都是预乘值，不需要再除回 alpha；`premultiply_channel` 就是那一次乘法。
@@ -968,7 +976,10 @@ impl Composer {
         for row in 0..rect[3] {
             check_decode_current(current)?;
             let at = (((rect[1] + row) * self.width + rect[0]) * 4) as usize;
-            for pixel in self.canvas.data[at..at + (rect[2] * 4) as usize].chunks_exact_mut(4) {
+            for pixel in self.canvas.data[at..at + (rect[2] * 4) as usize]
+                .as_chunks_mut::<4>()
+                .0
+            {
                 pixel.copy_from_slice(&value);
             }
         }

@@ -1291,7 +1291,10 @@ pub(crate) fn straight_to_premultiplied_bgra(straight: &[u8], samples: usize, ou
     debug_assert_eq!(out.len() % 4, 0);
     debug_assert_eq!(straight.len() % samples, 0);
     debug_assert_eq!(straight.len() / samples * 4, out.len());
-    for (from, to) in straight.chunks_exact(samples).zip(out.chunks_exact_mut(4)) {
+    for (from, to) in straight
+        .chunks_exact(samples)
+        .zip(out.as_chunks_mut::<4>().0)
+    {
         let (red, green, blue, alpha) = match samples {
             4 => (from[0], from[1], from[2], from[3]),
             3 => (from[0], from[1], from[2], 255),
@@ -1493,7 +1496,12 @@ fn try_decode_bmp_fast(
             let dst_y = if top_down { y } else { height as usize - 1 - y };
             let src = &strip[r * src_row_bytes..r * src_row_bytes + w_bytes];
             let dst = &mut pixels[dst_y * dst_row_bytes..(dst_y + 1) * dst_row_bytes];
-            for (s, d) in src.chunks_exact(3).zip(dst.chunks_exact_mut(4)) {
+            for (s, d) in src
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(dst.as_chunks_mut::<4>().0)
+            {
                 d[0] = s[0];
                 d[1] = s[1];
                 d[2] = s[2];
@@ -1745,7 +1753,13 @@ mod tests {
                     height,
                     pixels.len()
                 );
-                assert!(pixels.chunks_exact(4).all(|pixel| pixel[3] == 255));
+                assert!(
+                    pixels
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .all(|pixel| pixel[3] == 255)
+                );
             }
             Ok(())
         })

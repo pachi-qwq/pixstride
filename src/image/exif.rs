@@ -1230,7 +1230,7 @@ impl Dir {
         }
         let bytes = self.payload_at(tiff, idx, Some(24))?.clone();
         let mut out = [0.0; 3];
-        for (slot, chunk) in out.iter_mut().zip(bytes.chunks_exact(8)) {
+        for (slot, chunk) in out.iter_mut().zip(bytes.as_chunks::<8>().0) {
             *slot = ratio_from_bytes(tiff.little, chunk, false)?;
         }
         Some(out)
