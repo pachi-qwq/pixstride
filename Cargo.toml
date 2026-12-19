@@ -19,7 +19,7 @@ qoi = "0.4.1"
 rawzip = "0.5.3"
 resvg = { version = "=0.45.1", default-features = false }
 roxmltree = "0.20.0"
-rust_h265 = "=0.4.1"
+rust_h265 = { version = "=0.4.1", path = "vendor/rust_h265" }
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
     "Win32_Devices_Display",

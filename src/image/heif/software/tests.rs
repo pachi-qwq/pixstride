@@ -226,3 +226,18 @@ fn exact_pool_limit_and_last_cancel_release_charges() {
         assert_eq!(pool.usage().total, 0);
     }
 }
+
+/// 容器和 SPS 同时改为 96 行，原来的切片在第一行 CTB 后正常终止。
+/// 仅检查尺寸和解码错误时，后 32 行会被补成中灰并错误地返回成功。
+#[test]
+fn rejects_missing_ctb_row_before_writing() {
+    let mut data = fixture();
+    // 自制图的高度 64 和 96 的 Exp-Golomb 码等长，无需调整 NAL 长度。
+    data[0xfc] = 0x06;
+    data[0x144] = 96;
+    let mut dst = vec![0x55; 512 * 96 * 8];
+    let plan = Plan::inspect(&data, dst.len()).unwrap();
+    assert_eq!(plan.dimensions(), (512, 96));
+    assert_eq!(plan.decode_limited(&mut dst, u64::MAX), Err(Error::Decode));
+    assert!(dst.iter().all(|&b| b == 0x55));
+}

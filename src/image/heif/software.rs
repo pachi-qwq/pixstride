@@ -80,8 +80,11 @@ impl<'a> Plan<'a> {
                 _ => return Err(Error::Decode),
             }
         }
-        // flush 可能给未覆盖的 CTB 填中灰。公开的 Frame 不提供覆盖标志，
-        // 合法纯灰图也能得到相同像素，不能用颜色判断切片是否完整。
+        // flush 会把缺失的 CTB 填成中灰，之后无法和合法灰图区分。
+        // 只交付每个 CTB 都已成功解码的图片，无法取得覆盖状态时也拒绝。
+        if decoder.current_picture_complete() != Some(true) {
+            return Err(Error::Decode);
+        }
         let frame = decoder.flush().ok_or(Error::Decode)?;
         if decoder.next_error().is_some() || decoder.flush().is_some() {
             return Err(Error::Decode);

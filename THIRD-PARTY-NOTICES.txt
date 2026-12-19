@@ -1061,7 +1061,8 @@ SOFTWARE.
 
 ========================================================================
 rust_h265 0.4.1 — LICENSE-MIT
-Source: https://github.com/roticv/rust_h265
+Source: https://github.com/roticv/rust_h265/tree/f582ce89d110491b159a093c82a27400a0ce08e0
+Pixstride adds Decoder::current_picture_complete for strict still-image decoding.
 
 MIT License
 

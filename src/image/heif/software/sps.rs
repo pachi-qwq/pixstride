@@ -49,8 +49,7 @@ pub(super) fn matches(rbsp: &[u8], w: usize, h: usize) -> bool {
         && bits.ue() == Some(4)
 }
 
-// rust_h265 0.4.1 不报告填灰的 CTB。只接受不分块、不做波前并行的
-// 单一熵编码流，避免把缺失后续子流的首个切片当作完整图片。
+// 回退只处理不分块、不做波前并行的单一熵编码流。CTB 覆盖由解码器另行检查。
 pub(super) fn single_stream(pps: &[u8]) -> bool {
     fn flags(rbsp: &[u8]) -> Option<(u32, u32)> {
         let mut bits = Bits { data: rbsp, pos: 0 };
