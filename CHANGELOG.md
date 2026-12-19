@@ -1,8 +1,82 @@
 [English](CHANGELOG.md) | [简体中文](CHANGELOG.zh-CN.md)
 
-<!-- doc-id: changelog; revision: 6; status: active -->
+<!-- doc-id: changelog; revision: 7; status: active -->
 
 # Changelog
+
+## 0.4.0 - 2026-12-19
+
+### New in this release
+
+- The viewer recovers from a lost graphics device. Until now a `Present` failure was terminal: the
+  render thread returned the error, the thread ended, and the window kept showing the last frame
+  forever. When DXGI reports `DXGI_ERROR_DEVICE_REMOVED` or `DXGI_ERROR_DEVICE_RESET`, the render
+  thread now releases every object bound to the old device - back-buffer view, image shader-resource
+  views and their LRU, animation textures, the tile pyramid, the current-selection references, GPU
+  byte accounting, the swap chain and its frame-latency handle - forces the destruction with
+  `ClearState` and `Flush`, then rebuilds device and a new Flip Model swap chain on the same window
+  and brings the picture back: the visible page is re-uploaded through the decode layer, and a large
+  image re-issues its last tile-build request on the new device. Retry is bounded at three attempts
+  at least 250 ms apart, and a success returns the budget, so a long-running session is not slowly
+  disarmed by past recoveries. When the attempts run out you get one readable card naming the attempt
+  count, the `Present` code, the device removal reason and what to do next.
+- A device **hang** is deliberately not rebuilt. `DXGI_ERROR_DEVICE_HUNG` means this process sent a
+  malformed command; recreating the device would resend it and dress a real defect up as a flaky card
+  that recovered on its own, which is the case you can never reproduce again. Hung is reported.
+- Performance is measured instead of declared. A new Performance page in both languages records:
+  cold start (process anchor to first `Present`) p50 208.5 ms over nine launches, of which
+  `D3D11CreateDevice` is 190.4 ms = 91.3%; warm selection to `Present` p50 184 us over 174 flips,
+  186/173 us with p95 235/210 us once caches are warm; and a 29.8-minute mixed run of 1480 posted
+  inputs where working set, private bytes, handles, threads and GDI/USER object counts stop moving
+  from t=308 s to the last sample. Segments that overlap across threads are marked non-additive, and
+  the numbers this machine cannot produce yet - input-to-photon, PresentMon, first launch after a
+  reboot - stay listed as unmeasured.
+
+### Fixed in this release
+
+- The documentation said AVIF, HEIC and HEIF appear in the browser but do not decode. That was never
+  true of a build carrying `29ace46`: those three extensions go through the same WIC path as ICO, CUR
+  and TIFF, and decode whenever the system has a matching codec. Measured here, one component serves
+  both containers (`Microsoft HEIF Decoder 1.0.0.0`, container GUID `{E1E62521-...}`, decoding both
+  `.avif` and `.heic`). Two traps that produced the wrong belief are written into the format docs
+  instead of being rediscovered: a Store-packaged codec does not register under `HKCR\CLSID`, and
+  `System32\avifil32.dll` is the legacy Audio Video Interleave decoder, unrelated to AVIF.
+- Removed a Known-limits entry that claimed a tiled super-large JPEG with EXIF orientation 2 to 8 is
+  refused before allocation. The refusal was deleted in `085778e` on 2026-12-08, nine days before the
+  0.2.0 release notes were written and inside the same document that already stated directions 1
+  through 8 apply on both paths, so the sentence described the shipped build incorrectly. The
+  capability now names its two guards: the default-suite
+  `exif_oriented_jpegs_stream_in_decode_order_and_match_the_baked_reference` and the gate step
+  `probe-tile-exif-gpu-readback`, both covering codes 1 through 8.
+- Two original 64x48 fixtures (`formats-avif-64x48.avif`, `formats-heic-64x48.heic`) with a generator
+  that checks container brand, `ispe` dimensions and the HEVC clean-aperture crop, and distinguishes a
+  broken file from a changed toolchain by exit code. Nine negative self-test cases prove the checks
+  discriminate.
+
+### Known limits
+
+- Device Lost recovery has not been exercised against a real adapter removal, a driver reset, or a
+  GPU switch. The seam replaces the `Present` return code, so these changes prove how this process
+  reacts to the code, not what the driver does when it truly goes away. The debug layer that could
+  simulate removal (`D3D11RemoveDevice`) is not installable on the machine this was verified on:
+  `d3d11SDKLayers.dll` is absent.
+- AVIF, HEIC and HEIF still need a system codec, and only on the single-frame path. A machine without
+  the package answers `WINCODEC_ERR_COMPONENTINITIALIZEFAILURE 0x88982F8B` - measured on the CI
+  runner - which currently surfaces as the generic "could not open" hint rather than naming the
+  missing component.
+- Input-to-photon latency, PresentMon capture and WPA analysis, first launch after a reboot, and
+  displays other than 168 DPI remain unmeasured. Per-driver wheel and drag latency has no trustworthy
+  figure yet: the probe written for it was withdrawn before merging rather than published on a
+  reading taken from a canvas where the image had not decoded.
+
+### Verification
+
+The default suite is 577 passed, 0 failed, 70 ignored. The PR gate runs 23 steps, 17 of them named
+GPU probes each pinned to `running 1 test`, green at the release commit. Mutation evidence for this
+release: four removals on the AVIF/HEIC contract tests (extension admission, wrong byte channel,
+product-side pixel format, container brand) and three on the rebuild path each failed exactly their
+own assertion; one mutation - keeping the old swap chain alive across the rebuild - stayed green, and
+that gap is recorded in the release commit instead of being left out.
 
 ## 0.3.1 - 2026-12-19
 
