@@ -440,6 +440,16 @@ fn run_a1_viewer_session<F>(initial: &std::path::Path, check: F) -> Result<()>
 where
     F: FnOnce(&mut WindowContext, &ImageLoader, HWND, &Arc<Shared>) -> Result<()>,
 {
+    run_viewer_session(|context, loader, hwnd, shared| {
+        request_open(context, loader, hwnd, initial.to_path_buf())?;
+        check(context, loader, hwnd, shared)
+    })
+}
+
+pub(super) fn run_viewer_session<F>(check: F) -> Result<()>
+where
+    F: FnOnce(&mut WindowContext, &ImageLoader, HWND, &Arc<Shared>) -> Result<()>,
+{
     let (shared, _wake) = tests::test_shared()?;
     let mut loader = ImageLoader::start(ImageBudget::default(), Arc::clone(&shared))?;
     shared.set_ui_ready_event(loader.ready_handle());
@@ -450,8 +460,7 @@ where
     let rs = Arc::clone(&shared);
     let raw = hwnd.0 as isize;
     let render = thread::spawn(move || renderer::render_thread_with_animation(raw, rs, animation));
-    let result = catch_unwind(AssertUnwindSafe(|| -> Result<()> {
-        request_open(&mut context, &loader, hwnd, initial.to_path_buf())?;
+    let result = catch_unwind(AssertUnwindSafe(|| {
         check(&mut context, &loader, hwnd, &shared)
     }));
     // SAFETY: 正式 WM_CLOSE 只请求停止，Render/Worker 退出后才销毁 HWND。
@@ -459,7 +468,7 @@ where
     loader.request_stop();
     let render_result = render
         .join()
-        .map_err(|_| anyhow!("A1 无人值守 Render Thread panic"))?;
+        .map_err(|_| anyhow!("窗口探针 Render Thread panic"))?;
     loader.join()?;
     if let Some(done) = shared.animation_done_handle() {
         // SAFETY: Shared 持有完成事件，等待动画线程在销毁窗口前退出。

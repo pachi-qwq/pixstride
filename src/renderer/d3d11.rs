@@ -202,7 +202,9 @@ struct Renderer {
     current_image: Option<SourceIdentity>,
     current_companion: Option<SourceIdentity>,
     selection_generation: Option<u64>,
+    // 预览和显影图共用选择代际，各自首次 Present 成功后都要通知 UI。
     presented_generation: Option<u64>,
+    presented_raw_preview: bool,
     current_dimensions: (u32, u32),
     gpu_cache_bytes: u64,
     gpu_cache_budget: u64,
@@ -634,6 +636,7 @@ impl Renderer {
             current_companion: None,
             selection_generation: None,
             presented_generation: None,
+            presented_raw_preview: false,
             current_dimensions: (0, 0),
             gpu_cache_bytes: 0,
             gpu_cache_budget: ImageBudget::default().gpu_cache_bytes,
@@ -1576,6 +1579,22 @@ impl Renderer {
             self.resize_resources(snapshot.width, snapshot.height, false, shared)?;
         }
         self.draw_content(snapshot)?;
+        #[cfg(test)]
+        if self.pending_selection_present.is_some() {
+            let observer = shared.raw_frames.lock().unwrap().clone();
+            if let (Some(observer), Some(generation), Some(source)) = (
+                observer,
+                self.selection_generation,
+                self.current_image.as_ref(),
+            ) {
+                crate::app::raw_tests::before_present(
+                    &observer,
+                    generation,
+                    source,
+                    &self.target_pixels()?,
+                )?;
+            }
+        }
         if !self.first_present_reported {
             crate::diagnostics::cold_start_mark("content_drawn");
         }
@@ -1675,13 +1694,19 @@ impl Renderer {
             shared.record(Metric::FirstPresent, self.render_thread_started.elapsed());
         }
         shared.record(Metric::Present, present_started.elapsed());
-        if let Some(generation) = self
-            .selection_generation
-            .filter(|generation| Some(*generation) != self.presented_generation)
-        {
-            self.poster_presented_at = Some(Instant::now());
-            shared.record_presented_generation(generation);
-            self.presented_generation = Some(generation);
+        if let Some(generation) = self.selection_generation {
+            let preview = self
+                .current_image
+                .as_ref()
+                .is_some_and(|key| key.content == crate::image::ImageContent::RawPreview);
+            if self.presented_generation != Some(generation)
+                || self.presented_raw_preview != preview
+            {
+                self.poster_presented_at = Some(Instant::now());
+                shared.record_image_present(generation, preview);
+                self.presented_generation = Some(generation);
+                self.presented_raw_preview = preview;
+            }
         }
         if let Some(player) = &mut self.playback {
             player.presented(self.render_thread_started, shared);

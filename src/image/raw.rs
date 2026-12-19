@@ -68,4 +68,4 @@ mod preview;
 pub(super) use preview::embedded;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

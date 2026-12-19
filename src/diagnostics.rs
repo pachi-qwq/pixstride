@@ -682,6 +682,8 @@ pub(crate) struct Metrics {
     peak_gpu_cache_bytes: u64,
     target_generation: u64,
     presented_generation: u64,
+    /// 与代际在同一把锁内更新，区分同一次选择的内嵌图和显影帧。
+    pub(crate) presented_raw_preview: bool,
     last_navigation_release: Option<NavigationRelease>,
 }
 
@@ -700,6 +702,7 @@ impl Default for Metrics {
             peak_gpu_cache_bytes: 0,
             target_generation: 0,
             presented_generation: 0,
+            presented_raw_preview: false,
             last_navigation_release: None,
         }
     }

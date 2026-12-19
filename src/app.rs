@@ -24,6 +24,8 @@ mod interaction_tests;
 #[path = "app/playback_tests.rs"]
 mod playback_tests;
 #[cfg(test)]
+pub(crate) mod raw_tests;
+#[cfg(test)]
 #[path = "app/view_tests.rs"]
 mod view_tests;
 #[cfg(test)]
@@ -231,6 +233,8 @@ pub(crate) struct Shared {
     // 代际不匹配时读写两侧都视为空。
     overview: Mutex<Option<(u64, Arc<crate::large::overview::OverviewFrame>)>>,
     ui_ready_event: Mutex<isize>,
+    #[cfg(test)]
+    pub(crate) raw_frames: Mutex<Option<std::sync::mpsc::Sender<raw_tests::Frame>>>,
     animation_completion: Mutex<Option<crate::image::animation::Completion>>,
     retired_animation_worker: Mutex<Option<crate::image::animation::AnimationWorker>>,
     /// GPU 纹理缓存是否至少装过一张图片。只由 Render Thread 在写入 `image_cache` 后置真，
@@ -682,16 +686,24 @@ impl Shared {
         Some(p.snapshot.clone())
     }
 
-    /// 记录成功返回的图片 Present 所对应的选择，不代表该帧已经显示。
+    #[cfg(test)]
     pub(crate) fn record_presented_generation(&self, generation: u64) {
+        self.record_image_present(generation, false);
+    }
+
+    /// 同一代际的显影帧也要唤醒 UI。选择次数和松键延迟只记首次成功的 Present。
+    pub(crate) fn record_image_present(&self, generation: u64, raw_preview: bool) {
         let progress = self.pending().image_generation != generation;
         let mut metrics = self
             .metrics
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        metrics.record_presented_generation(generation);
-        if progress {
-            metrics.increment(Counter::NavigationProgressPresented);
+        metrics.presented_raw_preview = raw_preview;
+        if metrics.presented_generation() != generation {
+            metrics.record_presented_generation(generation);
+            if progress {
+                metrics.increment(Counter::NavigationProgressPresented);
+            }
         }
         drop(metrics);
         if !progress {
@@ -1978,6 +1990,8 @@ pub(crate) fn run() -> Result<()> {
         large_progress: Mutex::new(None),
         overview: Mutex::new(None),
         ui_ready_event: Mutex::new(0),
+        #[cfg(test)]
+        raw_frames: Mutex::new(None),
         animation_completion: Mutex::new(None),
         retired_animation_worker: Mutex::new(None),
         gpu_cache_ever_warm: AtomicBool::new(false),
@@ -2165,12 +2179,7 @@ pub(crate) fn run() -> Result<()> {
                 context.close_started = true;
             }
             Some(WaitTarget::LoaderReady) => {
-                process_loader_messages(&mut context, &loader, hwnd);
-                process_gpu_probe_reply(&mut context, &loader, hwnd);
-                spreads::sync(&mut context, &loader, hwnd);
-                refresh_presented_title(&mut context, hwnd);
-                // 读取结果落地之后统一刷一次画布反馈（进度卡该出现还是该消失）。
-                sync_feedback(&mut context, hwnd);
+                process_loader_ready(&mut context, &loader, hwnd);
             }
             Some(WaitTarget::LoaderDone) => {
                 loader_done = true;
@@ -3161,34 +3170,36 @@ fn title_state(context: &WindowContext) -> Option<String> {
     }
 }
 
-fn refresh_presented_title(context: &mut WindowContext, hwnd: windows::Win32::Foundation::HWND) {
+/// 同尺寸预览与显影帧只能通过成功呈现的内容区分。解码已返回时，GPU 仍可能在画预览。
+fn presented_title_due(context: &mut WindowContext) -> bool {
     let generation = context.navigation.generation;
-    let presented = context
+    let metrics = context
         .shared
         .metrics
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .presented_generation();
-    if generation == 0
-        || generation != presented
-        || generation == context.navigation.titled_generation
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if generation == 0 || generation != metrics.presented_generation() {
+        return false;
+    }
+    if context.navigation.raw_preview_generation == Some(generation)
+        && !metrics.presented_raw_preview
     {
+        context.navigation.raw_preview_generation = None;
+        return true;
+    }
+    context.navigation.titled_generation != generation
+}
+
+fn refresh_presented_title(context: &mut WindowContext, hwnd: windows::Win32::Foundation::HWND) {
+    if !presented_title_due(context) {
         return;
     }
-    if context.navigation.raw_preview_generation == Some(generation) {
-        if let Some(full) = context
-            .shared
-            .displayed_image()
-            .filter(|image| image.source.content != crate::image::ImageContent::RawPreview)
-        {
-            if context.shared.image_geometry(generation).0 != Some((full.width, full.height)) {
-                return;
-            }
-            context.navigation.raw_preview_generation = None;
-        }
-    }
+    let generation = context.navigation.generation;
     if let Some(path) = context.navigation.current_path.clone() {
-        context.alert = None;
+        // 显影可能先于预览的 Present 失败，保留失败提示直到下一次选择。
+        if context.navigation.raw_preview_generation != Some(generation) {
+            context.alert = None;
+        }
         clear_loading_wait(&mut context.navigation);
         refresh_image_title(context, hwnd, &path);
         context.navigation.tiff_target = None;
@@ -4008,12 +4019,34 @@ fn ask_about_over_budget(
     }
 }
 
+fn process_loader_ready(context: &mut WindowContext, loader: &ImageLoader, hwnd: HWND) {
+    process_loader_messages(context, loader, hwnd);
+    process_gpu_probe_reply(context, loader, hwnd);
+    spreads::sync(context, loader, hwnd);
+    refresh_presented_title(context, hwnd);
+    sync_feedback(context, hwnd);
+}
+
 fn process_loader_messages(
     context: &mut WindowContext,
     loader: &ImageLoader,
     hwnd: windows::Win32::Foundation::HWND,
 ) {
-    while let Some(message) = loader.try_receive() {
+    process_loader_batch(
+        context,
+        loader,
+        hwnd,
+        std::iter::from_fn(|| loader.try_receive()),
+    );
+}
+
+fn process_loader_batch(
+    context: &mut WindowContext,
+    loader: &ImageLoader,
+    hwnd: HWND,
+    messages: impl IntoIterator<Item = LoaderMessage>,
+) {
+    for message in messages {
         match message {
             LoaderMessage::IdentityResolved {
                 generation,
@@ -4108,10 +4141,6 @@ fn process_loader_messages(
                         if context.navigation.pending_steps != 0 {
                             continue;
                         }
-                        if context.navigation.raw_preview_generation == Some(generation) {
-                            // 预览与显影共用选择代际，待渲染线程登记显影尺寸后再刷新标题。
-                            context.navigation.titled_generation = 0;
-                        }
                         diagnostics::cold_start_mark("decode_returned");
                         if target {
                             context.navigation.fallback = None;
@@ -4132,7 +4161,7 @@ fn process_loader_messages(
                         let summary =
                             if context.navigation.raw_preview_generation == Some(generation) {
                                 clear_loading_wait(&mut context.navigation);
-                                context.navigation.titled_generation = generation;
+                                context.navigation.titled_generation = 0;
                                 crate::image::raw::preview_failure().to_owned()
                             } else {
                                 restore_navigation(context, hwnd);
@@ -4649,6 +4678,7 @@ pub(crate) mod tests {
             large_progress: Mutex::new(None),
             overview: Mutex::new(None),
             ui_ready_event: Mutex::new(0),
+            raw_frames: Mutex::new(None),
             animation_completion: Mutex::new(None),
             retired_animation_worker: Mutex::new(None),
             gpu_cache_ever_warm: AtomicBool::new(false),

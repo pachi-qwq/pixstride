@@ -394,6 +394,15 @@ impl ImageLoader {
         (started_rx, release_tx)
     }
 
+    #[cfg(test)]
+    pub(crate) fn decode_queued_for_test(&self, generation: u64) -> bool {
+        self.control
+            .lock()
+            .current
+            .as_ref()
+            .is_some_and(|job| job.generation == generation)
+    }
+
     /// 仅用于回归：暂停已进入 CopyPixels 的当前请求，验证旧结果完成前发生的新 UI 意图。
     #[cfg(test)]
     pub(crate) fn hold_copy_for_test(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {

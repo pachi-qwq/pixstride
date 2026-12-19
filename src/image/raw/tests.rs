@@ -141,18 +141,15 @@ fn camera_extensions_are_browsable_without_claiming_file_associations() {
     }
 }
 
-#[test]
-#[ignore = "需要安装 Microsoft Raw Image Extension"]
-fn worker_publishes_embedded_jpeg_then_developed_sensor_pixels() -> Result<()> {
-    use crate::image::{
-        ImageContent,
-        worker::{ImageLoader, LoaderMessage},
-    };
-    use std::time::{Duration, Instant};
-    let _com = ComMta::initialize()?;
-    let root = test_root()?;
-    let jpeg = root.join(format!("raw-preview-{}.jpg", std::process::id()));
-    crate::large::stream::tests::generate_jpeg(&jpeg, 24, 16)?;
+/// 给单目录 CFA 增加一张带独立尺寸的 JPEG；损坏样本仅改原始像素条的偏移。
+pub(crate) fn write_dual_dng(
+    path: &Path,
+    width: u32,
+    height: u32,
+    valid_sensor: bool,
+) -> Result<()> {
+    let jpeg = path.with_extension("jpg");
+    crate::large::stream::tests::generate_jpeg(&jpeg, width, height)?;
     let jpeg = fs::read(jpeg)?;
     let mut bytes = cfa(6);
     let next = 10 + usize::from(u16::from_le_bytes([bytes[8], bytes[9]])) * 12;
@@ -167,8 +164,57 @@ fn worker_publishes_embedded_jpeg_then_developed_sensor_pixels() -> Result<()> {
     }
     bytes.extend(0u32.to_le_bytes());
     bytes.extend(jpeg);
+    if !valid_sensor {
+        let strip = bytes[10..next]
+            .chunks_exact_mut(12)
+            .find(|entry| entry[..2] == 273u16.to_le_bytes())
+            .unwrap();
+        strip[8..].copy_from_slice(&u32::MAX.to_le_bytes());
+    }
+    fs::write(path, bytes)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "需要安装 Microsoft Raw Image Extension"]
+fn equal_size_preview_and_damaged_sensor_are_distinguishable() -> Result<()> {
+    let _com = ComMta::initialize()?;
+    let root = test_root()?;
+    let budget = ImageBudget::default();
+    let pool = crate::image::memory::CpuMemory::new(budget.cpu_cache_bytes);
+    for valid in [true, false] {
+        let path = root.join(format!("raw-equal-{valid}-{}.dng", std::process::id()));
+        write_dual_dng(&path, 96, 64, valid)?;
+        let source = SourceIdentity::read(&path)?;
+        let preview = embedded(&source, budget, || true, &mut |len| {
+            crate::image::memory::allocate(len, pool.reserve(len as u64, false)?)
+        })?
+        .expect("应读到内嵌图");
+        assert_eq!((preview.width, preview.height), (64, 96));
+        let full = decode_wic(&path, &source, budget, |_, _| {}, || true);
+        if valid {
+            let full = full?;
+            assert_eq!((full.width, full.height), (64, 96));
+            assert_ne!(preview.pixels, full.pixels);
+        } else {
+            assert!(full.is_err(), "损坏的原始条不能充当显影结果");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "需要安装 Microsoft Raw Image Extension"]
+fn worker_publishes_embedded_jpeg_then_developed_sensor_pixels() -> Result<()> {
+    use crate::image::{
+        ImageContent,
+        worker::{ImageLoader, LoaderMessage},
+    };
+    use std::time::{Duration, Instant};
+    let _com = ComMta::initialize()?;
+    let root = test_root()?;
     let path = root.join(format!("raw-dual-{}.dng", std::process::id()));
-    fs::write(&path, bytes)?;
+    write_dual_dng(&path, 24, 16, true)?;
     let (shared, _wake) = crate::app::tests::test_shared()?;
     shared.set_image_generation(1);
     let loader = ImageLoader::start(ImageBudget::default(), shared)?;
