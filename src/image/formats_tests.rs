@@ -1365,3 +1365,57 @@ fn tga_rejects_truncation_bad_packets_and_oversized_dimensions() -> Result<()> {
     assert!(error.downcast_ref::<super::BudgetRejection>().is_some());
     Ok(())
 }
+
+#[test]
+fn svg_browses_and_rasterizes_exact_premultiplied_pixels() -> Result<()> {
+    let scratch = Scratch::new("svg")?;
+    let path = scratch.path("image.SVG");
+    fs::write(
+        &path,
+        br##"<svg xmlns="http://www.w3.org/2000/svg" width="3" height="2" viewBox="0 0 6 4">
+      <rect width="2" height="4" fill="#c86432"/>
+      <g opacity=".5"><rect x="2" width="2" height="4" fill="#2864c8"/></g>
+    </svg>"##,
+    )?;
+    let directory = super::navigation::ImageDirectory::scan(&scratch.0, &path)?;
+    let image = decode(&directory.files[directory.selected])?;
+    assert_eq!((image.width, image.height, image.stride), (3, 2, 12));
+    assert_eq!(
+        image.pixels,
+        [50, 100, 200, 255, 100, 50, 20, 128, 0, 0, 0, 0].repeat(2)
+    );
+    Ok(())
+}
+
+#[test]
+fn svg_rejects_external_content_and_excess_complexity() -> Result<()> {
+    let scratch = Scratch::new("svg-invalid")?;
+    let path = scratch.path("invalid.svg");
+    for invalid in [
+        "<svg",
+        "<svg width='1' height='1'><script>run()</script></svg>",
+        "<svg width='1' height='1' onload='run()'/>",
+        "<svg width='1' height='1'><image href='file:///missing.png'/></svg>",
+        "<svg width='1' height='1'><image href='data:image/png;base64,AAAA'/></svg>",
+        "<svg width='1' height='1'><rect width='1' height='1' fill='url(https://example.invalid/a)'/></svg>",
+        "<!DOCTYPE svg SYSTEM 'file:///missing.dtd'><svg width='1' height='1'/>",
+        "<?xml-stylesheet href='https://example.invalid/a'?><svg width='1' height='1'/>",
+        "<svg width='8192' height='2'/>",
+        "<svg width='4096' height='4096'/>",
+        "<svg width='1' height='1'><svg width='1' height='1'/></svg>",
+        "<svg width='1' height='1'><line x2='1' stroke-dasharray='.000001 .000001'/></svg>",
+        "<svg width='1' height='1'><g opacity='.5'><rect width='8192' height='8192'/></g></svg>",
+    ] {
+        fs::write(&path, invalid)?;
+        assert!(decode(&path).is_err(), "意外接受了 {invalid}");
+    }
+    for excess in [
+        format!("<svg>{}</svg>", "<g/>".repeat(2048)),
+        format!("<svg>{}{}</svg>", "<g>".repeat(20), "</g>".repeat(20)),
+        format!("<svg><!--{}--></svg>", " ".repeat(256 * 1024)),
+    ] {
+        fs::write(&path, excess)?;
+        assert!(decode(&path).is_err());
+    }
+    Ok(())
+}

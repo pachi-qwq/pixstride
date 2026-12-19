@@ -1,5 +1,6 @@
 //! 通过内置解码器读取静态图片，发布与 WIC 路径相同的预乘 BGRA8 像素。
 
+mod svg;
 mod tga;
 
 use std::fs::OpenOptions;
@@ -23,7 +24,8 @@ pub(super) fn decode(
         return Ok(None);
     };
     let is_tga = extension.eq_ignore_ascii_case("tga");
-    if !is_tga && !extension.eq_ignore_ascii_case("qoi") {
+    let is_svg = extension.eq_ignore_ascii_case("svg");
+    if !is_tga && !is_svg && !extension.eq_ignore_ascii_case("qoi") {
         return Ok(None);
     }
 
@@ -34,6 +36,9 @@ pub(super) fn decode(
     let mut reader = BufReader::new(file);
     if is_tga {
         return tga::decode(reader, identity, budget, is_current, allocate);
+    }
+    if is_svg {
+        return svg::decode(reader, identity, budget, is_current, allocate).map(Some);
     }
     if !reader.fill_buf()?.starts_with(b"qoif") {
         // 扩展名改过的 PNG、JPEG 等仍由 WIC 嗅探。
