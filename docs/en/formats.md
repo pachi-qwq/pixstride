@@ -1,6 +1,6 @@
 [English](formats.md) | [简体中文](../zh-CN/formats.md)
 
-<!-- doc-id: formats; revision: 10; status: active -->
+<!-- doc-id: formats; revision: 11; status: active -->
 
 # Supported formats
 
@@ -149,7 +149,20 @@ full-range samples and nclx 9/16/9, writing into the same 16-bit PQ buffer. AVIF
 SDR inputs stay outside this fallback. The fallback still requires the system codec to open and
 recognise the container; on systems where the WIC HDR10 copy succeeds, WIC keeps priority. When
 the fallback judges a stream inapplicable or invalid, the original WIC error and HRESULT remain
-the reported failure.
+the reported failure. On the measured machine this fallback passed its entry-level tests with
+`tests/fixtures/pq12.heic`; cancelled or changed sources publish no pixels, and display-side
+behaviour is still unverified.
+
+A separate high-precision subset covers Display P3 PQ HEIF images. It applies only when the
+WIC decoder does not offer HDR10, the primary frame arrives natively as 16-bit half-float RGB
+(`GUID_WICPixelFormat64bppRGBAHalf`), the encoding is 10 or 12 bits, and the primary image's
+nclx colour information is exactly Display P3 primaries with PQ transfer and BT.2020 matrix
+flags. WIC then delivers linear scRGB, which Pixstride converts to absolute luminance with an
+80-nit white point and then to BT.2020 PQ for the existing HDR pipeline. `tests/fixtures/heif-p3-pq.avif`
+and `tests/fixtures/heif-p3-pq.heic` were checked at the decoder entry on the measured machine
+only; these figures were not confirmed on a physical screen. HLG-tagged HEIF keeps the regular
+SDR path. The Display P3 and PQ/HLG `cICP` support described earlier applies to PNG and must not
+be read as covering HEIF.
 
 When Windows HDR is enabled and the swap chain supports scRGB, Pixstride uses floating-point
 output with the current display’s peak brightness and SDR white level. SDR displays use tone mapping.

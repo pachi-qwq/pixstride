@@ -1,6 +1,6 @@
 [English](../en/formats.md) | [简体中文](formats.md)
 
-<!-- doc-id: formats; revision: 10; status: active -->
+<!-- doc-id: formats; revision: 11; status: active -->
 
 # 支持的格式
 
@@ -124,7 +124,16 @@ cargo test --locked -- --ignored --exact image::formats_tests::release_avif_heic
 内置的有界回退：仅覆盖带直接图像项的单幅 `heix`/`hvc1`、单 IDR、12 位 4:2:0 全范围、
 nclx 9/16/9 的码流，结果写入同一块 16 位 PQ 缓冲。AVIF、10 位与 SDR 输入不在回退范围内。
 回退仍要求系统组件能打开并识别容器；在 WIC HDR10 拷贝成功的机器上，WIC 保持优先。回退
-判定码流不适用或无效时，仍按原始 WIC 错误与 HRESULT 报告失败。
+判定码流不适用或无效时，仍按原始 WIC 错误与 HRESULT 报告失败。在测量机上，该回退已用
+`tests/fixtures/pq12.heic` 通过入口级测试；取消或源文件变化都不发布像素，显示端行为仍未验证。
+
+另有一个高精度子集覆盖 Display P3 PQ 的 HEIF 图像。它只在以下条件同时成立时生效：WIC 未
+提供 HDR10；主图帧以原生 16 位半浮点 RGB（`GUID_WICPixelFormat64bppRGBAHalf`）交付；编码为
+10 或 12 位；主图的 nclx 色彩信息恰为 Display P3 原色、PQ 传输特性与 BT.2020 矩阵标记。
+此时 WIC 交付线性 scRGB，查看器以 80 nit 白点转为绝对亮度，再转入 BT.2020 PQ，交给现有
+HDR 管线。`tests/fixtures/heif-p3-pq.avif` 与 `tests/fixtures/heif-p3-pq.heic` 仅在测量机上
+做过解码入口检查，未在物理屏幕上确认过这些数值。带 HLG 标记的 HEIF 仍走普通 SDR 路径。
+上文关于 Display P3 与 PQ/HLG `cICP` 的支持针对 PNG，不能套用到 HEIF。
 
 Windows 开启 HDR 且交换链支持 scRGB 时使用浮点输出，按当前显示器的峰值亮度和 SDR 白点调整。
 SDR 显示器使用色调映射。动图和大图瓦片仍使用 8 位像素。

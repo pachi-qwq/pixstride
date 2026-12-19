@@ -95,7 +95,7 @@
       "id": "formats",
       "en": "docs/en/formats.md",
       "zh-CN": "docs/zh-CN/formats.md",
-      "revision": 10,
+      "revision": 11,
       "shared_literals": [
         "This product includes Gain Map technology under license by Adobe.",
         "GUID_WICPixelFormat32bppPBGRA",
