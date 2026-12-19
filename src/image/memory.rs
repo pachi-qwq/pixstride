@@ -128,6 +128,11 @@ impl Pixels {
     }
 }
 
+/// 1.0 验收补充用例：小额度池、分配失败回滚、并发不超卖与峰值水位。
+#[cfg(test)]
+#[path = "memory_supply_tests.rs"]
+mod supply_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
