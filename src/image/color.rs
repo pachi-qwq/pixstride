@@ -1,17 +1,21 @@
-//! 在解码线程内把 WIC 帧的嵌入式 ICC 转成 sRGB，随后才由格式转换器预乘 Alpha。
+//! 识别静态图的色彩空间。保留已知宽色域编码，其他 ICC 交给 WIC 转成 sRGB。
 
 use windows::Win32::Graphics::Imaging::{
-    GUID_WICPixelFormat32bppBGRA, IWICBitmapFrameDecode, IWICColorTransform, IWICImagingFactory,
-    WICColorContextProfile,
+    GUID_WICPixelFormat32bppBGRA, IWICBitmapFrameDecode, IWICColorContext, IWICColorTransform,
+    IWICImagingFactory, WICColorContextProfile,
 };
 
-/// 无配置、配置损坏或系统不支持该变换时沿用原像素。只取至多四个上下文，
+pub(super) struct Profile {
+    context: IWICColorContext,
+    len: u32,
+}
+
+/// 只取至多四个上下文，
 /// 不从文件指定的计数分配数组。EXIF 色彩空间标记本身不是 ICC。
-pub(super) fn to_srgb(
+pub(super) fn embedded_profile(
     factory: &IWICImagingFactory,
     frame: &IWICBitmapFrameDecode,
-    high: bool,
-) -> Option<IWICColorTransform> {
+) -> Option<Profile> {
     let mut count = 0;
     // SAFETY: frame 和 factory 同属当前 MTA，首次调用只写 count。
     unsafe { frame.GetColorContexts(&mut [], &mut count) }.ok()?;
@@ -38,6 +42,24 @@ pub(super) fn to_srgb(
             {
                 continue;
             }
+            return Some(Profile {
+                context: profile.clone(),
+                len: bytes,
+            });
+        }
+    }
+    None
+}
+
+impl Profile {
+    pub(super) fn to_srgb(
+        &self,
+        factory: &IWICImagingFactory,
+        frame: &IWICBitmapFrameDecode,
+        high: bool,
+    ) -> Option<IWICColorTransform> {
+        // SAFETY: 工厂、帧和色彩上下文同属解码线程，变换对象在复制结束前不会跨线程传递。
+        unsafe {
             let target = factory.CreateColorContext().ok()?;
             target.InitializeFromExifColorSpace(1).ok()?;
             let transform = factory.CreateColorTransformer().ok()?;
@@ -47,12 +69,111 @@ pub(super) fn to_srgb(
                 GUID_WICPixelFormat32bppBGRA
             };
             transform
-                .Initialize(frame, profile, &target, &output)
+                .Initialize(frame, &self.context, &target, &output)
                 .ok()?;
-            return Some(transform);
+            Some(transform)
         }
     }
-    None
+
+    pub(super) fn display_p3(&self) -> bool {
+        // 只识别小型矩阵配置。更大的配置以及查找表交给原有 WIC 变换。
+        if self.len > 64 * 1024 {
+            return false;
+        }
+        let mut buf = vec![0; self.len as usize];
+        let mut written = 0;
+        // SAFETY: buf 由上次查询的字节数分配，context 仍在原解码线程，WIC 只写切片内存。
+        if unsafe { self.context.GetProfileBytes(&mut buf, &mut written) }.is_err()
+            || written != self.len
+        {
+            return false;
+        }
+        matches_p3(&buf).unwrap_or(false)
+    }
+}
+
+// 限定 D50 下的三原色和 sRGB 传递函数。配置名称可由文件任意填写，不能用来判断色域。
+fn matches_p3(data: &[u8]) -> Option<bool> {
+    fn word(bytes: &[u8]) -> usize {
+        u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize
+    }
+    fn fixed(bytes: &[u8]) -> f32 {
+        i32::from_be_bytes(bytes[..4].try_into().unwrap()) as f32 / 65536.
+    }
+    if data.get(16..24)? != b"RGB XYZ " || data.get(36..40)? != b"acsp" || word(data) != data.len()
+    {
+        return Some(false);
+    }
+    let n = word(data.get(128..132)?);
+    if n > 128 {
+        return None;
+    }
+    let entries = data.get(132..132 + n * 12)?.chunks_exact(12);
+    if entries.clone().any(|t| matches!(&t[..3], b"A2B" | b"D2B")) {
+        return Some(false);
+    }
+    let tag = |name: &[u8; 4]| {
+        let t = entries.clone().find(|t| &t[..4] == name)?;
+        let offset = word(&t[4..]);
+        data.get(offset..offset.checked_add(word(&t[8..]))?)
+    };
+    for (name, expected) in [
+        (b"rXYZ", [0.515102, 0.241182, -0.001049]),
+        (b"gXYZ", [0.291965, 0.692236, 0.041882]),
+        (b"bXYZ", [0.157153, 0.066581, 0.784378]),
+    ] {
+        let xyz = tag(name)?;
+        if xyz.get(..4)? != b"XYZ "
+            || xyz
+                .get(8..20)?
+                .chunks_exact(4)
+                .zip(expected)
+                .any(|(v, x)| (fixed(v) - x).abs() > 0.0005)
+        {
+            return Some(false);
+        }
+    }
+    for name in [b"rTRC", b"gTRC", b"bTRC"] {
+        let curve = tag(name)?;
+        match curve.get(..4)? {
+            b"para" => {
+                let count = match curve.get(8..10)? {
+                    [0, 3] => 5,
+                    [0, 4] => 7,
+                    _ => return Some(false),
+                };
+                let expected = [2.4, 1. / 1.055, 0.055 / 1.055, 1. / 12.92, 0.04045, 0., 0.];
+                if curve
+                    .get(12..12 + count * 4)?
+                    .chunks_exact(4)
+                    .zip(expected)
+                    .any(|(v, x)| (fixed(v) - x).abs() > 0.0001)
+                {
+                    return Some(false);
+                }
+            }
+            b"curv" => {
+                let len = word(curve.get(8..12)?);
+                if !(64..=4096).contains(&len) {
+                    return Some(false);
+                }
+                for (i, pair) in curve.get(12..12 + len * 2)?.chunks_exact(2).enumerate() {
+                    let x = i as f32 / (len - 1) as f32;
+                    let expected = if x <= 0.04045 {
+                        x / 12.92
+                    } else {
+                        ((x + 0.055) / 1.055).powf(2.4)
+                    };
+                    let v = f32::from(u16::from_be_bytes([pair[0], pair[1]])) / 65535.;
+                    if (v - expected).abs() > 0.0001 {
+                        return Some(false);
+                    }
+                }
+            }
+            _ => return Some(false),
+        }
+    }
+    Some(true)
 }
 
 impl super::DecodedImage {
@@ -80,10 +201,10 @@ impl super::DecodedImage {
 
 /// WIC 不提供 cICP 的统一查询接口。在静态 PNG 中检查首个 IDAT 前的块头，
 /// 依长度跳过负载，不按块长度分配。超过上限时拒绝猜测传递函数。
-pub(super) fn png_format(
+pub(super) fn cicp_format(
     path: &std::path::Path,
     default: super::PixelFormat,
-) -> anyhow::Result<super::PixelFormat> {
+) -> anyhow::Result<Option<super::PixelFormat>> {
     use super::PixelFormat;
     use std::io::{Read, Seek, SeekFrom};
     let mut file = std::io::BufReader::with_capacity(1024, std::fs::File::open(path)?);
@@ -93,7 +214,7 @@ pub(super) fn png_format(
         file.read_exact(&mut header)?;
         let len = u32::from_be_bytes(header[..4].try_into().unwrap());
         match &header[4..] {
-            b"IDAT" | b"PLTE" => return Ok(default),
+            b"IDAT" | b"PLTE" => return Ok(None),
             b"cICP" => {
                 anyhow::ensure!(len == 4, "PNG cICP 长度错误");
                 let mut codes = [0; 4];
@@ -108,11 +229,12 @@ pub(super) fn png_format(
                     "PNG cICP 校验失败"
                 );
                 return match codes {
-                    [9, 16, 0, 1] => Ok(PixelFormat::Rgba16Pq2020),
-                    [9, 18, 0, 1] => Ok(PixelFormat::Rgba16Hlg2020),
-                    [12, 13, 0, 1] => Ok(PixelFormat::Rgba16DisplayP3),
+                    [1, 13, 0, 1] => Ok(Some(default)),
+                    [9, 16, 0, 1] => Ok(Some(PixelFormat::Rgba16Pq2020)),
+                    [9, 18, 0, 1] => Ok(Some(PixelFormat::Rgba16Hlg2020)),
+                    [12, 13, 0, 1] => Ok(Some(PixelFormat::Rgba16DisplayP3)),
                     [_, 16 | 18, _, _] => anyhow::bail!("不支持此 HDR PNG 的色域、传递函数或范围"),
-                    _ => Ok(default),
+                    _ => Ok(None),
                 };
             }
             _ => {

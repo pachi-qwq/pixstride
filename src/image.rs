@@ -799,7 +799,7 @@ pub(crate) fn decode_wic_reserved(
     } else {
         None
     };
-    let high = native_png.is_some_and(|native| {
+    let native_16 = native_png.is_some_and(|native| {
         [
             wic::GUID_WICPixelFormat48bppRGB,
             wic::GUID_WICPixelFormat64bppRGBA,
@@ -807,24 +807,44 @@ pub(crate) fn decode_wic_reserved(
         ]
         .contains(&native)
     });
-    let base_format = if high {
+    let base_format = if native_16 {
         PixelFormat::Rgba16Srgb
     } else {
         PixelFormat::Bgra8Premultiplied
     };
-    let format = if native_png.is_some() {
-        color::png_format(&identity.path, base_format)?
+    // 先按原始位深检查预算。普通 PNG 只有在识别出宽色域后才改按八字节检查。
+    let base_layout = checked_pixel_layout(
+        source_width,
+        source_height,
+        budget,
+        if native_16 { 8 } else { 4 },
+    )?;
+    let cicp = if native_png.is_some() {
+        color::cicp_format(&identity.path, base_format)?
     } else {
-        base_format
+        None
     };
-    let high = format != PixelFormat::Bgra8Premultiplied;
-    let (output, bytes) = if high {
-        (wic::GUID_WICPixelFormat64bppPRGBA, 8)
+    let profile = if animation_poster.is_none() && cicp.is_none() {
+        color::embedded_profile(&factory, &frame)
     } else {
+        None
+    };
+    let format = if native_png.is_some() && profile.as_ref().is_some_and(color::Profile::display_p3)
+    {
+        PixelFormat::Rgba16DisplayP3
+    } else {
+        cicp.unwrap_or(base_format)
+    };
+    let (output, bytes) = if format == PixelFormat::Bgra8Premultiplied {
         (GUID_WICPixelFormat32bppPBGRA, 4)
+    } else {
+        (wic::GUID_WICPixelFormat64bppPRGBA, 8)
     };
-    let (source_stride, buffer_len, _) =
-        checked_pixel_layout(source_width, source_height, budget, bytes)?;
+    let (source_stride, buffer_len, _) = if !native_16 && bytes == 8 {
+        checked_pixel_layout(source_width, source_height, budget, bytes)?
+    } else {
+        base_layout
+    };
     drop(source_budget_timer);
     let exif_timer = timer(Metric::WicExif);
     let orientation = if container == windows::Win32::Graphics::Imaging::GUID_ContainerFormatJpeg {
@@ -856,8 +876,10 @@ pub(crate) fn decode_wic_reserved(
     check_decode_current(&is_current)?;
 
     let conversion_timer = timer(Metric::PixelFormatConversion);
-    let converted = if animation_poster.is_none() && format == base_format {
-        color::to_srgb(&factory, &frame, high)
+    let converted = if format == base_format {
+        profile
+            .as_ref()
+            .and_then(|p| p.to_srgb(&factory, &frame, native_16))
     } else {
         None
     };

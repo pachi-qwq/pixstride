@@ -230,3 +230,101 @@ fn png16_without_alpha_keeps_low_bits() -> Result<()> {
     }
     Ok(())
 }
+
+// 用 D50 下的原色和参数曲线生成 Display P3 配置。配置描述故意沿用原名称，
+// 确认解码器依据原色与曲线识别色域，不依赖描述文本。
+fn p3_profile(srgb_curve: bool) -> Vec<u8> {
+    let mut p = linear_profile();
+    p[8..12].copy_from_slice(&[4, 0x30, 0, 0]);
+    for (i, xyz) in [
+        [0.515102, 0.241182, -0.001049],
+        [0.291965, 0.692236, 0.041882],
+        [0.157153, 0.066581, 0.784378],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let pos = 132 + (i + 1) * 12;
+        let off = u32::from_be_bytes(p[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        for (slot, value) in p[off + 8..off + 20].chunks_exact_mut(4).zip(xyz) {
+            slot.copy_from_slice(&((value * 65536_f64).round() as i32).to_be_bytes());
+        }
+    }
+    if srgb_curve {
+        let offset = p.len() as u32;
+        p.extend_from_slice(b"para\0\0\0\0\0\x03\0\0");
+        for v in [2.4, 1. / 1.055, 0.055 / 1.055, 1. / 12.92, 0.04045] {
+            p.extend_from_slice(&((v * 65536_f64).round() as i32).to_be_bytes());
+        }
+        for i in 4..7 {
+            let pos = 132 + i * 12;
+            p[pos + 4..pos + 8].copy_from_slice(&offset.to_be_bytes());
+            p[pos + 8..pos + 12].copy_from_slice(&32u32.to_be_bytes());
+        }
+    }
+    let size = p.len() as u32;
+    p[..4].copy_from_slice(&size.to_be_bytes());
+    p
+}
+
+#[test]
+fn p3_icc_preserves_native_samples_and_distinguishes_linear_trc() -> Result<()> {
+    let _com = ComMta::initialize()?;
+    let dir = Directory::new()?;
+    for srgb_curve in [true, false] {
+        let path = dir.0.join(format!("{srgb_curve}.png"));
+        write_16(&path, Some(p3_profile(srgb_curve)))?;
+        let image = decode(&path)?;
+        assert_eq!(
+            image.format == super::PixelFormat::Rgba16DisplayP3,
+            srgb_curve
+        );
+        if srgb_curve {
+            assert_eq!(&image.pixels[..4], &[0, 128, 0, 64]);
+            assert_eq!(&image.pixels[8..12], &[1, 128, 0, 64]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn p3_eight_bit_icc_and_cicp_promote_without_clipping() -> Result<()> {
+    let _com = ComMta::initialize()?;
+    let dir = Directory::new()?;
+    for icc in [true, false] {
+        let path = dir.0.join(format!("{icc}.png"));
+        let mut info = png::Info::with_size(1, 1);
+        info.color_type = png::ColorType::Rgb;
+        if icc {
+            info.icc_profile = Some(p3_profile(true).into());
+        }
+        let mut writer = png::Encoder::with_info(File::create(&path)?, info)?.write_header()?;
+        if !icc {
+            writer.write_chunk(png::chunk::cICP, &[12, 13, 0, 1])?;
+        }
+        writer.write_image_data(&[255, 128, 0])?;
+        writer.finish()?;
+        let image = decode(&path)?;
+        assert_eq!(image.format, super::PixelFormat::Rgba16DisplayP3);
+        assert_eq!(image.pixels, [255, 255, 128, 128, 0, 0, 255, 255]);
+    }
+    Ok(())
+}
+
+#[test]
+fn explicit_srgb_cicp_precedes_conflicting_p3_icc() -> Result<()> {
+    let _com = ComMta::initialize()?;
+    let dir = Directory::new()?;
+    let path = dir.0.join("priority.png");
+    let mut info = png::Info::with_size(1, 1);
+    info.color_type = png::ColorType::Rgb;
+    info.icc_profile = Some(p3_profile(true).into());
+    let mut writer = png::Encoder::with_info(File::create(&path)?, info)?.write_header()?;
+    writer.write_chunk(png::chunk::cICP, &[1, 13, 0, 1])?;
+    writer.write_image_data(&[255, 128, 0])?;
+    writer.finish()?;
+    let image = decode(&path)?;
+    assert_eq!(image.format, super::PixelFormat::Bgra8Premultiplied);
+    assert_eq!(image.pixels, [0, 128, 255, 255]);
+    Ok(())
+}
