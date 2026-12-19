@@ -546,7 +546,7 @@ pub(crate) const ASSOCIATION_EXTENSIONS: &[&str] = &[
 pub(crate) fn browsable_extensions() -> impl Iterator<Item = &'static str> {
     ASSOCIATION_EXTENSIONS
         .iter()
-        .chain(["avif", "heic", "heif", "qoi", "tga", "svg"].iter())
+        .chain(["avif", "heic", "heif", "qoi", "tga", "svg", "jxl"].iter())
         .chain(raw::EXTENSIONS.iter())
         .copied()
 }

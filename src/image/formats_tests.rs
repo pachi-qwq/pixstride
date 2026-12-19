@@ -1419,3 +1419,63 @@ fn svg_rejects_external_content_and_excess_complexity() -> Result<()> {
     }
     Ok(())
 }
+
+// 原创 3×2 RGBA 像素由 FFmpeg libjxl 以 distance=0 编码。保留原始码流供生产解码器读取。
+const JXL_RGBA: &[u8] = b"\xff\x0a\x08\x40\xb0\x12\x08\x00\x10\x00\xcc\x00\x4b\x12\xc5\x82\x85\x24\xd6\x50\x6f\x7a\x21\x40\x70\x55\xeb\x7b\x7f\x17\x10\x03\x60\x52\x9b\xcc\xc6\x5f\x38\x57\x63\xad\x5b\xa1\x1f\x3a\x82\xdc\x7f\x2a\x84\x57\x67\x04\xa0\xa0\x5e\x10\x6e\xab\xbd\x88\x00";
+
+#[test]
+fn jxl_browses_codestream_and_container_with_exact_pixels() -> Result<()> {
+    let scratch = Scratch::new("jxl")?;
+    let bare = scratch.path("1.jxl");
+    let boxed = scratch.path("2.JXL");
+    fs::write(&bare, JXL_RGBA)?;
+    let mut container = b"\0\0\0\x0cJXL \r\n\x87\n\0\0\0\x14ftypjxl \0\0\0\0jxl ".to_vec();
+    container.extend_from_slice(&(JXL_RGBA.len() as u32 + 8).to_be_bytes());
+    container.extend_from_slice(b"jxlc");
+    container.extend_from_slice(JXL_RGBA);
+    fs::write(&boxed, container)?;
+    let directory = super::navigation::ImageDirectory::scan(&scratch.0, &bare)?;
+    assert_eq!(directory.files, [bare, boxed]);
+    for path in directory.files {
+        let image = decode(&path)?;
+        assert_eq!((image.width, image.height, image.stride), (3, 2, 12));
+        assert_eq!(
+            image.pixels,
+            [
+                19, 46, 101, 128, 0, 0, 0, 0, 231, 122, 18, 255, 50, 14, 2, 64, 1, 10, 215, 224,
+                63, 131, 101, 255,
+            ]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn jxl_rejects_truncated_corrupt_and_oversized_data() -> Result<()> {
+    let scratch = Scratch::new("jxl-invalid")?;
+    let path = scratch.path("invalid.jxl");
+    for end in 0..JXL_RGBA.len() {
+        fs::write(&path, &JXL_RGBA[..end])?;
+        assert!(decode(&path).is_err(), "意外接受了 {end} 字节的 JPEG XL");
+    }
+    fs::write(&path, b"\0\0\0\x0cJXL \r\n\x87\ninvalid")?;
+    assert!(decode(&path).is_err());
+
+    // 同一编码器生成的 32768×1 灰度图像头足以触发尺寸校验。
+    fs::write(&path, b"\xff\x0a\x00\x00\xff\xff\x00\x41\x71\x23\x08\x02\x01\x00\x1c\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x1c\xc0\x01\x1c\xc0\x01\x1c\xc0\x01\x1c\xc0\x01\x1c\xc0\x01\x1c\xc0\x01\x1c\xc0\x01\x1c\xc0")?;
+    let identity = super::SourceIdentity::read(&path)?;
+    let error = super::decode_wic_reserved(
+        &path,
+        &identity,
+        super::ImageBudget::default(),
+        |_, _| {},
+        || true,
+        &mut |_| panic!("JPEG XL 尺寸检查必须在像素分配前运行"),
+    )
+    .expect_err("JPEG XL 超限尺寸");
+    assert!(matches!(
+        error.downcast_ref::<super::BudgetRejection>(),
+        Some(super::BudgetRejection::Dimension { .. })
+    ));
+    Ok(())
+}
