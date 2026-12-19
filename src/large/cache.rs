@@ -2995,6 +2995,25 @@ mod tests {
     /// 原生 EXIF 方向随金字塔一起落盘、一起读回：冷构建 → 校验头字段 → 暖命中仍带同一方向 →
     /// 瓦片像素仍等于按定义式映射后的静态整帧。
     #[test]
+    fn tiff_rebuilds_legacy_upright_index_and_reopens_corrected_tiles() -> Result<()> {
+        let root = root("tiff-index");
+        let path = root.join("rotated.tif");
+        crate::image::formats_tests::write_oriented_tiff(&path, &[(43, 29)], true, 6)?;
+        let open = || build_or_open(&path, &root.join("tiles"), CacheBudget::default(), || true);
+        let (cache, _) = open()?;
+        let index = cache.directory.join("index.bin");
+        drop(cache);
+        rewrite_orientation(&index, 1)?;
+        for hit in [false, true] {
+            let (cache, report) = open()?;
+            assert_eq!(report.cache_hit, hit);
+            assert_eq!(cache.plan.size.exif_orientation(), 6);
+        }
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
     fn pyramid_index_round_trips_the_native_orientation() -> Result<()> {
         let root = root("oriented-index");
         let image = root.join("exif6.jpg");

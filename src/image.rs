@@ -17,6 +17,7 @@ pub(crate) mod navigation;
 pub(crate) mod orientation_tests;
 #[cfg(test)]
 mod recycle_share_tests;
+pub(crate) mod tiff;
 pub(crate) mod worker;
 
 use std::{
@@ -743,6 +744,8 @@ pub(crate) fn decode_wic_reserved(
     let exif_timer = timer(Metric::WicExif);
     let orientation = if container == windows::Win32::Graphics::Imaging::GUID_ContainerFormatJpeg {
         parse_jpeg_exif_orientation(&identity.path)
+    } else if container == windows::Win32::Graphics::Imaging::GUID_ContainerFormatTiff {
+        tiff::Directory::read(&mut fs::File::open(&identity.path)?)?.orientation()
     } else {
         1
     };

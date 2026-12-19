@@ -6,7 +6,7 @@
 //! `height` 行。容器一律由魔术字节判定，不看扩展名。
 //!
 //! EXIF 方向属于几何而不属于像素：`StreamSize` 携带源图原生方向（JPEG 读 APP1 标签 274，
-//! TIFF/PNG 给确定值 1），而行来源永远按解码序交付。把方向烘焙进像素需要同时持有整幅帧
+//! TIFF 读目录标签 274，PNG 取 1），而行来源永远按解码序交付。把方向烘焙进像素需要同时持有整幅帧
 //! （镜像/180° 要倒带序，5..8 还要换轴），那正是这条路径要避免的事；方向由视图层的
 //! `destination` 与 `swap_uv` 复合，静态路径才走 `apply_orientation_bgra` 那一步。
 
@@ -34,9 +34,6 @@ const PNG_READ_BUFFER_BYTES: usize = 512 * 1024;
 /// JPEG 段表只在文件头部有限范围内游走：EXIF/ICC/XMP 再加若干量化表也远小于此，超过仍找不到
 /// SOF 就当损坏拒绝，绝不为"也许在后面"把整段熵编码数据读进内存。
 const JPEG_HEAD_SCAN_BYTES: u64 = 128 * 1024;
-/// TIFF IFD0 条目数上限：合法首页目录只有几十个标签，超出即视为被篡改成 DoS 载荷。
-const TIFF_MAX_IFD_ENTRIES: u64 = 512;
-
 /// 行来源的容器种类；决定几何解析方式与解码线程形态。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Container {
@@ -194,16 +191,6 @@ fn read_exact_at(file: &mut File, at: u64, buf: &mut [u8]) -> Result<()> {
     file.seek(SeekFrom::Start(at))?;
     file.read_exact(buf)?;
     Ok(())
-}
-
-/// 按 TIFF 的字节序读取一个无符号整数；长度只接受 2 或 4 字节。
-fn tiff_uint(bytes: &[u8], little: bool) -> u64 {
-    match (bytes.len(), little) {
-        (2, true) => u16::from_le_bytes(bytes.try_into().unwrap()) as u64,
-        (2, false) => u16::from_be_bytes(bytes.try_into().unwrap()) as u64,
-        (4, true) => u32::from_le_bytes(bytes.try_into().unwrap()) as u64,
-        _ => u32::from_be_bytes(bytes.try_into().unwrap()) as u64,
-    }
 }
 
 /// 只读魔术字节判定容器，不看扩展名：`.png` 改名的 JPEG 与扩展名正确的 TIFF 都出现过，
@@ -369,97 +356,14 @@ fn inspect_jpeg(path: &Path, file: &mut File, length: u64) -> Result<StreamSize>
     bail!("JPEG 头部 {} 字节内找不到 SOF 段", head_len)
 }
 
-/// 从 TIFF 版本 42 的 IFD0 取首页几何，并在分配前拒绝本路径不接的子格式。
-///
-/// 只信 Classic TIFF（版本号 42）；BigTIFF 已在 `container_of` 里拒绝。偏移一律对文件长度做
-/// 边界检查，越界即判定头部非法，避免把被篡改的目录当成真数据继续 seek。
-fn inspect_tiff(file: &mut File, length: u64) -> Result<StreamSize> {
-    let mut head = [0u8; 8];
-    read_exact_at(file, 0, &mut head)?;
-    let little = head[..2] == *b"II";
-    ensure!(
-        little || head[..2] == *b"MM",
-        "TIFF 字节序标记非法：{}{}",
-        head[0] as char,
-        head[1] as char
-    );
-    let uint = |bytes: &[u8]| tiff_uint(bytes, little);
-    let ifd_at = uint(&head[4..8]);
-    ensure!(ifd_at <= length, "TIFF IFD 偏移超出文件长度");
-    let mut count = [0u8; 2];
-    read_exact_at(file, ifd_at, &mut count)?;
-    let entries = uint(&count);
-    ensure!(
-        entries <= TIFF_MAX_IFD_ENTRIES,
-        "TIFF IFD 条目数 {entries} 超过上限"
-    );
-    let table = ifd_at + 2;
-    ensure!(
-        table + entries * 12 <= length,
-        "TIFF IFD 条目表超出文件长度"
-    );
-
-    // 只取首页几何与子格式判定要用的标签：256 宽、257 高、258 位深、262 色彩解释、277 分量数。
-    let mut width = None;
-    let mut height = None;
-    let mut bits = None;
-    let mut photometric = None;
-    let mut samples = None;
-    for index in 0..entries {
-        let mut entry = [0u8; 12];
-        read_exact_at(file, table + index * 12, &mut entry)?;
-        let tag = uint(&entry[..2]) as u16;
-        if !matches!(tag, 256 | 257 | 258 | 262 | 277) {
-            continue;
-        }
-        let field_type = uint(&entry[2..4]) as u16;
-        let repeat = uint(&entry[4..8]) as u32;
-        let step: u64 = match field_type {
-            1 | 2 | 6 | 7 => 1,
-            3 | 8 => 2,
-            4 | 9 | 11 => 4,
-            other => bail!("TIFF 标签 {tag} 的类型 {other} 不受支持"),
-        };
-        let total = u64::from(repeat)
-            .checked_mul(step)
-            .with_context(|| format!("TIFF 标签 {tag} 的数据长度溢出"))?;
-        let mut value = |offset: u64, slots: usize, step: usize| -> Result<u64> {
-            // 同一标签的多个值（BitsPerSample 是 3 或 4 个 SHORT）必须一致，否则行布局算不出来；
-            // 这里读回全部槽位逐个比较，而不是只看第一个，避免 8,8,16 这类混排被悄悄放过。
-            let mut buffer = vec![0u8; slots * step];
-            read_exact_at(file, offset, &mut buffer)?;
-            let mut first = None;
-            for slot in 0..slots {
-                let value = uint(&buffer[slot * step..(slot + 1) * step]);
-                match first {
-                    None => first = Some(value),
-                    Some(expected) => ensure!(
-                        value == expected,
-                        "TIFF 标签 {tag} 的分量取值不一致（{expected} 与 {value}）"
-                    ),
-                }
-            }
-            Ok(first.unwrap_or(0))
-        };
-        let step = step as usize;
-        let resolved = if total <= 4 {
-            uint(&entry[8..12])
-        } else {
-            let offset = uint(&entry[8..12]);
-            ensure!(
-                offset.checked_add(total).is_some_and(|end| end <= length),
-                "TIFF 标签 {tag} 的外部数据超出文件长度"
-            );
-            value(offset, repeat as usize, step)?
-        };
-        match tag {
-            256 => width = Some(resolved as u32),
-            257 => height = Some(resolved as u32),
-            258 => bits = Some(resolved as u32),
-            262 => photometric = Some(resolved as u32),
-            _ => samples = Some(resolved as u32),
-        }
-    }
+/// 在分配瓦片前检查 TIFF 的尺寸、位深和分量数。
+fn inspect_tiff(file: &mut File) -> Result<StreamSize> {
+    let dir = crate::image::tiff::Directory::read(file)?;
+    let width = dir.uniform(file, 256)?;
+    let height = dir.uniform(file, 257)?;
+    let bits = dir.uniform(file, 258)?;
+    let photometric = dir.uniform(file, 262)?;
+    let samples = dir.uniform(file, 277)?;
     let width = width.context("TIFF IFD 缺少 ImageWidth 标签")?;
     let height = height.context("TIFF IFD 缺少 ImageLength 标签")?;
     let bits = bits.context("TIFF IFD 缺少 BitsPerSample 标签")?;
@@ -478,10 +382,7 @@ fn inspect_tiff(file: &mut File, length: u64) -> Result<StreamSize> {
         bits == 8 || bits == 16,
         "超大 TIFF 路径暂不支持 {bits}-bit 位深，请另存为 8-bit 或 16-bit RGB TIFF"
     );
-    // TIFF 的 Orientation 是标签 274，本函数只读 256/257/258/262/277，所以这里给**确定值 1**，
-    // 不是"未知"：静态路径同样只按 JPEG 容器查 EXIF（`src/image.rs` 的 `decode_wic`），两条路径
-    // 对同一份 TIFF 得到同一个方向，才不会出现"换个入口打开就歪 90°"。
-    Ok(StreamSize::new(width, height))
+    StreamSize::oriented(width, height, dir.orientation())
 }
 
 /// 容器 + 几何一次读齐；`inspect` 与 `scan` 共用，避免为同一文件重复开两次头。
@@ -492,7 +393,7 @@ fn inspect_container(path: &Path) -> Result<(Container, StreamSize)> {
     let size = match container {
         Container::Png => inspect_png(&mut file)?,
         Container::Jpeg => inspect_jpeg(path, &mut file, length)?,
-        Container::Tiff => inspect_tiff(&mut file, length)?,
+        Container::Tiff => inspect_tiff(&mut file)?,
     };
     layout(size, StreamBudget::default(), container.label())?;
     Ok((container, size))
@@ -1658,6 +1559,22 @@ pub(crate) mod tests {
             StreamBudget::default().row_bytes,
             full,
         );
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn tiff_orientation_matches_static_pixels_for_all_eight_codes() -> Result<()> {
+        let root = root("tiff-orientation");
+        for code in 1..=8 {
+            let path = root.join(format!("{code}.tif"));
+            crate::image::formats_tests::write_oriented_tiff(&path, &[(37, 21)], true, code)?;
+            assert_eq!(inspect(&path)?.exif_orientation(), code);
+            assert_eq!(
+                assert_matches_full_decode(&path, StreamBudget::default(), Container::Tiff)?,
+                0
+            );
+        }
         std::fs::remove_dir_all(root)?;
         Ok(())
     }

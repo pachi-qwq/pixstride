@@ -107,8 +107,16 @@ fn tiff_pixel(x: u32, y: u32, seed: u32) -> [u8; 3] {
 /// `write_pixels` 为 false 时只写头部与 IFD、不落像素，用来构造"声明尺寸超限"这一类
 /// 必须在分配前被预算挡住的用例——否则会先把上 GB 数据写进磁盘，测试自己就成了压力源。
 fn write_tiff(path: &Path, sizes: &[(u32, u32)], write_pixels: bool) -> Result<()> {
-    // 每页布局：[IFD(2 + 12*10 + 4) + BitsPerSample 数组 6 B + 像素]。
-    const IFD_BYTES: u32 = 2 + 12 * 10 + 4;
+    write_oriented_tiff(path, sizes, write_pixels, 1)
+}
+
+pub(crate) fn write_oriented_tiff(
+    path: &Path,
+    sizes: &[(u32, u32)],
+    write_pixels: bool,
+    code: u16,
+) -> Result<()> {
+    const IFD_BYTES: u32 = 2 + 12 * 11 + 4;
     let mut file = fs::File::create(path)?;
     file.write_all(b"II")?;
     file.write_all(&tiff_short(42))?;
@@ -126,19 +134,20 @@ fn write_tiff(path: &Path, sizes: &[(u32, u32)], write_pixels: bool) -> Result<(
             0
         };
 
-        file.write_all(&tiff_short(10))?;
+        file.write_all(&tiff_short(11))?;
         // 标签必须按编号升序，这是 TIFF 规范的要求；StripOffsets 是 273，284 是 PlanarConfiguration。
-        let entries: [(u16, u16, u32, u32); 10] = [
+        let entries: [(u16, u16, u32, u32); 11] = [
             (256, 4, 1, *width),     // ImageWidth
             (257, 4, 1, *height),    // ImageLength
             (258, 3, 3, samples_at), // BitsPerSample，3 个 SHORT 放在外部
             (259, 3, 1, 1),          // Compression = 无压缩
             (262, 3, 1, 2),          // PhotometricInterpretation = RGB
             (273, 4, 1, data_at),    // StripOffsets
-            (277, 3, 1, 3),          // SamplesPerPixel
-            (278, 4, 1, *height),    // RowsPerStrip
-            (279, 4, 1, data_len),   // StripByteCounts
-            (284, 3, 1, 1),          // PlanarConfiguration = 交叠
+            (274, 3, 1, u32::from(code)),
+            (277, 3, 1, 3),        // SamplesPerPixel
+            (278, 4, 1, *height),  // RowsPerStrip
+            (279, 4, 1, data_len), // StripByteCounts
+            (284, 3, 1, 1),        // PlanarConfiguration = 交叠
         ];
         for (tag, field_type, count, value) in entries {
             file.write_all(&tiff_short(tag))?;
