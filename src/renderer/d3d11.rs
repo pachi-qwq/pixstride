@@ -104,7 +104,7 @@ const CHECKER_PIXEL_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ch
 struct QuadConstants {
     destination: [f32; 4],
     tile_uv: [f32; 4],
-    /// 对应 HLSL `uint4 flags`：依次为交换轴、输入色彩空间、scRGB 输出和保留位。
+    /// 对应 HLSL `uint4 flags`：依次为交换轴、输入色彩空间、SDR 白点倍率和峰值亮度的浮点位模式。
     swap_uv: [u32; 4],
 }
 const _: () = assert!(std::mem::size_of::<QuadConstants>() == 48);
@@ -755,7 +755,7 @@ impl Renderer {
         self.device = device;
         self.context = context;
         self.swap_chain = Some(swap_chain);
-        self.output = Default::default();
+        self.output.reset_device();
         self.frame_latency_handle = Some(frame_latency_handle);
         self.swap_chain_flags = swap_chain_flags;
         self.tearing_supported = tearing_supported;
@@ -1385,7 +1385,7 @@ impl Renderer {
             if self.uploaded_checker_cell_px.get() != cell_px {
                 let params = CheckerParams {
                     cell_px: cell_px as f32,
-                    scrgb: if self.output.active { 1.0 } else { 0.0 },
+                    scrgb: self.output.levels().white_scale,
                     _pad: [0.0; 2],
                 };
                 self.context.UpdateSubresource(
@@ -1475,7 +1475,7 @@ impl Renderer {
             swap_uv: color_flags(
                 snapshot.orientation.swaps_axes(),
                 format,
-                self.output.active,
+                self.output.levels(),
             ),
         };
         // SAFETY: Renderer 持有所有绑定的 COM 接口；SRV/Sampler 切片覆盖调用期间。
@@ -1571,7 +1571,7 @@ impl Renderer {
         if self.output.needs_resize(
             high_visible,
             high_visible && shared.take_output_change(),
-            || color_output::hdr_enabled(self.hwnd),
+            || color_output::display_levels(self.hwnd),
         ) {
             self.resize_resources(snapshot.width, snapshot.height, false, shared)?;
         }
@@ -2076,7 +2076,7 @@ impl Drop for Renderer {
     }
 }
 
-fn color_flags(swap: bool, format: PixelFormat, scrgb: bool) -> [u32; 4] {
+fn color_flags(swap: bool, format: PixelFormat, levels: color_output::Levels) -> [u32; 4] {
     [
         swap as u32,
         match format {
@@ -2085,8 +2085,8 @@ fn color_flags(swap: bool, format: PixelFormat, scrgb: bool) -> [u32; 4] {
             PixelFormat::Rgba16Hlg2020 => 2,
             PixelFormat::Rgba16DisplayP3 => 3,
         },
-        scrgb as u32,
-        0,
+        levels.white_scale.to_bits(),
+        levels.peak.to_bits(),
     ]
 }
 

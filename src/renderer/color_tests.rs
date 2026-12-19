@@ -25,6 +25,24 @@ fn ramp(codes: Option<[u8; 4]>, samples: &[[u16; 4]]) -> Result<DecodedImage> {
 }
 
 fn readback(image: &DecodedImage, format: DXGI_FORMAT) -> Result<Vec<u8>> {
+    let peak = if image.format == PixelFormat::Rgba16Pq2020 {
+        10000.
+    } else {
+        1000.
+    };
+    let levels = if format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+        color_output::Levels::hdr(peak, None)
+    } else {
+        Default::default()
+    };
+    readback_levels(image, format, levels)
+}
+
+fn readback_levels(
+    image: &DecodedImage,
+    format: DXGI_FORMAT,
+    levels: color_output::Levels,
+) -> Result<Vec<u8>> {
     let (device, _, ctx, driver) = create_device()?;
     let srv = upload_static_texture(&device, image)?;
     let sampler = create_point_sampler(&device)?;
@@ -49,11 +67,7 @@ fn readback(image: &DecodedImage, format: DXGI_FORMAT) -> Result<Vec<u8>> {
     let constants = QuadConstants {
         destination: [-1., 1., 1., -1.],
         tile_uv: [0., 0., 1., 1.],
-        swap_uv: color_flags(
-            false,
-            image.format,
-            format == DXGI_FORMAT_R16G16B16A16_FLOAT,
-        ),
+        swap_uv: color_flags(false, image.format, levels),
     };
     let buffer = D3D11_BUFFER_DESC {
         ByteWidth: std::mem::size_of::<QuadConstants>() as u32,
@@ -189,11 +203,7 @@ fn srgb_on_linear_target_decodes_gamma_before_premultiplication() -> Result<()> 
     Ok(())
 }
 
-/// 合成交换链不连接 HWND 或桌面，不调用 Present。这里只验证 DXGI 接受
-/// 格式和色彩空间的实际切换，不能证明某台显示器已开启 HDR。
-#[test]
-#[ignore = "需支持 DXGI 合成交换链与 scRGB 的设备，无窗口"]
-fn composition_chain_switches_fp16_and_restores_sdr() -> Result<()> {
+fn composition_chain() -> Result<(IDXGISwapChain2, D3D_DRIVER_TYPE)> {
     use windows::Win32::Graphics::Dxgi::{
         DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice,
     };
@@ -221,13 +231,22 @@ fn composition_chain_switches_fp16_and_restores_sdr() -> Result<()> {
             .CreateSwapChainForComposition(&device, &desc, None)?
             .cast()?
     };
+    Ok((chain, driver))
+}
+
+/// 合成交换链不连接 HWND 或桌面，不调用 Present。这里只验证 DXGI 接受
+/// 格式和色彩空间的实际切换，不能证明某台显示器已开启 HDR。
+#[test]
+#[ignore = "需支持 DXGI 合成交换链与 scRGB 的设备，无窗口"]
+fn composition_chain_switches_fp16_and_restores_sdr() -> Result<()> {
+    let (chain, driver) = composition_chain()?;
     let mut output = color_output::Output::default();
     for (high, size, fmt) in [
         (true, 32, DXGI_FORMAT_R16G16B16A16_FLOAT),
         (true, 48, DXGI_FORMAT_R16G16B16A16_FLOAT),
         (false, 16, DXGI_FORMAT_R8G8B8A8_UNORM),
     ] {
-        output.needs_resize(high, true, || true);
+        output.needs_resize(high, true, || color_output::Levels::hdr(1000., None));
         output.resize(&chain, size, size, DXGI_SWAP_CHAIN_FLAG(0))?;
         // SAFETY: 交换链仍在本线程，描述按值返回，没有保留任何后缓冲引用。
         let actual = unsafe { chain.GetDesc1() }?;
@@ -316,5 +335,78 @@ fn display_p3_keeps_negative_green_and_red_above_white() -> Result<()> {
     {
         assert!(v.abs_diff(expected) <= 1, "{sdr:?}");
     }
+    Ok(())
+}
+
+#[test]
+fn peak_and_windows_sdr_white_affect_different_signals() -> Result<()> {
+    use color_output::Levels;
+    let _com = ComMta::initialize()?;
+    let fp = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    let levels = Levels::hdr(600., Some(2500));
+    assert_eq!(Levels::hdr(f32::NAN, Some(0)), Levels::hdr(1000., None));
+    assert_eq!(Levels::hdr(400., Some(6000)).white_scale, 5.);
+    let g = |x| [x, x, x, 65535];
+    for tag in [None, Some([12, 13, 0, 1])] {
+        let white = ramp(tag, &[g(65535)])?;
+        let data = readback_levels(&white, fp, levels)?;
+        assert!((half(&data, 0) - 2.5).abs() < 0.003);
+    }
+    let pq = ramp(Some([9, 16, 0, 1]), &[g(33297), g(49271), g(65535)])?;
+    let data = readback_levels(&pq, fp, levels)?;
+    let nits = [0, 4, 8].map(|i| 80. * half(&data, i));
+    println!("PQ peak=600 white=200 measured={nits:?}");
+    assert!((nits[0] - 100.).abs() < 0.3);
+    assert!((nits[1] - 567.86).abs() < 1.);
+    assert!(nits[2] > 597. && nits[2] <= 600.);
+    let hlg = ramp(Some([9, 18, 0, 1]), &[g(49151), g(65535)])?;
+    let data = readback_levels(&hlg, fp, levels)?;
+    let nits = [0, 4].map(|i| 80. * half(&data, i));
+    println!("HLG peak=600 white=200 measured={nits:?}");
+    assert!((nits[0] - 138.).abs() < 1.);
+    assert!((nits[1] - 600.).abs() < 1.);
+    Ok(())
+}
+
+#[test]
+#[ignore = "创建两个无窗口合成交换链，要求 scRGB 呈现支持"]
+fn new_device_renegotiates_with_fresh_levels_without_move_event() -> Result<()> {
+    use color_output::{Levels, Output};
+    let mut output = Output::default();
+    let mut queries = 0;
+    for levels in [
+        Levels::hdr(1000., Some(1000)),
+        Levels::hdr(600., Some(2500)),
+        Levels::default(),
+    ] {
+        let (chain, driver) = composition_chain()?;
+        // 和设备恢复入口调用相同的重置函数。这里没有 WM_MOVE 或 WM_DISPLAYCHANGE。
+        output.reset_device();
+        let resize = output.needs_resize(true, false, || {
+            queries += 1;
+            levels
+        });
+        if resize {
+            output.resize(&chain, 32, 32, DXGI_SWAP_CHAIN_FLAG(0))?;
+        }
+        // SAFETY: 本轮设备和交换链仍存活，GetDesc1 不保留后缓冲引用。
+        let desc = unsafe { chain.GetDesc1() }?;
+        println!(
+            "device={queries} {} {:?} {:?}",
+            driver_type_name(driver),
+            desc.Format,
+            output.levels()
+        );
+        assert_eq!(output.levels(), levels);
+        assert_eq!(
+            desc.Format,
+            if levels.peak > 0. {
+                DXGI_FORMAT_R16G16B16A16_FLOAT
+            } else {
+                DXGI_FORMAT_R8G8B8A8_UNORM
+            }
+        );
+    }
+    assert_eq!(queries, 3);
     Ok(())
 }

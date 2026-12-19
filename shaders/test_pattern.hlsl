@@ -69,12 +69,13 @@ float3 encode_sdr(float3 rgb)
 }
 
 // BT.2100 HLG 逆 OETF 将信号还原为场景光，OOTF 再按场景亮度给出显示光。
-float3 hlg_nits(float3 code)
+float3 hlg_nits(float3 code, float peak)
 {
     float3 scene = code <= 0.5 ? code * code / 3.0 :
         (exp((code - 0.55991073) / 0.17883277) + 0.28466892) / 12.0;
     float y = dot(scene, float3(0.2627, 0.6780, 0.0593));
-    return scene * (1000.0 * pow(y, 0.2));
+    float gamma = max(1.0, 1.2 + 0.42 * log10(peak / 1000.0));
+    return scene * (peak * pow(max(y, 1e-10), gamma - 1.0));
 }
 
 float4 PSMain(VertexOutput input) : SV_Target
@@ -84,25 +85,38 @@ float4 PSMain(VertexOutput input) : SV_Target
     if ((flags.y | flags.z) == 0 || pixel.a == 0.0)
         return pixel;
     float3 code = saturate(pixel.rgb / pixel.a);
+    float white = asfloat(flags.z);
+    float peak = flags.z != 0 ? asfloat(flags.w) : 1000.0;
     if (flags.y == 0)
-        return float4(srgb_to_linear(code) * pixel.a, pixel.a);
+        return float4(srgb_to_linear(code) * (white * pixel.a), pixel.a);
     if (flags.y == 3)
     {
         float3 p3 = mul(float3x3(
             1.224940, -0.224940, 0.0,
             -0.042057, 1.042057, 0.0,
             -0.019638, -0.078636, 1.098274), srgb_to_linear(code));
-        return float4((flags.z != 0 ? p3 : encode_sdr(p3)) * pixel.a, pixel.a);
+        return float4((flags.z != 0 ? p3 * white : encode_sdr(p3)) * pixel.a, pixel.a);
     }
-    float3 nits = flags.y == 2 ? hlg_nits(code) : pq_nits(code);
+    float3 nits = flags.y == 2 ? hlg_nits(code, peak) : pq_nits(code);
     float3 rgb = mul(float3x3(
         1.660491, -0.587641, -0.072850,
         -0.124550, 1.132900, -0.008349,
         -0.018151, -0.100579, 1.118730), nits);
     // scRGB 允许负分量和超过参考白的高光，不能在此钳位。
-    if (flags.z != 0)
-        return float4(rgb * (pixel.a / 80.0), pixel.a);
     float luminance = dot(nits, float3(0.2627, 0.6780, 0.0593));
+    if (flags.z != 0)
+    {
+        // PQ 保留绝对亮度至峰值的 75%，在其上平滑压缩到目标峰值。
+        // HLG 的显示光已按目标峰值计算，无需再次压缩。
+        float knee = peak * 0.75;
+        if (flags.y == 1 && peak < 10000.0 && luminance > knee)
+        {
+            float range = peak - knee;
+            float excess = luminance - knee;
+            rgb *= (knee + range * excess / (range + excess)) / luminance;
+        }
+        return float4(rgb * (pixel.a / 80.0), pixel.a);
+    }
     float3 encoded = encode_sdr(rgb / (100.0 + luminance));
     return float4(encoded * pixel.a, pixel.a);
 }
@@ -193,6 +207,6 @@ float4 PSChecker(CheckerInput input) : SV_Target
     // 两轴格号相加后取模 2：负余数与 0 同样判为亮格，公式不依赖坐标符号。
     float phase = fmod(floor(input.position.x / cell) + floor(input.position.y / cell), 2.0);
     float level = phase != 0.0 ? CHECKER_LIGHT_LEVEL : CHECKER_DARK_LEVEL;
-    if (checker_scrgb != 0.0) level = srgb_to_linear(level.xxx).x;
+    if (checker_scrgb != 0.0) level = srgb_to_linear(level.xxx).x * checker_scrgb;
     return float4(level, level, level, 1.0);
 }
