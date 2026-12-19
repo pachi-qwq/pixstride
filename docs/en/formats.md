@@ -1,6 +1,6 @@
 [English](formats.md) | [简体中文](../zh-CN/formats.md)
 
-<!-- doc-id: formats; revision: 7; status: active -->
+<!-- doc-id: formats; revision: 8; status: active -->
 
 # Supported formats
 
@@ -128,6 +128,12 @@ premultiplying alpha. Missing, invalid or unsupported profiles leave the decoder
 Regular-size 16-bit still PNGs retain high-precision samples. PNG files tagged with full-range
 RGB `cICP` can use Display P3 or BT.2100 PQ and HLG. Supported matrix-based Display P3 ICC
 profiles on PNGs also preserve wide gamut.
+
+A regular-size Google Ultra HDR 1.0 JPEG can contain an SDR base image and a gain map.
+Pixstride reads the XMP directory in the first 64 KiB and reconstructs BT.2020 PQ using the
+base image’s orientation and colour profile. Gain maps are limited to 16 MiB compressed and
+32 MiB decoded. An unsupported directory, damaged gain map or insufficient memory leaves the
+SDR base image visible.
 
 When the installed HEIF decoder offers native HDR10, Pixstride checks the encoding depth and
 colour tags of the primary AVIF or HEIC image. Supported BT.2020 PQ inputs have 10 or 12 bits.

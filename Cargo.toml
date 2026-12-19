@@ -2,9 +2,7 @@
 name = "pixstride"
 version = "0.4.1"
 edition = "2024"
-# 下限由 JPEG XL 依赖链定死：jxl-bitstream 1.1.0 用了 let-chains（Rust 1.88 才稳定），
-# 而它自己没声明 rust-version，所以 1.85 下只会以 E0658 的形式在依赖内部爆掉。
-# 这里显式抬到 1.88，让 cargo 在建图阶段就给出可读的版本不符提示。
+# jxl-bitstream 1.1.0 使用 let 链，编译需要 Rust 1.88 或更高版本。
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 build = "build.rs"

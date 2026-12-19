@@ -1,6 +1,6 @@
 [English](../en/formats.md) | [简体中文](formats.md)
 
-<!-- doc-id: formats; revision: 7; status: active -->
+<!-- doc-id: formats; revision: 8; status: active -->
 
 # 支持的格式
 
@@ -43,8 +43,8 @@ Pixstride 使用三条解码路径，按文件大小和格式选择。
 
 ## 超大 JPEG 的方向
 
-超大 JPEG 的方向不是被拒掉的：条带行来源永远按解码序交付，原生方向随 `StreamSize` 进磁盘索引，
-画面转向在视图层复合。这条有两处锚点——默认套件
+超大 JPEG 按解码顺序逐行读取，原生方向随 `StreamSize` 写入磁盘索引。视图层负责旋转和翻转。
+以下两项检查验证方向。默认套件
 `large::stream::tests::exif_oriented_jpegs_stream_in_decode_order_and_match_the_baked_reference`
 （`for code in 1..=8u16`，几何保持原生、像素保持解码序、并与已烘焙方向的静态整帧逐像素相等），
 以及门禁步骤 `probe-tile-exif-gpu-readback`（探针
@@ -109,6 +109,10 @@ cargo test --locked -- --ignored --exact image::formats_tests::release_avif_heic
 常规 WIC 静态图在预乘透明度前尝试将内嵌 ICC 转到 sRGB。配置缺失、损坏或系统不支持时，
 沿用解码器输出。常规尺寸的 16 位静态 PNG 保留高精度采样。对于带全范围 RGB `cICP` 标记的 PNG，
 查看器能识别 Display P3 和 BT.2100 的 PQ、HLG。含受支持的 Display P3 矩阵型 ICC 的 PNG 也保留宽色域。
+
+常规尺寸的 Google Ultra HDR 1.0 JPEG 可以包含一张 SDR 主图和一张增益图。查看器读取文件头
+前 64 KiB 内的 XMP 目录，按主图方向和色彩配置重建 BT.2020 PQ。增益图的压缩数据上限为
+16 MiB，解码后上限为 32 MiB。目录不受支持、增益图损坏或内存不足时，查看器保留 SDR 主图。
 
 系统 HEIF 解码器能直接输出 HDR10 时，查看器会检查 AVIF 或 HEIC 主图的编码位深和色彩标记。
 支持的 BT.2020 PQ 输入为 10 或 12 位，解码器交付的 RGB 精度为 10 位。不同系统组件的能力可能不同。
