@@ -730,11 +730,22 @@ fn avif_and_heic_either_show_the_recorded_picture_or_name_the_missing_codec() ->
                 decoded.push(file);
             }
             Err(error) => {
+                // 失败只接受两种**被实测到**的形状，第三种一律算回归：
+                // ① 系统根本没有认领该容器的组件：`WINCODEC_ERR_COMPONENTNOTFOUND 0x88982F50`
+                //    或 `REGDB_E_CLASSNOTREG 0x80040154`，`wic_open_hint` 把这两个码归到
+                //    "系统缺少解码该图片格式的组件"，文案会点名要装的组件。
+                // ② 组件位子在但起不来：`WINCODEC_ERR_COMPONENTINITIALIZEFAILURE 0x88982F8B`。
+                //    GitHub CI 的 windows-latest 镜像（没装 HEIF/AVIF 商店包）实测就是这个码——
+                //    `image::tests` 记的 WebP 缺组件也是同一个码，`wic_open_hint` 目前把它落到
+                //    通用的"WIC 无法打开图片"（不做猜测性归因，见该函数注释）。
+                // 两种都必须带原始 HRESULT、都有中文、都不能是分发层的"不支持的图片扩展名"。
                 let text = format!("{error:#}");
+                let names_component = text.contains("系统缺少解码该图片格式的组件")
+                    || text.contains("Missing system codec");
+                let init_failure = text.contains("0x88982F8B");
                 assert!(
-                    text.contains("系统缺少解码该图片格式的组件")
-                        || text.contains("Missing system codec"),
-                    "{file} 的失败应落在\"缺系统组件\"这一类，实际文案：{text}"
+                    names_component || init_failure,
+                    "{file} 的失败应落在\"缺组件\"或\"组件初始化失败\"这两种已实测形状之一，实际文案：{text}"
                 );
                 assert!(
                     text.contains("HRESULT"),
@@ -748,6 +759,14 @@ fn avif_and_heic_either_show_the_recorded_picture_or_name_the_missing_codec() ->
                     text.chars()
                         .any(|ch| (0x4e00..=0x9fff).contains(&(ch as u32))),
                     "失败文案要含中文说明：{text}"
+                );
+                println!(
+                    "DEGRADED {file} 形状={}",
+                    if init_failure && !names_component {
+                        "COMPONENTINITIALIZEFAILURE 0x88982F8B"
+                    } else {
+                        "COMPONENTNOTFOUND-class"
+                    }
                 );
                 degraded.push(file);
             }

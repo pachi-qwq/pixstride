@@ -43,9 +43,18 @@ them into the tile pyramid without materialising the full frame in memory.
 
 AVIF, HEIC, and HEIF appear in the file open dialog, in directory listings, and in the browse
 path. Decoding is handed to whichever WIC codec the system has. When no codec is installed the
-viewer shows a readable hint naming the missing component together with the original HRESULT,
-instead of crashing or silently filtering the file (`src/image.rs:529` for extension admission,
-`src/image.rs:453` for `wic_open_hint`).
+viewer shows a readable hint together with the original HRESULT, instead of crashing or silently
+filtering the file (`src/image.rs:529` for extension admission, `src/image.rs:453` for
+`wic_open_hint`).
+
+Two missing-codec shapes were measured. If nothing claims the container, WIC returns
+`WINCODEC_ERR_COMPONENTNOTFOUND 0x88982F50` (or `REGDB_E_CLASSNOTREG 0x80040154`) and the hint
+names the image extension to install. The GitHub CI `windows-latest` image has no HEIF/AVIF Store
+package and returns `WINCODEC_ERR_COMPONENTINITIALIZEFAILURE 0x88982F8B` - the same code the
+WebP path documents - which `wic_open_hint` currently routes to the generic "WIC could not open
+the image" rather than guessing that the component is missing. Whether 0x88982F8B should name the
+component instead is an open judgement call (tracked in this round's ticket). Both shapes are held
+by the failure branch of `avif_and_heic_either_show_the_recorded_picture_or_name_the_missing_codec`.
 
 Measured on 2026-12-19 on one Windows 11 build 26300 machine that has
 `Microsoft.HEIFImageExtension 1.2.70.0` and `Microsoft.AV1VideoExtension 2.0.35.0` installed:
