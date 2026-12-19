@@ -58,15 +58,21 @@ impl<'a> Plan<'a> {
             max_picture_memory_bytes: memory,
         };
         let mut decoder = Decoder::with_limits(limits).with_threads(1);
+        let mut wavefront = false;
         for (index, bytes) in self.0.sets.into_iter().chain([self.0.slice]).enumerate() {
             let nal = parse_nal(bytes).ok_or(Error::Decode)?;
             if index == 1 && !sps::matches(&nal.rbsp, w, h) {
                 return Err(Error::Unsupported);
             }
-            if index == 2 && !sps::single_stream(&nal.rbsp) {
-                return Err(Error::Unsupported);
+            if index == 2 {
+                wavefront = sps::wavefront(&nal.rbsp).ok_or(Error::Unsupported)?;
             }
             if index == 3 {
+                // 单线程逐行解码 WPP，每换一行会扫描整张去转义位置表。
+                // CTB 最小为 16，按最多行数限制总读取量为 64 MiB 的 u32 表项。
+                if wavefront && ((h - 1) / 16) * nal.epb_positions.len() > 4 * MAX_PIXELS {
+                    return Err(Error::Limit);
+                }
                 // SliceJob 会复制 RBSP 和去转义位置表。计入原表容量，
                 // 位置表密集的纯色图允许另占每像素 1 字节，其余至少 31 字节留给图像状态。
                 let positions = nal.epb_positions.capacity() + nal.epb_positions.len();

@@ -49,24 +49,24 @@ pub(super) fn matches(rbsp: &[u8], w: usize, h: usize) -> bool {
         && bits.ue() == Some(4)
 }
 
-// 回退只处理不分块、不做波前并行的单一熵编码流。CTB 覆盖由解码器另行检查。
-pub(super) fn single_stream(pps: &[u8]) -> bool {
-    fn flags(rbsp: &[u8]) -> Option<(u32, u32)> {
-        let mut bits = Bits { data: rbsp, pos: 0 };
-        bits.ue()?; // PPS 编号
-        bits.ue()?; // SPS 编号
-        bits.pos += 7; // 到两组默认参考索引之前
-        bits.ue()?;
-        bits.ue()?;
-        bits.ue()?; // 带符号的初始 QP 偏移与 ue 码长相同
-        bits.pos += 2;
-        if bits.bit()? != 0 {
-            bits.ue()?; // diff_cu_qp_delta_depth
-        }
-        bits.ue()?;
-        bits.ue()?;
-        bits.pos += 4; // 跳过色差偏移标志、加权预测和无损变换标志
-        Some((bits.bit()?, bits.bit()?))
+/// 返回 PPS 的波前同步标志。分块图或无法读完标志时返回 None。
+pub(super) fn wavefront(rbsp: &[u8]) -> Option<bool> {
+    let mut bits = Bits { data: rbsp, pos: 0 };
+    bits.ue()?; // PPS 编号
+    bits.ue()?; // SPS 编号
+    bits.pos += 7; // 到两组默认参考索引之前
+    bits.ue()?;
+    bits.ue()?;
+    bits.ue()?; // 带符号的初始 QP 偏移与 ue 码长相同
+    bits.pos += 2;
+    if bits.bit()? != 0 {
+        bits.ue()?; // diff_cu_qp_delta_depth
     }
-    flags(pps) == Some((0, 0))
+    bits.ue()?;
+    bits.ue()?;
+    bits.pos += 4; // 跳过色差偏移标志、加权预测和无损变换标志
+    if bits.bit()? != 0 {
+        return None;
+    }
+    Some(bits.bit()? != 0)
 }

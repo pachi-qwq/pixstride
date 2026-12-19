@@ -163,19 +163,33 @@ fn refuses_unavailable_pool_and_cancellation() {
     assert!(dst.iter().all(|&x| x == 0x55));
 }
 
-/// 原始主图仍是单一 IDR，但 PPS 声明多个熵编码子流时不能确认覆盖范围。
 #[test]
-fn rejects_tiles_and_wavefront_before_writing() {
-    let data = fixture();
-    let pps = Plan::inspect(&data, BYTES).unwrap().0.sets[2];
+fn accepts_complete_wavefront_but_not_tiles() {
+    let mut data = fixture();
+    let plan = Plan::inspect(&data, BYTES).unwrap();
+    let pps = plan.0.sets[2];
     let offset = data.windows(pps.len()).position(|x| x == pps).unwrap();
-    for mask in [0x04, 0x02] {
-        let mut changed = data.clone();
-        // 自制夹具中这两位分别是 tiles_enabled 和 entropy_coding_sync_enabled。
-        changed[offset + 4] |= mask;
-        let mut out = vec![0x55; BYTES];
+    let slice = data.len() - plan.0.slice.len();
+    let mut expected = vec![0; BYTES];
+    plan.decode_limited(&mut expected, u64::MAX).unwrap();
+
+    // 自制图仅有一行 CTB，启用 WPP 后入口偏移数量仍为 0。
+    // 原来的字节对齐位改作 ue(0)，下一位设为新的对齐位，切片数据不变。
+    data[offset + 4] |= 0x02;
+    assert_eq!(data[slice + 4], 0xb8);
+    data[slice + 4] = 0xbc;
+    let mut out = vec![0x55; BYTES];
+    Plan::inspect(&data, BYTES)
+        .unwrap()
+        .decode_limited(&mut out, u64::MAX)
+        .unwrap();
+    assert_eq!(out, expected);
+
+    for flags in [0x04, 0x06] {
+        data[offset + 4] = (data[offset + 4] & !0x06) | flags;
+        out.fill(0x55);
         assert_eq!(
-            Plan::inspect(&changed, BYTES)
+            Plan::inspect(&data, BYTES)
                 .unwrap()
                 .decode_limited(&mut out, u64::MAX),
             Err(Error::Unsupported)
