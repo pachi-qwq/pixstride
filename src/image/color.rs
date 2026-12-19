@@ -108,7 +108,7 @@ fn matches_p3(data: &[u8]) -> Option<bool> {
     if n > 128 {
         return None;
     }
-    let entries = data.get(132..132 + n * 12)?.chunks_exact(12);
+    let entries = data.get(132..132 + n * 12)?.as_chunks::<12>().0.iter();
     if entries.clone().any(|t| matches!(&t[..3], b"A2B" | b"D2B")) {
         return Some(false);
     }
@@ -126,7 +126,9 @@ fn matches_p3(data: &[u8]) -> Option<bool> {
         if xyz.get(..4)? != b"XYZ "
             || xyz
                 .get(8..20)?
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .zip(expected)
                 .any(|(v, x)| (fixed(v) - x).abs() > 0.0005)
         {
@@ -145,7 +147,9 @@ fn matches_p3(data: &[u8]) -> Option<bool> {
                 let expected = [2.4, 1. / 1.055, 0.055 / 1.055, 1. / 12.92, 0.04045, 0., 0.];
                 if curve
                     .get(12..12 + count * 4)?
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .zip(expected)
                     .any(|(v, x)| (fixed(v) - x).abs() > 0.0001)
                 {
@@ -157,7 +161,13 @@ fn matches_p3(data: &[u8]) -> Option<bool> {
                 if !(64..=4096).contains(&len) {
                     return Some(false);
                 }
-                for (i, pair) in curve.get(12..12 + len * 2)?.chunks_exact(2).enumerate() {
+                for (i, pair) in curve
+                    .get(12..12 + len * 2)?
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .enumerate()
+                {
                     let x = i as f32 / (len - 1) as f32;
                     let expected = if x <= 0.04045 {
                         x / 12.92

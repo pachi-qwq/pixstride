@@ -246,7 +246,12 @@ fn p3_profile(srgb_curve: bool) -> Vec<u8> {
     {
         let pos = 132 + (i + 1) * 12;
         let off = u32::from_be_bytes(p[pos + 4..pos + 8].try_into().unwrap()) as usize;
-        for (slot, value) in p[off + 8..off + 20].chunks_exact_mut(4).zip(xyz) {
+        for (slot, value) in p[off + 8..off + 20]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(xyz)
+        {
             slot.copy_from_slice(&((value * 65536_f64).round() as i32).to_be_bytes());
         }
     }

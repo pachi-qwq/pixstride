@@ -113,8 +113,8 @@ fn locate(file: &mut File) -> Result<Vec<Region>> {
                     if file.seek(SeekFrom::Start(value.into())).is_ok()
                         && file.read_exact(list).is_ok()
                     {
-                        for item in list.chunks_exact(4) {
-                            children.push(long(item.try_into()?));
+                        for item in list.as_chunks::<4>().0 {
+                            children.push(long(*item));
                         }
                     }
                 }
@@ -127,8 +127,10 @@ fn locate(file: &mut File) -> Result<Vec<Region>> {
                 rgb8 = file.seek(SeekFrom::Start(at.into())).is_ok()
                     && file.read_exact(&mut bits).is_ok()
                     && bits
-                        .chunks_exact(2)
-                        .all(|sample| short([sample[0], sample[1]]) == 8);
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .all(|sample| short(*sample) == 8);
             }
             if count != 1 {
                 continue;

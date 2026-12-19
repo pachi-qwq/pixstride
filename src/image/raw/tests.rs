@@ -169,7 +169,9 @@ pub(crate) fn write_dual_dng(
     bytes.extend(jpeg);
     if !valid_sensor {
         let strip = bytes[10..next]
-            .chunks_exact_mut(12)
+            .as_chunks_mut::<12>()
+            .0
+            .iter_mut()
             .find(|entry| entry[..2] == 273u16.to_le_bytes())
             .unwrap();
         strip[8..].copy_from_slice(&u32::MAX.to_le_bytes());
