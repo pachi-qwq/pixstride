@@ -13,6 +13,7 @@ crc32fast = "1.5.0"
 flate2 = { version = "1.1.10", default-features = false, features = ["rust_backend"] }
 image-webp = "0.2.5"
 png = "0.18.1"
+qoi = "0.4.1"
 rawzip = "0.5.3"
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",

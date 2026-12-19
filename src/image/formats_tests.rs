@@ -1234,3 +1234,60 @@ fn bigtiff_rejects_truncation_and_out_of_range_long8_offsets() -> Result<()> {
     assert!(decode(&path).is_err());
     Ok(())
 }
+
+#[test]
+fn qoi_browses_rgb_and_rgba_with_exact_pixels() -> Result<()> {
+    let scratch = Scratch::new("qoi")?;
+    let rgb = scratch.path("1.qoi");
+    let rgba = scratch.path("2.QOI");
+    fs::write(&rgb, qoi::encode_to_vec([231, 122, 18, 30, 53, 171], 2, 1)?)?;
+    fs::write(
+        &rgba,
+        qoi::encode_to_vec([201, 91, 37, 128, 30, 53, 171, 0], 1, 2)?,
+    )?;
+    let directory = super::navigation::ImageDirectory::scan(&scratch.0, &rgb)?;
+    assert_eq!(directory.files, [rgb.clone(), rgba.clone()]);
+
+    let image = decode(&directory.files[directory.selected])?;
+    assert_eq!((image.width, image.height, image.stride), (2, 1, 8));
+    assert_eq!(image.pixels, [18, 122, 231, 255, 171, 53, 30, 255]);
+    let image = decode(&rgba)?;
+    assert_eq!((image.width, image.height, image.stride), (1, 2, 4));
+    assert_eq!(image.pixels, [19, 46, 101, 128, 0, 0, 0, 0]);
+    Ok(())
+}
+
+#[test]
+fn qoi_rejects_truncated_corrupt_and_oversized_data() -> Result<()> {
+    let scratch = Scratch::new("qoi-invalid")?;
+    let path = scratch.path("invalid.qoi");
+    let complete = qoi::encode_to_vec([80, 30, 60, 128], 1, 1)?;
+    for end in 4..complete.len() {
+        fs::write(&path, &complete[..end])?;
+        assert!(decode(&path).is_err(), "意外接受了 {end} 字节的 QOI");
+    }
+
+    let mut corrupt = complete.clone();
+    corrupt[12] = 5;
+    fs::write(&path, &corrupt)?;
+    assert!(decode(&path).is_err());
+
+    let mut oversized = complete;
+    oversized[4..8].copy_from_slice(&32_768u32.to_be_bytes());
+    fs::write(&path, &oversized)?;
+    let identity = super::SourceIdentity::read(&path)?;
+    let error = super::decode_wic_reserved(
+        &path,
+        &identity,
+        super::ImageBudget::default(),
+        |_, _| {},
+        || true,
+        &mut |_| panic!("QOI 尺寸检查必须在像素分配前运行"),
+    )
+    .expect_err("QOI 超限尺寸");
+    assert!(matches!(
+        error.downcast_ref::<super::BudgetRejection>(),
+        Some(super::BudgetRejection::Dimension { .. })
+    ));
+    Ok(())
+}

@@ -4284,9 +4284,13 @@ fn restore_navigation(context: &mut WindowContext, hwnd: windows::Win32::Foundat
 }
 
 fn choose_image(hwnd: windows::Win32::Foundation::HWND) -> Result<Option<PathBuf>> {
-    // 过滤器与 is_supported_path 保持一致；漏掉扩展名会让人以为功能没实现，而实际只是对话框没显示。
+    let patterns = crate::image::browsable_extensions()
+        .chain(["zip", "cbz"])
+        .map(|extension| format!("*.{extension}"))
+        .collect::<Vec<_>>()
+        .join(";");
     let filter_text = format!(
-        "{}\0*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.webp;*.apng;*.ico;*.cur;*.tif;*.tiff;*.avif;*.heic;*.heif;*.zip;*.cbz\0{}\0*.*\0\0",
+        "{}\0{patterns}\0{}\0*.*\0\0",
         crate::page_text::p(crate::page_text::PageKey::PickerImagesAndArchives),
         crate::page_text::p(crate::page_text::PageKey::PickerAllFiles),
     );

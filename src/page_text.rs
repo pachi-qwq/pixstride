@@ -727,8 +727,8 @@ impl PageKey {
                 "Could not open the image from the command line: {0}",
             ),
             P::ErrorUnsupportedFormat => (
-                "不支持该文件格式：{0}（支持 JPEG、PNG、BMP、GIF、WebP、APNG、ICO、TIFF，以及依赖系统组件的 AVIF/HEIC；压缩包可用 ZIP/CBZ）",
-                "Format not supported: {0} (JPEG, PNG, BMP, GIF, WebP, APNG, ICO and TIFF are supported, plus AVIF/HEIC through system codecs; ZIP and CBZ archives can be browsed)",
+                "不支持该文件格式：{0}（支持 JPEG、PNG、BMP、GIF、WebP、APNG、ICO、TIFF、QOI，以及依赖系统组件的 AVIF/HEIC；压缩包可用 ZIP/CBZ）",
+                "Format not supported: {0} (JPEG, PNG, BMP, GIF, WebP, APNG, ICO, TIFF and QOI are supported, plus AVIF/HEIC through system codecs; ZIP and CBZ archives can be browsed)",
             ),
             P::ErrorSettingsOpen => ("无法打开设置：{0}", "Could not open Settings: {0}"),
             P::ErrorInputSettings => (

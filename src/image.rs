@@ -20,6 +20,7 @@ pub(crate) mod navigation;
 pub(crate) mod orientation_tests;
 #[cfg(test)]
 mod recycle_share_tests;
+mod static_formats;
 pub(crate) mod tiff;
 pub(crate) mod worker;
 
@@ -537,15 +538,19 @@ pub(crate) const ASSOCIATION_EXTENSIONS: &[&str] = &[
     "jpg", "jpeg", "png", "bmp", "gif", "webp", "apng", "ico", "cur", "tif", "tiff",
 ];
 
-/// 可选的 WIC 格式也参与浏览；缺少解码器时，由打开路径报告缺失组件。
+/// 文件选择器、目录和压缩包共用的图片扩展名。
+pub(crate) fn browsable_extensions() -> impl Iterator<Item = &'static str> {
+    ASSOCIATION_EXTENSIONS
+        .iter()
+        .chain(["avif", "heic", "heif", "qoi"].iter())
+        .copied()
+}
+
 pub(crate) fn is_supported_path(path: &Path) -> bool {
     path.extension()
         .and_then(OsStr::to_str)
         .is_some_and(|extension| {
-            ASSOCIATION_EXTENSIONS
-                .iter()
-                .chain(["avif", "heic", "heif"].iter())
-                .any(|supported| extension.eq_ignore_ascii_case(supported))
+            browsable_extensions().any(|supported| extension.eq_ignore_ascii_case(supported))
         })
 }
 
@@ -611,6 +616,11 @@ pub(crate) fn decode_wic_reserved(
     check_decode_current(&is_current)?;
     if !is_supported_path(path) {
         bail!("不支持的图片扩展名：{}", path.display());
+    }
+    if identity.content == ImageContent::Static {
+        if let Some(decoded) = static_formats::decode(identity, budget, &is_current, allocate)? {
+            return Ok(decoded);
+        }
     }
     let identity = identity.clone();
     // 24-bit 无压缩 BMP 走零 COM 快速路径；PNG 实测 WIC 更快，其余格式统一由 WIC 解码。
