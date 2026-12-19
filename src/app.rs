@@ -4284,8 +4284,7 @@ fn restore_navigation(context: &mut WindowContext, hwnd: windows::Win32::Foundat
 }
 
 fn choose_image(hwnd: windows::Win32::Foundation::HWND) -> Result<Option<PathBuf>> {
-    let patterns = crate::image::browsable_extensions()
-        .chain(["zip", "cbz"])
+    let patterns = crate::image::openable_extensions()
         .map(|extension| format!("*.{extension}"))
         .collect::<Vec<_>>()
         .join(";");

@@ -31,7 +31,7 @@ use windows::{
     core::{PCWSTR, w},
 };
 
-use crate::image::ASSOCIATION_EXTENSIONS;
+use crate::image::{archive, openable_extensions, is_supported_path};
 
 /// 通知只唤醒对话框，数据留在邮箱里，已销毁的窗口没有需要回收的消息载荷。
 pub(crate) const WM_APP_EVERYTHING_RESULTS: u32 = WM_APP + 0x22;
@@ -85,8 +85,8 @@ fn query_text(input: &str) -> Option<String> {
         return None;
     }
     Some(format!(
-        "ext:{};zip;cbz {keywords}",
-        ASSOCIATION_EXTENSIONS.join(";")
+        "ext:{} {keywords}",
+        openable_extensions().collect::<Vec<_>>().join(";")
     ))
 }
 
@@ -153,16 +153,8 @@ fn parse_list(bytes: &[u8]) -> Option<EverythingEvent> {
             return None;
         }
         let full_path = parent_dir.join(&file_name);
-        if flags & 3 == 0
-            && full_path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|ext| {
-                    ASSOCIATION_EXTENSIONS
-                        .iter()
-                        .chain(["zip", "cbz"].iter())
-                        .any(|allowed| allowed.eq_ignore_ascii_case(ext))
-                })
+        // 返回过滤与查询过滤同源：可浏览图片（含缺组件的 avif/heic/heif）加 zip/cbz 归档。
+        if flags & 3 == 0 && (is_supported_path(&full_path) || archive::is_archive_path(&full_path))
         {
             hits.push(EverythingHit {
                 file_name,

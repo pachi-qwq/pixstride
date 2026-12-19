@@ -546,6 +546,13 @@ pub(crate) fn browsable_extensions() -> impl Iterator<Item = &'static str> {
         .copied()
 }
 
+pub(crate) const ARCHIVE_EXTENSIONS: &[&str] = &["zip", "cbz"];
+
+/// 文件选择器与搜索也接受压缩包，包内仍只列图片。
+pub(crate) fn openable_extensions() -> impl Iterator<Item = &'static str> {
+    browsable_extensions().chain(ARCHIVE_EXTENSIONS.iter().copied())
+}
+
 pub(crate) fn is_supported_path(path: &Path) -> bool {
     path.extension()
         .and_then(OsStr::to_str)

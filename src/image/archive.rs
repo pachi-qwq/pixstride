@@ -19,8 +19,8 @@ use rawzip::{
 };
 
 use super::{
-    DecodeCancelled, SOURCE_SHARE_MODE, check_decode_current, is_supported_path,
-    navigation::natural_cmp,
+    ARCHIVE_EXTENSIONS, DecodeCancelled, SOURCE_SHARE_MODE, check_decode_current,
+    is_supported_path, navigation::natural_cmp,
 };
 
 const MAX_ENTRIES: u64 = 20_000;
@@ -30,8 +30,11 @@ const MAX_STAGED_PAGES: usize = 8;
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn is_archive_path(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip") || ext.eq_ignore_ascii_case("cbz"))
+    path.extension().is_some_and(|ext| {
+        ARCHIVE_EXTENSIONS
+            .iter()
+            .any(|archive| ext.eq_ignore_ascii_case(archive))
+    })
 }
 
 /// 中央目录的显示名与验证长度。解包时始终使用独立的页编号和已验证后缀。
