@@ -1,6 +1,6 @@
 [English](performance.md) | [简体中文](../zh-CN/performance.md)
 
-<!-- doc-id: performance; revision: 2; status: active -->
+<!-- doc-id: performance; revision: 3; status: active -->
 
 # Measured performance
 
@@ -52,8 +52,26 @@ segments**, they sum past 100% by design.
 Repeat launches do warm up slightly: in the 900×620 group the first launch was 230.8 ms, the
 median of the remaining eight was 207.2 ms.
 
-**Not measured**: the first launch after a reboot, and the first launch when no process has touched
-the GPU driver yet. Both need a reboot, which is outside this round.
+**Two approximations of "first launch"** (goal5 W4, measured 2026-12-19; the tested exe was built at
+`main` = `fb29cb5`, a different build from the `b67c528` cold-start group above, so only the shape is
+comparable across the two, not the absolute numbers). A reboot is not allowed, so the halves that can be
+measured without one are measured. Both use `bench_cold_start.ps1` in
+**same-window alternating** A/B mode - the two arms take turns inside one run so thermal drift cannot
+favour either - with the same workload (900x620 PNG, 40 siblings in the directory):
+
+| Comparison | n per arm | ready arm p50 | "first time" arm p50 | delta | round-to-round spread inside the ready arm |
+|---|---|---|---|---|---|
+| A brand-new `%LOCALAPPDATA%` (first creation of `settings.ini` and the navigation state) | 6 pairs | 204.8 ms | 208.1 ms | **+3.3 ms (+1.6%)** | 19.7 ms |
+| A fresh copy of the same exe (this binary executed for the first time, scanned as a new file) | 5 pairs | 214.6 ms | 224.3 ms | **+9.7 ms (+4.5%)** | 65.0 ms |
+
+Both deltas sit inside the spread of a single arm, so **nothing distinguishable is measurable here**:
+creating the user-state directory, and a new file's first-execution scan, are not where this part of
+startup is spent. `D3D11CreateDevice` stays in the 178-206 ms band in all four arms and remains the
+dominant term, same basis as the segment table above.
+
+**What these approximations cannot replace**: the first launch after an actual reboot, and the first
+launch while no process has touched the GPU driver. Those differ by system file cache, cold driver
+state and the boot-time scan, and need a reboot - outside this round.
 
 ## Warm path: input to Present (app-side proxy)
 
@@ -175,8 +193,19 @@ were message-posted; no real cursor or keyboard was touched.
 
 - **Input-to-photon.** Needs PresentMon/ETW or an external capture. On this machine `presentmon.exe`
   does not exist, the Windows Performance Toolkit is not installed (`wpa.exe` missing; only
-  `wpr.exe` is present), so this round neither captured nor analysed.
-- First launch after a reboot, and cold driver state.
+  `wpr.exe` is present), so this round neither captured nor analysed. Unlocking it needs two things:
+  downloading `presentmon` (a new external tool) and running the capture elevated for ETW. What it
+  would buy is the moment a frame reaches the display plus per-frame present intervals - i.e. turning
+  every "Present returned" figure on this page into an end-to-end one. Both are outside this round's
+  boundaries (no installs, no elevation).
+- First launch after an actual reboot, and cold driver state. The two approximations above cover a
+  freshly created user-state directory and a first-executed binary; they cannot stand in for the system
+  file cache, cold driver state or the boot-time scan. A reboot is required, which is outside scope.
+- **Monitors and scaling factors other than 168 DPI.** This machine has a single 4K panel at 175%
+  scaling (168 DPI). What is missing is not permission but hardware: there is no second display and no
+  other scaling step to switch to. Covering this needs a box where scaling can be changed or a
+  different-DPI monitor attached, to check window metrics, checker cell width and the tile viewport
+  against 96/120/144/192 DPI.
 - Attribution of viewport tail latency, and anything on the display side of Present. Wheel, pan and
   reset latency per bucket are now measured (section above); their 1.4–5 ms extremes and the
   two-cluster `pan_drag` p50 are still unattributed.
