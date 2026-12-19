@@ -34,6 +34,8 @@ impl<'a> Plan<'a> {
             || !w.is_multiple_of(2)
             || !h.is_multiple_of(2)
             || w * h > MAX_PIXELS.min(max_output_bytes / 8)
+            // 最大 CTB 为 64×64，细长图的补齐面积可能远大于输出面积。
+            || w.next_multiple_of(64) * h.next_multiple_of(64) > 2 * w * h
         {
             return Err(Error::Limit);
         }
@@ -61,12 +63,25 @@ impl<'a> Plan<'a> {
             if index == 1 && !sps::matches(&nal.rbsp, w, h) {
                 return Err(Error::Unsupported);
             }
+            if index == 2 && !sps::single_stream(&nal.rbsp) {
+                return Err(Error::Unsupported);
+            }
+            if index == 3 {
+                // SliceJob 会复制 RBSP 和去转义位置表。计入原表容量，
+                // 位置表密集的纯色图允许另占每像素 1 字节，其余至少 31 字节留给图像状态。
+                let positions = nal.epb_positions.capacity() + nal.epb_positions.len();
+                if bytes.len() + nal.rbsp.len() + positions * 4 > 4 * bytes.len() + w * h {
+                    return Err(Error::Limit);
+                }
+            }
             match decoder.decode_nal(&nal) {
                 Ok(None) => {}
                 Err(rust_h265::DecodeError::ResourceLimit(_)) => return Err(Error::Limit),
                 _ => return Err(Error::Decode),
             }
         }
+        // flush 可能给未覆盖的 CTB 填中灰。公开的 Frame 不提供覆盖标志，
+        // 合法纯灰图也能得到相同像素，不能用颜色判断切片是否完整。
         let frame = decoder.flush().ok_or(Error::Decode)?;
         if decoder.next_error().is_some() || decoder.flush().is_some() {
             return Err(Error::Decode);

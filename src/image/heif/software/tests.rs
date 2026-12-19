@@ -162,3 +162,67 @@ fn refuses_unavailable_pool_and_cancellation() {
     );
     assert!(dst.iter().all(|&x| x == 0x55));
 }
+
+/// 原始主图仍是单一 IDR，但 PPS 声明多个熵编码子流时不能确认覆盖范围。
+#[test]
+fn rejects_tiles_and_wavefront_before_writing() {
+    let data = fixture();
+    let pps = Plan::inspect(&data, BYTES).unwrap().0.sets[2];
+    let offset = data.windows(pps.len()).position(|x| x == pps).unwrap();
+    for mask in [0x04, 0x02] {
+        let mut changed = data.clone();
+        // 自制夹具中这两位分别是 tiles_enabled 和 entropy_coding_sync_enabled。
+        changed[offset + 4] |= mask;
+        let mut out = vec![0x55; BYTES];
+        assert_eq!(
+            Plan::inspect(&changed, BYTES)
+                .unwrap()
+                .decode_limited(&mut out, u64::MAX),
+            Err(Error::Unsupported)
+        );
+        assert!(out.iter().all(|&v| v == 0x55));
+    }
+}
+
+#[test]
+fn exact_pool_limit_and_last_cancel_release_charges() {
+    let f = fixture().len();
+    let limit = BYTES + 2 * (BYTES * 2 + 512 * 1024) + 5 * f;
+    for (available, cancel) in [(limit - 1, false), (limit, false), (limit, true)] {
+        let pool = memory::CpuMemory::new(available as u64);
+        let (mut dst, charge) =
+            memory::allocate(BYTES, pool.reserve(BYTES as u64, false).unwrap()).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let result = copy_pq12(
+            Path::new(SAMPLE),
+            512,
+            64,
+            &mut dst,
+            &mut |len| memory::allocate(len, pool.reserve(len as u64, false)?),
+            &|| {
+                calls.set(calls.get() + 1);
+                !cancel || calls.get() < 3
+            },
+        );
+        if available < limit {
+            assert!(result.is_err());
+            assert!(dst.iter().all(|&v| v == 0));
+        } else {
+            assert_eq!(pool.usage().peak, limit as u64);
+            if cancel {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .downcast_ref::<crate::image::DecodeCancelled>()
+                        .is_some()
+                );
+            } else {
+                assert!(result.unwrap());
+            }
+        }
+        assert_eq!(pool.usage().total, BYTES as u64);
+        drop(dst);
+        drop(charge);
+        assert_eq!(pool.usage().total, 0);
+    }
+}
