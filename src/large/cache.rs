@@ -1090,7 +1090,12 @@ impl Drop for PartialBuild {
         // 超预算或非瞬时错误仍按「留待下一次 miss」吞掉。
         for attempt in 0..TRANSIENT_IO_ATTEMPTS {
             match remove_inactive(&self.0) {
-                Ok(()) => return,
+                Ok(()) => {
+                    // 允许共享删除的目录读者会让名字暂时留在父目录中。只在待删除时
+                    // 有限等待，超时或同名目录已被重建都不再删除，保留原始构建错误。
+                    let _ = path_blocked(&self.0);
+                    return;
+                }
                 Err(error)
                     if attempt + 1 < TRANSIENT_IO_ATTEMPTS
                         && error
@@ -1256,7 +1261,15 @@ const ERROR_PATH_PENDING_DELETE: i32 = 5;
 const PENDING_DELETE_ATTEMPTS: u32 = 60;
 const PENDING_DELETE_DELAY: Duration = Duration::from_millis(5);
 
+// 只在当前测试线程观察到待删除状态时释放模拟的目录读者，不按时钟猜测删除时机。
+#[cfg(test)]
+thread_local! {
+    static BUILD_READER: std::cell::Cell<Option<File>> = const { std::cell::Cell::new(None) };
+}
+
 fn pending_delete_wait() {
+    #[cfg(test)]
+    drop(BUILD_READER.take());
     std::thread::sleep(PENDING_DELETE_DELAY);
 }
 
@@ -2919,6 +2932,50 @@ mod tests {
         fs::remove_dir_all(root)?;
         Ok(())
     }
+    #[test]
+    fn cancel_waits_for_the_pending_build_name_to_disappear() -> Result<()> {
+        use super::super::progress::Stage;
+        let root = root("cancel");
+        let image = root.join("own.png");
+        let tiles = root.join("tiles");
+        generate(&image, 65, 129)?;
+        let active = std::cell::Cell::new(true);
+        let mut held = None;
+        let result = build_or_open_with_progress(
+            &image,
+            &tiles,
+            CacheBudget::default(),
+            || active.get(),
+            |stage| {
+                if matches!(stage, Stage::Scanning { .. }) && active.replace(false) {
+                    // 允许共享删除，删除请求会成功，但最后一个目录句柄关闭前仍能枚举到名字。
+                    let path = fs::read_dir(&tiles)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().path())
+                        .find(|path| path.is_dir())
+                        .unwrap();
+                    let reader = OpenOptions::new()
+                        .read(true)
+                        .share_mode(7)
+                        .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
+                        .open(&path)
+                        .unwrap();
+                    BUILD_READER.set(Some(reader));
+                    held = Some(path);
+                }
+            },
+        );
+        let error = result.err().context("应在扫描时取消")?;
+        assert!(error.to_string().contains("取消"), "{error:#}");
+        let path = held.context("没有进入扫描阶段")?;
+        let listed = fs::read_dir(&tiles)?.collect::<io::Result<Vec<_>>>()?;
+        let visible = listed.iter().any(|entry| entry.path() == path);
+        drop(BUILD_READER.take());
+        assert!(!visible, "取消返回时父目录仍可枚举到半成品");
+        cleanup_root(root)?;
+        Ok(())
+    }
+
     #[test]
     fn rejects_limits_and_cancellation_cleans_partial_build() -> Result<()> {
         let root = root("cancel");
