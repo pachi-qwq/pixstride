@@ -1,6 +1,6 @@
 [English](../en/overview.md) | [简体中文](overview.md)
 
-<!-- doc-id: overview; revision: 12; status: active -->
+<!-- doc-id: overview; revision: 13; status: active -->
 
 # 概述
 
@@ -36,9 +36,9 @@ Direct3D 11、DXGI Flip Model 交换链。没有 Electron，没有 WebView，没
 - 双页漫画阅读与边缘翻页。
 - 跳转到图片对话框，可选集成 Everything 搜索。
 - Per Monitor V2 每显示器 DPI 感知。
-- 设备丢失恢复：`Present` 报 `DXGI_ERROR_DEVICE_REMOVED` 或 `DXGI_ERROR_DEVICE_RESET` 时，
-  渲染线程释放全部设备绑定对象，在同一窗口重建 device 与交换链，再把画面接回来
-  （证明了什么、没证明什么见[验证](verification.md)）。
+- 设备丢失恢复：`Present` 报 `DXGI_ERROR_DEVICE_REMOVED` 或 `DXGI_ERROR_DEVICE_RESET`，
+  或空闲窗口收到已注册的设备移除事件时，渲染线程释放全部设备绑定对象，在同一窗口重建
+  device 与交换链，再把画面接回来（证明了什么、没证明什么见[验证](verification.md)）。
 
 ## 当前版本做不到的事
 

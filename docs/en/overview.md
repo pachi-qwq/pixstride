@@ -1,6 +1,6 @@
 [English](overview.md) | [简体中文](../zh-CN/overview.md)
 
-<!-- doc-id: overview; revision: 12; status: active -->
+<!-- doc-id: overview; revision: 13; status: active -->
 
 # Overview
 
@@ -41,9 +41,10 @@ This list describes the source tree. The new format support is not in the v0.4.1
 - Two-page comic reading with edge turns.
 - A Jump to Image dialog with optional Everything search integration.
 - Per-monitor DPI awareness (Per Monitor V2).
-- Device Lost recovery: on `DXGI_ERROR_DEVICE_REMOVED` or `DXGI_ERROR_DEVICE_RESET` the render
-  thread releases every device-bound object, rebuilds device and swap chain on the same window,
-  and re-attaches the visible content (see [Verification](verification.md) for what is proven).
+- Device Lost recovery: on `DXGI_ERROR_DEVICE_REMOVED` or `DXGI_ERROR_DEVICE_RESET`, or on the
+  registered device-removal event while the window is idle, the render thread releases every
+  device-bound object, rebuilds device and swap chain on the same window, and re-attaches the
+  visible content (see [Verification](verification.md) for what is proven).
 
 ## What the current build does not do
 

@@ -1,6 +1,6 @@
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-<!-- doc-id: readme; revision: 33; status: active -->
+<!-- doc-id: readme; revision: 34; status: active -->
 
 # Pixstride
 
@@ -29,7 +29,8 @@ This list describes the source tree. The new format support is not in the v0.4.1
   through WIC, using the image codec installed on the system; on tested builds some 12-bit
   PQ HEIC images fall back to a bounded built-in decoder when the WIC HDR10 copy fails.
 - EXIF orientation correction for tiled images.
-- Recovery from a lost device: when `Present` reports the adapter was removed or reset, the render
+- Recovery from a lost device: when `Present` reports the adapter was removed or reset, or when
+  the render thread's registered device-removal event fires while the window is idle, the render
   thread releases its D3D11 objects, rebuilds device and swap chain on the same window, and brings
   back the current picture and, for a large image, re-issues the tile build.
 - Cursor-anchored wheel zoom, left-drag pan, Fit and 100% view modes.

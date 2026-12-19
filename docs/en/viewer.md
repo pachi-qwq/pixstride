@@ -1,6 +1,6 @@
 [English](viewer.md) | [简体中文](../zh-CN/viewer.md)
 
-<!-- doc-id: viewer; revision: 3; status: active -->
+<!-- doc-id: viewer; revision: 4; status: active -->
 
 # Viewer UI
 
@@ -103,9 +103,11 @@ names the current tab, which it did not used to do.
 
 The process sets `DPI_AWARENESS_CONTEXT_PER_MONITOR_AVE_V2` through
 `SetProcessDpiAwarenessContext`. The application handles `WM_DPICHANGED` to resize the
-window and re-layout controls. The checker background cell size is a constant 32 screen
-pixels at 100%, 150%, and 200% zoom, confirmed by the
-`probe-checker-background-gpu-pixels` gate step.
+window and re-layout controls. The checker background cell adapts to the monitor's physical
+resolution and the window DPI: 32 screen pixels is the 1080p @ 100% base, the value rounds to
+4-pixel steps within 24 to 96, and 48 and 60 pixels were measured on a 4K panel at 96 and 168
+DPI. Panning and image zoom never change the cell size or its phase, as the
+`probe-checker-background-gpu-pixels` gate step confirms.
 
 ## Internationalisation
 
