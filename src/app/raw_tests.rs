@@ -282,3 +282,103 @@ fn release_raw_viewer() -> Result<()> {
         Ok(())
     })
 }
+
+#[test]
+#[ignore = "使用 PIXSTRIDE_TEST_ROOT 中的合成 DNG 验证导航，不创建窗口"]
+fn pending_step_and_new_selection_reject_delayed_raw_preview() -> Result<()> {
+    let _com = crate::image::ComMta::initialize()?;
+    let root =
+        PathBuf::from(std::env::var_os("PIXSTRIDE_TEST_ROOT").context("需要 PIXSTRIDE_TEST_ROOT")?);
+    std::fs::create_dir_all(&root)?;
+    let file = root.join(format!("pending-{}.dng", std::process::id()));
+    write_dual_dng(&file, 24, 16, true)?;
+    let (shared, _wake) = tests::test_shared()?;
+    let loader = ImageLoader::start(ImageBudget::default(), Arc::clone(&shared))?;
+    let mut context = tests::window_context(Arc::clone(&shared));
+    let previous = PathBuf::from("old.dng");
+    context.navigation.current_path = Some(previous.clone());
+    context.navigation.preserve_selection();
+    schedule_selection(&mut context, &loader, file.clone());
+    let generation = context.navigation.generation;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (image, requested_at) = loop {
+        anyhow::ensure!(Instant::now() < deadline, "未收到 RAW 预览");
+        match loader.try_receive() {
+            Some(LoaderMessage::IdentityResolved {
+                path,
+                requested_at,
+                result,
+                preloads,
+                ..
+            }) => {
+                loader.request_decode(ResolvedSelection {
+                    generation,
+                    path,
+                    requested_at,
+                    identity: result.map_err(anyhow::Error::msg)?,
+                    preloads,
+                });
+            }
+            Some(LoaderMessage::RawPreview {
+                image,
+                requested_at,
+                ..
+            }) => break (image, requested_at),
+            Some(other) => bail!("预览前收到其他消息 {other:?}"),
+            None => thread::sleep(Duration::from_millis(1)),
+        }
+    };
+    let preview = || LoaderMessage::RawPreview {
+        generation,
+        path: file.clone(),
+        requested_at,
+        image: Arc::clone(&image),
+    };
+    navigate_once(&mut context, &loader, 1);
+    assert_eq!(context.navigation.pending_steps, 1);
+    // 这两次预览都必须在访问窗口前被丢弃。相对目录条目避免写入最近目录。
+    process_loader_batch(&mut context, &loader, HWND::default(), [preview()]);
+    assert_eq!(context.navigation.pending_steps, 1);
+    assert_eq!(
+        context
+            .navigation
+            .fallback
+            .as_ref()
+            .and_then(|s| s.path.as_ref()),
+        Some(&previous)
+    );
+    assert!(shared.pending().image_update.is_none());
+    let next = PathBuf::from("next.dng");
+    let directory = ImageDirectory {
+        files: vec![PathBuf::from("current.dng"), next.clone()],
+        selected: 0,
+    };
+    let order = context.preferences.sort;
+    process_loader_batch(
+        &mut context,
+        &loader,
+        HWND::default(),
+        [
+            LoaderMessage::Directory {
+                generation,
+                order,
+                result: Ok(directory),
+            },
+            preview(),
+        ],
+    );
+    assert_eq!(context.navigation.pending_steps, 0);
+    assert_eq!(context.navigation.generation, generation + 1);
+    assert_eq!(context.navigation.current_path.as_ref(), Some(&next));
+    assert_eq!(
+        context
+            .navigation
+            .fallback
+            .as_ref()
+            .and_then(|s| s.path.as_ref()),
+        Some(&previous)
+    );
+    assert!(shared.pending().image_update.is_none());
+    assert!(context.navigation.raw_preview_generation.is_none());
+    Ok(())
+}
