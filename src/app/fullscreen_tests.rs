@@ -612,3 +612,88 @@ fn release_a1_unattended_viewer_recovery() -> Result<()> {
     );
     Ok(())
 }
+
+/// 只发送窗口键消息，等对应代际 Present 后再检查标题、显示尺寸和目录位置。
+#[test]
+#[ignore = "需要隔离桌面、真实 HWND 和 D3D11，多页 TIFF 翻页与跨文件验收"]
+fn release_multipage_tiff_window_navigation() -> Result<()> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_END, VK_HOME, VK_LEFT, VK_RIGHT};
+
+    let _dpi = window::fullscreen::tests::Dpi::new();
+    let root = crate::large::stream::tests::root("tiff-window");
+    let before = root.join("01-before.png");
+    let book = root.join("02-pages.tif");
+    let after = root.join("03-after.png");
+    crate::large::stream::tests::generate(&before, 81, 57)?;
+    crate::image::formats_tests::write_oriented_tiff(
+        &book,
+        &[(96, 64), (114, 72), (128, 88), (146, 92)],
+        true,
+        6,
+    )?;
+    crate::large::stream::tests::generate(&after, 103, 79)?;
+
+    let result = run_a1_viewer_session(&book, |ctx, loader, hwnd, shared| {
+        // 目录扫描与首帧呈现可互换先后，必须等正式扫描完成，不能注入目录。
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ctx.navigation.directory.is_none() {
+            anyhow::ensure!(Instant::now() < deadline, "等待 TIFF 所在目录超时");
+            let tick = Instant::now();
+            tests::pump(ctx, loader, hwnd, || {
+                tick.elapsed() >= Duration::from_millis(10)
+            })?;
+        }
+        // 方向 6 交换宽高。四页的页数与目录中三个文件的数量不同。
+        for (input, path, page, size, position) in [
+            (None, &book, Some(1), (64, 96), "1 / 4"),
+            (Some(VK_RIGHT), &book, Some(2), (72, 114), "2 / 4"),
+            (Some(VK_END), &book, Some(4), (92, 146), "4 / 4"),
+            (Some(VK_HOME), &book, Some(1), (64, 96), "1 / 4"),
+            (Some(VK_END), &book, Some(4), (92, 146), "4 / 4"),
+            (Some(VK_RIGHT), &after, None, (103, 79), "3 / 3"),
+            (Some(VK_LEFT), &book, Some(1), (64, 96), "1 / 4"),
+            (Some(VK_LEFT), &before, None, (81, 57), "1 / 3"),
+        ] {
+            if let Some(vk) = input {
+                let old = ctx.navigation.generation;
+                key(hwnd, ctx, loader, vk.0);
+                // SAFETY: 当前线程持有测试窗口，松键消息只携带对应的虚拟键和值类型标志。
+                unsafe {
+                    SendMessageW(
+                        hwnd,
+                        WM_KEYUP,
+                        Some(WPARAM(vk.0 as usize)),
+                        Some(LPARAM(0xc0000001u32 as isize)),
+                    )
+                };
+                process_window_action(ctx, loader, hwnd);
+                anyhow::ensure!(
+                    ctx.navigation.generation != old,
+                    "按键 {vk:?} 未切换到 {position}"
+                );
+            }
+            let generation = ctx.navigation.generation;
+            tests::pump(ctx, loader, hwnd, || {
+                shared.presented_generation() == generation
+            })?;
+            refresh_presented_title(ctx, hwnd);
+            assert_eq!(ctx.navigation.current_path.as_ref(), Some(path));
+            assert_eq!(ctx.navigation.directory.as_ref().unwrap().current(), path);
+            assert_eq!(ctx.navigation.tiff.map(|p| p.index + 1), page);
+            assert_eq!(shared.image_geometry(generation).0, Some(size));
+            let mut text = [0u16; 512];
+            // SAFETY: hwnd 仍归本线程所有，text 在同步读取标题期间独占可写。
+            let length = unsafe { GetWindowTextW(hwnd, &mut text) };
+            let title = String::from_utf16(&text[..length as usize])?;
+            assert!(
+                title.contains(path.file_name().unwrap().to_str().unwrap()),
+                "{title}"
+            );
+            assert!(title.split(" | ").any(|field| field == position), "{title}");
+            println!("TIFF generation={generation} {title}");
+        }
+        Ok(())
+    });
+    std::fs::remove_dir_all(root)?;
+    result
+}
