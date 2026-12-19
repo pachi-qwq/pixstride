@@ -1,6 +1,6 @@
 [English](../en/building.md) | [简体中文](building.md)
 
-<!-- doc-id: building; revision: 1; status: active -->
+<!-- doc-id: building; revision: 2; status: active -->
 
 # 构建与测试
 
@@ -25,14 +25,14 @@ cargo build --release --locked
 cargo test --locked
 ```
 
-默认套件跑单元测试和进程内集成测试。写作时报告 492 passed、0 failed、67 ignored。
+默认套件跑单元测试和进程内集成测试。写作时报告 578 passed、0 failed、71 ignored。
 被忽略的用例是需要真实 D3D11 设备和 `--release` 构建的 GPU 探针。
 
 ## 跑 PR 门禁
 
-门禁脚本 `scripts/verify_pr.ps1` 跑 23 步：静态检查、单元测试、文档检查、release 构建、
-17 个命名 GPU 探针。每个探针步骤要求至少执行一个用例。`cargo test` 在名字过滤器匹配
-零用例时仍退出 0，所以门禁脚本自己检查 `running 1 test` 行。
+门禁脚本 `scripts/verify_pr.ps1` 跑 25 步：静态检查、单元测试、文档检查、release 构建、
+19 个命名探针（18 个 GPU 探针加 1 个 WIC 解码组件探针）。每个探针步骤要求至少执行一个用例。
+`cargo test` 在名字过滤器匹配零用例时仍退出 0，所以门禁脚本自己检查 `running 1 test` 行。
 
 ```powershell
 pwsh -File scripts/verify_pr.ps1
@@ -41,7 +41,7 @@ pwsh -File scripts/verify_pr.ps1
 探针步骤需要一个仓库外的测试夹具目录。设置 `PIXSTRIDE_TEST_ROOT` 环境变量，或让脚本
 在仓库的 `..\..\logs\pixstride-verify` 下自动创建。
 
-17 个命名探针：
+19 个命名探针：
 
 | 步骤名 | 证明什么 |
 |---|---|
@@ -62,6 +62,8 @@ pwsh -File scripts/verify_pr.ps1
 | `probe-streaming-memory` | 行流式内存用 `owned_row_bytes`，不用进程工作集 |
 | `probe-wic-band-memory` | WIC 条带路径占用低于整幅的一半 |
 | `probe-jump-resize` | 跳转对话框控件在四档缩放下保持在客户区内 |
+| `probe-avif-heic-wic-codec` | AVIF/HEIC 由哪个 WIC 组件解、交出的是可见几何还是编码面；缺组件时只认账已记录的三种失败码 |
+| `probe-device-lost-rebuild` | 注入一次掉卡后重建出的那一帧与同内容新建渲染器逐字节相等 |
 
 ## 文档检查
 

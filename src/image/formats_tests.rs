@@ -823,17 +823,27 @@ fn wic_wide_property(
     None
 }
 
-/// T1 取证探针：**不在 23 步门禁内**（新增第 24 步要负责人点名，2026-12-19 默认不加）。
+/// T1 取证探针，2026-12-19 起是门禁的第 24 步（`probe-avif-heic-wic-codec`）。
 ///
 /// 回答"这台机器上 AVIF/HEIC 到底是谁在解、解成什么"：逐样本打印
 /// `CreateDecoderFromFilename` 的原始结果、容器 GUID、解码器 CLSID 与厂商 GUID、友好名与版本、
 /// 帧数、首帧尺寸与原生像素 GUID。样本可用 `PIXSTRIDE_WIC_SAMPLES` 追加（分号分隔路径），
 /// 默认只跑仓库里那两份夹具，打印只用相对名，不落绝对路径。
 ///
+/// 纳进门禁后它不再允许空转，所以两条形状都被钉住：
+/// - **解得开**：必须同时交出解码器身份（CLSID + 非空友好名）与首帧几何，且仓库夹具的首帧
+///   必须是可见尺寸 `64x48`（编码面是 64x64，靠 `clap` 裁）。
+/// - **缺组件**：失败码必须落在 `wic_open_failure_shape` 认账的三种之内，第四种当场报错。
+///   GitHub 的 `windows-latest` 没装 HEIF/AVIF 商店包，CI 上走的就是这一条，因此这一步
+///   在 CI 上不假红；那张表本身由默认用例 `avif_heic_failure_codes_map_to_recorded_shapes`
+///   守着，CI 每轮都跑。
+///
+/// 门禁核对的打印字段：`WIC-CODEC-PROBE samples=2`、两条 `SAMPLE formats-*-64x48.* open=`。
+///
 /// 复跑：
 /// `cargo test --locked --release -- --exact --nocapture image::formats_tests::release_avif_heic_wic_codec_probe`
 #[test]
-#[ignore = "取证探针：读数随系统 WIC 组件变化，只用于人工核对，不做 CI 断言"]
+#[ignore = "取证探针：读数随系统 WIC 组件变化；门禁只认两种已实测形状"]
 fn release_avif_heic_wic_codec_probe() -> Result<()> {
     use windows::Win32::Foundation::GENERIC_READ;
     use windows::Win32::Graphics::Imaging::WICDecodeMetadataCacheOnLoad;
@@ -851,12 +861,19 @@ fn release_avif_heic_wic_codec_probe() -> Result<()> {
                 .map(str::to_string),
         );
     }
+    let mut decoded = 0usize;
+    let mut missing = 0usize;
     for sample in &samples {
         let path = Path::new(sample);
         let label = path
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("?");
+        // 身份与几何的硬判据只管仓库自己那两份夹具（尺寸是确定的）。`PIXSTRIDE_WIC_SAMPLES`
+        // 追加的私人样本仍然走同一张失败码表，但它的期望几何不由本仓库声称。
+        let repo_fixture = matches!(label, "formats-avif-64x48.avif" | "formats-heic-64x48.heic");
+        let mut identity = false;
+        let mut geometry = false;
         let wide = super::wide_nul(path);
         // SAFETY: wide 以 NUL 结尾且在调用期间有效；factory 由当前 MTA 线程持有。
         let opened = unsafe {
@@ -870,10 +887,18 @@ fn release_avif_heic_wic_codec_probe() -> Result<()> {
         let decoder = match opened {
             Ok(decoder) => decoder,
             Err(error) => {
-                println!(
-                    "SAMPLE {label} open=FAILED HRESULT 0x{:08X}",
-                    error.code().0 as u32
-                );
+                let code = error.code().0 as u32;
+                // 失败只接受三种已认账的形状（见 `wic_open_failure_shape` 的表），第四种当场报错。
+                // 这条分支在 GitHub 的 `windows-latest` 上必然被走到——镜像没装 HEIF/AVIF 商店包。
+                let Some(shape) = wic_open_failure_shape(code) else {
+                    panic!(
+                        "样本 {label} 打开失败于未认账的 HRESULT 0x{code:08X}。已认账的三种是 \
+                         component-not-found / class-not-registered / component-initialize-failure；\
+                         出现第四个码要先补这张表并给出处，不能当成\u{201c}这台机器没装组件\u{201d}放过去"
+                    );
+                };
+                println!("SAMPLE {label} open=FAILED HRESULT 0x{code:08X} shape={shape}");
+                missing += 1;
                 continue;
             }
         };
@@ -890,6 +915,8 @@ fn release_avif_heic_wic_codec_probe() -> Result<()> {
         );
         if let Ok(info) = info {
             let clsid = unsafe { info.GetCLSID() };
+            // 先记下成不成功：下面的 `map` 会把 `clsid` 消费掉。
+            let clsid_result = clsid.is_ok();
             let vendor = unsafe { info.GetVendorGUID() };
             let friendly =
                 wic_wide_property(|buffer, actual| unsafe { info.GetFriendlyName(buffer, actual) });
@@ -905,7 +932,20 @@ fn release_avif_heic_wic_codec_probe() -> Result<()> {
                     .unwrap_or("?".to_string()),
             );
             println!("  friendly={friendly:?} version={version:?}");
+            if repo_fixture {
+                assert!(
+                    clsid_result && friendly.as_deref().is_some_and(|name| !name.is_empty()),
+                    "样本 {label} 解得开却没交出解码器身份（CLSID 或友好名为空），\
+                     取证读数不完整，这条步就退化成\u{201c}能开就算\u{201d}"
+                );
+                identity = true;
+            }
         }
+        assert!(
+            !repo_fixture || identity,
+            "样本 {label} 拿到了 decoder 却没走进解码器信息分支（GetDecoderInfo 失败），\
+             等于这条步没记到任何解码器身份"
+        );
         if let Ok(frame) = unsafe { decoder.GetFrame(0) } {
             let mut width = 0u32;
             let mut height = 0u32;
@@ -919,8 +959,88 @@ fn release_avif_heic_wic_codec_probe() -> Result<()> {
                         .map(|value| guid_text(&value))
                         .unwrap_or("?".to_string())
                 );
+                if repo_fixture {
+                    // 夹具的可见区是靠 ISOBMFF 的 `clap` 从 64x64 的 HEVC 编码面裁出来的，
+                    // 本机实测 WIC 交回 64x48。读出 64x64 就说明这一步拿的是编码面而不是可见面，
+                    // 那正是产品侧要处理、而本探针要盯住的区别。
+                    assert_eq!(
+                        (width, height),
+                        (64, 48),
+                        "样本 {label} 的首帧几何是 {width}x{height}，不是夹具声称的 64x48"
+                    );
+                    geometry = true;
+                }
             }
         }
+        assert!(
+            !repo_fixture || geometry,
+            "样本 {label} 解得开但没交出首帧几何（GetFrame(0) 或 GetSize 失败），\
+             这条取证步没有可比对象"
+        );
+        decoded += 1;
     }
+    assert_eq!(
+        decoded + missing,
+        samples.len(),
+        "每个样本必须落到\u{201c}解得开\u{201d}或\u{201c}按认账码缺组件\u{201d}两格之一，不得静默丢弃"
+    );
+    println!(
+        "WIC-CODEC-PROBE samples={} decoded={} missing_codec={}",
+        samples.len(),
+        decoded,
+        missing
+    );
     Ok(())
+}
+
+/// `CreateDecoderFromFilename` 的失败码 → 已认账的形状名；表外一律返回 `None`（= 回归）。
+///
+/// 写成纯函数的理由有两条，都与把它纳进门禁有关：
+/// 1. GitHub 的 `windows-latest` 镜像不装 HEIF/AVIF 商店包，探针在那边**必然**走失败分支。
+///    分支若直接 `continue`，这一步就退化成空转；若一概报错，CI 就假红。只认账实测过的码，
+///    第三种形状才算回归——这与 `avif_and_heic_either_show_the_recorded_picture_or_name_the_missing_codec`
+///    在默认套件里用的口径一致，但那张表只认**产品文案**，这里认的是**裸码**。
+/// 2. 表本身要能在 CI 上被跑到。下面 `avif_heic_failure_codes_map_to_recorded_shapes` 就是干这件事的。
+///
+/// 三个码的出处：`0x88982F50` `WINCODEC_ERR_COMPONENTNOTFOUND`、
+/// `0x80040154` `REGDB_E_CLASSNOTREG`、`0x88982F8B`
+/// `WINCODEC_ERR_COMPONENTINITIALIZEFAILURE`（SDK `winerror.h`；CI 实测回第三个码，
+/// 台账 goal4 T1 与 `image::wic_open_hint` 都记过）。
+///
+/// 认账的是**WIC 交出哪个码**，不是「这台机器装没装组件」。本机实测：把一段垃圾字节命名成
+/// `bogus.avif` 交给同一个 `CreateDecoderFromFilename`，回的也是 `0x88982F50`——容器识别不出来
+/// 时 WIC 给的是同一个码（证据 `run-bogus-sample.txt`，`SAMPLE bogus.avif open=FAILED
+/// HRESULT 0x88982F50 shape=component-not-found`）。所以这张表只能用来把「已见过的失败形状」
+/// 与「没见过的失败形状」分开，不能反过来用失败码断言安装状态。
+fn wic_open_failure_shape(code: u32) -> Option<&'static str> {
+    match code {
+        0x8898_2F50 => Some("component-not-found"),
+        0x8004_0154 => Some("class-not-registered"),
+        0x8898_2F8B => Some("component-initialize-failure"),
+        _ => None,
+    }
+}
+
+/// 失败码表的默认用例：这条在 CI 上每次都跑，是那张认账表唯一的常规守卫。
+/// 反面对照（表外的码必须回 `None`）与正面同样重要——把任何失败都认成"缺组件"，
+/// 纳管进门禁的那一步就永远不会红。
+#[test]
+fn avif_heic_failure_codes_map_to_recorded_shapes() {
+    assert_eq!(
+        wic_open_failure_shape(0x8898_2F50),
+        Some("component-not-found")
+    );
+    assert_eq!(
+        wic_open_failure_shape(0x8004_0154),
+        Some("class-not-registered")
+    );
+    assert_eq!(
+        wic_open_failure_shape(0x8898_2F8B),
+        Some("component-initialize-failure")
+    );
+    // 表外：E_UNEXPECTED、成功码、以及 WIC 族里没被认账的邻居码。
+    assert_eq!(wic_open_failure_shape(0x8000_4005), None);
+    assert_eq!(wic_open_failure_shape(0x0000_0000), None);
+    assert_eq!(wic_open_failure_shape(0x8898_2F61), None);
+    assert_eq!(wic_open_failure_shape(0x887A_0005), None);
 }

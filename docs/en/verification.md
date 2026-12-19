@@ -1,6 +1,6 @@
 [English](verification.md) | [简体中文](../zh-CN/verification.md)
 
-<!-- doc-id: verification; revision: 3; status: active -->
+<!-- doc-id: verification; revision: 4; status: active -->
 
 # Verification
 
@@ -14,18 +14,18 @@ unattended run.
 cargo test --locked
 ```
 
-The default suite reports 492 passed, 0 failed, 67 ignored at the time of writing. The
+The default suite reports 578 passed, 0 failed, 71 ignored at the time of writing. The
 ignored tests are GPU probes marked `#[ignore]` that need `cargo test --release` and a real
 GPU.
 
 ## The PR verification gate
 
-The gate script `scripts/verify_pr.ps1` runs 23 steps in sequence. Each step must see
+The gate script `scripts/verify_pr.ps1` runs 25 steps in sequence. Each step must see
 `running 1 test` in the output. `cargo test` exits 0 when a name filter matches zero tests,
 so the gate script enforces real execution. This is a guard against a false-green shape the
 repository has hit before.
 
-The 23 steps are:
+The 25 steps are:
 
 | Step | Type |
 |---|---|
@@ -52,6 +52,26 @@ The 23 steps are:
 | `probe-streaming-memory` | GPU probe |
 | `probe-wic-band-memory` | GPU probe |
 | `probe-jump-resize` | GPU probe |
+| `probe-avif-heic-wic-codec` | Codec probe |
+| `probe-device-lost-rebuild` | GPU probe |
+
+`probe-device-lost-rebuild` is the only step that carries its own environment: it sets
+`PIXSTRIDE_TEST_DEVICE_LOST_AT_FRAME=1`, because without the seam there is no device-loss path to
+observe. The probe refuses to run rather than passing quietly when the variable is absent.
+
+`probe-avif-heic-wic-codec` has to survive two different machines. A developer box with the HEIF
+store package takes the decoded branch, where the probe requires the decoder identity (CLSID plus a
+non-empty friendly name) and the visible frame geometry `64x48` - the fixture's coded picture is
+64x64 and the visible area is cropped by an ISOBMFF `clap`. GitHub's `windows-latest` runners have no
+such package and take the missing-codec branch, where the failure HRESULT must be one of the three
+codes the probe records (`WINCODEC_ERR_COMPONENTNOTFOUND`, `REGDB_E_CLASSNOTREG`,
+`WINCODEC_ERR_COMPONENTINITIALIZEFAILURE`); a fourth code is a regression, not "this machine lacks a
+codec". The table records which HRESULT WIC returned, nothing more: feeding the same
+`CreateDecoderFromFilename` a file of garbage bytes named `bogus.avif` on this machine also returns
+`0x88982F50`, because an unrecognisable container produces the same code - so a recorded code cannot be
+read as proof about installed packages. That code table is itself covered by a default test,
+`image::formats_tests::avif_heic_failure_codes_map_to_recorded_shapes`, which CI runs on every push,
+so the gate step cannot rot into a no-op on runners that never decode.
 
 ## Probe pattern
 
@@ -125,8 +145,9 @@ These areas have no automated or manual verification at this time:
   freshly created renderer on the same content. What no test can show here is the driver actually
   going away: the seam replaces the `Present` return code, and the debug layer's
   `D3D11RemoveDevice` is unavailable on this machine (`d3d11SDKLayers.dll` is not installed).
-- Input-to-photon latency (the latency work that was measured - cold start against the warm
-  selection path, and a 29.8-minute mixed run - is recorded in [Performance](performance.md)).
+- Input-to-photon latency. What is measured is application-side wall clock: cold start against the warm
+  selection path, wheel zoom, drag pan, the reset key, and a 29.8-minute mixed run - recorded in
+  [Performance](performance.md). Nothing on the display side of `Present` is observed.
 - PresentMon capture and WPA analysis.
 - Monitors and scaling factors other than 168 DPI.
 - Human visual inspection of animated WebP and APNG playback.

@@ -1,6 +1,6 @@
 [English](../en/formats.md) | [简体中文](formats.md)
 
-<!-- doc-id: formats; revision: 4; status: active -->
+<!-- doc-id: formats; revision: 5; status: active -->
 
 # 支持的格式
 
@@ -77,7 +77,8 @@ AVIF、HEIC、HEIF 出现在文件打开对话框、目录列表和浏览路径�
 所以拿注册表或 `System32` 文件名枚举来判断"有没有 AVIF 支持"不可靠——`avifil32.dll` 是老的
 Audio Video Interleave 解码器，与 AVIF 无关。
 
-取证复跑（不进 23 步门禁，2026-12-19 决定不新增第 24 步）：
+取证复跑（2026-12-19 起是 25 步门禁的第 24 步 `probe-avif-heic-wic-codec`；它同时钉两种形状——
+装了组件必须交出解码器身份与 `64x48` 可见几何，没装组件必须落在已认账的三种失败码之内）：
 
 ```sh
 cargo test --locked -- --ignored --exact image::formats_tests::release_avif_heic_wic_codec_probe --nocapture

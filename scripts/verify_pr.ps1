@@ -266,6 +266,27 @@ try {
                 throw "probe-jump-resize 底部锚点没有随窗口下移：$($anchors -join ' -> ')"
             }
         }
+
+        # AVIF/HEIC 的 WIC 取证（goal4 T1 备好的探针，goal5 W3 纳管为第 24 步）。
+        # CI 上这条走的是「缺组件」分支：windows-latest 镜像不装 HEIF/AVIF 商店包，探针把失败码
+        # 折算成三种已认账形状之一，第四种当场报错。那张码表由默认用例
+        # avif_heic_failure_codes_map_to_recorded_shapes 在 CI 每轮守住，所以不担心这条步空转。
+        # 门禁只核对与「组件在不在」无关的三件事：两份夹具各被处理一次、汇总行的计数自洽。
+        $avifProbe = Invoke-GateStep 'probe-avif-heic-wic-codec' 'cargo' @('test', '--release', '--locked', 'image::formats_tests::release_avif_heic_wic_codec_probe', '--', '--exact', '--ignored', '--nocapture') -RequireTested
+        $null = Require-Pattern $avifProbe 'SAMPLE formats-avif-64x48\.avif open=' 1 'probe-avif-heic-wic-codec'
+        $null = Require-Pattern $avifProbe 'SAMPLE formats-heic-64x48\.heic open=' 1 'probe-avif-heic-wic-codec'
+        $null = Require-Pattern $avifProbe 'WIC-CODEC-PROBE samples=2 decoded=(\d+) missing_codec=(\d+)' 1 'probe-avif-heic-wic-codec'
+
+        # 设备丢失后的像素级证据（goal4 T3 备好的探针，goal5 W3 纳管为第 25 步）。
+        # 缝只改第 1 次 Present 的返回码：探针必须交出「重建后与同内容新建路径逐字节相同」的对照，
+        # 并换出新的 device 与 swap chain。缝位置由本步自带的环境变量给出——没有缝就没有这条通路，
+        # 探针自己会在缺变量时拒绝运行（不是静默跳过）。
+        $deviceLost = Invoke-GateStep 'probe-device-lost-rebuild' 'cargo' @('test', '--release', '--locked', 'renderer::d3d11::tests::release_device_lost_rebuild_gpu_readback', '--', '--exact', '--ignored', '--nocapture') -RequireTested @{
+            PIXSTRIDE_TEST_DEVICE_LOST_AT_FRAME = '1'
+        }
+        $null = Require-Pattern $deviceLost 'pixels_compared=1024 equal_against_fresh_renderer=true' 1 'probe-device-lost-rebuild'
+        $null = Require-Pattern $deviceLost 'seam_fired=1 present=0x887A0005' 1 'probe-device-lost-rebuild'
+        $null = Require-Pattern $deviceLost 'Device lost recovery: rebuilt device and swap chain on the same HWND after 1 attempt' 1 'probe-device-lost-rebuild'
     }
 
     $report.Status = 'Passed'
