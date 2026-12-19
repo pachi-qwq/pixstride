@@ -1595,7 +1595,7 @@ pub(crate) mod tests {
         };
         for name in ["cmyk-raw.tif", "cmyk-lzw.tif"] {
             let path = cmyk_fixture(name);
-            assert_cmyk_bands(&path, Container::Tiff, 96, 80, 1, budget)?;
+            assert_cmyk_bands(&path, Container::Tiff, 96, 80, 6, budget)?;
             println!(
                 "{name} 与小图的最大通道差为 {}",
                 assert_matches_full_decode(&path, budget, Container::Tiff)?
@@ -1614,7 +1614,7 @@ pub(crate) mod tests {
         let (container, orientation) = match path.file_name().and_then(|name| name.to_str()) {
             Some("adobe-cmyk.jpg") => (Container::Jpeg, 6),
             Some("adobe-ycck.jpg") => (Container::Jpeg, 1),
-            Some("cmyk-raw.tif" | "cmyk-lzw.tif") => (Container::Tiff, 1),
+            Some("cmyk-raw.tif" | "cmyk-lzw.tif") => (Container::Tiff, 6),
             _ => bail!("请指定 make_cmyk.py --large 生成的基线 JPEG 或 TIFF"),
         };
         assert!(
