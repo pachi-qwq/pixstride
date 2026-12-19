@@ -2275,6 +2275,11 @@ fn push_row(
 #[path = "cache_recovery_tests.rs"]
 mod recovery_tests;
 
+/// 1.0 验收补充用例：「清空缓存」按钮（`purge_all`）与占用读数的端到端行为。
+#[cfg(test)]
+#[path = "cache_purge_all_tests.rs"]
+mod purge_all_tests;
+
 #[cfg(test)]
 mod tests {
     use super::super::stream::tests::{
