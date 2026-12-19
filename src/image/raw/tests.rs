@@ -4,6 +4,14 @@ use super::*;
 use crate::image::{ComMta, ImageBudget, SourceIdentity, decode_wic};
 use std::fs;
 
+fn test_root() -> Result<std::path::PathBuf> {
+    let root = std::path::PathBuf::from(
+        std::env::var_os("PIXSTRIDE_TEST_ROOT").expect("PIXSTRIDE_TEST_ROOT"),
+    );
+    fs::create_dir_all(&root)?;
+    Ok(root)
+}
+
 fn cfa(orientation: u16) -> Vec<u8> {
     let mut tags = Vec::new();
     let short = |n: u16| n.to_le_bytes().to_vec();
@@ -96,10 +104,7 @@ fn rejects_preview_only_container() {
 #[ignore = "需要安装 Microsoft Raw Image Extension"]
 fn sensor_only_dng_decodes_at_native_size_and_rotates_bright_half() -> Result<()> {
     let _com = ComMta::initialize()?;
-    let root = std::path::PathBuf::from(
-        std::env::var_os("PIXSTRIDE_TEST_ROOT").expect("PIXSTRIDE_TEST_ROOT"),
-    );
-    fs::create_dir_all(&root)?;
+    let root = test_root()?;
     for o in [1, 6] {
         let path = root.join(format!("raw-sensor-{}-{o}.dng", std::process::id()));
         fs::write(&path, cfa(o))?;
@@ -124,5 +129,161 @@ fn sensor_only_dng_decodes_at_native_size_and_rotates_bright_half() -> Result<()
             "bright={bright}, dark={dark}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn camera_extensions_are_browsable_without_claiming_file_associations() {
+    for ext in EXTENSIONS {
+        let path = std::path::PathBuf::from(format!("sample.{}", ext.to_uppercase()));
+        assert!(crate::image::is_supported_path(&path));
+        assert!(!crate::image::ASSOCIATION_EXTENSIONS.contains(ext));
+    }
+}
+
+#[test]
+#[ignore = "需要安装 Microsoft Raw Image Extension"]
+fn worker_publishes_embedded_jpeg_then_developed_sensor_pixels() -> Result<()> {
+    use crate::image::{
+        ImageContent,
+        worker::{ImageLoader, LoaderMessage},
+    };
+    use std::time::{Duration, Instant};
+    let _com = ComMta::initialize()?;
+    let root = test_root()?;
+    let jpeg = root.join(format!("raw-preview-{}.jpg", std::process::id()));
+    crate::large::stream::tests::generate_jpeg(&jpeg, 24, 16)?;
+    let jpeg = fs::read(jpeg)?;
+    let mut bytes = cfa(6);
+    let next = 10 + usize::from(u16::from_le_bytes([bytes[8], bytes[9]])) * 12;
+    let ifd = bytes.len() as u32;
+    bytes[next..next + 4].copy_from_slice(&ifd.to_le_bytes());
+    bytes.extend(2u16.to_le_bytes());
+    for (tag, value) in [(513u16, ifd + 30), (514, jpeg.len() as u32)] {
+        bytes.extend(tag.to_le_bytes());
+        bytes.extend(4u16.to_le_bytes());
+        bytes.extend(1u32.to_le_bytes());
+        bytes.extend(value.to_le_bytes());
+    }
+    bytes.extend(0u32.to_le_bytes());
+    bytes.extend(jpeg);
+    let path = root.join(format!("raw-dual-{}.dng", std::process::id()));
+    fs::write(&path, bytes)?;
+    let (shared, _wake) = crate::app::tests::test_shared()?;
+    shared.set_image_generation(1);
+    let loader = ImageLoader::start(ImageBudget::default(), shared)?;
+    let now = Instant::now();
+    loader.request_identity(1, path.clone(), now, Vec::new(), None);
+    let mut preview = None;
+    loop {
+        anyhow::ensure!(now.elapsed() < Duration::from_secs(15), "RAW 解码线程超时");
+        match loader.try_receive() {
+            Some(LoaderMessage::IdentityResolved { result, .. }) => {
+                loader.request_decode(crate::app::ResolvedSelection {
+                    generation: 1,
+                    path: path.clone(),
+                    identity: result.map_err(anyhow::Error::msg)?,
+                    requested_at: now,
+                    preloads: vec![],
+                })
+            }
+            Some(LoaderMessage::RawPreview { image, .. }) => {
+                assert_eq!((image.width, image.height), (16, 24));
+                assert_eq!(image.source.content, ImageContent::RawPreview);
+                preview = Some(image);
+            }
+            Some(LoaderMessage::Current { result, .. }) => {
+                let (full, hit) = result.map_err(anyhow::Error::msg)?;
+                let preview = preview.expect("显影前应收到内嵌预览");
+                assert!(!hit);
+                assert_ne!(preview.source, full.source);
+                assert!(preview.source.same_revision(&full.source));
+                assert_eq!((full.width, full.height), (64, 96));
+                assert!(
+                    full.pixels[24 * full.stride as usize + 32 * 4]
+                        .saturating_sub(full.pixels[72 * full.stride as usize + 32 * 4])
+                        > 100
+                );
+                break;
+            }
+            _ => std::thread::sleep(Duration::from_millis(1)),
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn raw_component_error_preserves_the_action_and_corruption_stays_distinct() {
+    let missing = HRESULT(0x88982f50u32 as i32);
+    assert!(open_hint(missing).contains("Microsoft Raw Image Extension"));
+    let corrupt = HRESULT(0x88982f60u32 as i32);
+    assert_eq!(open_hint(corrupt), crate::image::wic_open_hint(corrupt));
+}
+
+#[test]
+#[ignore = "需要安装 Microsoft Raw Image Extension"]
+fn changing_only_bayer_samples_changes_developed_colour() -> Result<()> {
+    let _com = ComMta::initialize()?;
+    let root = test_root()?;
+    let path = root.join(format!("raw-colour-{}.dng", std::process::id()));
+    let mut bytes = cfa(1);
+    let strip = bytes.len() - 96 * 64 * 2;
+    for y in 0..64 {
+        for x in 0..96 {
+            let at = strip + 2 * (96 * y + x);
+            let high = if x < 48 {
+                x % 2 == 0 && y % 2 == 0
+            } else {
+                x % 2 == 1 && y % 2 == 1
+            };
+            bytes[at..at + 2].copy_from_slice(&(if high { 3500u16 } else { 90 }).to_le_bytes());
+        }
+    }
+    fs::write(&path, bytes)?;
+    let img = decode_wic(
+        &path,
+        &SourceIdentity::read(&path)?,
+        ImageBudget::default(),
+        |_, _| {},
+        || true,
+    )?;
+    let rgb = |x| {
+        let at = 32 * img.stride as usize + 4usize * x;
+        [img.pixels[at + 2], img.pixels[at + 1], img.pixels[at]]
+    };
+    let left = rgb(24usize);
+    let right = rgb(72usize);
+    assert!(
+        left[0].saturating_sub(left[2]) > 40 && right[2].saturating_sub(right[0]) > 40,
+        "左侧 {left:?}，右侧 {right:?}"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "需要 PIXSTRIDE_TEST_ROOT"]
+fn preview_survives_without_decodable_sensor_data() -> Result<()> {
+    let _com = ComMta::initialize()?;
+    let root = test_root()?;
+    let jpg = root.join(format!("raw-only-preview-{}.jpg", std::process::id()));
+    crate::large::stream::tests::generate_jpeg(&jpg, 32, 16)?;
+    let jpeg = fs::read(jpg)?;
+    let mut file = vec![0u8; 128];
+    file[..16].copy_from_slice(b"FUJIFILMCCD-RAW ");
+    file[84..88].copy_from_slice(&128u32.to_be_bytes());
+    file[88..92].copy_from_slice(&(jpeg.len() as u32).to_be_bytes());
+    file.extend(jpeg);
+    let path = root.join(format!("raw-without-sensor-{}.raf", std::process::id()));
+    fs::write(&path, file)?;
+    let source = SourceIdentity::read(&path)?;
+    let budget = ImageBudget::default();
+    let pool = crate::image::memory::CpuMemory::new(budget.cpu_cache_bytes);
+    let image = embedded(&source, budget, || true, &mut |len| {
+        crate::image::memory::allocate(len, pool.reserve(len as u64, false)?)
+    })?
+    .expect("RAF 区间应返回嵌入图");
+    assert_eq!((image.width, image.height), (32, 16));
+    assert_eq!(image.source.content, crate::image::ImageContent::RawPreview);
+    assert!(decode_wic(&path, &source, budget, |_, _| {}, || true).is_err());
     Ok(())
 }

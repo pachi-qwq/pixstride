@@ -11,7 +11,7 @@ fn check_filter(query: &str, keywords: &str) {
     assert_eq!(text, keywords);
     let listed: Vec<_> = filter.strip_prefix("ext:").unwrap().split(';').collect();
     for ext in [
-        "jpg", "png", "avif", "heic", "heif", "qoi", "tga", "zip", "cbz",
+        "jpg", "png", "avif", "heic", "heif", "qoi", "tga", "dng", "nef", "zip", "cbz",
     ] {
         assert!(listed.contains(&ext), "{ext} 未出现在 {filter}");
     }

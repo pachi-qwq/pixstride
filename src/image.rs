@@ -122,6 +122,7 @@ pub(crate) enum PixelFormat {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum ImageContent {
     Static,
+    RawPreview,
     GifPosterV1,
     GifAnimationV1,
     WebPAnimationV1,

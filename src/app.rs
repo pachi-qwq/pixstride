@@ -1537,6 +1537,7 @@ struct UiNavigation {
     pending_steps: i32,
     requested_at: Option<Instant>,
     fallback: Option<PreviousSelection>,
+    raw_preview_generation: Option<u64>,
     archive: Option<ArchiveSelection>,
     archive_target: Option<usize>,
     directory_order: Option<SortOrder>,
@@ -3086,6 +3087,9 @@ fn window_title(
 ///
 /// 只读现有状态，不新增计时或通知；构建完成（Ready）后不再占用标题。
 fn title_state(context: &WindowContext) -> Option<String> {
+    if context.navigation.raw_preview_generation == Some(context.navigation.generation) {
+        return Some(crate::image::raw::preview_label().into());
+    }
     let transient = context
         .navigation
         .large_stage
@@ -3126,6 +3130,18 @@ fn refresh_presented_title(context: &mut WindowContext, hwnd: windows::Win32::Fo
         || generation == context.navigation.titled_generation
     {
         return;
+    }
+    if context.navigation.raw_preview_generation == Some(generation) {
+        if let Some(full) = context
+            .shared
+            .displayed_image()
+            .filter(|image| image.source.content != crate::image::ImageContent::RawPreview)
+        {
+            if context.shared.image_geometry(generation).0 != Some((full.width, full.height)) {
+                return;
+            }
+            context.navigation.raw_preview_generation = None;
+        }
     }
     if let Some(path) = context.navigation.current_path.clone() {
         context.alert = None;
@@ -3978,6 +3994,24 @@ fn process_loader_messages(
                     }
                 }
             }
+            LoaderMessage::RawPreview {
+                generation,
+                path,
+                requested_at,
+                image,
+            } => {
+                if context.navigation.generation == generation
+                    && context.navigation.pending_steps == 0
+                    && context.navigation.current_path.as_deref() == Some(path.as_path())
+                {
+                    context.navigation.raw_preview_generation = Some(generation);
+                    context.navigation.fallback = None;
+                    context
+                        .shared
+                        .set_image(generation, image, requested_at, false);
+                    refresh_image_title(context, hwnd, &path);
+                }
+            }
             LoaderMessage::Current {
                 generation,
                 path,
@@ -3997,6 +4031,10 @@ fn process_loader_messages(
                         if context.navigation.pending_steps != 0 {
                             continue;
                         }
+                        if context.navigation.raw_preview_generation == Some(generation) {
+                            // 预览与显影共用选择代际，待渲染线程登记显影尺寸后再刷新标题。
+                            context.navigation.titled_generation = 0;
+                        }
                         diagnostics::cold_start_mark("decode_returned");
                         if target {
                             context.navigation.fallback = None;
@@ -4014,8 +4052,15 @@ fn process_loader_messages(
                         }
                         let subject = loading_subject(&context.navigation);
                         context.shared.increment(Counter::ImageLoadFailed);
-                        restore_navigation(context, hwnd);
-                        let summary = localized_image_failure_summary(&subject);
+                        let summary =
+                            if context.navigation.raw_preview_generation == Some(generation) {
+                                clear_loading_wait(&mut context.navigation);
+                                context.navigation.titled_generation = generation;
+                                crate::image::raw::preview_failure().to_owned()
+                            } else {
+                                restore_navigation(context, hwnd);
+                                localized_image_failure_summary(&subject)
+                            };
                         report_failure(
                             context,
                             hwnd,

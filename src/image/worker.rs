@@ -42,6 +42,12 @@ pub(crate) enum LoaderMessage {
         preloads: Vec<PathBuf>,
         result: std::result::Result<SourceIdentity, String>,
     },
+    RawPreview {
+        generation: u64,
+        path: PathBuf,
+        requested_at: Instant,
+        image: Arc<DecodedImage>,
+    },
     Current {
         generation: u64,
         path: PathBuf,
@@ -852,6 +858,24 @@ fn worker_loop(
             }
             Work::Current(job) => {
                 crate::diagnostics::cold_start_mark("decode_started");
+                if super::raw::is_camera_path(&job.path) {
+                    let current = || {
+                        control.is_current(job.generation)
+                            && shared.is_image_generation_current(job.generation)
+                    };
+                    if let Ok(Some(image)) = raw_preview(&job.path, cache, budget, current) {
+                        send(
+                            sender,
+                            ready,
+                            LoaderMessage::RawPreview {
+                                generation: job.generation,
+                                path: job.path.clone(),
+                                requested_at: job.requested_at,
+                                image: Arc::new(image),
+                            },
+                        );
+                    }
+                }
                 let result = service_image_job(cache, &job, control, budget, shared, true);
                 crate::diagnostics::cold_start_mark("decode_done");
                 shared.set_cpu_cache_bytes(lock_cache(cache).byte_cost());
@@ -940,6 +964,24 @@ fn worker_loop(
         }
     }
     shared.set_cpu_cache_bytes(0);
+}
+
+/// 正常显影结果已缓存时直接交付原图；预览读取失败也继续尝试显影。
+fn raw_preview(
+    path: &Path,
+    cache: &Mutex<CpuCache>,
+    budget: ImageBudget,
+    current: impl Fn() -> bool,
+) -> Result<Option<DecodedImage>> {
+    check_decode_current(&current)?;
+    let source = SourceIdentity::read(path)?;
+    if lock_cache(cache).get(&source).is_some() {
+        return Ok(None);
+    }
+    super::raw::embedded(&source, budget, current, &mut |len| {
+        let charge = lock_cache(cache).reserve(len)?;
+        super::memory::allocate(len, charge)
+    })
 }
 
 /// 为同一个请求关联所有分项。队列来源使用同一选择 Generation，不增加新的版本域。
