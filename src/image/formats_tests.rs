@@ -479,3 +479,427 @@ fn scratch_dirs_are_exclusive_under_one_clock_tick() {
         paths.len()
     );
 }
+
+// ---------------------------------------------------------------------------------------
+// AVIF / HEIC：容器身份、系统 WIC 在场时的真实图案、缺组件时的文案形状（2026-12-19 goal4 T1）
+// ---------------------------------------------------------------------------------------
+
+/// 两份合成夹具（64x48，各不到 0.5 KB，由 `tests/fixtures/make_avif_heic.py` 产出并声明原创）。
+const AVIF_FIXTURE: &str = "tests/fixtures/formats-avif-64x48.avif";
+const HEIC_FIXTURE: &str = "tests/fixtures/formats-heic-64x48.heic";
+
+/// 在字节串里找一个作为**盒类型**出现的四字符，返回盒类型字段的起始偏移。
+///
+/// 判据不只是"这四个字节出现过"：`mdat`/`idat` 之后是压缩位流，四字符可能在里面偶然成形。
+/// 所以要求前 4 字节能当作盒长度解释（>= 8 且不越过文件尾），才认定这是一次类型字段命中。
+fn box_offset(bytes: &[u8], fourcc: &[u8; 4]) -> Option<usize> {
+    (4..bytes.len().saturating_sub(4)).find(|&index| {
+        if &bytes[index..index + 4] != fourcc {
+            return false;
+        }
+        let size = u32::from_be_bytes([
+            bytes[index - 4],
+            bytes[index - 3],
+            bytes[index - 2],
+            bytes[index - 1],
+        ]) as usize;
+        size >= 8 && index + size <= bytes.len()
+    })
+}
+
+/// 容器身份：不碰任何解码器就能核对的那一半。
+///
+/// 这条钉的是"仓库里的确是 AVIF 与 HEVC 编码的 HEIC"，而不是"本机解得开"——后者随系统组件
+/// 变化，归到 `avif_and_heic_either_show_the_recorded_picture_or_name_the_missing_codec`。
+#[test]
+fn avif_and_heic_fixtures_declare_their_own_containers() {
+    struct Case {
+        file: &'static str,
+        major: &'static [u8; 4],
+        codec: &'static [u8; 4],
+        foreign: &'static [u8; 4],
+    }
+    let cases = [
+        Case {
+            file: AVIF_FIXTURE,
+            major: b"avif",
+            codec: b"av01",
+            foreign: b"hvcC",
+        },
+        Case {
+            file: HEIC_FIXTURE,
+            major: b"heic",
+            codec: b"hvcC",
+            foreign: b"av01",
+        },
+    ];
+    for case in cases {
+        let bytes = match fs::read(case.file) {
+            Ok(bytes) => bytes,
+            Err(error) => panic!(
+                "{} 夹具读不出来（先跑 tests/fixtures/make_avif_heic.py --write）：{error}",
+                case.file
+            ),
+        };
+        assert!(bytes.len() > 28, "{} 过小：{} 字节", case.file, bytes.len());
+        assert_eq!(&bytes[4..8], b"ftyp", "{} 开头不是 ftyp 盒", case.file);
+        let ftyp_size = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+        assert!(
+            ftyp_size >= 16 && ftyp_size <= bytes.len(),
+            "{} 的 ftyp 长度 {} 不合理",
+            case.file,
+            ftyp_size
+        );
+        // ftyp 布局：size(4) 'ftyp'(4) major(4) minor_version(4) compatible_brands*。
+        // 那 4 字节 minor_version 通常是全 0，把它当品牌读会整体错一位——生成脚本侧初版就错过，
+        // 于是"改品牌应红"的自测也跟着瞎，所以这里连偏移一起写死并另测。
+        assert_eq!(
+            &bytes[8..12],
+            case.major,
+            "{} 的 major brand 不是 {}",
+            case.file,
+            String::from_utf8_lossy(case.major)
+        );
+        let compatible: Vec<[u8; 4]> = (16..ftyp_size)
+            .step_by(4)
+            .map(|index| {
+                [
+                    bytes[index],
+                    bytes[index + 1],
+                    bytes[index + 2],
+                    bytes[index + 3],
+                ]
+            })
+            .collect();
+        assert!(
+            compatible.iter().any(|brand| brand == case.major),
+            "{} 的 compatible brands {compatible:?} 里没有 {}",
+            case.file,
+            String::from_utf8_lossy(case.major)
+        );
+        let header_end = box_offset(&bytes, b"idat")
+            .or_else(|| box_offset(&bytes, b"mdat"))
+            .unwrap_or(bytes.len());
+        assert!(header_end > 8, "{} 的头部区间为空", case.file);
+        assert!(
+            bytes[..header_end]
+                .windows(4)
+                .any(|word| word == case.codec),
+            "{} 的属性区缺编码配置盒 {}",
+            case.file,
+            String::from_utf8_lossy(case.codec)
+        );
+        assert!(
+            !bytes[..header_end]
+                .windows(4)
+                .any(|word| word == case.foreign),
+            "{} 的属性区同时出现另一条编码路径 {}",
+            case.file,
+            String::from_utf8_lossy(case.foreign)
+        );
+        // HEVC 按编码块取整：ispe 可以报比可见区大的高度，但那必须有 clean aperture 兜着。
+        let ispe_index =
+            box_offset(&bytes, b"ispe").unwrap_or_else(|| panic!("{} 没有 ispe 盒", case.file));
+        assert_eq!(
+            u32::from_be_bytes([
+                bytes[ispe_index - 4],
+                bytes[ispe_index - 3],
+                bytes[ispe_index - 2],
+                bytes[ispe_index - 1]
+            ]),
+            20,
+            "{} 的 ispe 盒长应为 20（size+type+version/flags+两维）",
+            case.file
+        );
+        let coded_height = u32::from_be_bytes([
+            bytes[ispe_index + 12],
+            bytes[ispe_index + 13],
+            bytes[ispe_index + 14],
+            bytes[ispe_index + 15],
+        ]);
+        if coded_height != 48 {
+            assert_eq!(
+                case.file, HEIC_FIXTURE,
+                "{} 的 ispe 高度 {coded_height} 既不等于可见高度，也不是 HEVC 取整的场景",
+                case.file
+            );
+            assert!(
+                box_offset(&bytes, b"clap").is_some(),
+                "{HEIC_FIXTURE} 的编码面高度 {coded_height} 与可见高度 48 不同，却没有 clap 盒解释裁剪"
+            );
+        }
+    }
+}
+
+/// 按 BGRA 求一个矩形区间的通道均值。有损解码不许逐字节比，但可以比区域关系。
+fn channel_mean(
+    image: &super::DecodedImage,
+    x0: u32,
+    x1: u32,
+    y0: u32,
+    y1: u32,
+    channel: usize,
+) -> f64 {
+    let mut total = 0u64;
+    let mut count = 0u64;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let offset = (y * image.stride) as usize + (x as usize) * 4 + channel;
+            total += u64::from(image.pixels[offset]);
+            count += 1;
+        }
+    }
+    total as f64 / count as f64
+}
+
+/// 走产品自己的解码入口：要么交出那张认得出的图，要么把缺的组件点名，两者之外的形状都算回归。
+///
+/// 三个通道各管一件事，一类错只会红在一处：
+/// * R 管左右（x < 32 亮、否则暗）——被水平镜像就会红；
+/// * G 管上下（y < 24 亮、否则暗）——被垂直翻转就会红；
+/// * B 管沿 x 递增的渐变——被换轴（转置）就会红，纵向读不出单调性。
+///
+/// 失败分支同样有牙：必须落在"缺系统组件"那一类（`wic_open_hint` 的两个码）、带原始 HRESULT、
+/// 含中文。若有人把 AVIF/HEIC 从 `is_supported_path` 摘掉，文案会变成"不支持的图片扩展名"，
+/// 这条当场红——分发一改文档就说谎，正是本轮要防的形状。
+#[test]
+fn avif_and_heic_either_show_the_recorded_picture_or_name_the_missing_codec() -> Result<()> {
+    let _com = ComMta::initialize()?;
+    let mut decoded = Vec::new();
+    let mut degraded = Vec::new();
+    for file in [AVIF_FIXTURE, HEIC_FIXTURE] {
+        let path = Path::new(file);
+        assert!(
+            is_supported_path(path),
+            "{file} 应当仍可浏览（is_supported_path 里把扩展名摘掉了？）"
+        );
+        match decode(path) {
+            Ok(image) => {
+                assert_eq!(
+                    (image.width, image.height),
+                    (64, 48),
+                    "{file} 解出的尺寸不对"
+                );
+                assert_eq!(image.stride, 64 * 4, "{file} 的 stride 不是紧凑 BGRA");
+                assert_eq!(
+                    image.pixels.len(),
+                    (image.stride * image.height) as usize,
+                    "{file} 的缓冲长度与 stride*height 不符"
+                );
+                // 缓冲是 BGRA（`GUID_WICPixelFormat32bppPBGRA`）：字节序 B=0、G=1、R=2、A=3。
+                // 夹具公式里 R 管左右、G 管上下、B 管横向渐变，所以取字节序的 2/1/0。
+                let left_r = channel_mean(&image, 0, 32, 0, 48, 2);
+                let right_r = channel_mean(&image, 32, 64, 0, 48, 2);
+                let top_g = channel_mean(&image, 0, 64, 0, 24, 1);
+                let bottom_g = channel_mean(&image, 0, 64, 24, 48, 1);
+                let left_b = channel_mean(&image, 0, 8, 0, 48, 0);
+                let right_b = channel_mean(&image, 56, 64, 0, 48, 0);
+                assert!(
+                    left_r > 200.0,
+                    "{file} 左半 R 均值应接近 255，实际 {left_r:.1}"
+                );
+                assert!(
+                    right_r < 110.0,
+                    "{file} 右半 R 均值应接近 20，实际 {right_r:.1}（左右换过、镜像失效或通道序错？）"
+                );
+                assert!(
+                    top_g > 200.0,
+                    "{file} 上半 G 均值应接近 255，实际 {top_g:.1}"
+                );
+                assert!(
+                    bottom_g < 110.0,
+                    "{file} 下半 G 均值应接近 40，实际 {bottom_g:.1}（上下被翻过？）"
+                );
+                assert!(
+                    left_b < 80.0,
+                    "{file} 左端 B 应接近 0，实际 {left_b:.1}（横向渐变方向反了？）"
+                );
+                assert!(
+                    right_b > 160.0,
+                    "{file} 右端 B 应接近 252，实际 {right_b:.1}（被转置的话这里读不出单调性）"
+                );
+                for y in 0..image.height {
+                    for x in 0..image.width {
+                        let offset = (y * image.stride) as usize + (x as usize) * 4 + 3;
+                        assert_eq!(
+                            image.pixels[offset], 255,
+                            "{file} 在 ({x},{y}) 的 alpha 不该被改动"
+                        );
+                    }
+                }
+                decoded.push(file);
+            }
+            Err(error) => {
+                let text = format!("{error:#}");
+                assert!(
+                    text.contains("系统缺少解码该图片格式的组件")
+                        || text.contains("Missing system codec"),
+                    "{file} 的失败应落在\"缺系统组件\"这一类，实际文案：{text}"
+                );
+                assert!(
+                    text.contains("HRESULT"),
+                    "缺组件的文案必须保留原始 HRESULT：{text}"
+                );
+                assert!(
+                    !text.contains("不支持的图片扩展名"),
+                    "{file} 不该在扩展名分发处就被挡掉：{text}"
+                );
+                assert!(
+                    text.chars()
+                        .any(|ch| (0x4e00..=0x9fff).contains(&(ch as u32))),
+                    "失败文案要含中文说明：{text}"
+                );
+                degraded.push(file);
+            }
+        }
+    }
+    println!(
+        "WIC-OUTCOME decoded={} degraded={}",
+        decoded.join(","),
+        degraded.join(",")
+    );
+    Ok(())
+}
+
+/// 把 `windows_core::GUID` 写成标准的 `{8-4-4-4-12}` 文本，便于与 SDK 头文件对字。
+fn guid_text(guid: &windows::core::GUID) -> String {
+    format!(
+        "{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
+        guid.data1,
+        guid.data2,
+        guid.data3,
+        guid.data4[0],
+        guid.data4[1],
+        guid.data4[2],
+        guid.data4[3],
+        guid.data4[4],
+        guid.data4[5],
+        guid.data4[6],
+        guid.data4[7],
+    )
+}
+
+/// 读 WIC 的两趟式宽字符串属性（`GetFriendlyName` / `GetVersion` 那一类）。
+///
+/// 不用"先传空切片问长度"那一趟：实测 2026-12-19 本机该组件在第一趟既不写长度也不给可判定的
+/// 错误码（`needed` 保持 0），于是友好名被读成 None——那会被误报成"这个组件没有名字"。
+/// 改成给定容量逐档放大（256/1024/4096 字符），只在 `Ok` 且真写出字符时收结果。
+fn wic_wide_property(
+    read: impl Fn(&mut [u16], *mut u32) -> windows::core::Result<()>,
+) -> Option<String> {
+    for capacity in [256u32, 1024, 4096] {
+        let mut buffer = vec![0u16; capacity as usize];
+        let mut written = 0u32;
+        if read(&mut buffer, &mut written).is_ok() && written > 0 {
+            let take = (written as usize).min(buffer.len());
+            return Some(
+                String::from_utf16_lossy(&buffer[..take])
+                    .trim_end_matches('\u{0}')
+                    .to_string(),
+            );
+        }
+    }
+    None
+}
+
+/// T1 取证探针：**不在 23 步门禁内**（新增第 24 步要负责人点名，2026-12-19 默认不加）。
+///
+/// 回答"这台机器上 AVIF/HEIC 到底是谁在解、解成什么"：逐样本打印
+/// `CreateDecoderFromFilename` 的原始结果、容器 GUID、解码器 CLSID 与厂商 GUID、友好名与版本、
+/// 帧数、首帧尺寸与原生像素 GUID。样本可用 `PIXSTRIDE_WIC_SAMPLES` 追加（分号分隔路径），
+/// 默认只跑仓库里那两份夹具，打印只用相对名，不落绝对路径。
+///
+/// 复跑：
+/// `cargo test --locked --release -- --exact --nocapture image::formats_tests::release_avif_heic_wic_codec_probe`
+#[test]
+#[ignore = "取证探针：读数随系统 WIC 组件变化，只用于人工核对，不做 CI 断言"]
+fn release_avif_heic_wic_codec_probe() -> Result<()> {
+    use windows::Win32::Foundation::GENERIC_READ;
+    use windows::Win32::Graphics::Imaging::WICDecodeMetadataCacheOnLoad;
+    use windows::core::PCWSTR;
+
+    let _com = ComMta::initialize()?;
+    let factory = super::wic_factory()?;
+    let mut samples: Vec<String> = vec![AVIF_FIXTURE.to_string(), HEIC_FIXTURE.to_string()];
+    if let Ok(extra) = std::env::var("PIXSTRIDE_WIC_SAMPLES") {
+        samples.extend(
+            extra
+                .split(';')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(str::to_string),
+        );
+    }
+    for sample in &samples {
+        let path = Path::new(sample);
+        let label = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("?");
+        let wide = super::wide_nul(path);
+        // SAFETY: wide 以 NUL 结尾且在调用期间有效；factory 由当前 MTA 线程持有。
+        let opened = unsafe {
+            factory.CreateDecoderFromFilename(
+                PCWSTR(wide.as_ptr()),
+                None,
+                GENERIC_READ,
+                WICDecodeMetadataCacheOnLoad,
+            )
+        };
+        let decoder = match opened {
+            Ok(decoder) => decoder,
+            Err(error) => {
+                println!(
+                    "SAMPLE {label} open=FAILED HRESULT 0x{:08X}",
+                    error.code().0 as u32
+                );
+                continue;
+            }
+        };
+        // SAFETY: decoder 有效，以下全是只读查询。
+        let container = unsafe { decoder.GetContainerFormat() };
+        let frames = unsafe { decoder.GetFrameCount() };
+        let info = unsafe { decoder.GetDecoderInfo() };
+        println!(
+            "SAMPLE {label} open=OK container={} frames={}",
+            container
+                .map(|value| guid_text(&value))
+                .unwrap_or_else(|_| "?".to_string()),
+            frames.unwrap_or(0),
+        );
+        if let Ok(info) = info {
+            let clsid = unsafe { info.GetCLSID() };
+            let vendor = unsafe { info.GetVendorGUID() };
+            let friendly =
+                wic_wide_property(|buffer, actual| unsafe { info.GetFriendlyName(buffer, actual) });
+            let version =
+                wic_wide_property(|buffer, actual| unsafe { info.GetVersion(buffer, actual) });
+            println!(
+                "  CLSID={} vendor={}",
+                clsid
+                    .map(|value| guid_text(&value))
+                    .unwrap_or("?".to_string()),
+                vendor
+                    .map(|value| guid_text(&value))
+                    .unwrap_or("?".to_string()),
+            );
+            println!("  friendly={friendly:?} version={version:?}");
+        }
+        if let Ok(frame) = unsafe { decoder.GetFrame(0) } {
+            let mut width = 0u32;
+            let mut height = 0u32;
+            // SAFETY: frame 在本块内有效，两个输出槽是 u32。
+            let sized = unsafe { frame.GetSize(&mut width, &mut height) };
+            let pixel_format = unsafe { frame.GetPixelFormat() };
+            if sized.is_ok() {
+                println!(
+                    "  frame0 = {width}x{height} pixelformat={}",
+                    pixel_format
+                        .map(|value| guid_text(&value))
+                        .unwrap_or("?".to_string())
+                );
+            }
+        }
+    }
+    Ok(())
+}

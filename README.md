@@ -1,6 +1,6 @@
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-<!-- doc-id: readme; revision: 25; status: active -->
+<!-- doc-id: readme; revision: 26; status: active -->
 
 # Pixstride
 
@@ -17,7 +17,8 @@ DXGI Flip Model swap chain. No Electron, no web view, no cross-platform layer.
   regions. The viewport renders tiles with zoom and pan.
 - GIF, animated WebP, and APNG playback with autoplay, `Space` pause and resume, and `.` / `,`
   frame stepping.
-- Static WebP, ICO, and TIFF through the bounded WIC path.
+- Static WebP, ICO, and TIFF through the bounded WIC path. AVIF, HEIC and HEIF also decode
+  through WIC, using the image codec installed on the system.
 - EXIF orientation correction for tiled images.
 - Cursor-anchored wheel zoom, left-drag pan, Fit and 100% view modes.
 - Borderless fullscreen (F11 and Esc).
@@ -27,7 +28,6 @@ DXGI Flip Model swap chain. No Electron, no web view, no cross-platform layer.
 
 ## What it does not do yet
 
-- AVIF, HEIC, and HEIF appear in the browser but do not decode.
 - Device Lost has no rebuild path.
 - Some PNG, JPEG, and TIFF encodings and ICC or HDR profiles are unsupported.
 - Cold-start latency, input-to-photon latency, and long-duration stability are unmeasured.

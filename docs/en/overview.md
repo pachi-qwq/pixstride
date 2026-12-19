@@ -1,6 +1,6 @@
 [English](overview.md) | [简体中文](../zh-CN/overview.md)
 
-<!-- doc-id: overview; revision: 4; status: active -->
+<!-- doc-id: overview; revision: 5; status: active -->
 
 # Overview
 
@@ -24,7 +24,8 @@ The merged code on `main` provides:
 - GIF decoding and playback with autoplay, `Space` pause and resume, and `.` / `,` frame stepping.
 - Animated WebP playback through the same bounded animation pipeline.
 - APNG decoding and playback.
-- Static WebP, ICO, and TIFF through the bounded WIC path.
+- Static WebP, ICO, and TIFF through the bounded WIC path. AVIF, HEIC and HEIF decode through
+  WIC as well, provided the system has an image codec for them.
 - EXIF orientation correction for tiled images.
 - Cursor-anchored wheel zoom, left-drag pan, and Fit / 100% view modes shared across ordinary
   images, GIF frames, and tiles.
@@ -38,7 +39,6 @@ The merged code on `main` provides:
 These gaps are known and unverified. They are not planned in this document set.
 
 - Device Lost recovery has no rebuild path.
-- AVIF, HEIC, and HEIF appear in the browser but do not decode.
 - Some PNG, JPEG, and TIFF encodings and ICC or HDR profiles are unsupported.
 - Animated WebP and APNG playback has not passed a human visual inspection.
 - Cross-program Ctrl+V paste has not passed human acceptance.

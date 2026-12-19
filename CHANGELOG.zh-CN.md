@@ -1,6 +1,6 @@
 [English](CHANGELOG.md) | [简体中文](CHANGELOG.zh-CN.md)
 
-<!-- doc-id: changelog; revision: 4; status: active -->
+<!-- doc-id: changelog; revision: 5; status: active -->
 
 # 变更日志
 
@@ -102,7 +102,8 @@
 ### 已知的界
 
 - Device Lost 没有重建通路。显卡被拔掉或者设备重置之后，程序不会重建 D3D11 资源。
-- 不解码 AVIF、HEIC、HEIF。部分 PNG、JPEG、TIFF 编码以及 ICC、HDR 配置没有覆盖。
+- AVIF、HEIC、HEIF 只在系统装了对应 WIC 编解码组件时才能解，而且只走单帧路径。部分 PNG、JPEG、
+  TIFF 编码以及 ICC、HDR 配置没有覆盖。
 - 带 EXIF 方向 2 到 8 的超大 JPEG 走瓦片路径时，在分配之前就被拒绝，提示里给了可用的替代做法。
 - 只认 `.apng` 是动图。`.png` 里带 `acTL` 时按规范显示静态默认图，大图路径直接拒绝带动画的 PNG。
 - 实测只在一台机器上完成：4K 屏 168 DPI（175% 缩放）、RTX 4080 SUPER、Windows 11 build 26300。其他显示器、

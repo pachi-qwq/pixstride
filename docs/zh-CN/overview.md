@@ -1,6 +1,6 @@
 [English](../en/overview.md) | [简体中文](overview.md)
 
-<!-- doc-id: overview; revision: 4; status: active -->
+<!-- doc-id: overview; revision: 5; status: active -->
 
 # 概述
 
@@ -21,7 +21,8 @@ Direct3D 11、DXGI Flip Model 交换链。没有 Electron，没有 WebView，没
 - GIF 解码与播放：自动播放、`Space` 暂停/恢复、`.` / `,` 逐帧步进。
 - 动图 WebP 播放，走同一套有上限的动画管线。
 - APNG 解码与播放。
-- 静态 WebP、ICO、TIFF 走有上限的 WIC 路径。
+- 静态 WebP、ICO、TIFF 走有上限的 WIC 路径。AVIF、HEIC、HEIF 也走 WIC，
+  前提是系统装了能解这类图像的编解码组件。
 - 瓦片路径的 EXIF 方向校正。
 - 鼠标指针锚点的滚轮缩放、左键拖拽平移、Fit / 100% 视图模式，普通图片、GIF 帧、瓦片共用。
 - F11 进入无边框全屏，Esc 退出。
@@ -34,7 +35,6 @@ Direct3D 11、DXGI Flip Model 交换链。没有 Electron，没有 WebView，没
 以下缺口已查明，未验证。本文档集不包含它们的计划。
 
 - 设备丢失（Device Lost）后没有重建通路。
-- AVIF、HEIC、HEIF 在浏览器中可见但不能解码。
 - 部分 PNG、JPEG、TIFF 编码与 ICC 或 HDR 配置不支持。
 - 动图 WebP 与 APNG 播放未通过人工目检。
 - 跨程序 Ctrl+V 粘贴未通过人工验收。

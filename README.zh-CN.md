@@ -1,6 +1,6 @@
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-<!-- doc-id: readme; revision: 25; status: active -->
+<!-- doc-id: readme; revision: 26; status: active -->
 
 # Pixstride
 
@@ -16,7 +16,8 @@ DXGI Flip Model 交换链。没有 Electron，没有 WebView，没有跨平台�
   支持缩放与平移。
 - 能打开万萝图。
 - GIF、动图 WebP、APNG 播放：自动播放、`Space` 暂停/恢复、`.` / `,` 逐帧步进。
-- 静态 WebP、ICO、TIFF 走有上限的 WIC 路径。
+- 静态 WebP、ICO、TIFF 走有上限的 WIC 路径。AVIF、HEIC、HEIF 同样由 WIC 解码，
+  用的是系统里装的图像编解码组件。
 - 瓦片路径的 EXIF 方向校正。
 - 鼠标指针锚点的滚轮缩放、左键拖拽平移、Fit 和 100% 视图模式。
 - 无边框全屏（F11 和 Esc）。
@@ -26,7 +27,6 @@ DXGI Flip Model 交换链。没有 Electron，没有 WebView，没有跨平台�
 
 ## 还没做到的事
 
-- AVIF、HEIC、HEIF 在浏览器中可见但不能解码。
 - 设备丢失（Device Lost）后没有重建通路。
 - 部分 PNG、JPEG、TIFF 编码与 ICC 或 HDR 配置不支持。
 - 冷热启动延迟、Input-to-Photon 延迟、长时间稳定性未测。

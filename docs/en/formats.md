@@ -1,6 +1,6 @@
 [English](formats.md) | [简体中文](../zh-CN/formats.md)
 
-<!-- doc-id: formats; revision: 1; status: active -->
+<!-- doc-id: formats; revision: 2; status: active -->
 
 # Supported formats
 
@@ -8,10 +8,11 @@
 
 Pixstride uses three decoding paths. The choice depends on file size and format.
 
-**WIC single-frame path.** JPEG, PNG, BMP, static WebP, ICO, CUR, and TIFF go through the
-Windows Imaging Component. The decoder produces `GUID_WICPixelFormat32bppPBGRA` pixels.
-EXIF orientation is applied after decode. ICO selects the largest frame in the directory
-rather than the first entry. Multi-page TIFF uses its first page.
+**WIC single-frame path.** JPEG, PNG, BMP, static WebP, ICO, CUR, TIFF, AVIF, HEIC, and HEIF go
+through the Windows Imaging Component. The decoder produces `GUID_WICPixelFormat32bppPBGRA`
+pixels. EXIF orientation is applied after decode. ICO selects the largest frame in the directory
+rather than the first entry. Multi-page TIFF uses its first page. AVIF, HEIC and HEIF need a WIC
+codec installed on the system, which the next section measures.
 
 **Rust native path.** GIF uses a built-in decoder (`src/image/gif.rs`). Animated WebP uses
 `image-webp` 0.2.5 (`src/image/animation/webp.rs`). APNG uses a built-in decoder that reads
@@ -35,13 +36,48 @@ them into the tile pyramid without materialising the full frame in memory.
 | ICO | `.ico` | WIC | Largest frame selected |
 | CUR | `.cur` | WIC | |
 | TIFF | `.tif`, `.tiff` | WIC or streaming | First page only; BigTIFF supported |
+| AVIF | `.avif` | WIC | Needs a system WIC codec; not part of the large-image path |
+| HEIC / HEIF | `.heic`, `.heif` | WIC | Needs a system WIC codec; not part of the large-image path |
 
-## Formats that appear but do not decode
+## Formats that depend on a system component
 
-AVIF, HEIC, and HEIF appear in the file open dialog and in directory listings. When the system
-WIC codec is missing, the browser shows a readable Chinese hint with the original HRESULT
-instead of crashing or silently filtering the file. The file does not decode
-(`src/image.rs:529`, `src/image/formats_tests.rs:421-423`).
+AVIF, HEIC, and HEIF appear in the file open dialog, in directory listings, and in the browse
+path. Decoding is handed to whichever WIC codec the system has. When no codec is installed the
+viewer shows a readable hint naming the missing component together with the original HRESULT,
+instead of crashing or silently filtering the file (`src/image.rs:529` for extension admission,
+`src/image.rs:453` for `wic_open_hint`).
+
+Measured on 2026-12-19 on one Windows 11 build 26300 machine that has
+`Microsoft.HEIFImageExtension 1.2.70.0` and `Microsoft.AV1VideoExtension 2.0.35.0` installed:
+both repository fixtures `tests/fixtures/formats-avif-64x48.avif` and
+`tests/fixtures/formats-heic-64x48.heic` decode to a recognisable 64x48 picture, and both are
+served by the **same component** - container GUID
+`{E1E62521-6787-405B-A339-500715B5763F}`, decoder CLSID
+`{E9A4A80A-44FE-4DE4-8971-7150B10A5199}`, friendly name `Microsoft HEIF Decoder`, version
+`1.0.0.0`, first-frame native pixel GUID `{6FDDC324-4E03-4BFE-B185-3D77768DC90E}`
+(32bppBGRA), which the product then converts to `GUID_WICPixelFormat32bppPBGRA`. AVIF and HEIC
+therefore enter through one HEIF-family container entry on this component version; no separate
+"AVIF Image Extension" was needed.
+
+That reading describes **this machine** only. The codec is a Store package installed per user,
+so an older Windows version or a machine without the package takes the missing-component path
+above for the same file. The CLSID is not registered under `HKCR\CLSID` (Store packages
+register per user), so neither a registry scan nor a `System32` file-name listing can decide
+"is AVIF supported here" - `avifil32.dll` is the legacy Audio Video Interleave decoder and has
+nothing to do with AVIF.
+
+Re-running the measurement (it is not one of the 23 gate steps; no 24th step was added on
+2026-12-19 without the owner's say-so):
+
+```sh
+cargo test --locked -- --ignored --exact image::formats_tests::release_avif_heic_wic_codec_probe --nocapture
+```
+
+Container identity and picture assertions are held by three default tests:
+`avif_and_heic_fixtures_declare_their_own_containers`,
+`avif_and_heic_either_show_the_recorded_picture_or_name_the_missing_codec`, and
+`new_format_extensions_are_browsable`. The fixtures themselves are verified with
+`python -B tests/fixtures/make_avif_heic.py --check`.
 
 ## Archive formats
 

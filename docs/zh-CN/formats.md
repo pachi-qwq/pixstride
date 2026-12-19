@@ -1,6 +1,6 @@
 [English](../en/formats.md) | [简体中文](formats.md)
 
-<!-- doc-id: formats; revision: 1; status: active -->
+<!-- doc-id: formats; revision: 2; status: active -->
 
 # 支持的格式
 
@@ -8,9 +8,10 @@
 
 Pixstride 使用三条解码路径，按文件大小和格式选择。
 
-**WIC 单帧路径。** JPEG、PNG、BMP、静态 WebP、ICO、CUR、TIFF 走 Windows Imaging
-Component。解码器产出 `GUID_WICPixelFormat32bppPBGRA` 像素。EXIF 方向在解码后应用。
-ICO 选目录中最大的帧而非第一个条目。多页 TIFF 使用第一页。
+**WIC 单帧路径。** JPEG、PNG、BMP、静态 WebP、ICO、CUR、TIFF、AVIF、HEIC、HEIF 走
+Windows Imaging Component。解码器产出 `GUID_WICPixelFormat32bppPBGRA` 像素。EXIF 方向在解码后
+应用。ICO 选目录中最大的帧而非第一个条目。多页 TIFF 使用第一页。AVIF/HEIC/HEIF 依赖系统里装的
+WIC 编解码组件，见下一节。
 
 **Rust 原生路径。** GIF 用内置解码器（`src/image/gif.rs`）。动图 WebP 用 `image-webp`
 0.2.5（`src/image/animation/webp.rs`）。APNG 用内置解码器直接读 PNG chunk 流
@@ -33,12 +34,40 @@ ICO 选目录中最大的帧而非第一个条目。多页 TIFF 使用第一页�
 | ICO | `.ico` | WIC | 选最大帧 |
 | CUR | `.cur` | WIC | |
 | TIFF | `.tif`、`.tiff` | WIC 或流式 | 仅第一页；支持 BigTIFF |
+| AVIF | `.avif` | WIC | 需要系统 WIC 组件；不进大图流式路径 |
+| HEIC / HEIF | `.heic`、`.heif` | WIC | 需要系统 WIC 组件；不进大图流式路径 |
 
-## 可见但不能解码的格式
+## 依赖系统组件的格式
 
-AVIF、HEIC、HEIF 出现在文件打开对话框和目录列表中。系统 WIC 编解码器缺失时，浏览器
-显示可读的中文提示和原始 HRESULT，不崩溃也不静默过滤。文件不解码
-（`src/image.rs:529`、`src/image/formats_tests.rs:421-423`）。
+AVIF、HEIC、HEIF 出现在文件打开对话框、目录列表和浏览路径里，解码交给系统装的 WIC 编解码
+组件。组件缺失时浏览器显示按界面语言给出的可读提示和原始 HRESULT，不崩溃也不静默过滤
+（`src/image.rs:529` 的扩展名准入、`src/image.rs:453` 的 `wic_open_hint`）。
+
+2026-12-19 在一台 Windows 11 build 26300 上实测（装了 `Microsoft.HEIFImageExtension 1.2.70.0`，
+`Microsoft.AV1VideoExtension 2.0.35.0` 也在装）：仓库自带的两份合成夹具
+`tests/fixtures/formats-avif-64x48.avif` 与 `tests/fixtures/formats-heic-64x48.heic` 都能解出
+64x48 的画面，两者拿到的是**同一个组件**——容器 GUID
+`{E1E62521-6787-405B-A339-500715B5763F}`、解码器 CLSID
+`{E9A4A80A-44FE-4DE4-8971-7150B10A5199}`、友好名 `Microsoft HEIF Decoder`、版本 `1.0.0.0`，
+首帧原生像素 GUID `{6FDDC324-4E03-4BFE-B185-3D77768DC90E}`（32bppBGRA），产品再转成
+`GUID_WICPixelFormat32bppPBGRA`。也就是说 AVIF 与 HEIC 在这一版系统组件上走同一个 HEIF 家族
+容器入口，没有单独的 "AVIF Image Extension" 也能解。
+
+这条实测只说明**这台机器**的组件状态：组件是商店包，按用户安装，未装或 Windows 版本更旧时
+同一份文件会走上面那条缺组件提示。该 CLSID 不在 `HKCR\CLSID` 里（商店包按用户注册），
+所以拿注册表或 `System32` 文件名枚举来判断"有没有 AVIF 支持"不可靠——`avifil32.dll` 是老的
+Audio Video Interleave 解码器，与 AVIF 无关。
+
+取证复跑（不进 23 步门禁，2026-12-19 决定不新增第 24 步）：
+
+```sh
+cargo test --locked -- --ignored --exact image::formats_tests::release_avif_heic_wic_codec_probe --nocapture
+```
+
+夹具的容器身份与像素判据由三条默认用例守住：`avif_and_heic_fixtures_declare_their_own_containers`、
+`avif_and_heic_either_show_the_recorded_picture_or_name_the_missing_codec`、
+`new_format_extensions_are_browsable`；夹具可用
+`python -B tests/fixtures/make_avif_heic.py --check` 复核结构与字节。
 
 ## 归档格式
 
