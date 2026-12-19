@@ -1296,6 +1296,17 @@ impl Shared {
             .counter(counter)
     }
 
+    /// 读取某个计时边界已经记到几个样本。加它的理由与上面 `counter` 完全相同：
+    /// 掉卡循环探针要判断"重建之后有没有再出一帧"，看的就是 `Metric::Present` 的样本数，
+    /// 而它同样不该伸手进 `metrics`。生产构建编译不出去。
+    #[cfg(test)]
+    pub(crate) fn metric_samples(&self, metric: Metric) -> usize {
+        self.metrics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sample_count(metric)
+    }
+
     pub(crate) fn set_cpu_cache_bytes(&self, cpu: u64) {
         self.metrics
             .lock()

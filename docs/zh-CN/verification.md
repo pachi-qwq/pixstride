@@ -1,6 +1,6 @@
 [English](../en/verification.md) | [简体中文](verification.md)
 
-<!-- doc-id: verification; revision: 4; status: active -->
+<!-- doc-id: verification; revision: 5; status: active -->
 
 # 验证
 
@@ -13,7 +13,7 @@ Pixstride 用分层验证策略。单元测试在进程内跑。GPU 探针需要
 cargo test --locked
 ```
 
-默认套件写作时报告 578 passed、0 failed、71 ignored。被忽略的用例是标了 `#[ignore]`
+默认套件写作时报告 580 passed、0 failed、72 ignored。被忽略的用例是标了 `#[ignore]`
 的 GPU 探针，需要 `cargo test --release` 和真实 GPU。
 
 ## PR 门禁
@@ -126,14 +126,23 @@ python -B -m unittest discover -s scripts/tests
 
 以下领域目前没有自动化或人工验证：
 
-- 真实拔卡或驱动重置下的设备丢失（Device Lost）恢复。重建通路本身是有证据的：9 条默认用例
+- 真实拔卡或驱动重置下的设备丢失（Device Lost）恢复。重建通路本身是有证据的：11 条默认用例
   （`renderer::device_lost::tests::*` 与
   `renderer::d3d11::tests::present_failure_mapping_hands_rebuild_to_the_loop_and_reports_the_rest`）
-  钉住错误码归类、有界重试预算和超限文案；`#[ignore]` 探针
-  `renderer::d3d11::tests::release_device_lost_rebuild_gpu_readback` 断言注入一次
+  钉住错误码归类、有界重试预算、超限文案，以及重建留下的两件事（欠一次重画、欠一次快照重取）；
+  门禁里的探针 `renderer::d3d11::tests::release_device_lost_rebuild_gpu_readback` 断言注入一次
   `DXGI_ERROR_DEVICE_REMOVED` 之后，重建出的渲染线程交回的那一帧与"同内容新建的渲染器"**逐字节相等**。
-  没有任何测试能在这里替代"驱动真的没了"：测试缝改的是 `Present` 的返回码，而本机的调试层
-  `D3D11RemoveDevice` 用不了（`d3d11SDKLayers.dll` 不存在）。
+  这条探针还打印两个设备侧反向对照：同一 HWND 上已有 flip 链在用时再建一套会被拒；本侧只是**多留一份
+  旧链引用**再走同一条新建，同样被拒（`0x80070005`，2026-12-19 实测）。后一条替换上一轮的一个推断——
+  当时写的是"`ClearState`+`Flush` 之后留一份 COM 引用就不再阻塞新建"，那句话来自一条存活的变异，
+  而它的改动没有留档、不可复现；本轮直接量，结果相反。至于"循环到底有没有补那一帧"（此前任何用例
+  都没走过的一段接线）由窗口探针
+  `renderer::d3d11::tests::release_device_lost_loop_presents_again_probe` 守：它跑真渲染线程，在第 1 次
+  `Present` 上注入掉卡，之后**不再投任何输入**，只等第一次成功的 `Present`——那个样本只能来自补画。
+  仍然没有任何测试能在这里替代"驱动真的没了"：测试缝改的只是 `Present` 的返回码。要看到真移除，
+  需要 D3D11 调试层（`d3d11SDKLayers.dll`，随 Windows SDK 的可选功能 Graphics Tools 安装，本机没有）
+  再加上 `D3D11RemoveDevice` 的绑定，或者用机器级驱动设置逼一次 TDR。两条都要管理员、都要改系统状态，
+  所以留在本轮边界之外。
 - Input-to-Photon 延迟。量到的是应用侧墙钟：冷启动与暖态选择路径的对照、滚轮缩放、拖拽平移、
   复位键，以及 29.8 分钟混跑——都记在[性能](performance.md)。`Present` 之后显示器那一侧没有任何观测。
 - PresentMon 实抓与 WPA 分析。

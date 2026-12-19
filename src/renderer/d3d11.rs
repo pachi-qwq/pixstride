@@ -1157,8 +1157,10 @@ impl Renderer {
                 continue;
             }
 
-            // 设备丢失重建成功时置真：那一帧没有 Present 成功，必须在同一轮里再画一次。
-            let mut rebuilt = false;
+            // 一次 `draw` 之后的义务只有两个具名取值（见 `device_lost::POST_*`）：
+            // 循环只消费，不在这里发明布尔量。默认用例钉住两支的差别，
+            // 窗口探针 `release_device_lost_loop_presents_again_probe` 钉住"真的补画了"。
+            let mut post_draw = device_lost::POST_PRESENTED;
             if needs_render {
                 // 上传或等待帧就绪期间 UI 可能发布新选择；不为已经过期、尚未提交的选择 Present。
                 // 已经提交给 DXGI 的帧无法撤回，最终最新选择仍由同一渲染线程顺序提交。
@@ -1174,8 +1176,8 @@ impl Renderer {
                         .as_ref()
                         .is_none_or(|p| p.pending_valid(shared))
                 {
-                    match self.draw(&snapshot, shared)? {
-                        DrawOutcome::Presented => {}
+                    post_draw = match self.draw(&snapshot, shared)? {
+                        DrawOutcome::Presented => device_lost::POST_PRESENTED,
                         DrawOutcome::DeviceLost {
                             present,
                             device_reason,
@@ -1189,18 +1191,20 @@ impl Renderer {
                                 present,
                                 device_reason,
                             )?;
-                            // 重建期间 UI 可能已经发布了更新的选择，取最新的那份快照，
-                            // 不给已经过期的视图 Present。
-                            snapshot = shared.current_snapshot();
-                            rebuilt = true;
+                            device_lost::POST_REBUILT
                         }
-                    }
+                    };
                 }
                 needs_render = false;
             }
+            if post_draw.retake_snapshot {
+                // 重建期间 UI 可能已经发布了更新的选择，取最新的那份快照，
+                // 不给已经过期的视图 Present。
+                snapshot = shared.current_snapshot();
+            }
             // 重建这一帧必须真的再画一次：上面那段按"本帧已提交"把 needs_render 归零了，
             // 而设备丢失这一帧并没有提交成功。
-            needs_render |= rebuilt;
+            needs_render |= post_draw.needs_redraw;
             needs_render |= self.pump_animation(shared, &snapshot)?;
             // 图集还有排队瓦片时保留下一帧唤醒，限流之后的批次才能继续推进。
             needs_render = needs_render
@@ -3876,6 +3880,38 @@ mod tests {
             "Present 失败了仍然记了已呈现代际，UI 会以为画面已经上新了"
         );
 
+        // 负向对照（goal5 W2a）：**旧链还被持着**的时候，走一遍与重建同样的
+        // `build_device_objects`。这一步必须失败——它是"重建路径必须先释放旧链"这句话
+        // 在设备上唯一能观测到的差别。
+        //
+        // 为什么需要重做这一条：goal4 台账第 17 行记的是"变异 V1（让旧链活过
+        // `build_device_objects`）探针没红"，并据此写成"ClearState+Flush 之后旧链与 HWND
+        // 的关联已断开，只留一个 COM 引用不再阻塞新建"。那是**从一条存活变异倒推的推断**，
+        // 改法没有留档、不可复现。本轮把同一件事改成主动实验：先让本侧多持一份链引用，
+        // 再试建——实测 `CreateSwapChainForHwnd` 回 `0x80070005`（E_ACCESSDENIED），
+        // 日志 `probe-w2-readback-firstattempt.txt`。所以"留引用不阻塞新建"这个说法作废，
+        // 现在的判据是：留引用 ⇒ 建不出来 ⇒ 真实重建（它先释放）必须成功才有后面的像素对照。
+        let retained_chain = rebuilt
+            .swap_chain
+            .clone()
+            .context("测试前提：负向对照之前必须仍持有本侧 Swap Chain")?;
+        let blocked = build_device_objects(window.0, &shared, BuildStage::DeviceLostRebuild);
+        let blocked_reading = match &blocked {
+            Ok(objects) => format!("accepted new={:p}", objects.swap_chain.as_raw()),
+            Err(error) => match error.root_cause().downcast_ref::<windows::core::Error>() {
+                Some(error) => format!("rejected {}", device_lost::hex(error.code())),
+                None => "rejected no-HRESULT".to_owned(),
+            },
+        };
+        assert!(
+            blocked.is_err(),
+            "旧链仍被持着也能在同一 HWND 上建出第二条 flip 链（{blocked_reading}）：\
+             那么重建路径里『先释放旧链』就不承重，本探针的顺序依据需要重议"
+        );
+        println!("RETAINED_OLD_CHAIN_BLOCKS_CREATE {blocked_reading}");
+        drop(blocked);
+        drop(retained_chain);
+
         rebuilt.recover_from_device_loss(&shared, &snapshot, present, device_reason)?;
         let after_recover = process_memory("after-rebuild");
 
@@ -3914,6 +3950,32 @@ mod tests {
         assert!(
             rebuilt.frame_latency_handle.is_some(),
             "新链没有配回帧延迟等待句柄，渲染循环再也拿不到帧就绪"
+        );
+
+        // 新链必须真能取到 back buffer，否则下面那套逐字节对照比的是不存在的画布。
+        let new_buffer = unsafe {
+            rebuilt
+                .swap_chain
+                .as_ref()
+                .context("重建之后必须持有新的 Swap Chain")?
+                .GetBuffer::<ID3D11Texture2D>(0)
+        };
+        anyhow::ensure!(
+            new_buffer.is_ok(),
+            "重建后的新链取不到 back buffer：{}",
+            match &new_buffer {
+                Ok(_) => "0x00000000".to_owned(),
+                Err(error) => device_lost::hex(error.code()),
+            }
+        );
+        println!(
+            "NEW_CHAIN_BACK_BUFFER ok=1 old_chain_pointer={chain_before:p} \
+             new_chain_pointer={:p}",
+            rebuilt
+                .swap_chain
+                .as_ref()
+                .map(|chain| chain.as_raw())
+                .unwrap_or(std::ptr::null_mut()),
         );
 
         // 内容补回：产品里由 UI 应答那条 Miss 把像素送回来；本探针没有消息循环，
@@ -3965,6 +4027,20 @@ mod tests {
              本实现\"先释放再重建\"的顺序依据需要重议",
             leaked_chain_attempt.map(|objects| objects.swap_chain.as_raw())
         );
+        // 把反向对照的结果**打印**出来，而不只是断言：门禁那一步核对的就是这一行的字面，
+        // 于是"同一 HWND 上第二条在用的 flip 链会被拒"从一条注释变成机器核对的证据。
+        let rejection = match &leaked_chain_attempt {
+            Ok(objects) => format!("accepted new={:p}", objects.swap_chain.as_raw()),
+            Err(error) => {
+                // 原始 HRESULT 在 anyhow 因果链的最里层（`windows` 的 Error）。取不到就写取不到：
+                // 不拿错误文本冒充错误码，也不给个 0 当默认值。
+                match error.root_cause().downcast_ref::<windows::core::Error>() {
+                    Some(error) => format!("rejected {}", device_lost::hex(error.code())),
+                    None => "rejected no-HRESULT".to_owned(),
+                }
+            }
+        };
+        println!("SECOND_CHAIN_ON_LIVE_HWND {rejection}");
         drop(leaked_chain_attempt);
 
         println!(
@@ -3984,5 +4060,103 @@ mod tests {
         );
         std::fs::remove_dir_all(&dir.0)?;
         Ok(())
+    }
+
+    /// 掉卡之后**运行循环自己**会不会补一帧（goal5 W2b）。
+    ///
+    /// 上一轮的设备丢失证据到「重建出来的那一帧与同内容新建设备逐字节相等」为止，那是
+    /// **直接调用** `draw` / `recover_from_device_loss` 得到的；`run` 循环里那条
+    /// 「重建成功 → 欠一次重画」的接线当时一个用例都没走过，窗口级的也没有。删掉那行消费，
+    /// 现有测试全绿——这就是 goal4 回执第 7 节自陈的缺口。本探针走真循环：
+    ///
+    /// 1. 起一扇**不显示**的窗口与真 `render_thread`，缝之前只做两件状态改动（视口与代际）；
+    /// 2. 缝在第 1 次 Present 注入 `DXGI_ERROR_DEVICE_REMOVED`，循环内完成有界重建；
+    /// 3. 此后**不再投任何输入**，只等 `Metric::Present` 出现新样本。这一步之所以有判别力，
+    ///    是因为此刻没有任何别的来源能出第二帧：没有动画、没有瓦片、没有 resize、
+    ///    没有新选择，`wait_for_work` 会一直睡着。
+    ///
+    /// 运行方式（需真实窗口与 D3D11；不进默认套件，也不在 CI 上跑）：
+    /// ```text
+    /// PIXSTRIDE_TEST_DEVICE_LOST_AT_FRAME=1 \
+    ///   cargo test --release -- --exact --ignored \
+    ///   renderer::d3d11::tests::release_device_lost_loop_presents_again_probe
+    /// ```
+    #[test]
+    #[ignore = "C3 设备丢失后的循环补帧：需真实窗口 + D3D11，会在第 1 次 Present 注入掉卡"]
+    fn release_device_lost_loop_presents_again_probe() -> anyhow::Result<()> {
+        use super::*;
+        use crate::diagnostics::{Counter, Metric};
+        use std::time::{Duration, Instant};
+        use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
+
+        const CLIENT: u32 = 32;
+
+        anyhow::ensure!(
+            device_lost::seam_frame() == Some(1),
+            "本探针要求以 {}=1 启动（当前读到 {:?}）：没有缝就没有可观察的掉卡",
+            device_lost::SEAM_ENV,
+            device_lost::seam_frame(),
+        );
+
+        let (shared, _wake) = crate::app::tests::test_shared()?;
+        shared.resize(CLIENT, CLIENT);
+        shared.set_image_generation(1);
+        let window = ProbeWindow::new()?;
+        let raw = window.0.0 as isize;
+        let thread_shared = std::sync::Arc::clone(&shared);
+        let thread = std::thread::spawn(move || render_thread(raw, thread_shared));
+
+        // 两个读数都走 `Shared` 上的只读入口：`metrics` 字段是 `app` 私有的，
+        // 本模块的探针拿不到，也不该伸手进去（`counter` 的注释写的就是这件事）。
+        let counter = |value| shared.counter(value);
+        let presents = || shared.metric_samples(Metric::Present);
+
+        let result = (|| -> anyhow::Result<()> {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while counter(Counter::DeviceLostRebuildSucceeded) == 0 {
+                if Instant::now() >= deadline {
+                    anyhow::bail!(
+                        "10 秒内没观察到重建成功：缝没生效、classify 改了口径，或渲染线程已退出\
+                         （Present 样本={}）",
+                        presents()
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let attempts = counter(Counter::DeviceLostRebuildAttempt);
+            let failed = counter(Counter::DeviceLostRebuildFailed);
+            // 判据取绝对值而不是增量：被缝改写的那次 Present 是**失败**的，`draw` 在返回
+            // `DeviceLost` 之前不做 present 记账，所以 `Metric::Present` 的第一个样本只可能
+            // 来自重建之后的那一帧。上一版在这里读增量基线，结果基线已经把补上的那一帧算进去了
+            // （红过一轮，日志 `probe-w2-loop-firstattempt.txt`），换成本地面读法后与竞态无关。
+            // 从这里起不再投任何输入：等到的 Present 只能是循环自己补的。
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while presents() < 1 {
+                if Instant::now() >= deadline {
+                    anyhow::bail!(
+                        "重建成功之后 5 秒内没有任何成功的 Present：run 循环没有按 \
+                         post_draw.needs_redraw 补这一帧（重建尝试={attempts}、失败={failed}）"
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            println!(
+                "LOOP_DEVICE_LOST_REPRESENT rebuild_attempts={attempts} rebuild_failed={failed} \
+                 presents_after_rebuild={} seam_code={} no_further_input=true",
+                presents(),
+                device_lost::hex(DXGI_ERROR_DEVICE_REMOVED),
+            );
+            Ok(())
+        })();
+
+        shared.request_shutdown();
+        // 两层结果都要过：外层是线程有没有 panic，内层是 `render_thread` 自己交回的错误
+        // （掉卡通路最后会不会以 Err 收尾，就在这一层）。
+        let thread_outcome = thread
+            .join()
+            .map_err(|_| anyhow::anyhow!("渲染线程 panic"))?;
+        // 先交测量结论，再交线程自己的结局：超时/断言失败比"线程按既有契约以 Err 收尾"更要紧。
+        result?;
+        thread_outcome
     }
 }

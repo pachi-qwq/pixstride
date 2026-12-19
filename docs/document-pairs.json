@@ -80,9 +80,9 @@
       "id": "building",
       "en": "docs/en/building.md",
       "zh-CN": "docs/zh-CN/building.md",
-      "revision": 2,
+      "revision": 3,
       "shared_literals": [
-        "578",
+        "580",
         "25",
         "19",
         "running 1 test",
@@ -160,12 +160,14 @@
       "id": "verification",
       "en": "docs/en/verification.md",
       "zh-CN": "docs/zh-CN/verification.md",
-      "revision": 4,
+      "revision": 5,
       "shared_literals": [
-        "578",
+        "580",
         "25",
         "probe-avif-heic-wic-codec",
         "probe-device-lost-rebuild",
+        "release_device_lost_loop_presents_again_probe",
+        "0x80070005",
         "running 1 test",
         "owned_row_bytes",
         "PeakWorkingSet64"
