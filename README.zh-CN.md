@@ -1,14 +1,16 @@
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-<!-- doc-id: readme; revision: 30; status: active -->
+<!-- doc-id: readme; revision: 31; status: active -->
 
 # Pixstride
 
 用 Rust 编写的 Windows 原生图片查看器。目标平台 Windows 10 和 11 x64。技术栈为 Rust
-Stable（edition 2024，最低 1.85）、通过 `windows-rs` 0.62 调用 Win32、Direct3D 11、
+Stable（edition 2024，最低 1.88）、通过 `windows-rs` 0.62 调用 Win32、Direct3D 11、
 DXGI Flip Model 交换链。没有 Electron，没有 WebView，没有跨平台层。
 
 ## 能做什么
+
+以下功能以本分支源码为准。v0.4.1 下载包不含新增格式。
 
 - Win32 原生 UI，D3D11 硬件渲染。
 - JPEG、PNG、BMP 浏览：后台 WIC 解码、目录导航、CPU 与 GPU 缓存、相邻文件预载。
@@ -16,6 +18,9 @@ DXGI Flip Model 交换链。没有 Electron，没有 WebView，没有跨平台�
   支持缩放与平移。
 - 能打开万萝图。
 - GIF、动图 WebP、APNG 播放：自动播放、`Space` 暂停/恢复、`.` / `,` 逐帧步进。
+- 支持多页 TIFF、BigTIFF、静态 JPEG XL、QOI、TGA 和部分静态 SVG。
+- 相机 RAW 可先看内嵌预览。显影需要系统解码器支持对应机型。
+- 常规尺寸静态 PNG 支持 16 位采样、Display P3 和带标记的 PQ、HLG。HDR 输出需要 Windows 开启 HDR。
 - 静态 WebP、ICO、TIFF 走有上限的 WIC 路径。AVIF、HEIC、HEIF 同样由 WIC 解码，
   用的是系统里装的图像编解码组件。
 - 瓦片路径的 EXIF 方向校正。

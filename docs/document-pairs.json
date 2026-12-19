@@ -5,7 +5,7 @@
       "id": "readme",
       "en": "README.md",
       "zh-CN": "README.zh-CN.md",
-      "revision": 30,
+      "revision": 31,
       "shared_literals": [
         "MIT OR Apache-2.0",
         "0.2.0",
@@ -13,7 +13,7 @@
         "windows-rs",
         "D3D11",
         "DXGI",
-        "1.85"
+        "1.88"
       ]
     },
     {
@@ -47,7 +47,7 @@
       "id": "overview",
       "en": "docs/en/overview.md",
       "zh-CN": "docs/zh-CN/overview.md",
-      "revision": 9,
+      "revision": 10,
       "shared_literals": [
         "MIT OR Apache-2.0",
         "0.2.0",
@@ -56,7 +56,7 @@
         "D3D11",
         "DXGI",
         "Rust Stable",
-        "1.85"
+        "1.88"
       ]
     },
     {
@@ -81,9 +81,9 @@
       "id": "building",
       "en": "docs/en/building.md",
       "zh-CN": "docs/zh-CN/building.md",
-      "revision": 3,
+      "revision": 4,
       "shared_literals": [
-        "580",
+        "1.88",
         "25",
         "19",
         "running 1 test",
@@ -95,7 +95,7 @@
       "id": "formats",
       "en": "docs/en/formats.md",
       "zh-CN": "docs/zh-CN/formats.md",
-      "revision": 6,
+      "revision": 7,
       "shared_literals": [
         "GUID_WICPixelFormat32bppPBGRA",
         "image-webp",

@@ -1,13 +1,13 @@
 [English](../en/building.md) | [简体中文](building.md)
 
-<!-- doc-id: building; revision: 3; status: active -->
+<!-- doc-id: building; revision: 4; status: active -->
 
 # 构建与测试
 
 ## 前置条件
 
 - Windows 10 或 11，x64。
-- Rust Stable 1.85 或更高。用 `rustup toolchain install stable` 安装。
+- Rust Stable 1.88 或更高。用 `rustup toolchain install stable` 安装。
 - `x86_64-pc-windows-msvc` 目标。
 - Python 3.11 或更高（仅文档检查需要）。
 
@@ -25,8 +25,8 @@ cargo build --release --locked
 cargo test --locked
 ```
 
-默认套件跑单元测试和进程内集成测试。写作时报告 580 passed、0 failed、72 ignored。
-被忽略的用例是需要真实 D3D11 设备和 `--release` 构建的 GPU 探针。
+默认套件包含单元测试和进程内集成测试。部分测试需要真实 D3D11 设备、可选的系统解码器或指定的样本。
+用 `cargo test --locked -- --list --ignored` 查看这些测试，按名称单独运行，并确认通过数量大于零。
 
 ## 跑 PR 门禁
 

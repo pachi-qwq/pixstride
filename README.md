@@ -1,14 +1,16 @@
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-<!-- doc-id: readme; revision: 30; status: active -->
+<!-- doc-id: readme; revision: 31; status: active -->
 
 # Pixstride
 
 A native Windows image viewer written in Rust. Targets Windows 10 and 11 on x64. The stack is
-Rust Stable (edition 2024, minimum 1.85), Win32 through `windows-rs` 0.62, Direct3D 11, and a
+Rust Stable (edition 2024, minimum 1.88), Win32 through `windows-rs` 0.62, Direct3D 11, and a
 DXGI Flip Model swap chain. No Electron, no web view, no cross-platform layer.
 
 ## What it does
+
+This list describes the source tree. The new format support is not in the v0.4.1 download.
 
 - Native Win32 UI with D3D11 hardware rendering.
 - JPEG, PNG, BMP browsing through background WIC decoding, directory navigation, CPU and GPU
@@ -17,6 +19,9 @@ DXGI Flip Model swap chain. No Electron, no web view, no cross-platform layer.
   regions. The viewport renders tiles with zoom and pan.
 - GIF, animated WebP, and APNG playback with autoplay, `Space` pause and resume, and `.` / `,`
   frame stepping.
+- Multi-page TIFF, BigTIFF, still JPEG XL, QOI, TGA and a subset of static SVG.
+- Camera RAW previews and development where the installed decoder supports the camera.
+- Regular-size still PNG with 16-bit samples, Display P3 and tagged PQ or HLG. HDR output requires Windows HDR.
 - Static WebP, ICO, and TIFF through the bounded WIC path. AVIF, HEIC and HEIF also decode
   through WIC, using the image codec installed on the system.
 - EXIF orientation correction for tiled images.
