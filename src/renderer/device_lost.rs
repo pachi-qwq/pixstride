@@ -193,7 +193,8 @@ pub(super) fn give_up_message(
     last_error: &str,
 ) -> String {
     let source = match present.into() {
-        Some(status) => format!("Present 失败 {}", hex(status)),
+        Some(status) if status.is_err() => format!("Present 失败 {}", hex(status)),
+        Some(status) => format!("Present 返回 {}，随后确认设备失效", hex(status)),
         None => "收到设备移除通知".to_owned(),
     };
     let reason = match device_reason {
@@ -523,6 +524,9 @@ mod tests {
         let idle = give_up_message(3, None, Some(DXGI_ERROR_DEVICE_REMOVED), "重建失败");
         assert!(idle.contains("设备移除通知") && idle.contains(&hex(DXGI_ERROR_DEVICE_REMOVED)));
         assert!(!idle.contains("Present"), "空闲移除不能误报为 Present 失败");
+        let lost = give_up_message(3, HRESULT(0), Some(DXGI_ERROR_DEVICE_REMOVED), "再次失效");
+        assert!(lost.contains("Present 返回 0x00000000"));
+        assert!(!lost.contains("Present 失败") && !lost.contains("设备移除通知"));
         let no_reason = give_up_message(1, DXGI_ERROR_DEVICE_HUNG, None, "x");
         assert!(no_reason.contains("设备未报告移除原因"), "{no_reason}");
     }

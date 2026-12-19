@@ -1030,6 +1030,21 @@ impl Shared {
         self.wake_ui();
     }
 
+    /// 恢复可能持有旧图。检查代际与写入单槽在同一次持锁期间完成。
+    pub(crate) fn publish_recovery_miss(&self, selection: ResolvedSelection) {
+        let pending = self.pending();
+        if pending.shutdown || pending.image_generation != selection.generation {
+            return;
+        }
+        *self
+            .gpu_probe_reply
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(GpuProbeReply::Miss(selection));
+        drop(pending);
+        self.wake_ui();
+    }
+
     fn wake_ui(&self) {
         let event = *self
             .ui_ready_event

@@ -324,7 +324,14 @@ fn outcome_for(
     present: HRESULT,
     device_reason: HRESULT,
 ) -> Result<DrawOutcome> {
-    let present_error = Error::from_hresult(present);
+    let present_result = if present.is_err() {
+        format!("Present 失败：{}", Error::from_hresult(present))
+    } else {
+        format!(
+            "Present 返回 {}，随后确认设备失效",
+            device_lost::hex(present)
+        )
+    };
     let reason_text = if device_reason == HRESULT(0) {
         "设备未报告移除原因".to_owned()
     } else {
@@ -336,10 +343,10 @@ fn outcome_for(
             device_reason,
         }),
         FailureAction::Hung => Err(anyhow!(
-            "Present 失败：{present_error}; DeviceRemovedReason：{reason_text}；设备挂死是应用提交了格式错误的命令（DXGI 把它定义为设计期缺陷），换新设备只会再挂一次，因此不做重建。请更新显卡驱动后重新打开 Pixstride。"
+            "{present_result}；DeviceRemovedReason：{reason_text}；设备挂死是应用提交了格式错误的命令（DXGI 把它定义为设计期缺陷），换新设备只会再挂一次，因此不做重建。请更新显卡驱动后重新打开 Pixstride。"
         )),
         FailureAction::Contract => Err(anyhow!(
-            "Present 失败：{present_error}; DeviceRemovedReason：{reason_text}"
+            "{present_result}；DeviceRemovedReason：{reason_text}"
         )),
     }
 }
@@ -938,10 +945,9 @@ impl Renderer {
     /// - 空棋盘（没有当前图片）：什么都不用补，重建后的第一帧就是有效画面。
     fn restore_visible_content(&mut self, shared: &Arc<Shared>, visible: VisibleContent) {
         // 当前图片/副页：把这一代际按 Miss 交回 UI，由解码层重发像素。UI 侧的收件条件
-        // （代际仍是当前、路径仍是当前选择）由 `process_gpu_probe_reply` 自己把关，
-        // 用户已经翻走图时这条 Miss 会被自然丢弃。
+        // 由 UI 核对代际和路径。写入时也检查代际，避免先覆盖槽内的新选图答复。
         if let Some((generation, identity)) = visible.still {
-            shared.publish_gpu_probe_reply(GpuProbeReply::Miss(ResolvedSelection {
+            shared.publish_recovery_miss(ResolvedSelection {
                 generation,
                 path: identity.path.clone(),
                 identity,
@@ -949,7 +955,7 @@ impl Renderer {
                 // 邻居预加载不在这里重发：`pending_preloads` 里的 Arc 仍然有效，
                 // 循环尾部的 `upload_one_preload` 会自己把它们的 SRV 补回来。
                 preloads: Vec::new(),
-            }));
+            });
         }
         // 重建期间可能已经换图。旧请求即使原先有场景也不能再次启动。
         let Some(record) = self.large_request.as_ref().filter(|record| {
@@ -1274,7 +1280,11 @@ impl Renderer {
                         .as_ref()
                         .is_none_or(|p| p.pending_valid(shared))
                 {
-                    post_draw = match self.draw(&snapshot, shared)? {
+                    let drawn = self.draw(&snapshot, shared);
+                    if !matches!(drawn, Ok(DrawOutcome::Presented)) && shared.shutdown_requested() {
+                        break;
+                    }
+                    post_draw = match drawn? {
                         DrawOutcome::Presented => device_lost::POST_PRESENTED,
                         DrawOutcome::DeviceLost {
                             present,
@@ -1289,6 +1299,9 @@ impl Renderer {
                                 present,
                                 device_reason,
                             )?;
+                            if shared.shutdown_requested() {
+                                break;
+                            }
                             device_lost::POST_REBUILT
                         }
                     };
@@ -1742,6 +1755,8 @@ impl Renderer {
         // ALLOW_TEARING 只在 tearing_supported（Swap Chain 创建时带 ALLOW_TEARING）时传入，
         // 否则该标志会触发 DXGI_ERROR_INVALID_CALL。
         let raw_status = unsafe { swap_chain.Present(sync_interval, present_flags) };
+        #[cfg(test)]
+        let raw_status = device_removal_tests::after_present(self, shared, raw_status)?;
         self.present_calls += 1;
         // 测试缝：`PIXSTRIDE_TEST_DEVICE_LOST_AT_FRAME=N` 时在第 N 次 Present 把返回码换成
         // `DXGI_ERROR_DEVICE_REMOVED`。未设置该变量时 `apply_seam` 恒返回 `None`（默认套件里
@@ -1780,17 +1795,23 @@ impl Renderer {
         // 变化且间隔够短"。平移停止后不再有 Present，最后记录的 pan 保持不变；下一次离散
         // 变化（缩放/切图）pan 未变即判为手势外，自然回到 vsync。
         self.last_motion_present = Some((snapshot.sequence, snapshot.pan, present_started));
-        if present_status.is_err() {
-            // SAFETY: Present 返回失败后 Renderer 仍持有 Device，因此可查询设备移除原因；此调用不接收外部内存。
-            let device_reason = unsafe { self.device.GetDeviceRemovedReason() };
-            // windows-0.62 的 `GetDeviceRemovedReason` 交回 `Result<()>`；分类表与文案都要的是
-            // 裸 HRESULT，所以在这里折算：设备没报告原因 = `S_OK`，落在分类表的"与设备无关"
-            // 一侧，不会因为一个不存在的错误码被当成掉卡。
-            let reason_code = device_reason
+        // 重建后的第一次 S_OK 也可能和移除同时到达，确认健康才归还预算。
+        let confirm_rebuild = present_status == HRESULT(0) && self.rebuild_budget.attempts() != 0;
+        let reason_code = if present_status.is_err() || confirm_rebuild {
+            // SAFETY: Renderer 仍持有 Device，此调用不接收外部内存。
+            unsafe { self.device.GetDeviceRemovedReason() }
                 .err()
-                .map(|error| error.code())
-                .unwrap_or(HRESULT(0));
-            let action = device_lost::classify(present_status, reason_code);
+                .map_or(HRESULT(0), |error| error.code())
+        } else {
+            HRESULT(0)
+        };
+        if present_status.is_err() || reason_code.is_err() {
+            let failed = if present_status.is_err() {
+                present_status
+            } else {
+                reason_code
+            };
+            let action = device_lost::classify(failed, reason_code);
             // 两条"不重建"的分支各自计数：挂死、契约错误与"进入重建"三档的读数互不吞并。
             match action {
                 FailureAction::Hung => {
@@ -1811,9 +1832,10 @@ impl Renderer {
         if !self.first_present_reported {
             shared.record(Metric::FirstPresent, self.render_thread_started.elapsed());
         }
-        // 仅创建出交换链还不能证明设备可用，成功提交后才开始下一轮预算。
-        self.rebuild_budget.record_success();
-        self.last_rebuild_attempt = None;
+        if confirm_rebuild {
+            self.rebuild_budget.record_success();
+            self.last_rebuild_attempt = None;
+        }
         shared.record(Metric::Present, present_started.elapsed());
         if let Some(generation) = self.selection_generation {
             let preview = self

@@ -12,10 +12,21 @@ use windows::Win32::Graphics::{
     },
 };
 
+type PresentObserver = Box<dyn FnOnce(&Renderer, &Shared, HRESULT) -> Result<HRESULT>>;
+
 thread_local! {
+    // 每个独立探针最多观察一次原始返回值和测试设备的状态。
+    static AFTER_PRESENT: RefCell<Option<PresentObserver>> = const { RefCell::new(None) };
     // 仅此测试的专用线程启用。其他线程仍使用正常的设备选择，不回读像素。
     static FAIL_REBUILD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FRAMES: RefCell<Option<Vec<Vec<u8>>>> = const { RefCell::new(None) };
+}
+
+pub(super) fn after_present(r: &Renderer, shared: &Shared, raw: HRESULT) -> Result<HRESULT> {
+    let Some(observer) = AFTER_PRESENT.take() else {
+        return Ok(raw);
+    };
+    observer(r, shared, raw)
 }
 
 pub(super) fn active() -> bool {
@@ -461,6 +472,10 @@ fn repeated_loss_before_present_exhausts_budget() -> Result<()> {
 #[test]
 #[ignore = "独立进程，隐藏 WARP 窗口，延迟答复后检查 GIF 第二帧"]
 fn removal_restarts_gif_after_delayed_reply() -> Result<()> {
+    gif_after_removal(false)
+}
+
+fn gif_after_removal(finished: bool) -> Result<()> {
     use crate::image::{
         ComMta,
         animation::{AnimationWorker, fixture},
@@ -471,7 +486,7 @@ fn removal_restarts_gif_after_delayed_reply() -> Result<()> {
     let path = dir.0.join("device.gif");
     let mut frames = fixture::repeated([64, 64], 2, false);
     for frame in &mut frames {
-        frame.delay = 100;
+        frame.delay = if finished { 10 } else { 100 };
     }
     fixture::write(&path, [64, 64], &frames, None)?;
     let poster = Arc::new(crate::image::gif_tests::decode(&path)?);
@@ -487,10 +502,16 @@ fn removal_restarts_gif_after_delayed_reply() -> Result<()> {
             let observer = scope.spawn(move || {
                 let result = (|| -> Result<()> {
                     wait_until(|| shared.counter(Counter::AnimationStarted) == 1)?;
-                    anyhow::ensure!(shared.metric_samples(Metric::Present) == 1);
+                    let before_removal = if finished {
+                        wait_until(|| shared.counter(Counter::AnimationCompleted) == 1)?;
+                        2
+                    } else {
+                        1
+                    };
+                    anyhow::ensure!(shared.metric_samples(Metric::Present) == before_removal);
                     // SAFETY: 只移除测试进程的 WARP 设备，渲染线程持有上层接口。
                     unsafe { base.RemoveDevice() };
-                    wait_until(|| shared.metric_samples(Metric::Present) >= 2)?;
+                    wait_until(|| shared.metric_samples(Metric::Present) > before_removal)?;
                     let Some(GpuProbeReply::Miss(request)) = shared.take_gpu_probe_reply() else {
                         bail!("未请求补图");
                     };
@@ -498,9 +519,19 @@ fn removal_restarts_gif_after_delayed_reply() -> Result<()> {
                     // 等待无图补帧之后的动画处理结束，再从独立线程回复同代际的首帧。
                     wait_until(|| !shared.animation_control().2.available)?;
                     std::thread::sleep(Duration::from_millis(100));
-                    anyhow::ensure!(shared.counter(Counter::AnimationPresented) == 0);
+                    anyhow::ensure!(
+                        shared.counter(Counter::AnimationPresented) == u64::from(finished)
+                    );
                     shared.set_image(9, poster, request.requested_at, true);
-                    wait_until(|| shared.metric_samples(Metric::Present) >= 3)?;
+                    wait_until(|| shared.metric_samples(Metric::Present) >= before_removal + 2)?;
+                    if finished {
+                        std::thread::sleep(Duration::from_millis(350));
+                        assert_eq!(shared.counter(Counter::AnimationStarted), 1);
+                        assert_eq!(shared.counter(Counter::AnimationPresented), 1);
+                        assert_eq!(shared.metric_samples(Metric::Present), 4);
+                        println!("completed_gif starts=1 animated_presents=1 total_presents=4");
+                        return Ok(());
+                    }
                     let advanced = wait_until(|| shared.counter(Counter::AnimationPresented) >= 1);
                     println!(
                         "delayed_gif generation=9 starts={} animated_presents={} total_presents={}",
@@ -518,12 +549,131 @@ fn removal_restarts_gif_after_delayed_reply() -> Result<()> {
         run?;
         observed.map_err(|_| anyhow!("观察线程异常"))??;
         assert_eq!(shared.counter(Counter::DeviceLostRebuildSucceeded), 1);
-        assert_eq!(shared.counter(Counter::AnimationStarted), 2);
         let frames = FRAMES.take().unwrap();
+        if finished {
+            assert_eq!(frames.len(), 4);
+            assert_eq!(frames[0], [255, 0, 0, 255].repeat(4096));
+            assert_eq!(frames[1], [0, 255, 0, 255].repeat(4096));
+            assert_eq!(frames[3], frames[0]);
+            return Ok(());
+        }
+        assert_eq!(shared.counter(Counter::AnimationStarted), 2);
         assert_eq!(frames.len(), 4);
         assert_eq!(frames[0], [255, 0, 0, 255].repeat(4096));
         assert_eq!(frames[2], frames[0]);
         assert_eq!(frames[3], [0, 255, 0, 255].repeat(4096));
         Ok(())
     })
+}
+
+#[test]
+#[ignore = "独立进程，隐藏窗口，模拟旧图恢复前新选图的 Miss 已经入槽"]
+fn recovery_keeps_new_selection_miss() -> Result<()> {
+    let dir = crate::image::gif_tests::Directory::new()?;
+    let old = write_qoi(&dir.0.join("old.qoi"), [40, 0, 0, 255])?;
+    let new = write_qoi(&dir.0.join("new.qoi"), [0, 40, 0, 255])?;
+    with_device(|r, shared| {
+        shared.set_image_generation(2);
+        let selection = ResolvedSelection {
+            generation: 2,
+            path: new.source.path.clone(),
+            identity: new.source.clone(),
+            requested_at: Instant::now(),
+            preloads: Vec::new(),
+        };
+        shared.publish_gpu_probe_reply(GpuProbeReply::Miss(selection));
+        r.restore_visible_content(
+            shared,
+            VisibleContent {
+                still: Some((1, old.source.clone())),
+                restore_tiles: false,
+            },
+        );
+        let Some(GpuProbeReply::Miss(reply)) = shared.take_gpu_probe_reply() else {
+            bail!("没有可消费的选图请求");
+        };
+        println!("selection_miss expected=2 actual={}", reply.generation);
+        assert_eq!(reply.generation, 2);
+        assert_eq!(reply.path, new.source.path);
+        let decoded = crate::image::gif_tests::decode(&reply.path)?;
+        assert_eq!(decoded.source, new.source);
+        Ok(())
+    })
+}
+
+fn write_qoi(path: &std::path::Path, color: [u8; 4]) -> Result<Arc<DecodedImage>> {
+    std::fs::write(path, qoi::encode_to_vec(color.repeat(4096), 64, 64)?)?;
+    Ok(Arc::new(crate::image::gif_tests::decode(path)?))
+}
+
+#[test]
+#[ignore = "独立进程，提交成功后立即移除该 WARP 设备，保留恢复预算"]
+fn removed_after_successful_present_keeps_budget() -> Result<()> {
+    with_device(|r, shared| {
+        // 模拟重建已使用一次预算。Present 的返回值与设备移除原因均来自 Windows。
+        r.rebuild_budget.record_attempt();
+        r.last_rebuild_attempt = Some(Instant::now());
+        AFTER_PRESENT.set(Some(Box::new(|r, _, raw| {
+            anyhow::ensure!(raw == HRESULT(0));
+            remove_and_wait(r)?;
+            println!("present_status=0x00000000 device_reason=0x887A0005");
+            Ok(raw)
+        })));
+        let snapshot = shared.current_snapshot();
+        let drawn = r.draw(&snapshot, shared)?;
+        println!(
+            "after_removed_present attempts={} present_samples={}",
+            r.rebuild_budget.attempts(),
+            shared.metric_samples(Metric::Present)
+        );
+        assert_eq!(r.rebuild_budget.attempts(), 1);
+        assert_eq!(shared.metric_samples(Metric::Present), 0);
+        assert!(
+            matches!(drawn, DrawOutcome::DeviceLost { present, device_reason }
+            if present == HRESULT(0) && device_reason == DXGI_ERROR_DEVICE_REMOVED)
+        );
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "独立进程，真实 Present 失败时同时发出关闭请求"]
+fn shutdown_during_present_skips_preload() -> Result<()> {
+    let dir = crate::image::gif_tests::Directory::new()?;
+    let preload = write_qoi(&dir.0.join("preload.qoi"), [0, 0, 40, 255])?;
+    with_device(|r, shared| {
+        r.pending_preloads.push_back(preload);
+        AFTER_PRESENT.set(Some(Box::new(|r, shared, _| {
+            remove_and_wait(r)?;
+            let chain = r.swap_chain.as_ref().context("缺少交换链")?;
+            for _ in 0..8 {
+                // SAFETY: 此测试线程拥有交换链和隐藏窗口，只查询移除后的正式返回值。
+                let status =
+                    unsafe { chain.Present(0, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0)) };
+                if status == DXGI_ERROR_DEVICE_REMOVED {
+                    shared.request_shutdown();
+                    println!("shutdown_from_present status=0x887A0005");
+                    return Ok(status);
+                }
+            }
+            bail!("移除后未收到预期的 Present 错误");
+        })));
+        let result = r.run(shared);
+        println!(
+            "shutdown_after_present pending_preloads={} upload_attempts={} clean_exit={}",
+            r.pending_preloads.len(),
+            shared.counter(Counter::GpuPreloadMiss),
+            result.is_ok()
+        );
+        assert_eq!(r.pending_preloads.len(), 1);
+        assert_eq!(shared.counter(Counter::GpuPreloadMiss), 0);
+        assert_eq!(shared.counter(Counter::DeviceLostRebuildAttempt), 0);
+        result
+    })
+}
+
+#[test]
+#[ignore = "独立进程，GIF 播放结束后真实移除 WARP 并异步补图"]
+fn completed_gif_stays_finished_after_removal() -> Result<()> {
+    gif_after_removal(true)
 }
