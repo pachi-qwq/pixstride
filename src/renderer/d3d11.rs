@@ -335,8 +335,9 @@ struct VisibleContent {
 ///
 /// 为什么不直接存 `crate::large::worker::Request`：它没有 `Clone`，而且里面的 `started` 是
 /// "UI 发起这一次构建的时刻"，重发一份带旧时刻的请求会让大图队列等待与进度耗时凭空变大。
-/// 所以这里只留可复制的三项，重发时重新计时。
+/// 所以这里保留页码等可复制字段，重发时重新计时。
 struct LargeRequestRecord {
+    page: Option<crate::image::tiff::Page>,
     generation: u64,
     path: std::path::PathBuf,
     settings: crate::large::worker::CacheSettings,
@@ -345,6 +346,7 @@ struct LargeRequestRecord {
 impl LargeRequestRecord {
     fn from_request(request: &crate::large::worker::Request) -> Self {
         Self {
+            page: request.page,
             generation: request.generation,
             path: request.path.clone(),
             settings: request.settings.clone(),
@@ -354,6 +356,7 @@ impl LargeRequestRecord {
     /// 重建之后重发同一个构建任务：代际、路径与当时的缓存设置原样保留，只重新计时。
     fn reissue(&self) -> crate::large::worker::Request {
         crate::large::worker::Request {
+            page: self.page,
             generation: self.generation,
             path: self.path.clone(),
             started: Instant::now(),
@@ -2564,6 +2567,7 @@ mod tests {
         let (device, _, context, _) = create_device()?;
         let mut tiles = crate::renderer::tiles::Tiles::new(&device, &shared)?;
         tiles.request(Request {
+            page: None,
             generation: 1,
             path: source,
             started: Instant::now(),
@@ -2805,6 +2809,7 @@ mod tests {
         let (device, _, context, _) = create_device()?;
         let mut tiles = crate::renderer::tiles::Tiles::new(&device, &shared)?;
         tiles.request(Request {
+            page: None,
             generation: 1,
             path: source,
             started: Instant::now(),
@@ -3158,6 +3163,7 @@ mod tests {
             let (device, _, context, _) = create_device()?;
             let mut tiles = crate::renderer::tiles::Tiles::new(&device, &shared)?;
             tiles.request(Request {
+                page: None,
                 generation: 1,
                 path: source.clone(),
                 started: Instant::now(),
@@ -3450,6 +3456,7 @@ mod tests {
         let (device, _, context, _) = create_device()?;
         let mut tiles = crate::renderer::tiles::Tiles::new(&device, &shared)?;
         tiles.request(Request {
+            page: None,
             generation: 1,
             path: source,
             started: Instant::now(),

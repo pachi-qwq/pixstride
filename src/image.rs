@@ -125,6 +125,7 @@ pub(crate) enum PixelFormat {
 pub(crate) enum ImageContent {
     Static,
     RawPreview,
+    TiffPage(tiff::Page),
     GifPosterV1,
     GifAnimationV1,
     WebPAnimationV1,
@@ -144,6 +145,13 @@ pub(crate) struct SourceIdentity {
 }
 
 impl SourceIdentity {
+    pub(crate) fn tiff_page(&self) -> Option<tiff::Page> {
+        match self.content {
+            ImageContent::TiffPage(page) => Some(page),
+            _ => None,
+        }
+    }
+
     /// 比较同一文件修订，允许 Poster 与动画两种内容语义在显式交接处核对。
     pub(crate) fn same_revision(&self, other: &Self) -> bool {
         self.path == other.path
@@ -758,15 +766,22 @@ pub(crate) fn decode_wic_reserved(
     let frame_timer = timer(Metric::WicFrameMetadata);
     let get_frame_timer = timer(Metric::WicGetFrame);
     // ICO/ANI 一个容器里带多种尺寸，WIC 的第 0 帧不保证是最大那张，直接取会用 16px 缩略图当主图。
-    // 因此只对 ICO 容器按实际像素面积挑主帧；TIFF 的多页按文档约定取第 0 页（首页即主图），
-    // 其余单帧格式仍取索引 0。索引始终落在 GetFrameCount 报出的有效范围内。
     let primary = if container == windows::Win32::Graphics::Imaging::GUID_ContainerFormatIco {
         widest_ico_frame(&decoder)?
+    } else if let Some(page) = identity.tiff_page().filter(|page| page.index != 0) {
+        anyhow::ensure!(
+            container == windows::Win32::Graphics::Imaging::GUID_ContainerFormatTiff,
+            "所选文件已不是 TIFF"
+        );
+        // SAFETY: 解码器归当前 MTA 线程所有，取帧前确认页号有效。
+        let frames = unsafe { decoder.GetFrameCount() }?;
+        anyhow::ensure!(page.index < frames, "TIFF 页码越界");
+        page.index
     } else {
         0
     };
-    // SAFETY: primary 由上面按 GetFrameCount 收敛，索引在 Decoder 的有效帧范围内。
-    let frame = unsafe { decoder.GetFrame(primary) }.context("读取图片首帧失败")?;
+    // SAFETY: 页号来自已校验的目录或默认首页，帧和解码器均由本线程持有。
+    let frame = unsafe { decoder.GetFrame(primary) }.context("读取图片帧失败")?;
     drop(get_frame_timer);
     check_decode_current(&is_current)?;
     // 先检查原始尺寸；旋转不改变总像素字节，也不会改变两个边长均须合规的结论。
@@ -815,7 +830,7 @@ pub(crate) fn decode_wic_reserved(
         // WIC 已经读到帧，附加方向信息读取失败时仍可显示原始像素。
         fs::File::open(&identity.path)
             .ok()
-            .and_then(|mut file| tiff::Directory::read(&mut file).ok())
+            .and_then(|mut file| tiff::Directory::read(&mut file, identity.tiff_page()).ok())
             .map_or(1, |dir| dir.orientation())
     } else {
         1
@@ -914,7 +929,7 @@ pub(crate) fn decode_wic_reserved(
     let after = SourceIdentity::read(&identity.path)?;
     drop(verification_timer);
     check_decode_current(&is_current)?;
-    if identity != after {
+    if !identity.same_revision(&after) || (identity.tiff_page().is_none() && identity != after) {
         bail!("图片在解码期间发生变化，已丢弃本次结果");
     }
     Ok(DecodedImage {

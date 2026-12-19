@@ -121,7 +121,7 @@ fn sixteen_bit_and_adam7_match_png_full_decode() -> Result<()> {
         }
         write_fixture(&path, info)?;
         let expected = reference(&path)?;
-        let (_, bytes) = stream::inspect_for_cache(&path)?;
+        let (_, bytes) = stream::inspect_for_cache(&path, None)?;
         let staging = interlaced.then_some(Adam7Staging {
             path: &scratch,
             bytes,
@@ -131,6 +131,7 @@ fn sixteen_bit_and_adam7_match_png_full_decode() -> Result<()> {
         stream::reset_pixel_allocations();
         let report = stream::scan_with_staging(
             &path,
+            None,
             StreamBudget::default(),
             staging,
             || true,
@@ -174,7 +175,7 @@ fn adam7_cache_matches_pixels_publishes_early_and_charges_staging() -> Result<()
     info.interlaced = true;
     write_fixture(&path, info)?;
     let expected = reference(&path)?;
-    let (size, staging) = stream::inspect_for_cache(&path)?;
+    let (size, staging) = stream::inspect_for_cache(&path, None)?;
     let rows_done = Arc::new(AtomicBool::new(false));
     let preview_early = Arc::new(AtomicBool::new(false));
     let sink = {
@@ -194,7 +195,7 @@ fn adam7_cache_matches_pixels_publishes_early_and_charges_staging() -> Result<()
     };
     let budget = CacheBudget::default();
     let (cache, report) = cache::build_or_open_with_overview(
-        &path,
+        (&path, None),
         &cache_root,
         budget,
         || true,
@@ -242,7 +243,7 @@ fn adam7_cache_matches_pixels_publishes_early_and_charges_staging() -> Result<()
     let cancelled_root = dir.join("cancelled");
     let keep_going = AtomicBool::new(true);
     let error = cache::build_or_open_with_overview(
-        &path,
+        (&path, None),
         &cancelled_root,
         budget,
         || keep_going.load(Ordering::Relaxed),

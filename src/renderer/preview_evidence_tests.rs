@@ -333,6 +333,7 @@ fn release_large_preview_progressive_evidence() -> Result<()> {
     let image_top = image_rect(source_size, &shared.current_snapshot()).top as usize;
     let started = Instant::now();
     tiles.request(Request {
+        page: None,
         generation: 1,
         path: source,
         started,

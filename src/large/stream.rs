@@ -1,4 +1,4 @@
-//! 逐行读取超大静态图片（PNG、JPEG、TIFF 首页），输出借用的 BGRA8 预乘像素；
+//! 逐行读取超大静态图片（PNG、JPEG、TIFF 指定页），输出借用的 BGRA8 预乘像素；
 //! 调用方不得将它当作完整图片缓冲区。
 //!
 //! PNG 由 `png` crate 按行解码，非隔行走行批流水线，Adam7 借助磁盘暂存重组完整行。
@@ -13,6 +13,7 @@
 
 mod adam7;
 
+use crate::image::tiff::Page;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::{
     fs::{File, OpenOptions},
@@ -65,8 +66,7 @@ impl Container {
 /// 由视图层复合。
 /// 字段是私有的，只有 `new` / `oriented` 两个入口，且 `oriented` 拒绝 1..=8 之外的编号——
 /// 非法方向在这条链上无法被表示出来，磁盘索引与渲染因此不可能拿到需要"再猜一次"的值。
-/// TIFF/PNG 在本路径没有方向语义（`inspect_tiff` 不读标签 274，PNG 没有等价标签），一律给确定值 1，
-/// 不留 `Option`：留 `Option` 会让每个下游都要写"不知道方向时怎么办"。
+/// TIFF 按页读取方向，PNG 以及无有效方向标签的图片按 1 显示。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StreamSize {
     pub(crate) width: u32,
@@ -75,7 +75,7 @@ pub(crate) struct StreamSize {
 }
 
 impl StreamSize {
-    /// 无方向（EXIF 1）的几何：PNG、TIFF 与所有既有调用点用它，与改动前的裸字面量逐位等价。
+    /// 按存储顺序显示的几何（EXIF 1）。
     pub(crate) fn new(width: u32, height: u32) -> Self {
         Self {
             width,
@@ -124,11 +124,12 @@ impl Default for StreamBudget {
 
 /// 单次行扫描的应用侧诊断，不表示屏幕呈现时间。
 ///
-/// 两条行来源对三个耗时字段的口径不同，按容器读，不要跨容器相加比较：
+/// 各行来源对三个耗时字段的口径不同，按容器读，不要跨容器相加比较：
 ///
 /// * PNG：`decode_rows` 是 `read_row` 与收尾累计，`convert_rows` 是样本转预乘 BGRA 累计，
 ///   `visitor` 是回调累计。Adam7 暂存文件的读写和偶数行重组只计入总耗时。
-/// * JPEG/TIFF（`scan_wic_bands`）：WIC 把解码和逐像素格式转换合成在同一个 `CopyPixels` 调用里，
+/// * BigTIFF 的读取和解压计入 decode_rows，差分还原和颜色转换计入 convert_rows。
+/// * JPEG/经典 TIFF（`scan_wic_bands`）：WIC 把解码和逐像素格式转换合成在同一个 `CopyPixels` 调用里，
 ///   无法按行拆开，所以 `decode_rows` 是条带 `CopyPixels` 累计，`convert_rows` 只含一次性的
 ///   格式转换器初始化（本路径没有"每行另做一次转换"的阶段），`visitor` 仍是回调累计。
 #[derive(Debug)]
@@ -136,7 +137,7 @@ pub(crate) struct StreamReport {
     pub(crate) container: Container,
     pub(crate) size: StreamSize,
     pub(crate) rows: u32,
-    /// 扫描自己持有的行缓冲字节数。Adam7 使用三行缓冲，WIC 使用一份条带缓冲。
+    /// 本次扫描自己持有的行缓冲字节数：Adam7 使用三行缓冲，非隔行 PNG 使用行批池 + 一份预乘缓冲，WIC 持有条带，BigTIFF 持有采样行及输出缓冲。
     pub(crate) owned_row_bytes: usize,
     pub(crate) elapsed: Duration,
     pub(crate) decode_rows: Duration,
@@ -416,8 +417,8 @@ fn inspect_jpeg(path: &Path, file: &mut File, length: u64) -> Result<StreamSize>
 }
 
 /// 在分配瓦片前检查 TIFF 的尺寸、位深和分量数。
-fn inspect_tiff(file: &mut File) -> Result<StreamSize> {
-    let dir = crate::image::tiff::Directory::read(file)?;
+fn inspect_tiff(file: &mut File, page: Option<Page>) -> Result<StreamSize> {
+    let dir = crate::image::tiff::Directory::read(file, page)?;
     let width = dir.uniform(file, 256)?;
     let height = dir.uniform(file, 257)?;
     let bits = dir.uniform(file, 258)?;
@@ -445,14 +446,18 @@ fn inspect_tiff(file: &mut File) -> Result<StreamSize> {
 }
 
 /// 容器 + 几何一次读齐；`inspect` 与 `scan` 共用，避免为同一文件重复开两次头。
-fn inspect_container(path: &Path) -> Result<(Container, StreamSize, bool)> {
+fn inspect_container(path: &Path, page: Option<Page>) -> Result<(Container, StreamSize, bool)> {
     let mut file = open_source(path)?;
     let length = file.metadata()?.len();
     let container = detect(&mut file)?;
+    ensure!(
+        page.is_none() || matches!(container, Container::Tiff | Container::BigTiff),
+        "所选文件已不是 TIFF"
+    );
     let (size, interlaced) = match container {
         Container::Png => inspect_png(&mut file)?,
         Container::Jpeg => (inspect_jpeg(path, &mut file, length)?, false),
-        Container::Tiff | Container::BigTiff => (inspect_tiff(&mut file)?, false),
+        Container::Tiff | Container::BigTiff => (inspect_tiff(&mut file, page)?, false),
     };
     layout(size, StreamBudget::default(), container.label())?;
     Ok((container, size, interlaced))
@@ -460,12 +465,16 @@ fn inspect_container(path: &Path) -> Result<(Container, StreamSize, bool)> {
 
 /// 只读容器头部拿几何，不解码像素。调用前仍须检查云文件驻留属性。
 pub(crate) fn inspect(path: &Path) -> Result<StreamSize> {
-    Ok(inspect_container(path)?.1)
+    inspect_page(path, None)
+}
+
+pub(crate) fn inspect_page(path: &Path, page: Option<Page>) -> Result<StreamSize> {
+    Ok(inspect_container(path, page)?.1)
 }
 
 /// 缓存准入同时预留 Adam7 前六遍需要的临时磁盘空间。
-pub(crate) fn inspect_for_cache(path: &Path) -> Result<(StreamSize, u64)> {
-    let (_, size, interlaced) = inspect_container(path)?;
+pub(crate) fn inspect_for_cache(path: &Path, page: Option<Page>) -> Result<(StreamSize, u64)> {
+    let (_, size, interlaced) = inspect_container(path, page)?;
     let staging = if interlaced {
         adam7::staging_bytes(size)
     } else {
@@ -538,6 +547,7 @@ fn wic_error(action: &str, path: &Path, error: windows::core::Error) -> anyhow::
 ///    CMYK 也由同一转换器处理。瓦片使用 WIC 默认颜色转换，未读取嵌入的 ICC profile。
 fn scan_wic_bands(
     path: &Path,
+    page: Option<Page>,
     container: Container,
     size: StreamSize,
     budget: StreamBudget,
@@ -584,13 +594,14 @@ fn scan_wic_bands(
     // 打开失败复用 `src/image.rs` 的那张提示表：缺解码组件与文件头损坏对用户是两件事，
     // 两条路径必须用同一句话、同一个 HRESULT 格式说同一件事。
     .map_err(|error| wic_error(crate::image::wic_open_hint(error.code()), path, error))?;
-    // 帧数只在失败文案里出现：多页 TIFF 取第 0 页是既定语义，读不到第 0 页时"共几页"才是
-    // 用户能判断"是文件问题还是我们的问题"的那条信息。
+    // SAFETY: decoder 在当前 MTA 线程中创建并持有，目标帧在此线程内读取。
     let frames = unsafe { decoder.GetFrameCount() }.unwrap_or(0);
-    // SAFETY: 索引 0 落在 GetFrameCount 报告的范围内；返回的帧接口由本线程持有。
-    let frame = unsafe { decoder.GetFrame(0) }.map_err(|error| {
+    let index = page.map_or(0, |p| p.index);
+    ensure!(index == 0 || index < frames, "TIFF 页码越界");
+    // SAFETY: 已核对 TIFF 帧索引，其余格式取默认首页。返回接口不跨线程。
+    let frame = unsafe { decoder.GetFrame(index) }.map_err(|error| {
         wic_error(
-            &format!("{label} 读取第 0 帧失败（共 {frames} 帧）"),
+            &format!("{label} 读取第 {index} 帧失败（共 {frames} 帧）"),
             path,
             error,
         )
@@ -742,22 +753,29 @@ pub(crate) struct Adam7Staging<'a> {
 /// 按 y 升序借出完整的预乘 BGRA8 行。Adam7 粗览行可先到达，不参与完成行数。
 pub(crate) fn scan_with_staging(
     path: &Path,
+    page: Option<Page>,
     budget: StreamBudget,
     staging: Option<Adam7Staging<'_>>,
     valid: impl Fn() -> bool,
     mut visit: impl FnMut(ScanRow<'_>, StreamSize) -> Result<()>,
 ) -> Result<StreamReport> {
-    let (container, size, _) = inspect_container(path)?;
+    let (container, size, _) = inspect_container(path, page)?;
     match container {
         Container::Png => scan_png(path, size, budget, staging, valid, visit),
         Container::BigTiff => {
-            crate::image::tiff::scan_big(path, size, budget, valid, |y, row, size| {
+            crate::image::tiff::scan_big(path, page, size, budget, valid, |y, row, size| {
                 visit(ScanRow::Complete(y, row), size)
             })
         }
-        container => scan_wic_bands(path, container, size, budget, valid, |y, row, size| {
-            visit(ScanRow::Complete(y, row), size)
-        }),
+        container => scan_wic_bands(
+            path,
+            page,
+            container,
+            size,
+            budget,
+            valid,
+            |y, row, size| visit(ScanRow::Complete(y, row), size),
+        ),
     }
 }
 
@@ -768,7 +786,7 @@ pub(crate) fn scan(
     valid: impl Fn() -> bool,
     mut visit: impl FnMut(u32, &[u8], StreamSize) -> Result<()>,
 ) -> Result<StreamReport> {
-    scan_with_staging(path, budget, None, valid, |row, size| match row {
+    scan_with_staging(path, None, budget, None, valid, |row, size| match row {
         ScanRow::Complete(y, row) => visit(y, row, size),
         ScanRow::Adam7Preview(..) => Ok(()),
     })

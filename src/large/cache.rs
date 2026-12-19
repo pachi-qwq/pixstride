@@ -1,4 +1,4 @@
-//! 顺序扫描一次超大图片（PNG / JPEG / TIFF 首页），构建带边框的原始 PBGRA8 分块金字塔；
+//! 顺序扫描一次超大图片（PNG / JPEG / TIFF 指定页），构建带边框的原始 PBGRA8 分块金字塔；
 //! 只有完整校验并原子发布的缓存可复用。
 
 use super::overview::{self, OverviewSink};
@@ -186,6 +186,16 @@ struct Stamp {
     samples: [u32; 3],
 }
 impl Stamp {
+    fn read_page(path: &Path, page: Option<crate::image::tiff::Page>) -> Result<Self> {
+        let mut stamp = Self::read(path)?;
+        if let Some(page) = page.filter(|p| p.index != 0) {
+            // UTF-16 文件名不含 NUL，分隔后附加页号可区分同尺寸、同方向的页面。
+            stamp.path.extend([0, 0]);
+            stamp.path.extend(page.index.to_le_bytes());
+        }
+        Ok(stamp)
+    }
+
     fn read(path: &Path) -> Result<Self> {
         ensure_local(path)?;
         let p = fs::canonicalize(path)?;
@@ -1755,13 +1765,21 @@ pub(crate) fn build_or_open_with_progress(
     valid: impl Fn() -> bool,
     progress: impl FnMut(super::progress::Stage),
 ) -> Result<(DiskCache, CacheReport)> {
-    build_reporting(source, root, budget, valid, free_bytes, progress, None)
+    build_reporting(
+        (source, None),
+        root,
+        budget,
+        valid,
+        free_bytes,
+        progress,
+        None,
+    )
 }
 
 /// 大图 Worker 专用：在进度通知之外，扫描期间把粗览预览快照交给 `overview` sink 增量发布。
 /// sink 返回 false 表示代际过期；除发布之外不改变缓存格式、文件发布顺序及取消点。
 pub(crate) fn build_or_open_with_overview(
-    source: &Path,
+    source: (&Path, Option<crate::image::tiff::Page>),
     root: &Path,
     budget: CacheBudget,
     valid: impl Fn() -> bool,
@@ -1787,11 +1805,11 @@ fn build_with_space(
     valid: impl Fn() -> bool,
     available: impl Fn(&Path) -> Result<u64>,
 ) -> Result<(DiskCache, CacheReport)> {
-    build_reporting(source, root, budget, valid, available, |_| {}, None)
+    build_reporting((source, None), root, budget, valid, available, |_| {}, None)
 }
 
 fn build_reporting(
-    source: &Path,
+    (source, page): (&Path, Option<crate::image::tiff::Page>),
     root: &Path,
     budget: CacheBudget,
     valid: impl Fn() -> bool,
@@ -1804,8 +1822,16 @@ fn build_reporting(
     let started = Instant::now();
     ensure!(valid(), "大图任务已取消");
     progress.report(Stage::Checking);
-    let stamp = Stamp::read(source)?;
-    let (size, staging_bytes) = stream::inspect_for_cache(source)?;
+    let stamp = Stamp::read_page(source, page)?;
+    // 选页和大图构建可能相隔一次排队，文件被替换后不可沿用旧目录偏移。
+    if let Some(page) = page {
+        ensure!(
+            crate::image::tiff::Page::find(&mut File::open(source)?, page.index, &valid)?
+                == Some(page),
+            "TIFF 目录在选页后发生变化"
+        );
+    }
+    let (size, staging_bytes) = stream::inspect_for_cache(source, page)?;
     let mut plan = Plan::new(size, budget.tile_edge)?;
     fs::create_dir_all(root)?;
     let root = fs::canonicalize(root)?;
@@ -1940,6 +1966,7 @@ fn build_reporting(
     });
     let report = stream::scan_with_staging(
         source,
+        page,
         StreamBudget::default(),
         staging,
         &valid,
@@ -1973,7 +2000,10 @@ fn build_reporting(
         total,
     });
     phases.checksum = at.elapsed();
-    ensure!(Stamp::read(source)? == stamp, "原图在缓存构建期间发生变化");
+    ensure!(
+        Stamp::read_page(source, page)? == stamp,
+        "原图在缓存构建期间发生变化"
+    );
     ensure!(valid(), "大图任务已取消");
     let at = Instant::now();
     progress.report(Stage::Syncing);
@@ -2273,7 +2303,7 @@ mod tests {
             true
         });
         let (cache, report) = build_or_open_with_overview(
-            &image,
+            (&image, None),
             &root.join("tiles"),
             CacheBudget::default(),
             || true,
@@ -3013,6 +3043,33 @@ mod tests {
     }
 
     #[test]
+    fn tiff_same_geometry_pages_have_independent_tile_caches() -> Result<()> {
+        let root = root("tiff-pages");
+        let path = root.join("pages.tiff");
+        crate::image::formats_tests::write_oriented_tiff(&path, &[(42, 24); 2], true, 1)?;
+        for (index, hit) in [(0, false), (1, false), (0, true), (1, true)] {
+            let source = crate::image::tiff::identify(&path, index, || true)?;
+            let page = source.tiff_page().unwrap();
+            let (cache, report) = build_reporting(
+                (&path, Some(page)),
+                &root.join("tiles"),
+                CacheBudget::default(),
+                || true,
+                free_bytes,
+                |_| {},
+                None,
+            )?;
+            assert_eq!(report.cache_hit, hit);
+            let tile = cache.read_tile(cache.plan.levels[0].first)?;
+            let at = (tile.width as usize + 1) * 4;
+            let seed = (20 + 61 * index) as u8;
+            assert_eq!(&tile.bytes[at..at + 4], &[seed, seed, seed, 255]);
+        }
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
     fn bigtiff_over_texture_limit_builds_real_tiles_and_reopens() -> Result<()> {
         let root = root("big-tiff");
         let path = root.join("big.tif");
@@ -3116,7 +3173,7 @@ mod tests {
             true
         });
         let (cache, report) = build_or_open_with_overview(
-            &image,
+            (&image, None),
             &root.join("tiles"),
             CacheBudget::default(),
             || true,
@@ -3492,7 +3549,8 @@ mod tests {
                 true
             },
         );
-        let (cache, r) = build_or_open_with_overview(&image, &root, budget, || true, |_| {}, sink)?;
+        let (cache, r) =
+            build_or_open_with_overview((&image, None), &root, budget, || true, |_| {}, sink)?;
         {
             let state = probe_state
                 .lock()

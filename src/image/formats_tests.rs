@@ -1479,3 +1479,51 @@ fn jxl_rejects_truncated_corrupt_and_oversized_data() -> Result<()> {
     ));
     Ok(())
 }
+
+#[test]
+fn multipage_tiff_rejects_cycles_and_missing_pages() -> Result<()> {
+    let scratch = Scratch::new("tiff-index")?;
+    let path = scratch.path("cycle.tif");
+    write_tiff(&path, &[(4, 2)], true)?;
+    assert!(super::tiff::identify(&path, 1, || true).is_err());
+    let mut bytes = fs::read(&path)?;
+    bytes[142..146].copy_from_slice(&8u32.to_le_bytes());
+    fs::write(&path, bytes)?;
+    assert!(super::tiff::identify(&path, 1, || true).is_err());
+    assert!(
+        super::tiff::identify(&path, 0, || true)?
+            .tiff_page()
+            .is_none()
+    );
+    Ok(())
+}
+
+#[test]
+fn multipage_bigtiff_uses_selected_ifd_pixels_and_orientation() -> Result<()> {
+    let scratch = Scratch::new("bigtiff-pages")?;
+    let path = scratch.path("pages.tif");
+    write_bigtiff(&path, 4, 2, false, false, false)?;
+    let mut bytes = fs::read(&path)?;
+    let next = bytes.len();
+    // 第二页只有一个条带，目录内只需重定位 StripOffsets，方向改成 1。
+    bytes.extend_from_within(16..);
+    bytes[224..232].copy_from_slice(&(next as u64).to_le_bytes());
+    let pixels = next + 216;
+    bytes[next + 120..next + 128].copy_from_slice(&(pixels as u64).to_le_bytes());
+    bytes[next + 140..next + 142].copy_from_slice(&1u16.to_le_bytes());
+    bytes[pixels..pixels + 3].copy_from_slice(&[11, 22, 33]);
+    fs::write(&path, bytes)?;
+    let source = super::tiff::identify(&path, 1, || true)?;
+    assert_eq!(source.tiff_page().unwrap().position(), (2, 2));
+    let image = super::decode_wic(
+        &path,
+        &source,
+        super::ImageBudget::default(),
+        |_, _| {},
+        || true,
+    )?;
+    assert_eq!((image.width, image.height), (4, 2));
+    assert_eq!(&image.pixels[..4], &[33, 22, 11, 255]);
+    assert!(super::tiff::identify(&path, 2, || true).is_err());
+    Ok(())
+}

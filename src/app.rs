@@ -1558,6 +1558,8 @@ struct UiNavigation {
     raw_preview_generation: Option<u64>,
     archive: Option<ArchiveSelection>,
     archive_target: Option<usize>,
+    tiff: Option<crate::image::tiff::Page>,
+    tiff_target: Option<crate::image::tiff::Turn>,
     directory_order: Option<SortOrder>,
     titled_generation: u64,
     /// 最近一次写入「正在加载」标题栏对应的代际；已展示加载条期间再次切图靠它触发标题刷新。
@@ -1627,6 +1629,7 @@ fn loading_subject(navigation: &UiNavigation) -> String {
 }
 
 struct PreviousSelection {
+    tiff: Option<crate::image::tiff::Page>,
     path: Option<PathBuf>,
     directory: Option<ImageDirectory>,
     archive: Option<ArchiveSelection>,
@@ -1643,11 +1646,14 @@ impl UiNavigation {
     fn preserve_selection(&mut self) {
         if self.fallback.is_none() {
             self.fallback = Some(PreviousSelection {
+                tiff: self.tiff_target.map(|t| t.previous).or(self.tiff),
                 path: self.current_path.take(),
                 directory: self.directory.take(),
                 archive: self.archive.take(),
             });
         }
+        self.tiff = None;
+        self.tiff_target = None;
         self.archive_target = None;
     }
 }
@@ -2914,8 +2920,14 @@ fn choose_browse_target(
     loader: &ImageLoader,
     hwnd: windows::Win32::Foundation::HWND,
 ) {
-    let (labels, initial): (Vec<String>, usize) = if let Some(archive) = &context.navigation.archive
-    {
+    let (labels, initial): (Vec<String>, usize) = if let Some(page) = context.navigation.tiff {
+        (
+            (1..=page.total)
+                .map(|i| format!("TIFF  {i} / {}", page.total))
+                .collect(),
+            page.index as usize,
+        )
+    } else if let Some(archive) = &context.navigation.archive {
         (
             archive
                 .reader
@@ -3054,6 +3066,16 @@ fn choose_list(
 
 /// 跳到目录内的绝对位置（Home / End）。越界由 `jump_to` 钳制；位置没变就不重复调度。
 fn navigate_to(context: &mut WindowContext, loader: &ImageLoader, index: usize) {
+    if let Some(page) = context.navigation.tiff {
+        if let Some(turn) = page.target(context.navigation.tiff_target, index) {
+            if let Some(path) = context.navigation.current_path.clone() {
+                stop_navigation(context, loader);
+                context.navigation.tiff_target = Some(turn);
+                schedule_selection_with_kind(context, loader, path, LoadingKind::Image, None);
+            }
+        }
+        return;
+    }
     if context.navigation.archive.is_some() {
         select_archive_page(context, loader, index);
         return;
@@ -3167,6 +3189,7 @@ fn refresh_presented_title(context: &mut WindowContext, hwnd: windows::Win32::Fo
         context.alert = None;
         clear_loading_wait(&mut context.navigation);
         refresh_image_title(context, hwnd, &path);
+        context.navigation.tiff_target = None;
         context.navigation.titled_generation = generation;
     }
 }
@@ -3281,9 +3304,15 @@ fn image_title_location(
     } else {
         let position = context
             .navigation
-            .directory
-            .as_ref()
-            .and_then(ImageDirectory::position);
+            .tiff
+            .map(|page| page.position())
+            .or_else(|| {
+                context
+                    .navigation
+                    .directory
+                    .as_ref()
+                    .and_then(ImageDirectory::position)
+            });
         let name = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -3529,6 +3558,14 @@ fn delete_current_image_with(
 }
 
 fn navigate(context: &mut WindowContext, loader: &ImageLoader, delta: isize) {
+    if let Some(page) = context.navigation.tiff {
+        navigate_to(
+            context,
+            loader,
+            page.step(context.navigation.tiff_target, delta),
+        );
+        return;
+    }
     if let Some(index) = spreads::target(context, delta) {
         navigate_to(context, loader, index);
         return;
@@ -3574,6 +3611,10 @@ fn navigate_manually(
     once: bool,
 ) {
     if delta == 0 {
+        return;
+    }
+    if context.navigation.tiff.is_some() {
+        navigate_once(context, loader, delta);
         return;
     }
     let forward = delta > 0;
@@ -3641,6 +3682,8 @@ fn stop_navigation(context: &mut WindowContext, loader: &ImageLoader) {
 }
 
 fn schedule_selection(context: &mut WindowContext, loader: &ImageLoader, path: PathBuf) {
+    context.navigation.tiff = None;
+    context.navigation.tiff_target = None;
     schedule_selection_with_kind(context, loader, path, LoadingKind::Image, None);
 }
 
@@ -3680,15 +3723,16 @@ fn schedule_selection_with_kind(
         .navigation
         .directory
         .as_ref()
-        .filter(|_| !spreads::enabled(context))
+        .filter(|_| context.navigation.tiff.is_none() && !spreads::enabled(context))
         .map(ImageDirectory::neighbors)
         .unwrap_or_default();
-    loader.request_identity(
+    loader.request_page_identity(
         context.navigation.generation,
         path,
         requested_at,
         preloads,
         context.navigation.progress_floor,
+        context.navigation.tiff_target.map_or(0, |turn| turn.index),
     );
     spreads::request(context, loader);
     if context.navigation.directory.is_some() {
@@ -3787,7 +3831,7 @@ fn process_gpu_probe_reply(
                         .navigation
                         .directory
                         .as_ref()
-                        .filter(|_| !spreads::enabled(context))
+                        .filter(|_| context.navigation.tiff.is_none() && !spreads::enabled(context))
                         .map(ImageDirectory::neighbors)
                         .unwrap_or_default(),
                 );
@@ -3903,6 +3947,7 @@ fn ask_about_over_budget(
         let started = std::time::Instant::now();
         begin_loading_wait(&mut context.navigation, started);
         context.shared.request_large(crate::large::worker::Request {
+            page: context.navigation.tiff,
             generation,
             path,
             started,
@@ -3937,6 +3982,7 @@ fn ask_about_over_budget(
             let started = std::time::Instant::now();
             begin_loading_wait(&mut context.navigation, started);
             context.shared.request_large(crate::large::worker::Request {
+                page: context.navigation.tiff,
                 generation,
                 path,
                 started,
@@ -3981,6 +4027,15 @@ fn process_loader_messages(
                 }
                 match result {
                     Ok(identity) => {
+                        if context.navigation.archive.is_none() {
+                            context.navigation.tiff = identity.tiff_page();
+                            if context.navigation.tiff.is_none() {
+                                context.navigation.tiff_target = None;
+                            }
+                            if context.navigation.tiff.is_some() {
+                                spreads::reset_book(context);
+                            }
+                        }
                         diagnostics::cold_start_mark("identity_resolved");
                         let selection = ResolvedSelection {
                             generation,
@@ -4102,6 +4157,7 @@ fn process_loader_messages(
                     context.navigation.fallback = None;
                     begin_loading_wait(&mut context.navigation, requested_at);
                     context.shared.request_large(crate::large::worker::Request {
+                        page: context.navigation.tiff,
                         generation,
                         path,
                         started: requested_at,
@@ -4155,7 +4211,7 @@ fn process_loader_messages(
                         }
                         spreads::request(context, loader);
                         if let Some(directory) = context.navigation.directory.as_ref() {
-                            if !spreads::enabled(context) {
+                            if context.navigation.tiff.is_none() && !spreads::enabled(context) {
                                 loader.request_preloads(generation, directory.neighbors());
                             }
                             if context.navigation.titled_generation == generation {
@@ -4324,7 +4380,11 @@ fn show_non_modal_error(hwnd: windows::Win32::Foundation::HWND, message: &str) {
 
 fn restore_navigation(context: &mut WindowContext, hwnd: windows::Win32::Foundation::HWND) {
     clear_loading_wait(&mut context.navigation);
+    if let Some(turn) = context.navigation.tiff_target.take() {
+        context.navigation.tiff = Some(turn.previous);
+    }
     if let Some(PreviousSelection {
+        tiff,
         path,
         directory,
         archive,
@@ -4337,6 +4397,7 @@ fn restore_navigation(context: &mut WindowContext, hwnd: windows::Win32::Foundat
         context.navigation.current_path = path.clone();
         context.navigation.directory = directory;
         context.navigation.archive = archive;
+        context.navigation.tiff = tiff;
         context.navigation.archive_target = None;
         context.navigation.pending_steps = 0;
         context.navigation.requested_at = None;
@@ -4606,6 +4667,7 @@ pub(crate) mod tests {
         shared.zoom_by(2.0);
         assert_eq!(shared.current_snapshot().pan, (20.0, 40.0));
         shared.request_large(crate::large::worker::Request {
+            page: None,
             generation: 3,
             path: "old.png".into(),
             started: Instant::now(),
@@ -4613,6 +4675,7 @@ pub(crate) mod tests {
         });
         assert!(shared.take_pending().large_request.is_none());
         shared.request_large(crate::large::worker::Request {
+            page: None,
             generation: 4,
             path: "new.png".into(),
             started: Instant::now(),
@@ -5997,6 +6060,7 @@ pub(crate) mod tests {
         let result = (|| -> Result<()> {
             shared.set_image_generation(1);
             shared.request_large(Request {
+                page: None,
                 generation: 1,
                 path: image,
                 started: Instant::now(),
@@ -7324,6 +7388,7 @@ pub(crate) mod tests {
             context.navigation.current_path = Some(source.clone());
             shared.set_image_generation(1);
             shared.request_large(crate::large::worker::Request {
+                page: None,
                 generation: 1,
                 path: source,
                 started: Instant::now(),

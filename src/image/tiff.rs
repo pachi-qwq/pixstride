@@ -14,7 +14,7 @@ pub(crate) struct Directory {
 }
 
 impl Directory {
-    pub(crate) fn read(file: &mut File) -> Result<Self> {
+    fn header(file: &mut File) -> Result<(Self, u64)> {
         let mut header = [0; 8];
         file.rewind()?;
         file.read_exact(&mut header)?;
@@ -25,8 +25,8 @@ impl Directory {
             slot: 4,
             entries: Vec::new(),
         };
-        let (offset, count_size) = match dir.uint(&header[2..4]) {
-            42 => (dir.uint(&header[4..]), 2),
+        let offset = match dir.uint(&header[2..4]) {
+            42 => dir.uint(&header[4..]),
             43 => {
                 ensure!(
                     dir.uint(&header[4..6]) == 8 && header[6..] == [0, 0],
@@ -34,20 +34,33 @@ impl Directory {
                 );
                 file.read_exact(&mut header).context("BigTIFF 文件头截断")?;
                 dir.slot = 8;
-                (dir.uint(&header), 8)
+                dir.uint(&header)
             }
             _ => anyhow::bail!("TIFF 版本非法"),
         };
+        Ok((dir, offset))
+    }
+
+    fn entry_count(&self, file: &mut File, offset: u64, length: u64) -> Result<usize> {
+        let count_size = if self.slot == 8 { 8 } else { 2 };
         ensure!(
-            offset >= 2 * dir.slot as u64 && offset < file.metadata()?.len(),
+            offset >= 2 * self.slot as u64 && offset < length,
             "TIFF IFD 偏移超出文件长度"
         );
         file.seek(SeekFrom::Start(offset))?;
         let mut count = [0; 8];
         file.read_exact(&mut count[..count_size])?;
-        let count = dir.uint(&count[..count_size]);
+        let count = self.uint(&count[..count_size]);
         ensure!(count <= 512, "TIFF IFD 条目数 {count} 超过上限");
-        dir.entries.resize(count as usize * (4 + 2 * dir.slot), 0);
+        Ok(count as usize)
+    }
+
+    pub(crate) fn read(file: &mut File, page: Option<Page>) -> Result<Self> {
+        let (mut dir, first) = Self::header(file)?;
+        let offset = page.map_or(first, |p| p.offset);
+        let length = file.metadata()?.len();
+        let count = dir.entry_count(file, offset, length)?;
+        dir.entries.resize(count * (4 + 2 * dir.slot), 0);
         file.read_exact(&mut dir.entries)
             .context("TIFF IFD 条目表截断")?;
         Ok(dir)
@@ -232,6 +245,7 @@ impl Samples {
 /// 条带逐行交付。横向分块的文件最多暂存一排瓦片，边缘填充不进入输出。
 pub(crate) fn scan_big(
     path: &Path,
+    page: Option<Page>,
     size: StreamSize,
     budget: StreamBudget,
     valid: impl Fn() -> bool,
@@ -241,7 +255,7 @@ pub(crate) fn scan_big(
     let stride = stream::layout_any(size, budget)?;
     let mut file = File::open(path)?;
     let length = file.metadata()?.len();
-    let dir = Directory::read(&mut file)?;
+    let dir = Directory::read(&mut file, page)?;
     let mut field =
         |tag, default| -> Result<u32> { Ok(dir.uniform(&mut file, tag)?.unwrap_or(default)) };
     ensure!(
@@ -380,7 +394,7 @@ pub(crate) fn scan_big(
     })
 }
 
-/// 普通图使用同一个行解码器，整帧内存和转置临时内存均从调用方的 CPU 池申请。
+/// 普通图从 CPU 池申请整帧内存，再按静态图的方向规则转置。
 pub(super) fn decode_big(
     identity: &super::SourceIdentity,
     budget: super::ImageBudget,
@@ -388,14 +402,22 @@ pub(super) fn decode_big(
     allocate: &mut impl FnMut(usize) -> Result<(Vec<u8>, super::memory::Charge)>,
 ) -> Result<super::DecodedImage> {
     let path = &identity.path;
-    let size = stream::inspect(path)?;
+    let page = identity.tiff_page();
+    let size = stream::inspect_page(path, page)?;
     let (_, len, _) = super::checked_layout(size.width, size.height, budget)?;
     super::check_decode_current(&valid)?;
     let (mut pixels, charge) = allocate(len)?;
-    scan_big(path, size, StreamBudget::default(), &valid, |y, row, _| {
-        pixels[y as usize * row.len()..][..row.len()].copy_from_slice(row);
-        Ok(())
-    })?;
+    scan_big(
+        path,
+        page,
+        size,
+        StreamBudget::default(),
+        &valid,
+        |y, row, _| {
+            pixels[y as usize * row.len()..][..row.len()].copy_from_slice(row);
+            Ok(())
+        },
+    )?;
     let code = size.exif_orientation();
     let (pixels, charge) = super::apply_orientation_bgra(
         pixels,
@@ -412,7 +434,7 @@ pub(super) fn decode_big(
     };
     super::check_decode_current(&valid)?;
     ensure!(
-        &super::SourceIdentity::read(path)? == identity,
+        super::SourceIdentity::read(path)?.same_revision(identity),
         "图片在解码期间发生变化"
     );
     Ok(super::DecodedImage {
@@ -425,4 +447,97 @@ pub(super) fn decode_big(
         animation_poster: None,
         _charge: Some(charge),
     })
+}
+
+/// 页号供 WIC 取帧，目录偏移供标签和 BigTIFF 读取。三者由同一次目录遍历生成。
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct Page {
+    pub(crate) index: u32,
+    pub(crate) total: u32,
+    offset: u64,
+}
+
+/// 连续翻页始终记住最后显示成功的页面，读取失败时恢复它。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Turn {
+    pub(crate) previous: Page,
+    pub(crate) index: u32,
+}
+
+impl Page {
+    pub(crate) fn target(self, pending: Option<Turn>, index: usize) -> Option<Turn> {
+        let index = index.min(self.total as usize - 1) as u32;
+        let current = pending.map_or(self.index, |p| p.index);
+        (index != current).then_some(Turn {
+            index,
+            previous: pending.map_or(self, |p| p.previous),
+        })
+    }
+
+    /// 方向键和翻页键每次移动一页，连按从尚未完成的请求继续计算。
+    pub(crate) fn step(self, pending: Option<Turn>, delta: isize) -> usize {
+        (pending.map_or(self.index, |p| p.index) as usize).saturating_add_signed(delta.signum())
+    }
+
+    pub(crate) fn position(self) -> (usize, usize) {
+        (self.index as usize + 1, self.total as usize)
+    }
+
+    /// 只走主目录的 NextIFD，不把缩略图或 EXIF 子目录当成页面。
+    pub(crate) fn find(
+        file: &mut File,
+        index: u32,
+        valid: impl Fn() -> bool,
+    ) -> Result<Option<Self>> {
+        let (dir, mut offset) = Directory::header(file)?;
+        let mut visited = std::collections::HashSet::new();
+        let mut selected = None;
+        let length = file.metadata()?.len();
+        while offset != 0 {
+            super::check_decode_current(&valid)?;
+            ensure!(
+                visited.len() < 65_536 && visited.insert(offset),
+                "TIFF 页数超限或目录循环"
+            );
+            if visited.len() - 1 == index as usize {
+                selected = Some(offset);
+            }
+            let count = dir.entry_count(file, offset, length)?;
+            file.seek(SeekFrom::Current((count * (4 + 2 * dir.slot)) as i64))?;
+            let mut next = [0; 8];
+            file.read_exact(&mut next[..dir.slot])
+                .context("TIFF 下一页目录指针截断")?;
+            offset = dir.uint(&next[..dir.slot]);
+        }
+        let offset = selected.context("TIFF 页码越界")?;
+        Ok((visited.len() > 1).then_some(Self {
+            index,
+            total: visited.len() as u32,
+            offset,
+        }))
+    }
+}
+
+/// 在身份线程读取页数。首页索引失败时仍交给 WIC，指定其他页失败则不能冒充首页。
+pub(crate) fn identify(
+    path: &Path,
+    index: u32,
+    valid: impl Fn() -> bool,
+) -> Result<super::SourceIdentity> {
+    let mut source = super::SourceIdentity::read(path)?;
+    let named = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("tif") || e.eq_ignore_ascii_case("tiff"));
+    if index != 0 || (named && crate::large::cache::resides_local(path)) {
+        let page = File::open(path)
+            .map_err(anyhow::Error::from)
+            .and_then(|mut f| Page::find(&mut f, index, &valid));
+        super::check_decode_current(&valid)?;
+        match page {
+            Ok(Some(page)) => source.content = super::ImageContent::TiffPage(page),
+            Err(e) if index != 0 => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(source)
 }
