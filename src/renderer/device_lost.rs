@@ -127,7 +127,7 @@ impl Budget {
         self.attempts = self.attempts.saturating_add(1);
     }
 
-    /// 一次**成功**的重建把预算还回去：下一轮设备丢失仍然有完整的 `REBUILD_MAX_ATTEMPTS` 次。
+    /// 重建后首次成功 Present 才归还预算，防止新设备反复在第一帧前失效。
     /// 否则一个长期开着、偶尔掉一次卡的进程会被历史上成功过的重建拖到没有预算可用。
     pub(super) fn record_success(&mut self) {
         self.attempts = 0;

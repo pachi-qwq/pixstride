@@ -1272,6 +1272,11 @@ impl Shared {
         });
     }
 
+    /// 设备移除和关闭同时唤醒时，渲染线程先检查关闭，不取走其他待处理工作。
+    pub(crate) fn shutdown_requested(&self) -> bool {
+        self.pending().shutdown
+    }
+
     pub(crate) fn request_shutdown(&self) {
         {
             let mut pending = self.pending();

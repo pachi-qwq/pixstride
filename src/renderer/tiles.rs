@@ -584,6 +584,8 @@ struct BuildPreview {
 /// 延迟到首次大图才创建，不给普通图片启动路径增加线程或 GPU 对象。
 pub(super) struct Tiles {
     worker: Worker,
+    // 请求入队到正式场景就绪之间可能还没有任何可画的预览。
+    building: Option<u64>,
     scene: Option<Scene>,
     /// 构建中的粗览预览；Scene 一旦接管立即置空，正式瓦片路径行为与今天完全一致。
     build_preview: Option<BuildPreview>,
@@ -631,6 +633,7 @@ impl Tiles {
             .and_then(|a| a.cast::<IDXGIAdapter3>().ok());
         Ok(Self {
             worker: Worker::start(shared)?,
+            building: None,
             scene: None,
             build_preview: None,
             preview_grown: false,
@@ -645,11 +648,24 @@ impl Tiles {
             video_budget: None,
         })
     }
-    pub(super) fn request(&self, request: Request) -> Result<()> {
-        self.worker.build(request)
+    pub(super) fn request(&mut self, request: Request) -> Result<()> {
+        let generation = request.generation;
+        self.worker.build(request)?;
+        self.building = Some(generation);
+        Ok(())
+    }
+
+    /// 重建时还要恢复未出预览的构建，绘制时仍只看 active。
+    pub(super) fn needs_restore(&self, generation: u64) -> bool {
+        self.building == Some(generation)
+            || self
+                .scene
+                .as_ref()
+                .is_some_and(|s| s.generation == generation)
     }
     /// 换图/新选择到来：瓦片场景与构建期粗览一起回收，共享信箱同步清空，不留孤儿槽。
     pub(super) fn clear(&mut self, shared: &Shared) {
+        self.building = None;
         self.scene = None;
         self.build_preview = None;
         self.preview_grown = false;
@@ -699,6 +715,7 @@ impl Tiles {
                     preview,
                     started,
                 } if shared.is_image_generation_current(generation) => {
+                    self.building = None;
                     // generation 切换直接重建整阵；旧阵随 Scene 一起释放；构建期粗览由瓦片路径无缝接管。
                     self.build_preview = None;
                     self.preview_grown = false;
@@ -825,6 +842,7 @@ impl Tiles {
                     message,
                     over_budget,
                 } if shared.is_image_generation_current(generation) => {
+                    self.building = None;
                     // 构建失败且尚未 Ready：回收粗览槽，避免继续显示停在半程的预览。
                     if self.scene.is_none() {
                         self.build_preview = None;

@@ -118,6 +118,18 @@ impl Player {
         self.worker.cancel();
         self.session = None;
     }
+    /// 设备重建会清空首帧纹理。只允许被中断的播放在异步补图后重新启动，
+    /// 保留已失败或播放完毕的尝试记录，避免反复重试。
+    pub(super) fn device_lost(&mut self, shared: &Shared) {
+        if let Some(session) = &self.session {
+            if !session.clock.finished() {
+                self.attempted = None;
+            }
+            shared.animation_available(session.key.selection_generation, false);
+            self.cancel();
+        }
+    }
+
     pub(super) fn ready(&self) -> Option<HANDLE> {
         self.session
             .as_ref()
@@ -187,8 +199,7 @@ impl GpuFrames {
     /// 设备丢失重建时丢掉绑在旧 device 上的一切：活跃槽的纹理与 SRV、还在等 Query 的退役槽
     /// （含 `ID3D11Query`）。**保留** `peak`——峰值是这次运行的历史读数，换一台设备不该把它抹平。
     ///
-    /// 丢掉之后 `view()` 返回 `None`、`upload()` 在空槽时重建纹理，动画下一帧自然接上；
-    /// 播放进度与 Credit 全在 Worker/Session（CPU 侧），不受影响。
+    /// 清空后由重新启动的播放会话在首次上传时重建纹理。
     pub(super) fn reset_device_objects(&mut self) {
         self.active = None;
         self.retired.clear();

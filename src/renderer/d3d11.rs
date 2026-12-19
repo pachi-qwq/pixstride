@@ -255,9 +255,9 @@ struct Renderer {
     /// 最近一次大图构建请求的留档。`Tiles` 的全部对象都绑在 device 上，设备丢失时必须跟着
     /// 旧设备一起释放；留着这份请求才能在重建后的新 device 上原样接回瓦片路径。
     large_request: Option<LargeRequestRecord>,
-    /// 设备丢失后的重建预算，**跨设备丢失事件**保留：一次成功的重建把次数还回去
-    /// （见 `device_lost::Budget::record_success`）。
+    /// 新设备成功提交一帧之前，再次失效仍计入同一轮次数和重试间隔。
     rebuild_budget: Budget,
+    last_rebuild_attempt: Option<Instant>,
     /// 本进程内 `Present` 调用的序号，从 1 起。测试缝按它定位注入点。
     present_calls: u64,
     /// 测试缝真正改写过的 `Present` 返回码次数。未设置 `PIXSTRIDE_TEST_DEVICE_LOST_AT_FRAME`
@@ -368,8 +368,8 @@ enum DrawOutcome {
 struct VisibleContent {
     /// 静态纹理路径当前显示的那张图（代际 + 源标识）；瓦片场景接管画面时为 `None`。
     still: Option<(u64, SourceIdentity)>,
-    /// 设备丢失之前是否正在显示瓦片场景或构建期粗览（`Tiles::active`）。
-    tiles_active: bool,
+    /// 正在构建或已经显示的瓦片请求，包括首个预览送达之前的阶段。
+    restore_tiles: bool,
 }
 
 /// 大图构建请求的留档形态。
@@ -700,6 +700,7 @@ impl Renderer {
             tiles: None,
             large_request: None,
             rebuild_budget: Budget::default(),
+            last_rebuild_attempt: None,
             present_calls: 0,
             #[cfg(test)]
             present_seam_fired: 0,
@@ -762,6 +763,9 @@ impl Renderer {
         self.render_target = None;
         self.image_cache.clear();
         self.image_lru.clear();
+        if let Some(player) = self.playback.as_mut() {
+            player.device_lost(shared);
+        }
         self.animation_gpu.reset_device_objects();
         if let Some(tiles) = self.tiles.as_mut() {
             tiles.clear(shared);
@@ -868,26 +872,29 @@ impl Renderer {
                 .clone()
                 .zip(self.selection_generation)
                 .map(|(identity, generation)| (generation, identity)),
-            // 瓦片场景接管画面时 `current_image` 会被 `tiles.pump` 清空，所以两条补给线
-            // 只能各自看各自的事实：不抄下来，重建之后就分不清"刚才在显示大图"还是"早就翻走了"。
-            tiles_active: self.tiles.as_ref().is_some_and(|tiles| tiles.active()),
+            restore_tiles: self
+                .tiles
+                .as_ref()
+                .zip(self.large_request.as_ref())
+                .is_some_and(|(tiles, record)| tiles.needs_restore(record.generation)),
         };
-        let mut last_attempt: Option<Instant> = None;
-        let mut last_error = String::from("尚未发起重建");
+        let mut last_error = String::from("新设备在成功提交首帧前再次失效");
         let reason = device_reason.is_err().then_some(device_reason);
         loop {
+            if shared.shutdown_requested() {
+                return Ok(());
+            }
             match self
                 .rebuild_budget
-                .decision(last_attempt.map(|at| at.elapsed()))
+                .decision(self.last_rebuild_attempt.map(|at| at.elapsed()))
             {
                 device_lost::Decision::Attempt => {
                     shared.increment(crate::diagnostics::Counter::DeviceLostRebuildAttempt);
                     self.rebuild_budget.record_attempt();
-                    last_attempt = Some(Instant::now());
+                    self.last_rebuild_attempt = Some(Instant::now());
                     match self.rebuild_device_objects(shared, snapshot) {
                         Ok(()) => {
                             let used = self.rebuild_budget.attempts();
-                            self.rebuild_budget.record_success();
                             shared
                                 .increment(crate::diagnostics::Counter::DeviceLostRebuildSucceeded);
                             self.restore_visible_content(shared, visible);
@@ -927,7 +934,7 @@ impl Renderer {
     ///   未命中——那是真话，SRV 确实随旧设备一起没了。
     /// - 大图：用留存的 `large_request` 在新 device 上重建 `Tiles` 并重发同一个构建任务。
     /// - 邻居预加载：队列里的 `Arc<DecodedImage>` 还在，`upload_one_preload` 会自己补上。
-    /// - 动画：`animation_gpu` 归零后由下一帧重建纹理（`GpuFrames::upload` 在空槽时建）。
+    /// - 动画：等待同代际的首帧重新上传，再启动被中断的播放。
     /// - 空棋盘（没有当前图片）：什么都不用补，重建后的第一帧就是有效画面。
     fn restore_visible_content(&mut self, shared: &Arc<Shared>, visible: VisibleContent) {
         // 当前图片/副页：把这一代际按 Miss 交回 UI，由解码层重发像素。UI 侧的收件条件
@@ -944,18 +951,15 @@ impl Renderer {
                 preloads: Vec::new(),
             }));
         }
-        // 只有设备丢失那一刻**正在显示**瓦片场景，才值得在新 device 上重建整套瓦片对象：
-        // `large_request` 是"最近一次构建请求"，翻走图之后它还会留着，无条件重发等于给一张
-        // 已经不在屏幕上的大图再起一条 Worker 线程、再读一遍磁盘。
-        if !visible.tiles_active {
-            return;
-        }
-        let Some(record) = self.large_request.as_ref() else {
+        // 重建期间可能已经换图。旧请求即使原先有场景也不能再次启动。
+        let Some(record) = self.large_request.as_ref().filter(|record| {
+            visible.restore_tiles && shared.is_image_generation_current(record.generation)
+        }) else {
             return;
         };
         let request = record.reissue();
         match super::tiles::Tiles::new(&self.device, shared) {
-            Ok(tiles) => {
+            Ok(mut tiles) => {
                 if let Err(error) = tiles.request(request) {
                     eprintln!("Device lost rebuild: re-issued large request failed: {error:#}");
                 }
@@ -974,6 +978,9 @@ impl Renderer {
             let wait_result = self.wait_for_work(shared, needs_render)?;
             shared.increment(crate::diagnostics::Counter::AnimationRenderWake);
             if wait_result == WaitResult::DeviceRemoved {
+                if shared.shutdown_requested() {
+                    break;
+                }
                 // 事件可能在静止画面上触发，没有失败的 Present 可供记录。
                 // SAFETY: 等待期间设备由渲染线程持有，仍是注册该事件时的设备。
                 let Err(error) = (unsafe { self.device.GetDeviceRemovedReason() }) else {
@@ -1045,7 +1052,7 @@ impl Renderer {
                     if self.tiles.is_none() {
                         self.tiles = Some(super::tiles::Tiles::new(&self.device, shared)?);
                     }
-                    if let Some(tiles) = &self.tiles {
+                    if let Some(tiles) = &mut self.tiles {
                         let generation = request.generation;
                         if let Err(error) = tiles.request(request) {
                             shared.publish_gpu_probe_reply(GpuProbeReply::LargeError {
@@ -1804,6 +1811,9 @@ impl Renderer {
         if !self.first_present_reported {
             shared.record(Metric::FirstPresent, self.render_thread_started.elapsed());
         }
+        // 仅创建出交换链还不能证明设备可用，成功提交后才开始下一轮预算。
+        self.rebuild_budget.record_success();
+        self.last_rebuild_attempt = None;
         shared.record(Metric::Present, present_started.elapsed());
         if let Some(generation) = self.selection_generation {
             let preview = self
