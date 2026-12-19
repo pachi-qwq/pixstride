@@ -705,6 +705,11 @@ pub(crate) fn decode_wic_reserved(
         )
     };
     let camera_raw = raw::is_camera_path(path);
+    let opened = if camera_raw {
+        raw::select_sensor_decoder(&factory, &identity.path, opened)
+    } else {
+        opened
+    };
     let decoder = match opened {
         Ok(decoder) => decoder,
         Err(error) => {
@@ -731,7 +736,9 @@ pub(crate) fn decode_wic_reserved(
     // SAFETY: 当前线程拥有 decoder，返回 GUID 不借用 COM 内存。
     let container = unsafe { decoder.GetContainerFormat() }?;
     if camera_raw {
-        raw::require_sensor_decoder(container)?;
+        // SAFETY: decoder 属于当前 MTA，CLSID 按值返回。
+        let clsid = unsafe { decoder.GetDecoderInfo()?.GetCLSID()? };
+        raw::require_sensor_decoder(container, clsid)?;
     }
     if let Some(gif) = gif {
         anyhow::ensure!(

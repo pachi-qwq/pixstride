@@ -1,6 +1,6 @@
 //! 只读检查显式指定目录中的相机文件，记录正式加载线程实际交付的像素。
 
-use super::super::{is_camera_path, orientation, require_sensor_decoder};
+use super::super::{is_camera_path, orientation, require_sensor_decoder, select_sensor_decoder};
 use crate::image::{
     self, ComMta, DecodedImage, ImageBudget, ImageContent, SourceIdentity,
     worker::{ImageLoader, LoaderMessage},
@@ -21,15 +21,20 @@ fn sensor_frame(path: &Path) -> Result<(u32, u32)> {
     let factory = image::wic_factory()?;
     let wide = image::wide_nul(path);
     // SAFETY: wide 在打开期间保持 NUL 结尾。工厂、解码器、帧和元数据接口均在当前 MTA 内使用。
-    let (container, frame, format, tag, mut width, mut height) = unsafe {
-        let decoder = factory.CreateDecoderFromFilename(
+    let (container, clsid, frame, format, tag, mut width, mut height) = unsafe {
+        let opened = factory.CreateDecoderFromFilename(
             PCWSTR(wide.as_ptr()),
             None,
             GENERIC_READ,
             WICDecodeMetadataCacheOnDemand,
-        )?;
+        );
+        if let Ok(decoder) = &opened {
+            println!("  WIC default={:?}", decoder.GetContainerFormat()?);
+        }
+        let decoder = select_sensor_decoder(&factory, path, opened)?;
+        let clsid = decoder.GetDecoderInfo()?.GetCLSID()?;
         let container = decoder.GetContainerFormat()?;
-        println!("  WIC container={container:?}");
+        println!("  WIC container={container:?} clsid={clsid:?}");
         let frame = decoder.GetFrame(0)?;
         let format = frame.GetPixelFormat()?;
         let tag = frame
@@ -38,11 +43,11 @@ fn sensor_frame(path: &Path) -> Result<(u32, u32)> {
             .and_then(|reader| image::gif::integer(&reader, "/ifd/{ushort=274}").ok());
         let (mut width, mut height) = (0, 0);
         frame.GetSize(&mut width, &mut height)?;
-        (container, frame, format, tag, width, height)
+        (container, clsid, frame, format, tag, width, height)
     };
     let applied = orientation(&frame);
     println!("  WIC frame={width}x{height} format={format:?} tag={tag:?}");
-    require_sensor_decoder(container)?;
+    require_sensor_decoder(container, clsid)?;
     println!("  RAW applied={applied}");
     if applied >= 5 {
         std::mem::swap(&mut width, &mut height);

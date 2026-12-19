@@ -94,10 +94,13 @@ fn cfa(orientation: u16) -> Vec<u8> {
 
 #[test]
 fn rejects_preview_only_container() {
-    assert!(
-        require_sensor_decoder(windows::Win32::Graphics::Imaging::GUID_ContainerFormatTiff)
-            .is_err()
-    );
+    use windows::Win32::Graphics::Imaging::{
+        GUID_ContainerFormatAdng, GUID_ContainerFormatTiff, GUID_VendorMicrosoft,
+    };
+    for container in [GUID_ContainerFormatAdng, GUID_ContainerFormatTiff] {
+        assert!(require_sensor_decoder(container, MICROSOFT_RAW_DECODER).is_err());
+    }
+    assert!(require_sensor_decoder(RAW_CONTAINER, GUID_VendorMicrosoft).is_err());
 }
 
 #[test]
@@ -331,6 +334,82 @@ fn preview_survives_without_decodable_sensor_data() -> Result<()> {
     assert_eq!((image.width, image.height), (32, 16));
     assert_eq!(image.source.content, crate::image::ImageContent::RawPreview);
     assert!(decode_wic(&path, &source, budget, |_, _| {}, || true).is_err());
+    Ok(())
+}
+
+#[test]
+#[ignore = "需要 PIXSTRIDE_TEST_ROOT"]
+fn prefers_larger_jpeg_subifd_and_ignores_cfa() -> Result<()> {
+    let _com = ComMta::initialize()?;
+    let root = test_root()?;
+    let mut jpeg = Vec::new();
+    for width in [32, 64, 128] {
+        let path = root.join(format!("raw-subifd-{}-{width}.jpg", std::process::id()));
+        crate::large::stream::tests::generate_jpeg(&path, width, 16)?;
+        jpeg.push(fs::read(path)?);
+    }
+
+    let mut bytes = b"II\x2a\0\x08\0\0\0".to_vec();
+    const LIST: u32 = 50;
+    const PREVIEW: u32 = 58;
+    const CFA: u32 = 124;
+    const JPEG_START: u32 = 190;
+    let preview_jpeg = JPEG_START + jpeg[0].len() as u32;
+    let cfa_jpeg = preview_jpeg + jpeg[1].len() as u32;
+    let mut write_ifd = |offset, entries: &[(u16, u16, u32, u32)]| {
+        assert_eq!(bytes.len() as u32, offset);
+        bytes.extend((entries.len() as u16).to_le_bytes());
+        for &(tag, kind, count, value) in entries {
+            bytes.extend(tag.to_le_bytes());
+            bytes.extend(kind.to_le_bytes());
+            bytes.extend(count.to_le_bytes());
+            bytes.extend(value.to_le_bytes());
+        }
+        bytes.extend(0u32.to_le_bytes());
+        if offset == 8 {
+            assert_eq!(bytes.len() as u32, LIST);
+            bytes.extend(PREVIEW.to_le_bytes());
+            bytes.extend(CFA.to_le_bytes());
+        }
+    };
+    write_ifd(
+        8,
+        &[
+            (330, 4, 2, LIST),
+            (513, 4, 1, JPEG_START),
+            (514, 4, 1, jpeg[0].len() as u32),
+        ],
+    );
+    for (offset, photometric, start, len) in [
+        (PREVIEW, 6, preview_jpeg, jpeg[1].len()),
+        (CFA, 32803, cfa_jpeg, jpeg[2].len()),
+    ] {
+        write_ifd(
+            offset,
+            &[
+                (254, 4, 1, 1),
+                (259, 3, 1, 7),
+                (262, 3, 1, photometric),
+                (273, 4, 1, start),
+                (279, 4, 1, len as u32),
+            ],
+        );
+    }
+    assert_eq!(bytes.len() as u32, JPEG_START);
+    for item in jpeg {
+        bytes.extend(item);
+    }
+    let path = root.join(format!("raw-subifd-{}.dng", std::process::id()));
+    fs::write(&path, bytes)?;
+    let source = SourceIdentity::read(&path)?;
+    let budget = ImageBudget::default();
+    let pool = crate::image::memory::CpuMemory::new(budget.cpu_cache_bytes);
+    let image = embedded(&source, budget, || true, &mut |len| {
+        crate::image::memory::allocate(len, pool.reserve(len as u64, false)?)
+    })?
+    .expect("应读出 SubIFD 声明的预览");
+    assert_eq!(image.source.content, crate::image::ImageContent::RawPreview);
+    assert_eq!((image.width, image.height), (64, 16));
     Ok(())
 }
 
