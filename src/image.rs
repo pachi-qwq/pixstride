@@ -112,6 +112,8 @@ pub(crate) enum PixelFormat {
     Bgra8Premultiplied,
     Rgba16Srgb,
     Rgba16Pq2020,
+    Rgba16Hlg2020,
+    Rgba16DisplayP3,
 }
 
 /// 缓存内容的固定语义；GIF poster 不与原始局部帧或未来动画帧共用身份。
@@ -805,18 +807,21 @@ pub(crate) fn decode_wic_reserved(
         ]
         .contains(&native)
     });
-    let (format, output, bytes) = if high {
-        (
-            color::png16_format(&identity.path)?,
-            wic::GUID_WICPixelFormat64bppPRGBA,
-            8,
-        )
+    let base_format = if high {
+        PixelFormat::Rgba16Srgb
     } else {
-        (
-            PixelFormat::Bgra8Premultiplied,
-            GUID_WICPixelFormat32bppPBGRA,
-            4,
-        )
+        PixelFormat::Bgra8Premultiplied
+    };
+    let format = if native_png.is_some() {
+        color::png_format(&identity.path, base_format)?
+    } else {
+        base_format
+    };
+    let high = format != PixelFormat::Bgra8Premultiplied;
+    let (output, bytes) = if high {
+        (wic::GUID_WICPixelFormat64bppPRGBA, 8)
+    } else {
+        (GUID_WICPixelFormat32bppPBGRA, 4)
     };
     let (source_stride, buffer_len, _) =
         checked_pixel_layout(source_width, source_height, budget, bytes)?;
@@ -851,7 +856,7 @@ pub(crate) fn decode_wic_reserved(
     check_decode_current(&is_current)?;
 
     let conversion_timer = timer(Metric::PixelFormatConversion);
-    let converted = if animation_poster.is_none() && format != PixelFormat::Rgba16Pq2020 {
+    let converted = if animation_poster.is_none() && format == base_format {
         color::to_srgb(&factory, &frame, high)
     } else {
         None

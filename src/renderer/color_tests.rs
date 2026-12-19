@@ -166,9 +166,9 @@ fn pq_gpu_preserves_hdr_white_and_maps_to_sdr() -> Result<()> {
 }
 
 #[test]
-fn hlg_is_not_misread_as_srgb_or_pq() -> Result<()> {
+fn hlg_limited_range_is_rejected() -> Result<()> {
     let _com = ComMta::initialize()?;
-    assert!(ramp(Some([9, 18, 0, 1]), &[[32768; 4]]).is_err());
+    assert!(ramp(Some([9, 18, 0, 0]), &[[32768; 4]]).is_err());
     Ok(())
 }
 
@@ -243,6 +243,78 @@ fn composition_chain_switches_fp16_and_restores_sdr() -> Result<()> {
             (actual.Width, actual.Height, actual.Format, output.active),
             (size, size, fmt, high)
         );
+    }
+    Ok(())
+}
+
+// 读出有限正规数和零。次正规数按指数 -14、无隐含首位处理。
+fn half(bytes: &[u8], i: usize) -> f32 {
+    let bits = u16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]]);
+    let exponent = i32::from((bits >> 10) & 31);
+    assert!(exponent < 31);
+    let fraction = f32::from(bits & 1023) / 1024.;
+    let sign = if bits & 0x8000 == 0 { 1. } else { -1. };
+    sign * (if exponent == 0 {
+        fraction
+    } else {
+        1. + fraction
+    }) * 2f32.powi(exponent.max(1) - 15)
+}
+
+#[test]
+fn hlg_reference_gray_and_red_on_sdr_and_scrgb() -> Result<()> {
+    let _com = ComMta::initialize()?;
+    let g = |v| [v, v, v, 65535];
+    let image = ramp(
+        Some([9, 18, 0, 1]),
+        &[g(0), g(32768), g(49151), g(65535), [65535, 0, 0, 65535]],
+    )?;
+    let hdr = readback(&image, DXGI_FORMAT_R16G16B16A16_FLOAT)?;
+    let sdr = readback(&image, DXGI_FORMAT_R8G8B8A8_UNORM)?;
+    // BT.2100 参考峰值 1000 nit，75% 信号对应约 203 nit。
+    for (i, (linear, encoded)) in [(0., 0), (0.6337, 157), (2.5394, 214), (12.5, 245)]
+        .into_iter()
+        .enumerate()
+    {
+        for c in 0..3 {
+            assert!((half(&hdr, 4 * i + c) - linear).abs() < 0.015);
+            assert!(sdr[4 * i + c].abs_diff(encoded) <= 1);
+        }
+    }
+    // 彩色样本要求 OOTF 使用整像素亮度，不能对三个分量分别取幂。
+    assert!((half(&hdr, 16) - 15.88).abs() < 0.04);
+    assert!(half(&hdr, 17) < 0. && half(&hdr, 18) < 0.);
+    assert_eq!(&sdr[16..], &[255, 0, 0, 255]);
+    Ok(())
+}
+
+#[test]
+fn display_p3_keeps_negative_green_and_red_above_white() -> Result<()> {
+    let _com = ComMta::initialize()?;
+    let image = ramp(
+        Some([12, 13, 0, 1]),
+        &[
+            [65535, 0, 0, 65535],
+            [32768, 0, 0, 65535],
+            [32768, 32768, 32768, 65535],
+        ],
+    )?;
+    let hdr = readback(&image, DXGI_FORMAT_R16G16B16A16_FLOAT)?;
+    let sdr = readback(&image, DXGI_FORMAT_R8G8B8A8_UNORM)?;
+    for (i, x) in [
+        1.22494, -0.042057, -0.019638, 1., 0.2622, -0.0090, -0.0042, 1., 0.21404, 0.21404, 0.21404,
+        1.,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!((half(&hdr, i) - x).abs() < 0.001, "{i} {}", half(&hdr, i));
+    }
+    for (&v, expected) in sdr
+        .iter()
+        .zip([255, 0, 0, 255, 140, 0, 0, 255, 128, 128, 128, 255])
+    {
+        assert!(v.abs_diff(expected) <= 1, "{sdr:?}");
     }
     Ok(())
 }

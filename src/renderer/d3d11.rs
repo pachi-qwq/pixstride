@@ -104,7 +104,7 @@ const CHECKER_PIXEL_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ch
 struct QuadConstants {
     destination: [f32; 4],
     tile_uv: [f32; 4],
-    /// 对应 HLSL `uint4 flags`：依次为交换轴、PQ 输入、scRGB 输出和保留位。
+    /// 对应 HLSL `uint4 flags`：依次为交换轴、输入色彩空间、scRGB 输出和保留位。
     swap_uv: [u32; 4],
 }
 const _: () = assert!(std::mem::size_of::<QuadConstants>() == 48);
@@ -2079,7 +2079,12 @@ impl Drop for Renderer {
 fn color_flags(swap: bool, format: PixelFormat, scrgb: bool) -> [u32; 4] {
     [
         swap as u32,
-        (format == PixelFormat::Rgba16Pq2020) as u32,
+        match format {
+            PixelFormat::Bgra8Premultiplied | PixelFormat::Rgba16Srgb => 0,
+            PixelFormat::Rgba16Pq2020 => 1,
+            PixelFormat::Rgba16Hlg2020 => 2,
+            PixelFormat::Rgba16DisplayP3 => 3,
+        },
         scrgb as u32,
         0,
     ]
@@ -2092,7 +2097,10 @@ fn upload_static_texture(
     use windows::Win32::Graphics::Dxgi::Common as dxgi;
     let texture_format = match image.format {
         PixelFormat::Bgra8Premultiplied => dxgi::DXGI_FORMAT_B8G8R8A8_UNORM,
-        PixelFormat::Rgba16Srgb | PixelFormat::Rgba16Pq2020 => dxgi::DXGI_FORMAT_R16G16B16A16_UNORM,
+        PixelFormat::Rgba16Srgb
+        | PixelFormat::Rgba16Pq2020
+        | PixelFormat::Rgba16Hlg2020
+        | PixelFormat::Rgba16DisplayP3 => dxgi::DXGI_FORMAT_R16G16B16A16_UNORM,
     };
     let desc = D3D11_TEXTURE2D_DESC {
         Width: image.width,

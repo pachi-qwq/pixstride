@@ -62,16 +62,39 @@ float3 pq_nits(float3 code)
         (2413.0 / 128.0 - (2392.0 / 128.0) * v), 16384.0 / 2610.0);
 }
 
+float3 encode_sdr(float3 rgb)
+{
+    float3 sdr = saturate(rgb);
+    return sdr <= 0.0031308 ? 12.92 * sdr : 1.055 * pow(sdr, 1.0 / 2.4) - 0.055;
+}
+
+// BT.2100 HLG 逆 OETF 将信号还原为场景光，OOTF 再按场景亮度给出显示光。
+float3 hlg_nits(float3 code)
+{
+    float3 scene = code <= 0.5 ? code * code / 3.0 :
+        (exp((code - 0.55991073) / 0.17883277) + 0.28466892) / 12.0;
+    float y = dot(scene, float3(0.2627, 0.6780, 0.0593));
+    return scene * (1000.0 * pow(y, 0.2));
+}
+
 float4 PSMain(VertexOutput input) : SV_Target
 {
     float4 pixel = test_texture.Sample(linear_sampler, input.uv);
-    // flags.y 表示 PQ 输入，flags.z 表示线性 scRGB 输出。普通 SDR 路径直接返回。
+    // flags.y 依次表示 sRGB、PQ、HLG、Display P3，flags.z 表示线性 scRGB 输出。普通 SDR 路径直接返回。
     if ((flags.y | flags.z) == 0 || pixel.a == 0.0)
         return pixel;
     float3 code = saturate(pixel.rgb / pixel.a);
     if (flags.y == 0)
         return float4(srgb_to_linear(code) * pixel.a, pixel.a);
-    float3 nits = pq_nits(code);
+    if (flags.y == 3)
+    {
+        float3 p3 = mul(float3x3(
+            1.224940, -0.224940, 0.0,
+            -0.042057, 1.042057, 0.0,
+            -0.019638, -0.078636, 1.098274), srgb_to_linear(code));
+        return float4((flags.z != 0 ? p3 : encode_sdr(p3)) * pixel.a, pixel.a);
+    }
+    float3 nits = flags.y == 2 ? hlg_nits(code) : pq_nits(code);
     float3 rgb = mul(float3x3(
         1.660491, -0.587641, -0.072850,
         -0.124550, 1.132900, -0.008349,
@@ -80,8 +103,7 @@ float4 PSMain(VertexOutput input) : SV_Target
     if (flags.z != 0)
         return float4(rgb * (pixel.a / 80.0), pixel.a);
     float luminance = dot(nits, float3(0.2627, 0.6780, 0.0593));
-    float3 sdr = saturate(rgb / (100.0 + luminance));
-    float3 encoded = sdr <= 0.0031308 ? 12.92 * sdr : 1.055 * pow(sdr, 1.0 / 2.4) - 0.055;
+    float3 encoded = encode_sdr(rgb / (100.0 + luminance));
     return float4(encoded * pixel.a, pixel.a);
 }
 
