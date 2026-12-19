@@ -13,15 +13,8 @@ pub(crate) struct Fixture {
 impl Fixture {
     /// 在调用线程的 MTA 内生成 JPEG；返回对象拥有文件，并在析构时清理专用目录。
     pub(crate) fn new() -> Result<Self> {
-        let root = std::env::var_os("PIXSTRIDE_TEST_ROOT")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-            .join(format!(
-                "exif-{}-{}",
-                std::process::id(),
-                SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
-            ));
-        fs::create_dir_all(&root)?;
+        // 独占命名统一走 `scratch_root`（理由见 `image::formats_tests::Scratch`）。
+        let root = crate::large::stream::tests::scratch_root("exif");
         let path = root.join("reference.jpg");
         // SAFETY: 调用者在本线程持有 ComMta；所有编码接口在函数返回前释放，文件在专用目录。
         unsafe {
@@ -201,8 +194,6 @@ fn exif_all_eight_pixel_maps_and_cpu_cache_revisions() -> Result<()> {
     Ok(())
 }
 
-use std::time::SystemTime;
-
 /// 确定性合成像素，BGR24 行优先。`seed` 只用于让多个夹具文件的内容互不相同；
 /// `seed = 0` 与 PR-02 解码基线探针原先内联的公式逐字节一致。
 pub(crate) fn synthetic_bgr(width: u32, height: u32, seed: u32) -> Vec<u8> {
@@ -258,15 +249,8 @@ fn release_perf_regular_decode_suite() -> Result<()> {
     use std::cell::RefCell;
 
     let _com = ComMta::initialize()?;
-    let root = std::env::var_os("PIXSTRIDE_TEST_ROOT")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join(format!(
-            "perf-decode-{}-{}",
-            std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
-        ));
-    fs::create_dir_all(&root)?;
+    // 探针也用共用独占命名：裸 pid+墙钟 在同 tick 下会让两个探针进程/线程共享夹具目录。
+    let root = crate::large::stream::tests::scratch_root("perf-decode");
     let (w, h) = (1920u32, 1080u32);
     let bgr = synthetic_bgr(w, h, 0);
     let encode_wic =

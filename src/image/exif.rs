@@ -1576,18 +1576,10 @@ mod tests {
 
     impl TempDir {
         fn new(name: &str) -> Result<Self> {
-            let stamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_nanos();
-            let base = std::env::var_os("PIXSTRIDE_TEST_ROOT")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(std::env::temp_dir);
-            let root = base.join(format!(
-                "pixstride-exif-{}-{name}-{stamp}",
-                std::process::id()
-            ));
-            std::fs::create_dir_all(&root)?;
-            Ok(Self(root))
+            // 独占命名统一走 `scratch_root`（理由见 `image::formats_tests::Scratch`）。
+            Ok(Self(crate::large::stream::tests::scratch_root(&format!(
+                "pixstride-exif-{name}"
+            ))))
         }
 
         fn read(&self, name: &str, bytes: &[u8]) -> Result<ExifRead> {
@@ -2283,5 +2275,31 @@ mod tests {
         assert_eq!(exif.model, None);
         assert_eq!(exif.make.as_deref(), Some("Canon"));
         Ok(())
+    }
+
+    /// 同 tick 独占性：32 线程栅栏同刻建 TempDir，路径两两不同；Drop 负责删目录。
+    #[test]
+    fn temp_dirs_are_exclusive_under_one_clock_tick() {
+        const THREADS: usize = 32;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+        let handles: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    TempDir::new("race").map(|dir| dir.0.clone())
+                })
+            })
+            .collect();
+        let paths: Vec<std::path::PathBuf> = handles
+            .into_iter()
+            .map(|h| h.join().unwrap().unwrap())
+            .collect();
+        let distinct: std::collections::HashSet<&std::path::PathBuf> = paths.iter().collect();
+        assert_eq!(
+            distinct.len(),
+            paths.len(),
+            "同刻申请的 TempDir 出现共享目录"
+        );
     }
 }
