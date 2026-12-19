@@ -67,13 +67,15 @@ use windows::{
         },
         System::Threading::{INFINITE, WaitForMultipleObjects},
     },
-    core::{Error, Interface},
+    core::{Error, HRESULT, Interface},
 };
+
+use super::device_lost::{self, Budget, FailureAction};
 
 #[cfg(test)]
 use crate::app::ViewMode;
 use crate::{
-    app::{GpuProbeReply, RenderSnapshot, RequestOrigin, Shared},
+    app::{GpuProbeReply, RenderSnapshot, RequestOrigin, ResolvedSelection, Shared},
     checker::CHECKER_CLEAR,
     diagnostics::Metric,
     image::{DecodedImage, ImageBudget, PixelFormat, SourceIdentity},
@@ -157,8 +159,14 @@ struct Renderer {
     selection_started: Instant,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
-    swap_chain: IDXGISwapChain2,
-    frame_latency_handle: HANDLE,
+    /// 设备丢失重建期间必须能把旧交换链**释放干净**再建新的（见 `rebuild_device_objects`），
+    /// 而 windows-rs 的 COM 接口没有 null 值可以替换，所以这条只能是 `Option`。
+    swap_chain: Option<IDXGISwapChain2>,
+    /// 帧延迟等待句柄，属于 `swap_chain`；链没了它就没意义，因此随链一起变成 `None`。
+    frame_latency_handle: Option<HANDLE>,
+    /// 重建要回到同一个 HWND。UI 保证渲染线程退出前窗口有效（见 `app.rs` 的完成事件顺序），
+    /// 所以这里存的就是那条既有的不变量，不引入新的生命周期假设。
+    hwnd: HWND,
     // 创建时协商的 Swap Chain 标志；ResizeBuffers 必须原样传回，否则丢失 ALLOW_TEARING/WAITABLE。
     swap_chain_flags: DXGI_SWAP_CHAIN_FLAG,
     // 撕裂呈现能力为真时才可能在连续平移中走无垂直同步的 Present。
@@ -200,6 +208,153 @@ struct Renderer {
     pending_selection_present: Option<(Instant, bool, bool)>,
     render_thread_started: Instant,
     tiles: Option<super::tiles::Tiles>,
+    /// 最近一次大图构建请求的留档。`Tiles` 的全部对象都绑在 device 上，设备丢失时必须跟着
+    /// 旧设备一起释放；留着这份请求才能在重建后的新 device 上原样接回瓦片路径。
+    large_request: Option<LargeRequestRecord>,
+    /// 设备丢失后的重建预算，**跨设备丢失事件**保留：一次成功的重建把次数还回去
+    /// （见 `device_lost::Budget::record_success`）。
+    rebuild_budget: Budget,
+    /// 本进程内 `Present` 调用的序号，从 1 起。测试缝按它定位注入点。
+    present_calls: u64,
+    /// 测试缝真正改写过的 `Present` 返回码次数。未设置 `PIXSTRIDE_TEST_DEVICE_LOST_AT_FRAME`
+    /// 时恒为 0——探针用它证明"产品路径没被缝碰过"。
+    #[cfg(test)]
+    present_seam_fired: u64,
+}
+
+/// `build_device_objects` 的产物：一整套绑在同一个 device 上的绘制对象。
+///
+/// 首启与设备丢失重建共用这一份结构，因此 Swap Chain 的契约（格式、`BufferCount`、Scaling、
+/// SwapEffect、创建时协商的 Flags 与撕裂能力）在两处**不可能**漂移——它只在
+/// `build_device_objects` 里被写出来一次。
+struct DeviceObjects {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    swap_chain: IDXGISwapChain2,
+    frame_latency_handle: HANDLE,
+    swap_chain_flags: DXGI_SWAP_CHAIN_FLAG,
+    tearing_supported: bool,
+    vertex_shader: ID3D11VertexShader,
+    quad_constants: ID3D11Buffer,
+    pixel_shader: ID3D11PixelShader,
+    background_vertex_shader: ID3D11VertexShader,
+    background_pixel_shader: ID3D11PixelShader,
+    checker_params_buffer: ID3D11Buffer,
+    sampler: ID3D11SamplerState,
+    point_sampler: ID3D11SamplerState,
+    blend: ID3D11BlendState,
+    rasterizer: ID3D11RasterizerState,
+}
+
+/// 建立设备对象的那一次是冷启动还是设备丢失重建。
+///
+/// 两档只差"要不要记冷启动指标与时间线"。设备丢失时进程早就热了：再把一次耗时塞进
+/// `Metric::DeviceCreation` / `SwapChainCreation` / `ShaderInitialization`，冷启动分布会被
+/// 改成双峰，而 `bench_cold_start.ps1` 与文档引用的正是那几条的单次读数。重建耗时改由
+/// `Counter::DeviceLostRebuild*` 计数并打到 stdout，语义各归各位。
+#[derive(Clone, Copy)]
+enum BuildStage {
+    ColdStart,
+    DeviceLostRebuild,
+}
+
+impl BuildStage {
+    fn records_cold_start(self) -> bool {
+        matches!(self, Self::ColdStart)
+    }
+}
+
+/// 分类结果如何变成一次 `draw` 的返回。
+///
+/// 这一层映射单独抽出来（而不是写在 `draw` 里）是因为它决定了运行循环**会不会**真的去重建：
+/// `Rebuild` 必须变成 `Ok(DeviceLost)`——把它变成 `Err` 等于一次可恢复的掉卡仍然把渲染线程
+/// 直接打死，本次改动就白做了；`Hung` / `Contract` 必须变成 `Err`——把它们变成 `Ok` 就是
+/// 静默兜绿。两条都有默认套件的用例钉住（`present_failure_mapping_*`）。
+///
+/// 文案与改动前同源：`Present 失败：{...}; DeviceRemovedReason：{...}`，只在挂死那一档追加
+/// 一句"为什么不做重建"。
+fn outcome_for(
+    action: FailureAction,
+    present: HRESULT,
+    device_reason: HRESULT,
+) -> Result<DrawOutcome> {
+    let present_error = Error::from_hresult(present);
+    let reason_text = if device_reason == HRESULT(0) {
+        "设备未报告移除原因".to_owned()
+    } else {
+        Error::from_hresult(device_reason).to_string()
+    };
+    match action {
+        FailureAction::Rebuild => Ok(DrawOutcome::DeviceLost {
+            present,
+            device_reason,
+        }),
+        FailureAction::Hung => Err(anyhow!(
+            "Present 失败：{present_error}; DeviceRemovedReason：{reason_text}；设备挂死是应用提交了格式错误的命令（DXGI 把它定义为设计期缺陷），换新设备只会再挂一次，因此不做重建。请更新显卡驱动后重新打开 Pixstride。"
+        )),
+        FailureAction::Contract => Err(anyhow!(
+            "Present 失败：{present_error}; DeviceRemovedReason：{reason_text}"
+        )),
+    }
+}
+
+/// 一次 `draw` 的结局。
+///
+/// 之所以不再只用 `Result<()>` 表达：Present 失败里有一类（设备被收回/重置）是**可以恢复**的，
+/// 把它和"本进程用法错了"混在同一个 `Err` 里，要么让调用方去解析错误文本，要么只能放弃恢复。
+/// 现在两条路各自显式：`Presented` 一切照旧，`DeviceLost` 交运行循环走有界重建，
+/// 其余失败仍旧 `Err` 上抛，文案与改动前同源。
+#[derive(Debug)]
+enum DrawOutcome {
+    /// Present 成功返回，记账已做完。
+    Presented,
+    /// Present 被判为可重建的设备丢失/重置；两个 HRESULT 留给上抛时的文案使用。
+    DeviceLost {
+        present: HRESULT,
+        device_reason: HRESULT,
+    },
+}
+
+/// 设备丢失那一刻屏幕上到底有什么，重建之后按它走既有通道补帧。
+///
+/// 必须在 `rebuild_device_objects` 清空引用**之前**抄下来：清空之后 `current_image` 与
+/// `selection_generation` 都成了 `None`，两条补给线（静态纹理 / 瓦片场景）就没有依据了。
+struct VisibleContent {
+    /// 静态纹理路径当前显示的那张图（代际 + 源标识）；瓦片场景接管画面时为 `None`。
+    still: Option<(u64, SourceIdentity)>,
+    /// 设备丢失之前是否正在显示瓦片场景或构建期粗览（`Tiles::active`）。
+    tiles_active: bool,
+}
+
+/// 大图构建请求的留档形态。
+///
+/// 为什么不直接存 `crate::large::worker::Request`：它没有 `Clone`，而且里面的 `started` 是
+/// "UI 发起这一次构建的时刻"，重发一份带旧时刻的请求会让大图队列等待与进度耗时凭空变大。
+/// 所以这里只留可复制的三项，重发时重新计时。
+struct LargeRequestRecord {
+    generation: u64,
+    path: std::path::PathBuf,
+    settings: crate::large::worker::CacheSettings,
+}
+
+impl LargeRequestRecord {
+    fn from_request(request: &crate::large::worker::Request) -> Self {
+        Self {
+            generation: request.generation,
+            path: request.path.clone(),
+            settings: request.settings.clone(),
+        }
+    }
+
+    /// 重建之后重发同一个构建任务：代际、路径与当时的缓存设置原样保留，只重新计时。
+    fn reissue(&self) -> crate::large::worker::Request {
+        crate::large::worker::Request {
+            generation: self.generation,
+            path: self.path.clone(),
+            started: Instant::now(),
+            settings: self.settings.clone(),
+        }
+    }
 }
 
 /// 连续平移手势判定：`tearing_supported` 为真、上一次内容 Present 存在、本次 `sequence`
@@ -222,163 +377,217 @@ fn pan_gesture_active(
 /// 连续平移手势的最大帧间隔。超过即认为手势已停，回到 vsync。
 const PAN_GESTURE_GAP: std::time::Duration = std::time::Duration::from_millis(100);
 
-impl Renderer {
-    fn new(hwnd: HWND, shared: &Shared, render_thread_started: Instant) -> Result<Self> {
-        let device_started = Instant::now();
-        let (device, feature_level, context, driver_type) = create_device()?;
+/// 建立"一台设备上的全部绘制对象"：device + adapter + `IDXGISwapChain2` + 帧延迟句柄 +
+/// 两套 VS/PS + 两张常量缓冲 + 两张采样器 + blend + rasterizer。
+///
+/// 首启（`Renderer::new`）与设备丢失重建（`rebuild_device_objects`）**必须**走这一个函数：
+/// Swap Chain 的契约字段（`DXGI_FORMAT_R8G8B8A8_UNORM`、`BufferCount = 2`、
+/// `DXGI_SCALING_STRETCH`、`DXGI_SWAP_EFFECT_FLIP_DISCARD`、以及创建时协商下来的
+/// `Flags`）只在这里出现一次，重建路径不可能把它改漂；撕裂能力也在这里重新协商一次，
+/// 因为驱动重置之后回来的可能不是同一块适配器（甚至可能是 WARP）。
+///
+/// `stage` 只决定要不要记冷启动指标与时间线，见 `BuildStage`。
+fn build_device_objects(hwnd: HWND, shared: &Shared, stage: BuildStage) -> Result<DeviceObjects> {
+    let device_started = Instant::now();
+    let (device, feature_level, context, driver_type) = create_device()?;
+    if stage.records_cold_start() {
         shared.record(Metric::DeviceCreation, device_started.elapsed());
         crate::diagnostics::cold_start_mark("device_ready");
+    }
 
-        let dxgi_device = device.cast::<windows::Win32::Graphics::Dxgi::IDXGIDevice>()?;
-        // SAFETY: `dxgi_device` 是通过 `cast` 获取并由当前作用域持有的 COM 接口；GetAdapter 返回独立持有的 Adapter 引用。
-        let adapter = unsafe { dxgi_device.GetAdapter() }.context("获取 DXGI Adapter 失败")?;
-        let adapter_name = adapter_name(&adapter)?;
-        println!(
-            "D3D11 device ready: driver={}, feature_level=0x{:04X}, adapter={}",
-            driver_type_name(driver_type),
-            feature_level.0,
-            adapter_name
-        );
-        let factory: IDXGIFactory2 =
+    let dxgi_device = device.cast::<windows::Win32::Graphics::Dxgi::IDXGIDevice>()?;
+    // SAFETY: `dxgi_device` 是通过 `cast` 获取并由当前作用域持有的 COM 接口；GetAdapter 返回独立持有的 Adapter 引用。
+    let adapter = unsafe { dxgi_device.GetAdapter() }.context("获取 DXGI Adapter 失败")?;
+    let adapter_name = adapter_name(&adapter)?;
+    println!(
+        "D3D11 device ready: driver={}, feature_level=0x{:04X}, adapter={}",
+        driver_type_name(driver_type),
+        feature_level.0,
+        adapter_name
+    );
+    let factory: IDXGIFactory2 =
             // SAFETY: 调用期间 `adapter` 保持有效；windows-rs 会检查接口类型并构造其 COM 引用。
             unsafe { adapter.GetParent() }.context("获取 DXGI Factory2 失败")?;
 
-        let swap_chain_started = Instant::now();
-        // 撕裂呈现能力只在创建时协商一次：标志位加进 Swap Chain 本身不改变画面，
-        // 只有 Present 显式带 DXGI_PRESENT_ALLOW_TEARING 才生效（draw() 里仅在连续 pan 手势中使用）。
-        let mut tearing_bool = windows::core::BOOL(0);
-        let tearing_supported =
-            factory
-                .cast::<IDXGIFactory5>()
-                .ok()
-                .is_some_and(|factory5: IDXGIFactory5| {
-                    // SAFETY: 传入的是本栈上 BOOL 的地址与精确大小，feature 枚举为合法值；
-                    // 调用返回后只读取该 BOOL，不持有其他出参。
-                    unsafe {
-                        factory5.CheckFeatureSupport(
-                            DXGI_FEATURE_PRESENT_ALLOW_TEARING,
-                            &mut tearing_bool as *mut _ as *mut core::ffi::c_void,
-                            size_of::<windows::core::BOOL>() as u32,
-                        )
-                    }
-                    .is_ok()
-                })
-                && tearing_bool.as_bool();
-        let mut swap_chain_flags =
-            DXGI_SWAP_CHAIN_FLAG(DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0);
-        if tearing_supported {
-            swap_chain_flags =
-                DXGI_SWAP_CHAIN_FLAG(swap_chain_flags.0 | DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0);
-        }
-        println!("DXGI tearing negotiation: supported={tearing_supported} (仅连续平移手势启用)");
-        let swap_chain_desc = DXGI_SWAP_CHAIN_DESC1 {
-            Width: 0,
-            Height: 0,
-            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-            Stereo: false.into(),
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            BufferUsage: windows::Win32::Graphics::Dxgi::DXGI_USAGE_RENDER_TARGET_OUTPUT,
-            BufferCount: 2,
-            Scaling: DXGI_SCALING_STRETCH,
-            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-            AlphaMode: DXGI_ALPHA_MODE_IGNORE,
-            Flags: swap_chain_flags.0 as u32,
-        };
+    let swap_chain_started = Instant::now();
+    // 撕裂呈现能力只在创建时协商一次：标志位加进 Swap Chain 本身不改变画面，
+    // 只有 Present 显式带 DXGI_PRESENT_ALLOW_TEARING 才生效（draw() 里仅在连续 pan 手势中使用）。
+    let mut tearing_bool = windows::core::BOOL(0);
+    let tearing_supported =
+        factory
+            .cast::<IDXGIFactory5>()
+            .ok()
+            .is_some_and(|factory5: IDXGIFactory5| {
+                // SAFETY: 传入的是本栈上 BOOL 的地址与精确大小，feature 枚举为合法值；
+                // 调用返回后只读取该 BOOL，不持有其他出参。
+                unsafe {
+                    factory5.CheckFeatureSupport(
+                        DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                        &mut tearing_bool as *mut _ as *mut core::ffi::c_void,
+                        size_of::<windows::core::BOOL>() as u32,
+                    )
+                }
+                .is_ok()
+            })
+            && tearing_bool.as_bool();
+    let mut swap_chain_flags =
+        DXGI_SWAP_CHAIN_FLAG(DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0);
+    if tearing_supported {
+        swap_chain_flags =
+            DXGI_SWAP_CHAIN_FLAG(swap_chain_flags.0 | DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0);
+    }
+    println!("DXGI tearing negotiation: supported={tearing_supported} (仅连续平移手势启用)");
+    let swap_chain_desc = DXGI_SWAP_CHAIN_DESC1 {
+        Width: 0,
+        Height: 0,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        Stereo: false.into(),
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        BufferUsage: windows::Win32::Graphics::Dxgi::DXGI_USAGE_RENDER_TARGET_OUTPUT,
+        BufferCount: 2,
+        Scaling: DXGI_SCALING_STRETCH,
+        SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+        AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+        Flags: swap_chain_flags.0 as u32,
+    };
 
-        let swap_chain1 =
+    let swap_chain1 =
             // SAFETY: UI 线程在渲染线程发送完成通知前保持 HWND 有效；两个单采样缓冲区满足 Flip Model 要求。
+            // 设备丢失重建走同一条调用：一个 HWND 同一时刻只能挂一条 flip model 链，
+            // 所以调用方（`rebuild_device_objects`）必须已经把旧链释放并 Flush 过，
+            // 依据见该函数引用的 MSDN "Deferred Destruction Issues with Flip Presentation Swap Chains"。
             unsafe { factory.CreateSwapChainForHwnd(&device, hwnd, &swap_chain_desc, None, None) }
                 .context("创建 DXGI Flip Model Swap Chain 失败")?;
-        // SAFETY: factory 正是创建该 Swap Chain 的对象；UI 在 Render Thread 完成前保活 HWND。
-        // 全屏只由 UI 改窗口样式，禁止 DXGI 经 Alt+Enter 或自动模式处理进入独占全屏。
-        unsafe {
-            factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES)
-        }
-        .context("关闭 DXGI 自动全屏处理失败")?;
-        let swap_chain: IDXGISwapChain2 = swap_chain1.cast()?;
-        // SAFETY: `swap_chain` 是当前线程持有的有效 IDXGISwapChain2；渲染开始前设置帧延迟符合接口约束。
-        unsafe { swap_chain.SetMaximumFrameLatency(1) }
-            .context("设置 Swap Chain 最大帧延迟失败")?;
-        // SAFETY: 帧延迟句柄由 DXGI 管理；只要 `swap_chain` 存活，该句柄就有效。
-        let frame_latency_handle = unsafe { swap_chain.GetFrameLatencyWaitableObject() };
-        if frame_latency_handle.0.is_null() {
-            bail!("DXGI 未提供 Frame Latency Waitable Object");
-        }
+    // SAFETY: factory 正是创建该 Swap Chain 的对象；UI 在 Render Thread 完成前保活 HWND。
+    // 全屏只由 UI 改窗口样式，禁止 DXGI 经 Alt+Enter 或自动模式处理进入独占全屏。
+    unsafe {
+        factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES)
+    }
+    .context("关闭 DXGI 自动全屏处理失败")?;
+    let swap_chain: IDXGISwapChain2 = swap_chain1.cast()?;
+    // SAFETY: `swap_chain` 是当前线程持有的有效 IDXGISwapChain2；渲染开始前设置帧延迟符合接口约束。
+    unsafe { swap_chain.SetMaximumFrameLatency(1) }.context("设置 Swap Chain 最大帧延迟失败")?;
+    // SAFETY: 帧延迟句柄由 DXGI 管理；只要 `swap_chain` 存活，该句柄就有效。
+    let frame_latency_handle = unsafe { swap_chain.GetFrameLatencyWaitableObject() };
+    if frame_latency_handle.0.is_null() {
+        bail!("DXGI 未提供 Frame Latency Waitable Object");
+    }
+    if stage.records_cold_start() {
         shared.record(Metric::SwapChainCreation, swap_chain_started.elapsed());
         crate::diagnostics::cold_start_mark("swapchain_ready");
+    }
 
-        let shader_started = Instant::now();
-        let mut vertex_shader = None;
-        // SAFETY: 内嵌 DXBC 字节码由本 crate 的 HLSL 在构建时生成；输出槽是当前栈帧持有的有效空 Option。
-        unsafe { device.CreateVertexShader(VERTEX_SHADER, None, Some(&mut vertex_shader)) }
-            .context("创建 Vertex Shader 失败")?;
-        let vertex_shader = vertex_shader.context("D3D11 未返回 Vertex Shader")?;
-        let mut quad_constants = None;
-        let quad_desc = D3D11_BUFFER_DESC {
-            ByteWidth: std::mem::size_of::<QuadConstants>() as u32,
-            Usage: windows::Win32::Graphics::Direct3D11::D3D11_USAGE_DEFAULT,
-            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
-            ..Default::default()
-        };
-        // SAFETY: 固定 48 字节（16 字节倍数）的缓冲与现有 Quad Shader 契约一致，无初始裸指针。
-        // 尺寸直接取 size_of::<QuadConstants>()，不再手写常量，免得缓冲与结构各自漂移。
-        unsafe { device.CreateBuffer(&quad_desc, None, Some(&mut quad_constants)) }?;
-        let quad_constants = quad_constants.context("未返回 Quad 常量缓冲")?;
-        let mut pixel_shader = None;
-        // SAFETY: 内嵌 DXBC 字节码和输出槽满足 CreatePixelShader 的指针及生命周期要求；生成的 COM 接口立即由 Renderer 持有。
-        unsafe { device.CreatePixelShader(PIXEL_SHADER, None, Some(&mut pixel_shader)) }
-            .context("创建 Pixel Shader 失败")?;
-        let pixel_shader = pixel_shader.context("D3D11 未返回 Pixel Shader")?;
-        // 棋盘背景：一对独立的 VS/PS，没有任何常量缓冲——公式只看 SV_Position。
-        let mut background_vertex_shader = None;
-        // SAFETY: 内嵌 DXBC 由本 crate 构建期生成且全程有效；输出槽是本栈帧的空 Option。
-        unsafe {
-            device.CreateVertexShader(
-                FULLSCREEN_VERTEX_SHADER,
-                None,
-                Some(&mut background_vertex_shader),
-            )
-        }
-        .context("创建全屏背景 Vertex Shader 失败")?;
-        let background_vertex_shader =
-            background_vertex_shader.context("D3D11 未返回全屏背景 Vertex Shader")?;
-        let mut background_pixel_shader = None;
-        // SAFETY: 同上；返回的 COM 接口立即由 Renderer 持有。
-        unsafe {
-            device.CreatePixelShader(
-                CHECKER_PIXEL_SHADER,
-                None,
-                Some(&mut background_pixel_shader),
-            )
-        }
-        .context("创建棋盘 Pixel Shader 失败")?;
-        let background_pixel_shader =
-            background_pixel_shader.context("D3D11 未返回棋盘 Pixel Shader")?;
-        let mut checker_params_buffer = None;
-        let checker_params_desc = D3D11_BUFFER_DESC {
-            ByteWidth: std::mem::size_of::<CheckerParams>() as u32,
-            Usage: windows::Win32::Graphics::Direct3D11::D3D11_USAGE_DEFAULT,
-            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
-            ..Default::default()
-        };
-        // SAFETY: 16 字节（16 字节对齐）仅携带棋盘标量格宽，无初始裸指针。
-        unsafe {
-            device.CreateBuffer(&checker_params_desc, None, Some(&mut checker_params_buffer))
-        }
+    let shader_started = Instant::now();
+    let mut vertex_shader = None;
+    // SAFETY: 内嵌 DXBC 字节码由本 crate 的 HLSL 在构建时生成；输出槽是当前栈帧持有的有效空 Option。
+    unsafe { device.CreateVertexShader(VERTEX_SHADER, None, Some(&mut vertex_shader)) }
+        .context("创建 Vertex Shader 失败")?;
+    let vertex_shader = vertex_shader.context("D3D11 未返回 Vertex Shader")?;
+    let mut quad_constants = None;
+    let quad_desc = D3D11_BUFFER_DESC {
+        ByteWidth: std::mem::size_of::<QuadConstants>() as u32,
+        Usage: windows::Win32::Graphics::Direct3D11::D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+        ..Default::default()
+    };
+    // SAFETY: 固定 48 字节（16 字节倍数）的缓冲与现有 Quad Shader 契约一致，无初始裸指针。
+    // 尺寸直接取 size_of::<QuadConstants>()，不再手写常量，免得缓冲与结构各自漂移。
+    unsafe { device.CreateBuffer(&quad_desc, None, Some(&mut quad_constants)) }?;
+    let quad_constants = quad_constants.context("未返回 Quad 常量缓冲")?;
+    let mut pixel_shader = None;
+    // SAFETY: 内嵌 DXBC 字节码和输出槽满足 CreatePixelShader 的指针及生命周期要求；生成的 COM 接口立即由 Renderer 持有。
+    unsafe { device.CreatePixelShader(PIXEL_SHADER, None, Some(&mut pixel_shader)) }
+        .context("创建 Pixel Shader 失败")?;
+    let pixel_shader = pixel_shader.context("D3D11 未返回 Pixel Shader")?;
+    // 棋盘背景：一对独立的 VS/PS，没有任何常量缓冲——公式只看 SV_Position。
+    let mut background_vertex_shader = None;
+    // SAFETY: 内嵌 DXBC 由本 crate 构建期生成且全程有效；输出槽是本栈帧的空 Option。
+    unsafe {
+        device.CreateVertexShader(
+            FULLSCREEN_VERTEX_SHADER,
+            None,
+            Some(&mut background_vertex_shader),
+        )
+    }
+    .context("创建全屏背景 Vertex Shader 失败")?;
+    let background_vertex_shader =
+        background_vertex_shader.context("D3D11 未返回全屏背景 Vertex Shader")?;
+    let mut background_pixel_shader = None;
+    // SAFETY: 同上；返回的 COM 接口立即由 Renderer 持有。
+    unsafe {
+        device.CreatePixelShader(
+            CHECKER_PIXEL_SHADER,
+            None,
+            Some(&mut background_pixel_shader),
+        )
+    }
+    .context("创建棋盘 Pixel Shader 失败")?;
+    let background_pixel_shader =
+        background_pixel_shader.context("D3D11 未返回棋盘 Pixel Shader")?;
+    let mut checker_params_buffer = None;
+    let checker_params_desc = D3D11_BUFFER_DESC {
+        ByteWidth: std::mem::size_of::<CheckerParams>() as u32,
+        Usage: windows::Win32::Graphics::Direct3D11::D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+        ..Default::default()
+    };
+    // SAFETY: 16 字节（16 字节对齐）仅携带棋盘标量格宽，无初始裸指针。
+    unsafe { device.CreateBuffer(&checker_params_desc, None, Some(&mut checker_params_buffer)) }
         .context("创建棋盘参数常量缓冲失败")?;
-        let checker_params_buffer =
-            checker_params_buffer.context("D3D11 未返回棋盘参数常量缓冲")?;
-        let sampler = create_sampler(&device)?;
-        // 第二张采样器只为 N 键的最近邻模式存在：默认路径仍然只用上面那张，行为可证明没被动过。
-        let point_sampler = create_point_sampler(&device)?;
-        let blend = create_alpha_blend(&device)?;
-        let rasterizer = create_rasterizer(&device)?;
+    let checker_params_buffer = checker_params_buffer.context("D3D11 未返回棋盘参数常量缓冲")?;
+    let sampler = create_sampler(&device)?;
+    // 第二张采样器只为 N 键的最近邻模式存在：默认路径仍然只用上面那张，行为可证明没被动过。
+    let point_sampler = create_point_sampler(&device)?;
+    let blend = create_alpha_blend(&device)?;
+    let rasterizer = create_rasterizer(&device)?;
+    if stage.records_cold_start() {
         shared.record(Metric::ShaderInitialization, shader_started.elapsed());
         crate::diagnostics::cold_start_mark("shaders_ready");
+    }
 
+    Ok(DeviceObjects {
+        device,
+        context,
+        swap_chain,
+        frame_latency_handle,
+        swap_chain_flags,
+        tearing_supported,
+        vertex_shader,
+        quad_constants,
+        pixel_shader,
+        background_vertex_shader,
+        background_pixel_shader,
+        checker_params_buffer,
+        sampler,
+        point_sampler,
+        blend,
+        rasterizer,
+    })
+}
+
+impl Renderer {
+    fn new(hwnd: HWND, shared: &Shared, render_thread_started: Instant) -> Result<Self> {
+        let DeviceObjects {
+            device,
+            context,
+            swap_chain,
+            frame_latency_handle,
+            swap_chain_flags,
+            tearing_supported,
+            vertex_shader,
+            quad_constants,
+            pixel_shader,
+            background_vertex_shader,
+            background_pixel_shader,
+            checker_params_buffer,
+            sampler,
+            point_sampler,
+            blend,
+            rasterizer,
+        } = build_device_objects(hwnd, shared, BuildStage::ColdStart)?;
         let mut renderer = Self {
             #[cfg(test)]
             batch_gate: None,
@@ -390,8 +599,9 @@ impl Renderer {
             selection_started: render_thread_started,
             device,
             context,
-            swap_chain,
-            frame_latency_handle,
+            swap_chain: Some(swap_chain),
+            frame_latency_handle: Some(frame_latency_handle),
+            hwnd,
             swap_chain_flags,
             tearing_supported,
             last_motion_present: None,
@@ -425,6 +635,11 @@ impl Renderer {
             pending_selection_present: None,
             render_thread_started,
             tiles: None,
+            large_request: None,
+            rebuild_budget: Budget::default(),
+            present_calls: 0,
+            #[cfg(test)]
+            present_seam_fired: 0,
         };
 
         let snapshot = shared.current_snapshot();
@@ -434,6 +649,252 @@ impl Renderer {
         }
         crate::diagnostics::cold_start_mark("renderer_ready");
         Ok(renderer)
+    }
+
+    /// 设备丢失之后的核心动作：**先**把旧 device 上的一切释放干净，**再**在同一 HWND 上重建，
+    /// 最后按当前快照把渲染目标与视口装回去。
+    ///
+    /// 释放顺序不是风格问题。MSDN 在 `ID3D11DeviceContext::Flush` 的
+    /// "Deferred Destruction Issues with Flip Presentation Swap Chains" 一节写得很死：
+    /// 一个 HWND 同一时刻只能挂一条 flip model 交换链，而 D3D11 延迟销毁对象——
+    /// "if an application must actually destroy an old swap chain and create a new swap chain,
+    /// the application must force the destruction of all objects that the application freed.
+    /// To force the destruction, call `ClearState` ... and then `Flush` on the immediate context.
+    /// **You must force destruction before you call `CreateSwapChainForHwnd` ... again**"。
+    /// 也就是说旧链没真的释放就去建新链，`CreateSwapChainForHwnd` 会失败；下面第 2、3 步
+    /// 就是为这一条存在的（`release_device_lost_rebuild_gpu_readback` 探针里另有反向对照，
+    /// 那条对照需要窗口，本机按要求未运行）。
+    ///
+    /// 返回 Ok 之后：device / 交换链 / 着色器 / 缓冲 / 采样器 / blend / rasterizer / 渲染目标
+    /// 全是新对象，`image_cache`、动画帧、瓦片与当前显示引用已清空——屏幕上先只剩棋盘，
+    /// 画面内容由调用方紧接着走 `restore_visible_content` 的既有通道补回来。
+    ///
+    /// 新设备由 `create_device` 交出，它本来就先试硬件再回退 WARP：真拔卡之后重建可能落在
+    /// WARP 上，画面仍然正确（同一套 shader 与同一份像素），只是不再走 GPU 加速。
+    /// 撕裂能力与帧延迟句柄在新适配器上重新协商一次，`swap_chain_flags` 随之更新，
+    /// `ResizeBuffers` 因此不会丢掉这一次协商的结果。
+    fn rebuild_device_objects(
+        &mut self,
+        shared: &Arc<Shared>,
+        snapshot: &RenderSnapshot,
+    ) -> Result<()> {
+        // 1. 解除旧设备上的所有绑定并把命令交给 GPU：绑着的 back buffer 与 SRV 是这些对象
+        //    仅剩的引用来源，不先解开，下一步的引用释放不会真的销毁对象。
+        // SAFETY: Immediate Context 只由当前 Render Thread 使用；设备已失效时这两个 void 调用
+        // 也只是提交命令，没有出参需要检查。
+        unsafe {
+            self.context.ClearState();
+            self.context.Flush();
+        }
+        // 2. 释放**全部**设备绑定对象的引用。顺序：视图在上、链在中、device/context 最后。
+        //    - 渲染目标视图：旧 back buffer 的唯一视图，必须先于交换链释放；
+        //    - `image_cache`：每个条目持有一张 `ID3D11ShaderResourceView`，连同 LRU 一起放掉；
+        //    - 动画帧：活跃槽的纹理 + SRV，以及还在等 Query 的退役槽；
+        //    - 瓦片：图集纹理、VS/PS、实例缓冲、两张采样器（`Tiles::clear` 先归还共享信箱，
+        //      随后 drop 会停掉大图 Worker，那段等待自带 2 秒上界）；
+        //    - 当前显示引用与 GPU 记账：SRV 已经不在了，留着 `current_image` 会让下一次
+        //      绘制在 `draw_content` 里报"当前图片纹理不在 GPU 缓存中"。
+        self.render_target = None;
+        self.image_cache.clear();
+        self.image_lru.clear();
+        self.animation_gpu.reset_device_objects();
+        if let Some(tiles) = self.tiles.as_mut() {
+            tiles.clear(shared);
+        }
+        self.tiles = None;
+        self.current_image = None;
+        self.current_companion = None;
+        self.current_dimensions = (0, 0);
+        self.pending_selection_present = None;
+        self.gpu_cache_bytes = 0;
+        shared.set_gpu_cache_bytes(0);
+        //    帧延迟句柄属于旧链：链一没，句柄就无效，留着会让 `wait_for_work` 等死在
+        //    一个已销毁的对象上。先置空，再释放链本身。
+        self.frame_latency_handle = None;
+        self.swap_chain = None;
+        // 3. 再清一次绑定并 Flush：上一步释放的引用（**含旧交换链**）在这里被强制销毁。
+        //    这一步必须在 `build_device_objects` 之前，见函数头的 MSDN 依据。
+        // SAFETY: 仍是当前 Render Thread 独占旧的 Immediate Context。
+        unsafe {
+            self.context.ClearState();
+            self.context.Flush();
+        }
+        // 4. 在同一 HWND 上建立新的一套。旧 device/context/着色器等在第 5 步赋值那一刻释放，
+        //    此时旧交换链早已销毁，同一窗口上不会同时存在两条 flip model 链。
+        let objects = build_device_objects(self.hwnd, shared, BuildStage::DeviceLostRebuild)?;
+        // 5. 装上新对象并作废所有"绑在旧设备上"的缓存标记。
+        //    `uploaded_checker_cell_px` 必须归零：新的棋盘常量缓冲是全零，而绘制路径靠这个
+        //    缓存决定要不要 `UpdateSubresource`。不归零的话棋盘会拿格宽 0 画（等于看不见）。
+        let DeviceObjects {
+            device,
+            context,
+            swap_chain,
+            frame_latency_handle,
+            swap_chain_flags,
+            tearing_supported,
+            vertex_shader,
+            quad_constants,
+            pixel_shader,
+            background_vertex_shader,
+            background_pixel_shader,
+            checker_params_buffer,
+            sampler,
+            point_sampler,
+            blend,
+            rasterizer,
+        } = objects;
+        self.device = device;
+        self.context = context;
+        self.swap_chain = Some(swap_chain);
+        self.frame_latency_handle = Some(frame_latency_handle);
+        self.swap_chain_flags = swap_chain_flags;
+        self.tearing_supported = tearing_supported;
+        self.vertex_shader = vertex_shader;
+        self.quad_constants = quad_constants;
+        self.pixel_shader = pixel_shader;
+        self.background_vertex_shader = background_vertex_shader;
+        self.background_pixel_shader = background_pixel_shader;
+        self.checker_params_buffer = checker_params_buffer;
+        self.uploaded_checker_cell_px.set(0);
+        self.sampler = sampler;
+        self.point_sampler = point_sampler;
+        self.blend = blend;
+        self.rasterizer = rasterizer;
+        // 6. 帧准入语义归零：新链的准入一次都没取过。`presented_generation` **不动**——
+        //    它的含义是"最近一次 Present 成功返回的代际"，失败的那次没有成功返回，
+        //    补帧成功后由 `draw` 自己按同一判据记账，不会重复计一次选择呈现。
+        self.frame_available = false;
+        self.last_motion_present = None;
+        // 7. 把渲染目标与视口建到当前尺寸。**故意保留** `self.width/self.height` 的旧值：
+        //    非零才会让 `resize_resources` 走 `ResizeBuffers` 那一支，把新链的后缓冲钉到本次
+        //    快照的尺寸上。反过来，`CreateSwapChainForHwnd` 是用 `Width/Height = 0` 建的链，
+        //    缓冲尺寸取自 HWND 客户区——设备丢失期间窗口被拉大、或客户区本来就与快照不同
+        //    （DPI 切换、全屏过渡）时，直接 `GetBuffer(0)` 会拿到另一块尺寸，视口与画面就错位了。
+        //    窗口真的换过尺寸时，UI 会发布新快照，运行循环尾部的尺寸检查紧接着再 resize 一次。
+        self.resize_resources(snapshot.width, snapshot.height, false, shared)?;
+        Ok(())
+    }
+
+    /// Present 判为设备丢失之后的有界恢复。
+    ///
+    /// 成功：`Ok(())`，新设备已经装好，内容也已交回既有通道，调用方只需按当前快照重画一帧。
+    /// 预算用尽：先把可读文案经既有 notice 通路（`Shared::publish_gpu_probe_reply` →
+    /// `app::process_gpu_probe_reply` → `report_failure` 的画布失败卡片与标题栏）发给用户，
+    /// 再把同一句话作为 `Err` 上抛——渲染线程按既有契约结束，画面不会停在"假装Present成功"
+    /// 的状态，也不会空转或 panic。
+    ///
+    /// 两次尝试之间用 `thread::sleep` 而不是回到等待循环：上界是
+    /// `(REBUILD_MAX_ATTEMPTS - 1) * REBUILD_MIN_INTERVAL` = 500ms，UI 线程完全不受影响，
+    /// 而把"睡醒再试"编进唤醒状态机需要多一套帧就绪语义，代价大于收益。
+    fn recover_from_device_loss(
+        &mut self,
+        shared: &Arc<Shared>,
+        snapshot: &RenderSnapshot,
+        present: HRESULT,
+        device_reason: HRESULT,
+    ) -> Result<()> {
+        // 显示内容要在 `rebuild_device_objects` 清空它们之前抄下来，否则补帧没有目标。
+        let visible = VisibleContent {
+            still: self
+                .current_image
+                .clone()
+                .zip(self.selection_generation)
+                .map(|(identity, generation)| (generation, identity)),
+            // 瓦片场景接管画面时 `current_image` 会被 `tiles.pump` 清空，所以两条补给线
+            // 只能各自看各自的事实：不抄下来，重建之后就分不清"刚才在显示大图"还是"早就翻走了"。
+            tiles_active: self.tiles.as_ref().is_some_and(|tiles| tiles.active()),
+        };
+        let mut last_attempt: Option<Instant> = None;
+        let mut last_error = String::from("尚未发起重建");
+        let reason = device_reason.is_err().then_some(device_reason);
+        loop {
+            match self
+                .rebuild_budget
+                .decision(last_attempt.map(|at| at.elapsed()))
+            {
+                device_lost::Decision::Attempt => {
+                    shared.increment(crate::diagnostics::Counter::DeviceLostRebuildAttempt);
+                    self.rebuild_budget.record_attempt();
+                    last_attempt = Some(Instant::now());
+                    match self.rebuild_device_objects(shared, snapshot) {
+                        Ok(()) => {
+                            let used = self.rebuild_budget.attempts();
+                            self.rebuild_budget.record_success();
+                            shared
+                                .increment(crate::diagnostics::Counter::DeviceLostRebuildSucceeded);
+                            self.restore_visible_content(shared, visible);
+                            println!(
+                                "Device lost recovery: rebuilt device and swap chain on the same \
+                                 HWND after {used} attempt(s); present_calls={}",
+                                self.present_calls
+                            );
+                            return Ok(());
+                        }
+                        Err(error) => {
+                            shared.increment(crate::diagnostics::Counter::DeviceLostRebuildFailed);
+                            eprintln!("Device lost rebuild attempt failed: {error:#}");
+                            last_error = format!("{error:#}");
+                        }
+                    }
+                }
+                device_lost::Decision::Wait(remaining) => std::thread::sleep(remaining),
+                device_lost::Decision::Exhausted => break,
+            }
+        }
+        let attempts = self.rebuild_budget.attempts();
+        let message = device_lost::give_up_message(attempts, present, reason, &last_error);
+        shared.increment(crate::diagnostics::Counter::DeviceLostBudgetExhausted);
+        if let Some(generation) = self.selection_generation {
+            shared.publish_gpu_probe_reply(GpuProbeReply::AnimationError {
+                generation,
+                message: message.clone(),
+            });
+        }
+        Err(anyhow!(message))
+    }
+
+    /// 重建成功之后，把画面内容用**既有通道**接回来，不自建第二条补给线：
+    /// - 当前图片与副页：交一条 `GpuProbeReply::Miss` 回 UI，由解码层按同一代际重发像素
+    ///   （CPU 缓存命中时不重新解码，只是重新上传）。这条 Miss 同时把 GPU 缓存计数记成
+    ///   未命中——那是真话，SRV 确实随旧设备一起没了。
+    /// - 大图：用留存的 `large_request` 在新 device 上重建 `Tiles` 并重发同一个构建任务。
+    /// - 邻居预加载：队列里的 `Arc<DecodedImage>` 还在，`upload_one_preload` 会自己补上。
+    /// - 动画：`animation_gpu` 归零后由下一帧重建纹理（`GpuFrames::upload` 在空槽时建）。
+    /// - 空棋盘（没有当前图片）：什么都不用补，重建后的第一帧就是有效画面。
+    fn restore_visible_content(&mut self, shared: &Arc<Shared>, visible: VisibleContent) {
+        // 当前图片/副页：把这一代际按 Miss 交回 UI，由解码层重发像素。UI 侧的收件条件
+        // （代际仍是当前、路径仍是当前选择）由 `process_gpu_probe_reply` 自己把关，
+        // 用户已经翻走图时这条 Miss 会被自然丢弃。
+        if let Some((generation, identity)) = visible.still {
+            shared.publish_gpu_probe_reply(GpuProbeReply::Miss(ResolvedSelection {
+                generation,
+                path: identity.path.clone(),
+                identity,
+                requested_at: Instant::now(),
+                // 邻居预加载不在这里重发：`pending_preloads` 里的 Arc 仍然有效，
+                // 循环尾部的 `upload_one_preload` 会自己把它们的 SRV 补回来。
+                preloads: Vec::new(),
+            }));
+        }
+        // 只有设备丢失那一刻**正在显示**瓦片场景，才值得在新 device 上重建整套瓦片对象：
+        // `large_request` 是"最近一次构建请求"，翻走图之后它还会留着，无条件重发等于给一张
+        // 已经不在屏幕上的大图再起一条 Worker 线程、再读一遍磁盘。
+        if !visible.tiles_active {
+            return;
+        }
+        let Some(record) = self.large_request.as_ref() else {
+            return;
+        };
+        let request = record.reissue();
+        match super::tiles::Tiles::new(&self.device, shared) {
+            Ok(tiles) => {
+                if let Err(error) = tiles.request(request) {
+                    eprintln!("Device lost rebuild: re-issued large request failed: {error:#}");
+                }
+                self.tiles = Some(tiles);
+            }
+            Err(error) => eprintln!("Device lost rebuild: tiles unavailable: {error:#}"),
+        }
     }
 
     fn run(&mut self, shared: &Arc<Shared>) -> Result<()> {
@@ -490,6 +951,9 @@ impl Renderer {
                 }
                 if let Some(request) = work.large_request {
                     if shared.is_image_generation_current(request.generation) {
+                        // 记下这份请求：`Tiles` 的图集、着色器与实例缓冲全绑在 device 上，
+                        // 设备丢失时必须随旧设备一起释放，重建之后就靠它把瓦片路径原样接回。
+                        self.large_request = Some(LargeRequestRecord::from_request(&request));
                         if self.tiles.is_none() {
                             self.tiles = Some(super::tiles::Tiles::new(&self.device, shared)?);
                         }
@@ -693,6 +1157,8 @@ impl Renderer {
                 continue;
             }
 
+            // 设备丢失重建成功时置真：那一帧没有 Present 成功，必须在同一轮里再画一次。
+            let mut rebuilt = false;
             if needs_render {
                 // 上传或等待帧就绪期间 UI 可能发布新选择；不为已经过期、尚未提交的选择 Present。
                 // 已经提交给 DXGI 的帧无法撤回，最终最新选择仍由同一渲染线程顺序提交。
@@ -708,10 +1174,33 @@ impl Renderer {
                         .as_ref()
                         .is_none_or(|p| p.pending_valid(shared))
                 {
-                    self.draw(&snapshot, shared)?;
+                    match self.draw(&snapshot, shared)? {
+                        DrawOutcome::Presented => {}
+                        DrawOutcome::DeviceLost {
+                            present,
+                            device_reason,
+                        } => {
+                            // 设备被收回/重置：在本帧内做有界重建。成功就按当前快照重新出帧；
+                            // 预算用尽时 `recover_from_device_loss` 已经把可读文案交出去，
+                            // 错误继续上抛给既有的渲染线程失败通路。
+                            self.recover_from_device_loss(
+                                shared,
+                                &snapshot,
+                                present,
+                                device_reason,
+                            )?;
+                            // 重建期间 UI 可能已经发布了更新的选择，取最新的那份快照，
+                            // 不给已经过期的视图 Present。
+                            snapshot = shared.current_snapshot();
+                            rebuilt = true;
+                        }
+                    }
                 }
                 needs_render = false;
             }
+            // 重建这一帧必须真的再画一次：上面那段按"本帧已提交"把 needs_render 归零了，
+            // 而设备丢失这一帧并没有提交成功。
+            needs_render |= rebuilt;
             needs_render |= self.pump_animation(shared, &snapshot)?;
             // 图集还有排队瓦片时保留下一帧唤醒，限流之后的批次才能继续推进。
             needs_render = needs_render
@@ -750,8 +1239,12 @@ impl Renderer {
         }
         let acquired = needs_render && self.render_target.is_some() && self.frame_available;
         if needs_render && self.render_target.is_some() && !acquired {
-            handles.push(self.frame_latency_handle);
-            targets.push(WaitResult::FrameReady);
+            // 帧延迟句柄与交换链同生共死：设备丢失重建会先把句柄置空再装新链，
+            // 所以句柄缺失时只是少了"帧就绪"这一路唤醒来源，不会等在一个已销毁的句柄上。
+            if let Some(handle) = self.frame_latency_handle {
+                handles.push(handle);
+                targets.push(WaitResult::FrameReady);
+            }
         }
 
         // SAFETY: Shared 的工作事件、Player 保活的 Worker/Timer 和 DXGI 句柄均活到本次等待返回。
@@ -792,13 +1285,19 @@ impl Renderer {
             self.context.Flush();
         }
         self.render_target.take();
+        // 交换链在设备丢失重建的那一瞬是 `None`；调用方要么在重建之后（已装上新链），
+        // 要么在窗口尺寸为零时提前返回，所以这里拿不到链只可能是内部时序问题。
+        let swap_chain = self
+            .swap_chain
+            .clone()
+            .context("调整缓冲区时没有可用的 Swap Chain（设备重建未完成）")?;
 
         if self.width != 0 || self.height != 0 {
             // SAFETY: 调用前已释放旧 Render Target 并清空 Immediate Context，解除旧 Back Buffer 引用。
             // SAFETY: Swap Chain 只由当前 Render Thread 使用，尺寸来自仍有效窗口的客户区状态。
             unsafe {
                 // 复用创建时协商的 Flags，保证 WAITABLE 与 ALLOW_TEARING 在 resize 后不丢失。
-                self.swap_chain.ResizeBuffers(
+                swap_chain.ResizeBuffers(
                     0,
                     width,
                     height,
@@ -811,7 +1310,7 @@ impl Renderer {
 
         let back_buffer: ID3D11Texture2D =
             // SAFETY: Swap Chain 由当前线程持有，索引 0 位于双缓冲范围内；windows-rs 检查并包装返回的 COM 接口。
-            unsafe { self.swap_chain.GetBuffer(0) }.context("获取 Swap Chain Back Buffer 失败")?;
+            unsafe { swap_chain.GetBuffer(0) }.context("获取 Swap Chain Back Buffer 失败")?;
         let mut render_target = None;
         // SAFETY: `back_buffer` 是有效的 Swap Chain 纹理，输出槽在调用期间有效；返回的 COM View 保留到下次 Resize 或关闭。
         unsafe {
@@ -1038,9 +1537,9 @@ impl Renderer {
         Ok(bytes)
     }
 
-    fn draw(&mut self, snapshot: &RenderSnapshot, shared: &Shared) -> Result<()> {
+    fn draw(&mut self, snapshot: &RenderSnapshot, shared: &Shared) -> Result<DrawOutcome> {
         if snapshot.width == 0 || snapshot.height == 0 {
-            return Ok(());
+            return Ok(DrawOutcome::Presented);
         }
         let started = Instant::now();
         self.draw_content(snapshot)?;
@@ -1067,10 +1566,42 @@ impl Renderer {
         } else {
             (1, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0))
         };
+        // 取一份自己的交换链引用再调用，避免在 Present 之后仍然借用 `self`（后面要写计数）。
+        // `rebuild_device_objects` 只在释放旧链的同一帧里把这条置空，正常出帧路径恒为 Some。
+        let swap_chain = self
+            .swap_chain
+            .clone()
+            .context("Present 时没有可用的 Swap Chain（设备重建没有装好新链）")?;
         // SAFETY: 当前 Render Thread 独占 Swap Chain；UI 收到渲染线程完成消息前会保持 HWND 有效。
         // ALLOW_TEARING 只在 tearing_supported（Swap Chain 创建时带 ALLOW_TEARING）时传入，
         // 否则该标志会触发 DXGI_ERROR_INVALID_CALL。
-        let present_status = unsafe { self.swap_chain.Present(sync_interval, present_flags) };
+        let raw_status = unsafe { swap_chain.Present(sync_interval, present_flags) };
+        self.present_calls += 1;
+        // 测试缝：`PIXSTRIDE_TEST_DEVICE_LOST_AT_FRAME=N` 时在第 N 次 Present 把返回码换成
+        // `DXGI_ERROR_DEVICE_REMOVED`。未设置该变量时 `apply_seam` 恒返回 `None`（默认套件里
+        // `seam_stays_inert_until_the_env_var_names_a_frame` 用替换次数=0 钉住这一点），
+        // 于是这一次 Present 的处置与改动前逐字节一致。
+        let present_status = match device_lost::apply_seam(
+            raw_status,
+            self.present_calls,
+            device_lost::seam_frame(),
+        ) {
+            Some(injected) => {
+                #[cfg(test)]
+                {
+                    self.present_seam_fired += 1;
+                }
+                eprintln!(
+                    "Device lost seam ({}): replaced Present #{} {} -> {}",
+                    device_lost::SEAM_ENV,
+                    self.present_calls,
+                    device_lost::hex(raw_status),
+                    device_lost::hex(injected)
+                );
+                injected
+            }
+            None => raw_status,
+        };
         if !self.first_present_reported {
             crate::diagnostics::cold_start_mark("present_returned");
         }
@@ -1080,16 +1611,29 @@ impl Renderer {
         // 变化（缩放/切图）pan 未变即判为手势外，自然回到 vsync。
         self.last_motion_present = Some((snapshot.sequence, snapshot.pan, present_started));
         if present_status.is_err() {
-            let present_error = Error::from_hresult(present_status);
             // SAFETY: Present 返回失败后 Renderer 仍持有 Device，因此可查询设备移除原因；此调用不接收外部内存。
             let device_reason = unsafe { self.device.GetDeviceRemovedReason() };
-            return Err(anyhow!(
-                "Present 失败：{present_error}; DeviceRemovedReason：{}",
-                device_reason
-                    .err()
-                    .map(|error| error.to_string())
-                    .unwrap_or_else(|| "设备未报告移除原因".to_owned())
-            ));
+            // windows-0.62 的 `GetDeviceRemovedReason` 交回 `Result<()>`；分类表与文案都要的是
+            // 裸 HRESULT，所以在这里折算：设备没报告原因 = `S_OK`，落在分类表的"与设备无关"
+            // 一侧，不会因为一个不存在的错误码被当成掉卡。
+            let reason_code = device_reason
+                .err()
+                .map(|error| error.code())
+                .unwrap_or(HRESULT(0));
+            let action = device_lost::classify(present_status, reason_code);
+            // 两条"不重建"的分支各自计数：挂死、契约错误与"进入重建"三档的读数互不吞并。
+            match action {
+                FailureAction::Hung => {
+                    shared.increment(crate::diagnostics::Counter::DeviceLostHungReported)
+                }
+                FailureAction::Contract => {
+                    shared.increment(crate::diagnostics::Counter::PresentContractFailureReported)
+                }
+                FailureAction::Rebuild => {}
+            }
+            // 可重建的那一档在这里就返回：本帧没有上屏，所以后面的 present 记账
+            // （FirstPresent、Present 耗时、代际确认）一概不做。
+            return outcome_for(action, present_status, reason_code);
         }
         if let Some(tiles) = self.tiles.as_mut() {
             tiles.presented(shared);
@@ -1143,7 +1687,7 @@ impl Renderer {
                 requested_at.elapsed(),
             );
         }
-        Ok(())
+        Ok(DrawOutcome::Presented)
     }
 
     /// 进入对开时立即收回旧的预载额度。封面和宽跨页也受此限制，不能等副页上传才收回。
@@ -3040,6 +3584,405 @@ mod tests {
              client={CLIENT_W}x{CLIENT_H} orientation=90CW uv_axis_swap=shader \
              light_cells={light} blended={blended} passed"
         );
+        Ok(())
+    }
+
+    /// `draw` 里"分类结果 → 本帧结局"这条接线的默认用例：它决定运行循环到底会不会去重建，
+    /// 而这条接线在需要窗口的探针之外也必须能被钉住。
+    ///
+    /// 判据分两边：可重建的那档必须交回 `Ok(DeviceLost)`（把它变成 `Err` 就等于一次可恢复的
+    /// 掉卡仍然把渲染线程打死，本次改动白做）；挂死与契约那两档必须 `Err`，且原始码与
+    /// 设备移除原因都要出现在文案里（把它们变成 `Ok` 就是静默兜绿）。
+    #[test]
+    fn present_failure_mapping_hands_rebuild_to_the_loop_and_reports_the_rest() {
+        use super::{DrawOutcome, FailureAction, device_lost, outcome_for};
+        use windows::Win32::Graphics::Dxgi::{
+            DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+            DXGI_ERROR_INVALID_CALL,
+        };
+        let ok = windows::core::HRESULT(0);
+
+        // 可重建的两档：走完整条链（Present 码 → classify → outcome_for）必须是 Ok(DeviceLost)。
+        for present in [DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET] {
+            let action = device_lost::classify(present, ok);
+            let outcome = outcome_for(action, present, ok)
+                .expect("可重建的设备丢失必须交回运行循环重建，而不是直接把渲染线程判死");
+            assert!(
+                matches!(outcome, DrawOutcome::DeviceLost { present: seen, device_reason }
+                    if seen == present && device_reason == ok),
+                "Present={} 的结局不是 DeviceLost：{outcome:?}",
+                device_lost::hex(present)
+            );
+        }
+
+        // 挂死：必须 Err，且文案同时给出 Present 码与"不做重建"的理由。
+        let hung = outcome_for(FailureAction::Hung, DXGI_ERROR_DEVICE_HUNG, ok)
+            .expect_err("设备挂死被当成可恢复处理了：这一档必须上抛错误");
+        let hung_text = format!("{hung:#}");
+        assert!(
+            hung_text.contains("Present 失败"),
+            "挂死文案丢了既有格式：{hung_text}"
+        );
+        assert!(
+            hung_text.contains("不做重建"),
+            "挂死文案没交代为什么不重建：{hung_text}"
+        );
+
+        // 契约错误：必须 Err，且文案与改动前逐字同形（只报码，不承诺任何恢复）。
+        let contract = outcome_for(FailureAction::Contract, DXGI_ERROR_INVALID_CALL, ok)
+            .expect_err("Present 的契约错误被吞掉了：这一档必须上抛错误");
+        let contract_text = format!("{contract:#}");
+        assert!(
+            contract_text.starts_with("Present 失败："),
+            "契约错误的文案不再是原来那一条：{contract_text}"
+        );
+        assert!(
+            contract_text.contains("DeviceRemovedReason：设备未报告移除原因"),
+            "设备没报告原因时契约文案改了口径：{contract_text}"
+        );
+        assert!(
+            !contract_text.contains("重建"),
+            "契约错误文案里出现了重建承诺：{contract_text}"
+        );
+
+        // 带原因码时按 HRESULT 的 Display 输出，而不是丢掉那一段。
+        let with_reason = outcome_for(
+            FailureAction::Contract,
+            DXGI_ERROR_INVALID_CALL,
+            DXGI_ERROR_DEVICE_HUNG,
+        )
+        .expect_err("契约错误必须上抛");
+        assert!(
+            format!("{with_reason:#}").contains("DeviceRemovedReason：")
+                && !format!("{with_reason:#}").contains("设备未报告移除原因"),
+            "有设备移除原因时文案没有把它带上"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // 设备丢失重建：像素级 A/B、内存增量，以及"旧链不释放就建不出新链"的反向对照。
+    // -----------------------------------------------------------------------
+
+    /// 隐藏窗口。客户区故意不等于回读尺寸（与 `interaction_tests` 同一手法），这样
+    /// `ResizeBuffers` 必须真的参与，比对的两侧才是同一块画布，而不是各自躺在 HWND
+    /// 初始客户区上把差异糊过去。
+    struct ProbeWindow(windows::Win32::Foundation::HWND);
+
+    impl ProbeWindow {
+        fn new() -> anyhow::Result<Self> {
+            use windows::{
+                Win32::UI::WindowsAndMessaging::{CreateWindowExW, WS_OVERLAPPEDWINDOW},
+                core::w,
+            };
+            // SAFETY: "STATIC" 是系统预注册类，不携带外部指针；窗口不 ShowWindow，因此
+            // 不会抢前台；句柄由本测试线程拥有，并在 Renderer 之后销毁。
+            Ok(Self(unsafe {
+                CreateWindowExW(
+                    Default::default(),
+                    w!("STATIC"),
+                    w!("device lost rebuild"),
+                    WS_OVERLAPPEDWINDOW,
+                    0,
+                    0,
+                    64,
+                    48,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }?))
+        }
+    }
+
+    impl Drop for ProbeWindow {
+        fn drop(&mut self) {
+            use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+            // SAFETY: 句柄由本线程创建且唯一持有，Renderer 及其 GPU 引用先于本 guard 析构。
+            let _ = unsafe { DestroyWindow(self.0) };
+        }
+    }
+
+    /// `PROCESS_MEMORY_COUNTERS_EX` 的读取口径与 `crate::image::gif_tests::memory` 同一份：
+    /// `values[1]` 是 WorkingSetSize，`values[8]` 是 PrivateUsage。整进程读数，
+    /// 含窗口、DXGI/驱动分配与本测试框架，不是"只有 Pixstride 的 GPU 部分"。
+    #[repr(C)]
+    #[derive(Default)]
+    struct ProcessMemory {
+        cb: u32,
+        faults: u32,
+        values: [usize; 9],
+    }
+
+    #[link(name = "psapi")]
+    unsafe extern "system" {
+        fn GetProcessMemoryInfo(
+            process: windows::Win32::Foundation::HANDLE,
+            info: *mut ProcessMemory,
+            size: u32,
+        ) -> i32;
+    }
+
+    fn process_memory(label: &str) -> anyhow::Result<(usize, usize)> {
+        let mut sample = ProcessMemory {
+            cb: std::mem::size_of::<ProcessMemory>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: 结构布局即 PROCESS_MEMORY_COUNTERS_EX，长度如实给出；当前进程伪句柄不关闭。
+        anyhow::ensure!(
+            unsafe {
+                GetProcessMemoryInfo(
+                    windows::Win32::System::Threading::GetCurrentProcess(),
+                    &mut sample,
+                    std::mem::size_of::<ProcessMemory>() as u32,
+                )
+            } != 0,
+            "重建内存 A/B 采样失败（phase={label}）"
+        );
+        println!(
+            "Device lost rebuild memory phase={label} working_set={} private={} bytes \
+             (whole process, not GPU-only)",
+            sample.values[1], sample.values[8]
+        );
+        Ok((sample.values[1], sample.values[8]))
+    }
+
+    /// 设备丢失之后的**像素级**证据：渲染内容 → GPU 回读 → 测试缝触发 → 推倒重建 →
+    /// 再回读，并断言两次结果**逐字节相等**。
+    ///
+    /// 判据为什么必须是"等于同内容新建路径"，而不是"重建没报错"或"重建后能 Present"：
+    /// 重建的全部风险在于新设备上装的东西与首启装的不一样——采样器换了参数、棋盘常量缓冲
+    /// 没重传、渲染目标停在了 HWND 初始尺寸、UV 接线走了另一条 PSO。这些都能"成功出帧"，
+    /// 只有回读像素能抓住。
+    ///
+    /// **参照构造方式**（写清楚，避免被读成"跟自己对了一遍"）：另开一个隐藏 HWND，用
+    /// `Renderer::new` 从头建一套设备对象，走与重建侧**逐字相同**的时序
+    /// （`resize_resources(1,1)` → `resize_resources(CLIENT,CLIENT)` → `upload_image`
+    /// 同一份 `DecodedImage` → 同一个 `RenderSnapshot` → `draw_content`），全程不经过
+    /// 任何重建。参照侧就是"用户刚打开程序看到的那一帧"。
+    ///
+    /// 另外两件事同时做掉：
+    /// - 打印重建前后的整进程内存（A/B，含驱动与 DXGI），用于判断重建是否漏了旧设备引用；
+    /// - 反向对照：在一条链**仍然活着**的 HWND 上直接再建一条 flip model 链，断言失败。
+    ///   依据是 MSDN `ID3D11DeviceContext::Flush` 的 "Deferred Destruction Issues with Flip
+    ///   Presentation Swap Chains"：一个 HWND 同时只能挂一条 flip model 链，必须
+    ///   release → ClearState → Flush **之后**才能再调 `CreateSwapChainForHwnd`。
+    ///
+    /// 运行方式（需要真实窗口与 D3D11；按本轮任务边界**不在本机运行**）：
+    /// ```text
+    /// PIXSTRIDE_TEST_DEVICE_LOST_AT_FRAME=1 \
+    ///   cargo test --release -- --exact --ignored \
+    ///   renderer::d3d11::tests::release_device_lost_rebuild_gpu_readback
+    /// ```
+    #[test]
+    #[ignore = "C3 Release 设备丢失重建：需真实窗口 + D3D11，会真的推倒重建设备并创建第二个窗口"]
+    fn release_device_lost_rebuild_gpu_readback() -> anyhow::Result<()> {
+        use super::*;
+        use crate::image::{PixelFormat, SourceIdentity, gif_tests::Directory};
+        use std::collections::HashSet;
+        use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
+
+        const SOURCE_W: u32 = 6;
+        const SOURCE_H: u32 = 4;
+        const CLIENT: u32 = 32;
+
+        // 缝必须精确指向"重建侧的第一次 Present"，否则本探针根本不会走进重建分支。
+        anyhow::ensure!(
+            device_lost::seam_frame() == Some(1),
+            "本探针要求以 {}=1 启动（当前读到 {:?}）：\
+             {env}=1 cargo test --release -- --exact --ignored \
+             renderer::d3d11::tests::release_device_lost_rebuild_gpu_readback",
+            device_lost::SEAM_ENV,
+            device_lost::seam_frame(),
+            env = device_lost::SEAM_ENV,
+        );
+
+        let dir = Directory::new()?;
+        let path = dir.0.join("device-lost-rebuild.bmp");
+        std::fs::write(&path, b"device-lost-rebuild-fixture")?;
+        // 12 个互不相同的灰阶：灰阶让回读与源之间的 BGRA/RGBA 次序不参与判定，
+        // 与 `interaction_tests` 同样的取舍，这里要钉的是"重建前后同一份内容"，不是色序。
+        let pixels: Vec<u8> = (0..SOURCE_W * SOURCE_H)
+            .flat_map(|index| {
+                let level = 20 + 19 * (index % 12) as u8;
+                [level, level, level, 255]
+            })
+            .collect();
+        let source = SourceIdentity::read(&path)?;
+        let image = Arc::new(DecodedImage {
+            source: source.clone(),
+            width: SOURCE_W,
+            height: SOURCE_H,
+            stride: SOURCE_W * 4,
+            format: PixelFormat::Bgra8Premultiplied,
+            pixels,
+            animation_poster: None,
+            _charge: None,
+        });
+
+        let (shared, _wake) = crate::app::tests::test_shared()?;
+        shared.resize(CLIENT, CLIENT);
+        shared.set_image_generation(1);
+
+        // --- 重建侧 ---
+        let window = ProbeWindow::new()?;
+        let mut rebuilt = Renderer::new(window.0, &shared, Instant::now())?;
+        rebuilt.resize_resources(1, 1, false, &shared)?;
+        rebuilt.resize_resources(CLIENT, CLIENT, false, &shared)?;
+        rebuilt.upload_image(Arc::clone(&image), true, &shared)?;
+        rebuilt.selection_generation = Some(1);
+        shared.activate_view(1, (SOURCE_W, SOURCE_H), ViewOrientation::IDENTITY);
+        shared.set_view_mode(ViewMode::NativePixels);
+        let snapshot = shared.current_snapshot();
+        anyhow::ensure!(
+            (snapshot.width, snapshot.height) == (CLIENT, CLIENT),
+            "快照尺寸没落到回读尺寸上，两侧比的是不同画布"
+        );
+
+        let chain_before = rebuilt
+            .swap_chain
+            .as_ref()
+            .context("测试前提：Renderer::new 之后必须持有 Swap Chain")?
+            .as_raw();
+        let device_before = rebuilt.device.as_raw();
+        let before = process_memory("before-rebuild")?;
+
+        // 第 1 次 Present 被缝换成 DEVICE_REMOVED → `draw` 必须交出可重建的结局，
+        // 而不是直接把错误上抛（那才是本次改动要做的事）。
+        let (present, device_reason) = match rebuilt.draw(&snapshot, &shared)? {
+            DrawOutcome::Presented => bail!(
+                "缝设了 {}=1 但第一次 Present 仍然按成功处理，重建通路没被触发",
+                device_lost::SEAM_ENV
+            ),
+            DrawOutcome::DeviceLost {
+                present,
+                device_reason,
+            } => (present, device_reason),
+        };
+        assert_eq!(
+            present,
+            DXGI_ERROR_DEVICE_REMOVED,
+            "缝交出的是 {}，不是 DEVICE_REMOVED({})",
+            device_lost::hex(present),
+            device_lost::hex(DXGI_ERROR_DEVICE_REMOVED)
+        );
+        assert_eq!(
+            rebuilt.present_seam_fired, 1,
+            "缝生效次数不是 1：产品路径与注入路径的计数被混在一起了"
+        );
+        // 失败那一帧不许把代际确认掉：presented_generation 仍停在"没有成功 Present 过"。
+        assert_eq!(
+            rebuilt.presented_generation, None,
+            "Present 失败了仍然记了已呈现代际，UI 会以为画面已经上新了"
+        );
+
+        rebuilt.recover_from_device_loss(&shared, &snapshot, present, device_reason)?;
+        let after_recover = process_memory("after-rebuild");
+
+        // 释放干净的直接读数（不是注释）：旧设备的 SRV、图集、动画帧与显示引用全都没留。
+        assert!(
+            rebuilt.image_cache.is_empty(),
+            "重建之后 image_cache 还留着旧设备的 SRV"
+        );
+        assert!(
+            rebuilt.tiles.is_none(),
+            "重建之后 tiles 仍指向旧设备上的图集"
+        );
+        assert_eq!(rebuilt.gpu_cache_bytes, 0, "GPU 记账没有随旧设备一起归零");
+        assert!(
+            rebuilt.current_image.is_none(),
+            "当前显示引用没有解除，下一次绘制会在 draw_content 里找不存在的纹理"
+        );
+        assert_eq!(
+            rebuilt.uploaded_checker_cell_px.get(),
+            0,
+            "棋盘格宽的上传缓存没有作废：新的常量缓冲是全零，棋盘会拿 0 格宽画出来"
+        );
+        assert_eq!(
+            (rebuilt.width, rebuilt.height),
+            (CLIENT, CLIENT),
+            "重建后的渲染目标没有回到当前快照尺寸"
+        );
+        let chain_after = rebuilt
+            .swap_chain
+            .as_ref()
+            .context("重建之后必须持有新的 Swap Chain")?
+            .as_raw();
+        let device_after = rebuilt.device.as_raw();
+        assert_ne!(chain_after, chain_before, "重建没有换出新 Swap Chain");
+        assert_ne!(device_after, device_before, "重建没有换出新 Device");
+        assert!(
+            rebuilt.frame_latency_handle.is_some(),
+            "新链没有配回帧延迟等待句柄，渲染循环再也拿不到帧就绪"
+        );
+
+        // 内容补回：产品里由 UI 应答那条 Miss 把像素送回来；本探针没有消息循环，
+        // 所以直接重传同一份 `DecodedImage`——这与解码层回来的那份是同一批字节。
+        rebuilt.upload_image(Arc::clone(&image), true, &shared)?;
+        rebuilt.draw_content(&snapshot)?;
+        let rebuilt_pixels = rebuilt.target_pixels()?;
+        let after = after_recover?;
+
+        // --- 参照侧：同内容、同时序、全新建，不经过任何重建 ---
+        let reference_window = ProbeWindow::new()?;
+        let mut reference = Renderer::new(reference_window.0, &shared, Instant::now())?;
+        reference.resize_resources(1, 1, false, &shared)?;
+        reference.resize_resources(CLIENT, CLIENT, false, &shared)?;
+        reference.upload_image(Arc::clone(&image), true, &shared)?;
+        reference.selection_generation = Some(1);
+        reference.draw_content(&snapshot)?;
+        let reference_pixels = reference.target_pixels()?;
+
+        assert_eq!(
+            rebuilt_pixels.len(),
+            reference_pixels.len(),
+            "重建侧与新建侧的回读缓冲长度不同（{} vs {}），逐像素比对没有意义",
+            rebuilt_pixels.len(),
+            reference_pixels.len()
+        );
+        assert_eq!(
+            rebuilt_pixels, reference_pixels,
+            "重建后上屏的像素与同内容新建路径不逐字节相等：重建装出来的不是同一套绘制状态"
+        );
+        // 防空转：两侧都只画出一块棋盘时上面的等式也会成立，所以必须证明图片块真的上屏了。
+        let colors = rebuilt_pixels
+            .chunks_exact(4)
+            .map(|pixel| [pixel[0], pixel[1], pixel[2], pixel[3]])
+            .collect::<HashSet<_>>();
+        anyhow::ensure!(
+            colors.len() >= 12,
+            "重建后的回读只有 {} 种颜色，图片块没有上屏，逐像素等式退化成了\"两边都是空棋盘\"",
+            colors.len()
+        );
+
+        // 反向对照：在参照侧那条链仍然活着的时候，直接在同一个 HWND 上再建一套设备对象。
+        // MSDN 说一个 HWND 同时只能挂一条 flip model 链，且必须强制销毁旧链才能再建。
+        let leaked_chain_attempt =
+            build_device_objects(reference_window.0, &shared, BuildStage::DeviceLostRebuild);
+        assert!(
+            leaked_chain_attempt.is_err(),
+            "旧 Swap Chain 未释放也能在同一 HWND 上建出第二条 flip model 链（得到 {:?}）：\
+             本实现\"先释放再重建\"的顺序依据需要重议",
+            leaked_chain_attempt.map(|objects| objects.swap_chain.as_raw())
+        );
+        drop(leaked_chain_attempt);
+
+        println!(
+            "Device lost rebuild A/B: client={CLIENT}x{CLIENT} source={SOURCE_W}x{SOURCE_H} \
+             pixels_compared={} equal_against_fresh_renderer=true \
+             working_set={} -> {} (delta {:+}) private={} -> {} (delta {:+}) \
+             seam_fired={} present={}",
+            rebuilt_pixels.len() / 4,
+            before.0,
+            after.0,
+            after.0 as isize - before.0 as isize,
+            before.1,
+            after.1,
+            after.1 as isize - before.1 as isize,
+            rebuilt.present_seam_fired,
+            device_lost::hex(present),
+        );
+        std::fs::remove_dir_all(&dir.0)?;
         Ok(())
     }
 }

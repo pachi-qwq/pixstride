@@ -184,6 +184,15 @@ pub(super) struct GpuFrames {
     pub(super) peak: u64,
 }
 impl GpuFrames {
+    /// 设备丢失重建时丢掉绑在旧 device 上的一切：活跃槽的纹理与 SRV、还在等 Query 的退役槽
+    /// （含 `ID3D11Query`）。**保留** `peak`——峰值是这次运行的历史读数，换一台设备不该把它抹平。
+    ///
+    /// 丢掉之后 `view()` 返回 `None`、`upload()` 在空槽时重建纹理，动画下一帧自然接上；
+    /// 播放进度与 Credit 全在 Worker/Session（CPU 侧），不受影响。
+    pub(super) fn reset_device_objects(&mut self) {
+        self.active = None;
+        self.retired.clear();
+    }
     pub(super) fn bytes(&self) -> u64 {
         self.active.as_ref().map_or(0, |s| s.bytes)
             + self.retired.iter().map(|r| r.slot.bytes).sum::<u64>()

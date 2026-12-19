@@ -223,10 +223,26 @@ pub(crate) enum Counter {
     /// 那条 `continue` 会连带跳过 resize 检查、`tiles.pump`、`needs_render` 合并、动画泵与一个
     /// 预加载槽。三个计数器一起，"读数为 0"才能区分"分支没被走到"与"计数器没接上"。
     GpuProbeClaimRejectedWithWork,
+    // 设备丢失（Device Lost）通路。六条计数各自盯一条分支，故意不挪用既有指标：
+    // `Metric::DeviceCreation` / `SwapChainCreation` 记的是**冷启动**那一次的耗时分布，
+    // 把重建的耗时再塞进去会让 `bench_cold_start.ps1` 的读数变成双峰。
+    // 重建"发生了没有、试了几次、最后有没有放弃"全部由下面六条承担。
+    /// Present 被判为可重建的设备丢失/重置之后，实际发起了一次设备重建（含重试）。
+    DeviceLostRebuildAttempt,
+    /// 其中失败的那几次。`Attempt - Succeeded - Failed` 应当恒为 0 或 1（最后一次还在路上）。
+    DeviceLostRebuildFailed,
+    /// 重建成功：新 device + 新交换链已装好，画面会由既有通道补回来。
+    DeviceLostRebuildSucceeded,
+    /// 重试预算用尽，已把用户可读文案交出去并结束渲染线程。
+    DeviceLostBudgetExhausted,
+    /// Present 被判为设备挂死（DXGI 定义为应用提交坏命令的设计期缺陷），按不重建直接上报。
+    DeviceLostHungReported,
+    /// Present 失败与设备无关（契约用错或未认账的码），按不重建直接上报。
+    PresentContractFailureReported,
 }
 
 impl Counter {
-    const ALL: [Self; 33] = [
+    const ALL: [Self; 39] = [
         Self::CpuCacheHit,
         Self::CpuCacheMiss,
         Self::GpuCacheHit,
@@ -260,6 +276,12 @@ impl Counter {
         Self::GpuProbeClaimAttempt,
         Self::GpuProbeClaimRejected,
         Self::GpuProbeClaimRejectedWithWork,
+        Self::DeviceLostRebuildAttempt,
+        Self::DeviceLostRebuildFailed,
+        Self::DeviceLostRebuildSucceeded,
+        Self::DeviceLostBudgetExhausted,
+        Self::DeviceLostHungReported,
+        Self::PresentContractFailureReported,
     ];
 
     fn index(self) -> usize {
@@ -297,6 +319,12 @@ impl Counter {
             Self::GpuProbeClaimAttempt => 30,
             Self::GpuProbeClaimRejected => 31,
             Self::GpuProbeClaimRejectedWithWork => 32,
+            Self::DeviceLostRebuildAttempt => 33,
+            Self::DeviceLostRebuildFailed => 34,
+            Self::DeviceLostRebuildSucceeded => 35,
+            Self::DeviceLostBudgetExhausted => 36,
+            Self::DeviceLostHungReported => 37,
+            Self::PresentContractFailureReported => 38,
         }
     }
 
@@ -337,6 +365,12 @@ impl Counter {
             Self::GpuProbeClaimRejectedWithWork => {
                 "GPU 探测代际认领被拒且本帧仍需渲染（被连带跳过的帧工作）"
             }
+            Self::DeviceLostRebuildAttempt => "设备丢失后发起的设备重建尝试",
+            Self::DeviceLostRebuildFailed => "设备丢失后单次重建失败",
+            Self::DeviceLostRebuildSucceeded => "设备丢失后重建成功并恢复出帧",
+            Self::DeviceLostBudgetExhausted => "设备丢失重建预算用尽并上报用户",
+            Self::DeviceLostHungReported => "Present 判为设备挂死并按不重建上报",
+            Self::PresentContractFailureReported => "Present 判为契约错误并按不重建上报",
         }
     }
 }

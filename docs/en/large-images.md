@@ -1,6 +1,6 @@
 [English](large-images.md) | [简体中文](../zh-CN/large-images.md)
 
-<!-- doc-id: large-images; revision: 4; status: active -->
+<!-- doc-id: large-images; revision: 5; status: active -->
 
 # Large images
 
@@ -161,7 +161,8 @@ value that has not moved in years. A cleanup failure is logged and never blocks 
 
 ## Known gaps
 
-- Device Lost has no rebuild path for the tile pyramid.
+- After a device loss the tile pyramid is rebuilt: the last build request is kept and re-issued on
+  the new device. Not exercised against a real adapter removal or driver reset.
 - First full cache construction is slow (10 to 15 s for a 48000x32000 PNG).
 - Viewport tail latency is not attributed.
 - Long-duration stability is untested.

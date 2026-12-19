@@ -1,6 +1,6 @@
 [English](verification.md) | [简体中文](../zh-CN/verification.md)
 
-<!-- doc-id: verification; revision: 1; status: active -->
+<!-- doc-id: verification; revision: 2; status: active -->
 
 # Verification
 
@@ -116,7 +116,15 @@ The full gate script (`verify_pr.ps1`) runs locally. It needs a Windows machine 
 
 These areas have no automated or manual verification at this time:
 
-- Device Lost recovery.
+- Device Lost recovery against a real adapter removal or driver reset. The rebuild path itself is
+  covered: nine default tests (`renderer::device_lost::tests::*` and
+  `renderer::d3d11::tests::present_failure_mapping_hands_rebuild_to_the_loop_and_reports_the_rest`)
+  pin the code classification, the bounded retry budget and the give-up wording, and the ignored
+  probe `renderer::d3d11::tests::release_device_lost_rebuild_gpu_readback` asserts that after an
+  injected `DXGI_ERROR_DEVICE_REMOVED` the rebuilt renderer returns a frame **byte-identical** to a
+  freshly created renderer on the same content. What no test can show here is the driver actually
+  going away: the seam replaces the `Present` return code, and the debug layer's
+  `D3D11RemoveDevice` is unavailable on this machine (`d3d11SDKLayers.dll` is not installed).
 - Cold-start vs warm-start latency comparison.
 - Input-to-photon latency.
 - PresentMon capture and WPA analysis.

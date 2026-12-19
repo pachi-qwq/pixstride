@@ -94,13 +94,14 @@ fn release_frame_admission_survives_stale_selection() -> Result<()> {
     r.resize_resources(128, 96, false, &shared)?;
     // 显式拿走一次真实帧就绪通知；模拟该通知对应的候选在提交前过期。
     // SAFETY: Renderer 保活 DXGI 句柄；测试等待期限不改变正式无限等待策略。
-    assert_eq!(
-        unsafe { WaitForSingleObject(r.frame_latency_handle, 5000) },
-        WAIT_OBJECT_0
-    );
+    // 句柄随交换链一起变成 `Option`（设备丢失重建要先释放旧链），这里取出来就是同一条链的句柄。
+    let latency = r
+        .frame_latency_handle
+        .expect("测试前提：正式出帧路径必须持有帧延迟句柄");
+    assert_eq!(unsafe { WaitForSingleObject(latency, 5000) }, WAIT_OBJECT_0);
     // SAFETY: 同一存活句柄立即再次探测；未 Present，验证通知确已被消费而非始终置位。
     assert_eq!(
-        unsafe { WaitForSingleObject(r.frame_latency_handle, 0) },
+        unsafe { WaitForSingleObject(latency, 0) },
         windows::Win32::Foundation::WAIT_TIMEOUT
     );
     r.frame_available = true;
@@ -110,7 +111,7 @@ fn release_frame_admission_survives_stale_selection() -> Result<()> {
     // 无后续通知的确定性替身：新选择不能依赖另一次 DXGI 事件才能提交。
     // SAFETY: 此事件只由本测试使用，直到恢复 Renderer 句柄后才关闭。
     let unsignaled = unsafe { CreateEventW(None, false, false, None) }?;
-    let real = std::mem::replace(&mut r.frame_latency_handle, unsignaled);
+    let real = r.frame_latency_handle.replace(unsignaled);
     let result = (|| -> Result<()> {
         assert_eq!(r.wait_for_work(&shared, true)?, WaitResult::Work);
         let _ = shared.take_pending();
@@ -680,12 +681,23 @@ fn release_fullscreen_gpu_pixels() -> Result<()> {
     r.selection_generation = Some(1);
     shared.activate_view(1, (2, 2), ViewOrientation::IDENTITY);
     let device = r.device.as_raw();
-    let chain = r.swap_chain.as_raw();
+    // 交换链字段随设备丢失重建变成 `Option`；下面比的是"同一条链的指针没变"，
+    // 取出引用与原断言逐字等价，没有放宽任何判据。
+    let chain = r
+        .swap_chain
+        .as_ref()
+        .expect("测试前提：正式出帧路径必须持有 Swap Chain")
+        .as_raw();
     let srv = r.image_cache[&image.source].0.as_raw();
     fn is_exclusive(r: &Renderer) -> Result<bool> {
         let mut exclusive = windows::core::BOOL::default();
         // SAFETY: Swap Chain 仍由本线程独占，BOOL 输出在本次同步查询期间可写；无需输出显示器接口。
-        unsafe { r.swap_chain.GetFullscreenState(Some(&mut exclusive), None) }?;
+        unsafe {
+            r.swap_chain
+                .as_ref()
+                .context("测试前提：正式出帧路径必须持有 Swap Chain")?
+                .GetFullscreenState(Some(&mut exclusive), None)
+        }?;
         Ok(exclusive.as_bool())
     }
     assert!(!is_exclusive(&r)?);
@@ -749,7 +761,13 @@ fn release_fullscreen_gpu_pixels() -> Result<()> {
             checked += u64::from(size.0) * u64::from(size.1);
             r.draw(&s, &shared)?;
             assert_eq!(r.device.as_raw(), device);
-            assert_eq!(r.swap_chain.as_raw(), chain);
+            assert_eq!(
+                r.swap_chain
+                    .as_ref()
+                    .expect("测试前提：正式出帧路径必须持有 Swap Chain")
+                    .as_raw(),
+                chain
+            );
             assert!(!is_exclusive(&r)?);
             assert_eq!(r.image_cache[&image.source].0.as_raw(), srv);
             assert_eq!(r.gpu_cache_bytes, 16);

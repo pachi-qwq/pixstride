@@ -5,7 +5,7 @@
       "id": "readme",
       "en": "README.md",
       "zh-CN": "README.zh-CN.md",
-      "revision": 26,
+      "revision": 27,
       "shared_literals": [
         "MIT OR Apache-2.0",
         "0.2.0",
@@ -45,7 +45,7 @@
       "id": "overview",
       "en": "docs/en/overview.md",
       "zh-CN": "docs/zh-CN/overview.md",
-      "revision": 5,
+      "revision": 6,
       "shared_literals": [
         "MIT OR Apache-2.0",
         "0.2.0",
@@ -108,7 +108,7 @@
       "id": "large-images",
       "en": "docs/en/large-images.md",
       "zh-CN": "docs/zh-CN/large-images.md",
-      "revision": 4,
+      "revision": 5,
       "shared_literals": [
         "PXSTILE1",
         "1024",
@@ -159,7 +159,7 @@
       "id": "verification",
       "en": "docs/en/verification.md",
       "zh-CN": "docs/zh-CN/verification.md",
-      "revision": 1,
+      "revision": 2,
       "shared_literals": [
         "492",
         "23",

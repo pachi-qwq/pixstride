@@ -1,6 +1,6 @@
 [English](../en/large-images.md) | [简体中文](large-images.md)
 
-<!-- doc-id: large-images; revision: 4; status: active -->
+<!-- doc-id: large-images; revision: 5; status: active -->
 
 # 大图
 
@@ -136,7 +136,8 @@ false，所以只有 `BusType` 说得出它是外接的。
 
 ## 已知缺口
 
-- 设备丢失（Device Lost）后瓦片金字塔没有重建通路。
+- 设备丢失（Device Lost）之后瓦片金字塔会重建：最近一次构建请求被留档，在新设备上原样重发。
+  未对真实拔卡或驱动重置验证过。
 - 首次完整建缓存慢（48000x32000 PNG 需 10 到 15 s）。
 - 视口尾部延迟没有归因。
 - 长时间稳定性未测。

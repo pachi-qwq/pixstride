@@ -1,6 +1,6 @@
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-<!-- doc-id: readme; revision: 26; status: active -->
+<!-- doc-id: readme; revision: 27; status: active -->
 
 # Pixstride
 
@@ -20,6 +20,9 @@ DXGI Flip Model swap chain. No Electron, no web view, no cross-platform layer.
 - Static WebP, ICO, and TIFF through the bounded WIC path. AVIF, HEIC and HEIF also decode
   through WIC, using the image codec installed on the system.
 - EXIF orientation correction for tiled images.
+- Recovery from a lost device: when `Present` reports the adapter was removed or reset, the render
+  thread releases its D3D11 objects, rebuilds device and swap chain on the same window, and brings
+  back the current picture and, for a large image, re-issues the tile build.
 - Cursor-anchored wheel zoom, left-drag pan, Fit and 100% view modes.
 - Borderless fullscreen (F11 and Esc).
 - Two-page comic reading with edge turns.
@@ -28,7 +31,8 @@ DXGI Flip Model swap chain. No Electron, no web view, no cross-platform layer.
 
 ## What it does not do yet
 
-- Device Lost has no rebuild path.
+- Device Lost recovery has not been exercised against a real adapter removal or a driver reset
+  (TDR); it is verified through an injected failure with GPU readback.
 - Some PNG, JPEG, and TIFF encodings and ICC or HDR profiles are unsupported.
 - Cold-start latency, input-to-photon latency, and long-duration stability are unmeasured.
 
