@@ -188,7 +188,7 @@ fn new_format_extensions_are_browsable() {
     for extension in ["jpg", "jpeg", "png", "bmp", "gif"] {
         assert!(is_supported_path(&PathBuf::from(format!("a.{extension}"))));
     }
-    for extension in ["txt", "exe", "cr2.exe", "pdf"] {
+    for extension in ["txt", "exe", "cr2.exe", "pdf", "psd"] {
         assert!(
             !is_supported_path(&PathBuf::from(format!("a.{extension}"))),
             "{extension} 不应进入图片目录"
@@ -1417,6 +1417,54 @@ fn svg_rejects_external_content_and_excess_complexity() -> Result<()> {
         fs::write(&path, excess)?;
         assert!(decode(&path).is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn svg_declaration_passes_and_renamed_raster_falls_back() -> Result<()> {
+    let _com = ComMta::initialize()?;
+    let scratch = Scratch::new("svg-routing")?;
+    // Inkscape 等标准导出首行带 XML 声明，必须可浏览。
+    let declared = scratch.path("declared.svg");
+    fs::write(
+        &declared,
+        br##"<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="3" height="2" viewBox="0 0 6 4">
+  <rect width="2" height="4" fill="#c86432"/>
+</svg>"##,
+    )?;
+    let image = decode(&declared)?;
+    assert_eq!((image.width, image.height), (3, 2));
+    // 声明之外的处理指令仍旧拒绝。
+    let stylesheet = scratch.path("stylesheet.svg");
+    fs::write(
+        stylesheet,
+        "<?xml-stylesheet href='a.css'?><svg width='1' height='1'/>",
+    )?;
+    assert!(
+        decode(&scratch.path("stylesheet.svg")).is_err(),
+        "外部样式 PI 应继续被拒"
+    );
+    // 改名 .svg 的 PNG 与 AVIF 走 WIC 内容嗅探，与 QOI/TGA 回落行为一致。
+    let png_disguise = scratch.path("raster.svg");
+    {
+        let output = fs::File::create(&png_disguise)?;
+        let mut writer = png::Encoder::new(output, 1, 1).write_header()?;
+        writer.write_image_data(&[128])?;
+        writer.finish()?;
+    }
+    let image = decode(&png_disguise)?;
+    assert_eq!((image.width, image.height), (1, 1));
+    let avif_disguise = scratch.path("codec.svg");
+    fs::copy(AVIF_FIXTURE, &avif_disguise)?;
+    match decode(&avif_disguise) {
+        Ok(image) => assert_eq!((image.width, image.height), (64, 48)),
+        Err(error) if unavailable_codec(&error) => println!("AVIF 组件不可用，跳过该样本"),
+        Err(error) => return Err(error),
+    }
+    // 以 '<' 开头的伪 SVG（XML 本身无效）仍是硬错误，不许悄悄交给别的解码器。
+    fs::write(scratch.path("broken.svg"), "<svg <<<")?;
+    assert!(decode(&scratch.path("broken.svg")).is_err());
     Ok(())
 }
 

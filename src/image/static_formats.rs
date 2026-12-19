@@ -40,6 +40,10 @@ pub(super) fn decode(
         return tga::decode(reader, identity, budget, is_current, allocate);
     }
     if is_svg {
+        // 改名为 .svg 的栅格图片仍交给 WIC 按内容识别。
+        if !starts_like_markup(reader.fill_buf()?) {
+            return Ok(None);
+        }
         return svg::decode(reader, identity, budget, is_current, allocate).map(Some);
     }
     if is_jxl {
@@ -73,6 +77,21 @@ pub(super) fn decode(
         },
     )
     .map(Some)
+}
+
+/// 预检窗口内是否出现首个标记。跳过 UTF-8 BOM 与空白后必须见到 `<`，
+/// 否则判定为二进制或纯文本内容，不当作 SVG 文档处理。
+fn starts_like_markup(prefix: &[u8]) -> bool {
+    let mut rest = prefix
+        .strip_prefix([0xEF, 0xBB, 0xBF].as_slice())
+        .unwrap_or(prefix);
+    loop {
+        match rest.first() {
+            Some(b'<') => return true,
+            Some(byte) if byte.is_ascii_whitespace() => rest = &rest[1..],
+            _ => return false,
+        }
+    }
 }
 
 fn decode_pixels(

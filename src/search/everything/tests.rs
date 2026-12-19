@@ -122,11 +122,20 @@ fn list_rejects_invalid_offsets_counts_strings_and_truncation() {
         "disk.rar",
         "data.7z",
         "vector.svgz",
+        "layer.psd",
     ] {
         assert!(
             matches!(parse_list(&list(name)), Some(EverythingEvent::Results{hits,..}) if hits.is_empty()),
             "{name} 不应进入结果"
         );
+    }
+    // svg/tga/qoi 纳入浏览集合后同样是返回过滤的非空名单成员。
+    for name in ["vector.SVG", "frame.TGA", "pixel.QOI"] {
+        let Some(EverythingEvent::Results { hits, .. }) = parse_list(&list(name)) else {
+            panic!("{name} 应答解析失败");
+        };
+        let listed: Vec<String> = hits.iter().map(|hit| hit.file_name.clone()).collect();
+        assert_eq!(listed, [name], "{name} 应作为非空结果列出");
     }
     for name in [
         "pic.AVIF",
