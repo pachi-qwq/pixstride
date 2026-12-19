@@ -924,13 +924,14 @@ impl Renderer {
                 }
                 let mut work = shared.take_pending();
                 #[cfg(test)]
-                if work.image.is_some() && work.gpu_probe.is_some() {
-                    if let Some((entered, release)) = self.batch_gate.take() {
-                        let _ = entered.send(());
-                        release
-                            .recv_timeout(std::time::Duration::from_secs(5))
-                            .context("渲染批次测试门控未放行")?;
-                    }
+                if work.image.is_some()
+                    && work.gpu_probe.is_some()
+                    && let Some((entered, release)) = self.batch_gate.take()
+                {
+                    let _ = entered.send(());
+                    release
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .context("渲染批次测试门控未放行")?;
                 }
                 if work.shutdown {
                     break;
@@ -962,24 +963,24 @@ impl Renderer {
                     }
                     needs_render = true;
                 }
-                if let Some(request) = work.large_request {
-                    if shared.is_image_generation_current(request.generation) {
-                        // 记下这份请求：`Tiles` 的图集、着色器与实例缓冲全绑在 device 上，
-                        // 设备丢失时必须随旧设备一起释放，重建之后就靠它把瓦片路径原样接回。
-                        self.large_request = Some(LargeRequestRecord::from_request(&request));
-                        if self.tiles.is_none() {
-                            self.tiles = Some(super::tiles::Tiles::new(&self.device, shared)?);
-                        }
-                        if let Some(tiles) = &self.tiles {
-                            let generation = request.generation;
-                            if let Err(error) = tiles.request(request) {
-                                shared.publish_gpu_probe_reply(GpuProbeReply::LargeError {
-                                    generation,
-                                    message: format!("{error:#}"),
-                                    // 请求入队失败（Worker 已停/已失败），不是超限拒绝构建。
-                                    over_budget: None,
-                                });
-                            }
+                if let Some(request) = work.large_request
+                    && shared.is_image_generation_current(request.generation)
+                {
+                    // 记下这份请求：`Tiles` 的图集、着色器与实例缓冲全绑在 device 上，
+                    // 设备丢失时必须随旧设备一起释放，重建之后就靠它把瓦片路径原样接回。
+                    self.large_request = Some(LargeRequestRecord::from_request(&request));
+                    if self.tiles.is_none() {
+                        self.tiles = Some(super::tiles::Tiles::new(&self.device, shared)?);
+                    }
+                    if let Some(tiles) = &self.tiles {
+                        let generation = request.generation;
+                        if let Err(error) = tiles.request(request) {
+                            shared.publish_gpu_probe_reply(GpuProbeReply::LargeError {
+                                generation,
+                                message: format!("{error:#}"),
+                                // 请求入队失败（Worker 已停/已失败），不是超限拒绝构建。
+                                over_budget: None,
+                            });
                         }
                     }
                 }
@@ -1054,65 +1055,65 @@ impl Renderer {
                 }
                 snapshot = work.snapshot;
                 let mut probe_hit = false;
-                if let Some(selection) = work.gpu_probe {
-                    if shared.is_image_generation_current(selection.generation) {
-                        if let Some((_, _, width, height, _)) =
-                            self.image_cache.get(&selection.identity)
-                        {
-                            let dimensions = (*width, *height);
-                            // 认领失败 → `continue`，本帧尾部的 resize 检查、`tiles.pump`、companion
-                            // 上传、`needs_render` 合并、动画泵与一个预加载槽一起被跳过。台账
-                            // P1-LIVENESS 要的取证计数由 `claim_probe_generation` 负责，判据写在
-                            // `ProbeFrameWork::skips_render_work`，与本批次尾部代码逐条对应。
-                            let claim_frame = ProbeFrameWork {
-                                viewport: (snapshot.width, snapshot.height),
-                                surface: (self.width, self.height),
-                                needs_render,
-                                redraw: work.redraw,
-                                companion: work.companion.is_some(),
-                                tiles: self.tiles.is_some(),
-                                playback: self.playback.is_some(),
-                                queued_preloads: self.pending_preloads.len(),
-                            };
-                            if !claim_probe_generation(shared, selection.generation, claim_frame) {
-                                continue;
-                            }
-                            if let Some(tiles) = self.tiles.as_mut() {
-                                tiles.clear(shared);
-                            }
-                            self.current_image = Some(selection.identity.clone());
-                            self.current_companion = None;
-                            self.current_dimensions = dimensions;
-                            self.touch_gpu(&selection.identity);
-                            shared.increment(crate::diagnostics::Counter::GpuCacheHit);
-                            shared.increment(crate::diagnostics::Counter::GpuCurrentHit);
-                            self.pending_selection_present =
-                                Some((selection.requested_at, true, false));
-                            let delay = selection.requested_at.elapsed();
-                            shared.record(Metric::RequestToRender, delay);
-                            shared.record(Metric::ImageRequestToRender, delay);
-                            self.selection_generation = Some(selection.generation);
-                            // GPU 命中复用的是同一份已烘焙像素，base 与解码路径同为恒等。
-                            if let Some(view) = shared.activate_view(
-                                selection.generation,
-                                dimensions,
-                                ViewOrientation::IDENTITY,
-                            ) {
-                                snapshot = view;
-                            }
-                            self.selection_started = selection.requested_at;
-                            self.poster_presented_at = None;
-                            snapshot.requested_at = selection.requested_at;
-                            snapshot.request_origin = RequestOrigin::ImageReady;
-                            shared.publish_gpu_probe_reply(GpuProbeReply::Hit {
-                                generation: selection.generation,
-                                path: selection.path,
-                            });
-                            probe_hit = true;
-                        } else {
-                            crate::diagnostics::cold_start_mark("probe_miss_render");
-                            shared.publish_gpu_probe_reply(GpuProbeReply::Miss(selection));
+                if let Some(selection) = work.gpu_probe
+                    && shared.is_image_generation_current(selection.generation)
+                {
+                    if let Some((_, _, width, height, _)) =
+                        self.image_cache.get(&selection.identity)
+                    {
+                        let dimensions = (*width, *height);
+                        // 认领失败 → `continue`，本帧尾部的 resize 检查、`tiles.pump`、companion
+                        // 上传、`needs_render` 合并、动画泵与一个预加载槽一起被跳过。台账
+                        // P1-LIVENESS 要的取证计数由 `claim_probe_generation` 负责，判据写在
+                        // `ProbeFrameWork::skips_render_work`，与本批次尾部代码逐条对应。
+                        let claim_frame = ProbeFrameWork {
+                            viewport: (snapshot.width, snapshot.height),
+                            surface: (self.width, self.height),
+                            needs_render,
+                            redraw: work.redraw,
+                            companion: work.companion.is_some(),
+                            tiles: self.tiles.is_some(),
+                            playback: self.playback.is_some(),
+                            queued_preloads: self.pending_preloads.len(),
+                        };
+                        if !claim_probe_generation(shared, selection.generation, claim_frame) {
+                            continue;
                         }
+                        if let Some(tiles) = self.tiles.as_mut() {
+                            tiles.clear(shared);
+                        }
+                        self.current_image = Some(selection.identity.clone());
+                        self.current_companion = None;
+                        self.current_dimensions = dimensions;
+                        self.touch_gpu(&selection.identity);
+                        shared.increment(crate::diagnostics::Counter::GpuCacheHit);
+                        shared.increment(crate::diagnostics::Counter::GpuCurrentHit);
+                        self.pending_selection_present =
+                            Some((selection.requested_at, true, false));
+                        let delay = selection.requested_at.elapsed();
+                        shared.record(Metric::RequestToRender, delay);
+                        shared.record(Metric::ImageRequestToRender, delay);
+                        self.selection_generation = Some(selection.generation);
+                        // GPU 命中复用的是同一份已烘焙像素，base 与解码路径同为恒等。
+                        if let Some(view) = shared.activate_view(
+                            selection.generation,
+                            dimensions,
+                            ViewOrientation::IDENTITY,
+                        ) {
+                            snapshot = view;
+                        }
+                        self.selection_started = selection.requested_at;
+                        self.poster_presented_at = None;
+                        snapshot.requested_at = selection.requested_at;
+                        snapshot.request_origin = RequestOrigin::ImageReady;
+                        shared.publish_gpu_probe_reply(GpuProbeReply::Hit {
+                            generation: selection.generation,
+                            path: selection.path,
+                        });
+                        probe_hit = true;
+                    } else {
+                        crate::diagnostics::cold_start_mark("probe_miss_render");
+                        shared.publish_gpu_probe_reply(GpuProbeReply::Miss(selection));
                     }
                 }
 
@@ -1154,17 +1155,18 @@ impl Renderer {
             }
 
             // 视口切换后没写完的瓦片按帧限流继续上传；借帧就绪唤醒推进，排队瓦片不会饿死。
-            if let Some(tiles) = self.tiles.as_mut() {
-                if tiles.pending_uploads() > 0 && tiles.flush_pending(&self.context, shared)? > 0 {
-                    needs_render = true;
-                }
+            if let Some(tiles) = self.tiles.as_mut()
+                && tiles.pending_uploads() > 0
+                && tiles.flush_pending(&self.context, shared)? > 0
+            {
+                needs_render = true;
             }
 
             if wait_result == WaitResult::Animation || wait_result == WaitResult::Deadline {
-                if wait_result == WaitResult::Deadline {
-                    if let Some(timer) = self.playback.as_mut().and_then(|p| p.timer.as_mut()) {
-                        timer.fired();
-                    }
+                if wait_result == WaitResult::Deadline
+                    && let Some(timer) = self.playback.as_mut().and_then(|p| p.timer.as_mut())
+                {
+                    timer.fired();
                 }
                 needs_render |= self.pump_animation(shared, &snapshot)?;
                 continue;
@@ -1247,11 +1249,11 @@ impl Renderer {
                 targets.push(WaitResult::Animation);
             }
             let deadline = player.deadline();
-            if let Some(timer) = &mut player.timer {
-                if let Some(timer) = timer.set(self.render_thread_started, deadline)? {
-                    handles.push(timer);
-                    targets.push(WaitResult::Deadline);
-                }
+            if let Some(timer) = &mut player.timer
+                && let Some(timer) = timer.set(self.render_thread_started, deadline)?
+            {
+                handles.push(timer);
+                targets.push(WaitResult::Deadline);
             }
         }
         let acquired = needs_render && self.render_target.is_some() && self.frame_available;
@@ -2726,7 +2728,11 @@ mod tests {
                 for y in 0..17usize {
                     for x in 0..1025usize {
                         let ox = x + base;
-                        let alpha = if (ox + y) % 3 == 0 { 128u32 } else { 255 };
+                        let alpha = if (ox + y).is_multiple_of(3) {
+                            128u32
+                        } else {
+                            255
+                        };
                         let src = [(ox % 256) as u32, y as u32, ((ox + y) % 256) as u32];
                         // SAFETY: x/y 严格小于已映射尺寸，RowPitch 由 D3D11 返回，读取 4 字节不会越过当前行。
                         let actual = unsafe {
@@ -3617,7 +3623,11 @@ mod tests {
                     // 顺时针 90° 的定义式，不调用被测换算函数。
                     let col = y;
                     let row = SOURCE_H - 1 - x;
-                    let alpha = if (col + row) % 3 == 0 { 128u32 } else { 255 };
+                    let alpha = if (col + row).is_multiple_of(3) {
+                        128u32
+                    } else {
+                        255
+                    };
                     let src = [(col % 256) as u32, row as u32, ((col + row) % 256) as u32];
                     // SAFETY: x/y 严格小于已映射尺寸，RowPitch 由 D3D11 返回，读取 4 字节不会越过当前行。
                     let actual = unsafe {

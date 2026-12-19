@@ -68,7 +68,7 @@ impl DialogTemplate {
         let words = &mut self.0;
         words[8] += 1;
         // DIALOGEX 每个控件记录的起始位置须按 DWORD 对齐。
-        if words.len() % 2 != 0 {
+        if !words.len().is_multiple_of(2) {
             words.push(0);
         }
         let style = style | WS_CHILD.0 | WS_VISIBLE.0;

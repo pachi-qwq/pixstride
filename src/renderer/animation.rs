@@ -137,23 +137,23 @@ impl Player {
             .and_then(|s| s.clock.deadline())
     }
     pub(super) fn presented(&mut self, epoch: Instant, shared: &Shared) {
-        if let Some(s) = &mut self.session {
-            if let Some((delay, final_frame, _ordinal)) = s.awaiting.take() {
-                s.clock.presented(epoch.elapsed(), delay, final_frame);
-                if !s.first_present {
-                    shared.record(Metric::AnimationFirstPresent, s.selected_at.elapsed());
-                    if let Some(at) = s.first_output_at {
-                        shared.record(Metric::AnimationOutputToPresent, at.elapsed());
-                    }
-                    s.first_present = true;
+        if let Some(s) = &mut self.session
+            && let Some((delay, final_frame, _ordinal)) = s.awaiting.take()
+        {
+            s.clock.presented(epoch.elapsed(), delay, final_frame);
+            if !s.first_present {
+                shared.record(Metric::AnimationFirstPresent, s.selected_at.elapsed());
+                if let Some(at) = s.first_output_at {
+                    shared.record(Metric::AnimationOutputToPresent, at.elapsed());
                 }
-                shared.increment(crate::diagnostics::Counter::AnimationPresented);
-                if s.paused {
-                    shared.increment(crate::diagnostics::Counter::AnimationPaused);
-                }
-                if final_frame {
-                    self.worker.cancel();
-                }
+                s.first_present = true;
+            }
+            shared.increment(crate::diagnostics::Counter::AnimationPresented);
+            if s.paused {
+                shared.increment(crate::diagnostics::Counter::AnimationPaused);
+            }
+            if final_frame {
+                self.worker.cancel();
             }
         }
     }
@@ -385,69 +385,67 @@ impl Renderer {
         if eligible
             && self.presented_generation == self.selection_generation
             && player.session.is_none()
-        {
-            if let Some((source, poster)) = self.current_image.as_ref().and_then(|key| {
+            && let Some((source, poster)) = self.current_image.as_ref().and_then(|key| {
                 self.animation_posters
                     .get(key)
                     .filter(|p| p.frames > 1)
                     .map(|p| (key.clone(), *p))
-            }) {
-                if player.attempted.as_ref() != Some(&(generation, source.clone())) {
-                    player.attempted = Some((generation, source.clone()));
-                    if player.timer.is_none() {
-                        match Timer::new() {
-                            Ok(timer) => player.timer = Some(timer),
-                            Err(error) => {
-                                self.animation_error(
-                                    player,
-                                    shared,
-                                    generation,
-                                    &format!("创建动画计时器失败：{error:#}"),
-                                );
-                                return Ok(false);
-                            }
-                        }
+            })
+            && player.attempted.as_ref() != Some(&(generation, source.clone()))
+        {
+            player.attempted = Some((generation, source.clone()));
+            if player.timer.is_none() {
+                match Timer::new() {
+                    Ok(timer) => player.timer = Some(timer),
+                    Err(error) => {
+                        self.animation_error(
+                            player,
+                            shared,
+                            generation,
+                            &format!("创建动画计时器失败：{error:#}"),
+                        );
+                        return Ok(false);
                     }
-                    let started = player.worker.start(Request {
-                        path: source.path.clone(),
-                        selection_generation: generation,
-                        passes: None,
-                        background: RestoreBackground::Transparent,
+                }
+            }
+            let started = player.worker.start(Request {
+                path: source.path.clone(),
+                selection_generation: generation,
+                passes: None,
+                background: RestoreBackground::Transparent,
+            });
+            if let Some(completion) = player.worker.completion() {
+                shared.set_animation_completion(completion);
+            }
+            match started {
+                Ok(key) => {
+                    let at = self
+                        .poster_presented_at
+                        .unwrap_or_else(Instant::now)
+                        .saturating_duration_since(self.render_thread_started);
+                    player.session = Some(Session {
+                        key,
+                        source,
+                        clock: Clock::new(at, poster.delay_cs),
+                        next: None,
+                        last_fetched: None,
+                        limit: None,
+                        paused: false,
+                        awaiting: None,
+                        selected_at: self.selection_started,
+                        first_present: false,
+                        first_output_at: None,
+                        start: 0,
+                        // Poster 就是第 0 帧，已经画在屏幕上。
+                        presented: 0,
+                        stepping: false,
+                        seeked: false,
                     });
-                    if let Some(completion) = player.worker.completion() {
-                        shared.set_animation_completion(completion);
-                    }
-                    match started {
-                        Ok(key) => {
-                            let at = self
-                                .poster_presented_at
-                                .unwrap_or_else(Instant::now)
-                                .saturating_duration_since(self.render_thread_started);
-                            player.session = Some(Session {
-                                key,
-                                source,
-                                clock: Clock::new(at, poster.delay_cs),
-                                next: None,
-                                last_fetched: None,
-                                limit: None,
-                                paused: false,
-                                awaiting: None,
-                                selected_at: self.selection_started,
-                                first_present: false,
-                                first_output_at: None,
-                                start: 0,
-                                // Poster 就是第 0 帧，已经画在屏幕上。
-                                presented: 0,
-                                stepping: false,
-                                seeked: false,
-                            });
-                            shared.animation_available(generation, true);
-                            shared.increment(crate::diagnostics::Counter::AnimationStarted);
-                        }
-                        Err(error) => {
-                            self.animation_error(player, shared, generation, &format!("{error:#}"))
-                        }
-                    }
+                    shared.animation_available(generation, true);
+                    shared.increment(crate::diagnostics::Counter::AnimationStarted);
+                }
+                Err(error) => {
+                    self.animation_error(player, shared, generation, &format!("{error:#}"))
                 }
             }
         }

@@ -754,10 +754,11 @@ impl Metrics {
     }
     pub(crate) fn set_target_generation(&mut self, generation: u64) {
         self.target_generation = generation;
-        if let Some(release) = self.last_navigation_release.as_mut() {
-            if release.generation != generation && release.status == "awaiting-present" {
-                release.status = "superseded-by-new-selection";
-            }
+        if let Some(release) = self.last_navigation_release.as_mut()
+            && release.generation != generation
+            && release.status == "awaiting-present"
+        {
+            release.status = "superseded-by-new-selection";
         }
     }
 

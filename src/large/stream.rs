@@ -1176,7 +1176,7 @@ fn convert_row(raw: &[u8], output: &mut [u8], color: png::ColorType) -> Result<(
         _ => bail!("PNG 格式展开失败"),
     };
     ensure!(
-        raw.len() / channels == output.len() / 4 && raw.len() % channels == 0,
+        raw.len() / channels == output.len() / 4 && raw.len().is_multiple_of(channels),
         "PNG 行布局不符"
     );
     // 和预乘 BGRA 契约一致；在当前编码值域按四舍五入计算，不做 ICC/HDR 转换。
@@ -1359,7 +1359,7 @@ pub(crate) mod tests {
             (x % 256) as u8,
             ((y + page * 37) % 256) as u8,
             ((x * 3 + y) % 256) as u8,
-            if (x + y) % 3 == 0 { 128 } else { 255 },
+            if (x + y).is_multiple_of(3) { 128 } else { 255 },
         ]
     }
 

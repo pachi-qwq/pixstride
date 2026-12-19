@@ -677,12 +677,11 @@ impl<'a, W: Write> RowWriter<'a, W> {
         self.append_at += len as u64;
         slot.buf.clear();
         slot.rows = 0;
-        if slot.next_row >= last_row {
-            if let Some(slot) = self.slots[id].take() {
-                if slot.buf.capacity() > 0 {
-                    self.pool[level].push(slot.buf);
-                }
-            }
+        if slot.next_row >= last_row
+            && let Some(slot) = self.slots[id].take()
+            && slot.buf.capacity() > 0
+        {
+            self.pool[level].push(slot.buf);
         }
         Ok(())
     }
@@ -996,7 +995,7 @@ fn open_cache(directory: &Path, expected: &Stamp, expected_size: StreamSize) -> 
                 .context("缓存分段偏移溢出")?;
             ensure!(
                 len as usize >= stride
-                    && len as usize % stride == 0
+                    && (len as usize).is_multiple_of(stride)
                     && offset >= previous_end
                     && end <= plan.bytes,
                 "缓存 Tile 分段非法"
@@ -2251,7 +2250,7 @@ fn push_row(
     if level + 1 == plan.levels.len() {
         return Ok(());
     }
-    if y % 2 == 0 && y + 1 < l.height {
+    if y.is_multiple_of(2) && y + 1 < l.height {
         data.previous[level].copy_from_slice(row);
         data.has_previous[level] = true;
         return Ok(());

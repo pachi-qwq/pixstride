@@ -123,14 +123,15 @@ fn monitor_levels(monitor: windows::Win32::Graphics::Gdi::HMONITOR) -> Levels {
                 let Ok(output) = output.cast::<IDXGIOutput6>() else {
                     continue;
                 };
-                if let Ok(desc) = output.GetDesc1() {
-                    if desc.Monitor == monitor && desc.AttachedToDesktop.as_bool() {
-                        return if desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 {
-                            Levels::hdr(desc.MaxLuminance, sdr_white(&desc.DeviceName))
-                        } else {
-                            Levels::default()
-                        };
-                    }
+                if let Ok(desc) = output.GetDesc1()
+                    && desc.Monitor == monitor
+                    && desc.AttachedToDesktop.as_bool()
+                {
+                    return if desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 {
+                        Levels::hdr(desc.MaxLuminance, sdr_white(&desc.DeviceName))
+                    } else {
+                        Levels::default()
+                    };
                 }
             }
         }

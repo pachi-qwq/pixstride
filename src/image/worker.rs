@@ -298,10 +298,10 @@ impl WorkerControl {
             if let Some((started, release)) = state.test_gate.take() {
                 return Some(Work::TestGate(started, release));
             }
-            if let Some((generation, request)) = state.locate.take() {
-                if generation == state.generation {
-                    return Some(Work::Locate(generation, request));
-                }
+            if let Some((generation, request)) = state.locate.take()
+                && generation == state.generation
+            {
+                return Some(Work::Locate(generation, request));
             }
             if let Some(job) = state.current.take() {
                 state.active_current_generation = Some(job.generation);
@@ -315,10 +315,10 @@ impl WorkerControl {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 continue;
             }
-            if let Some(job) = state.scan.take() {
-                if job.generation == state.generation {
-                    return Some(Work::Scan(job));
-                }
+            if let Some(job) = state.scan.take()
+                && job.generation == state.generation
+            {
+                return Some(Work::Scan(job));
             }
             while state
                 .preloads
@@ -1313,13 +1313,13 @@ fn load_with_cache(
         if is_png(path) {
             crate::large::cache::ensure_local(path)?;
         }
-        if let Ok(size) = crate::large::stream::inspect_page(path, identity.tiff_page()) {
-            if let Err(e) = super::checked_layout(size.width, size.height, budget) {
-                if let Some(rejection) = e.downcast_ref::<BudgetRejection>() {
-                    lock_cache(cache).remember_rejection(identity, rejection.clone());
-                }
-                return Err(e);
+        if let Ok(size) = crate::large::stream::inspect_page(path, identity.tiff_page())
+            && let Err(e) = super::checked_layout(size.width, size.height, budget)
+        {
+            if let Some(rejection) = e.downcast_ref::<BudgetRejection>() {
+                lock_cache(cache).remember_rejection(identity, rejection.clone());
             }
+            return Err(e);
         }
     }
     let decode_started = Instant::now();

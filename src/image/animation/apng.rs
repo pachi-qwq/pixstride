@@ -751,20 +751,20 @@ impl Decoder {
             u64::try_from(length)? <= MAX_FRAME_BYTES,
             "APNG 单帧解码后 {length} 字节，超过单帧上限 {MAX_FRAME_BYTES} 字节"
         );
-        if descriptor.controlled {
-            if let Some(control) = self.reader.info().frame_control {
-                let declared = [
-                    control.x_offset,
-                    control.y_offset,
-                    control.width,
-                    control.height,
-                ];
-                let expected = [x, y, w, h];
-                ensure!(
-                    declared == expected,
-                    "fcTL 声明的矩形 {declared:?} 与预检的帧表 {expected:?} 不符"
-                );
-            }
+        if descriptor.controlled
+            && let Some(control) = self.reader.info().frame_control
+        {
+            let declared = [
+                control.x_offset,
+                control.y_offset,
+                control.width,
+                control.height,
+            ];
+            let expected = [x, y, w, h];
+            ensure!(
+                declared == expected,
+                "fcTL 声明的矩形 {declared:?} 与预检的帧表 {expected:?} 不符"
+            );
         }
         let mut pixels = Pixels::new(pool, length)?;
         let line = w as usize * self.samples;

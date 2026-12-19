@@ -227,10 +227,10 @@ const PBS_MARQUEE: u32 = 0x0008;
 
 fn desired_kind(want: Option<&Notice>, dismissed: Option<&DismissKey>) -> Option<Kind> {
     let notice = want?;
-    if let Some(dismissed) = dismissed {
-        if notice.dismiss_key().as_ref() == Some(dismissed) {
-            return None;
-        }
+    if let Some(dismissed) = dismissed
+        && notice.dismiss_key().as_ref() == Some(dismissed)
+    {
+        return None;
     }
     Some(notice.kind())
 }
@@ -466,7 +466,7 @@ fn group_thousands(value: u32) -> String {
     let digits = value.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index) % 3 == 0 {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
             out.push(',');
         }
         out.push(digit);
@@ -690,18 +690,16 @@ fn layout_card(
         });
         cursor += BAR_ROW + LINE_GAP;
     }
-    if !degraded {
-        if let Some(readout) = &sheet.readout {
-            placed.push(Placed {
-                id: readout.id,
-                role: Role::Readout,
-                rect: (left_pad, cursor, inner, body_row),
-                text: readout.text.clone(),
-                counts: (0, 0),
-                indeterminate: false,
-            });
-            cursor += body_row + LINE_GAP;
-        }
+    if !degraded && let Some(readout) = &sheet.readout {
+        placed.push(Placed {
+            id: readout.id,
+            role: Role::Readout,
+            rect: (left_pad, cursor, inner, body_row),
+            text: readout.text.clone(),
+            counts: (0, 0),
+            indeterminate: false,
+        });
+        cursor += body_row + LINE_GAP;
     }
 
     let mut buttons: Vec<&Button> = sheet.buttons.iter().collect();
@@ -1171,12 +1169,12 @@ fn tab_button_in_card(card: HWND, current: HWND, reverse: bool) {
     if let Some(target) = next {
         // SAFETY: target 为本卡片内下一个可聚焦按钮，与当前 UI 线程一致。
         let _ = unsafe { SetFocus(Some(target)) };
-    } else if let Ok(parent) = unsafe { GetParent(card) } {
-        if !parent.is_invalid() {
-            // 越过首尾按钮后把焦点交回主画布，避免键盘陷在浮条内出不去。
-            // SAFETY: parent 为本线程主窗口，SetFocus 只转移焦点不抢前台。
-            let _ = unsafe { SetFocus(Some(parent)) };
-        }
+    } else if let Ok(parent) = unsafe { GetParent(card) }
+        && !parent.is_invalid()
+    {
+        // 越过首尾按钮后把焦点交回主画布，避免键盘陷在浮条内出不去。
+        // SAFETY: parent 为本线程主窗口，SetFocus 只转移焦点不抢前台。
+        let _ = unsafe { SetFocus(Some(parent)) };
     }
 }
 
@@ -1252,10 +1250,10 @@ unsafe extern "system" fn button_subclass(
             let key = wparam.0 as u32;
             if key == VK_ESCAPE.0 as u32 {
                 // SAFETY: 读取卡片宿主主窗口并归还焦点。
-                if let Ok(owner) = unsafe { GetParent(card) } {
-                    if !owner.is_invalid() {
-                        let _ = unsafe { SetFocus(Some(owner)) };
-                    }
+                if let Ok(owner) = unsafe { GetParent(card) }
+                    && !owner.is_invalid()
+                {
+                    let _ = unsafe { SetFocus(Some(owner)) };
                 }
                 return LRESULT(0);
             }

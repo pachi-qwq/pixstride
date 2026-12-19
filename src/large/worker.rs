@@ -480,20 +480,19 @@ fn run(control: &Control) {
         .shared
         .upgrade()
         .and_then(|shared| shared.take_startup_cache_purge())
+        && plan.max_age.is_some()
     {
-        if plan.max_age.is_some() {
-            let started = Instant::now();
-            match cache::purge_expired(&plan.root, std::time::SystemTime::now(), plan.max_age) {
-                Ok(report) if report.removed_entries > 0 => println!(
-                    "大图缓存过期清理：删除 {} 份 / {} 字节，保留 {} 份；耗时 {:.1}s",
-                    report.removed_entries,
-                    report.removed_bytes,
-                    report.retained_entries,
-                    started.elapsed().as_secs_f64()
-                ),
-                Ok(_) => {}
-                Err(error) => eprintln!("大图缓存过期清理未完成，保留现有缓存：{error:#}"),
-            }
+        let started = Instant::now();
+        match cache::purge_expired(&plan.root, std::time::SystemTime::now(), plan.max_age) {
+            Ok(report) if report.removed_entries > 0 => println!(
+                "大图缓存过期清理：删除 {} 份 / {} 字节，保留 {} 份；耗时 {:.1}s",
+                report.removed_entries,
+                report.removed_bytes,
+                report.retained_entries,
+                started.elapsed().as_secs_f64()
+            ),
+            Ok(_) => {}
+            Err(error) => eprintln!("大图缓存过期清理未完成，保留现有缓存：{error:#}"),
         }
     }
 

@@ -410,13 +410,13 @@ unsafe extern "system" fn child_key_subclass(
 ) -> LRESULT {
     if message == WM_KEYDOWN {
         // SAFETY: 读取当前子控件所属对话框句柄。
-        if let Ok(dialog) = unsafe { GetParent(control) } {
-            if let Some(chosen) = shortcut_action_for_key(dialog, wparam.0 as u32) {
-                let _ = with_context(dialog, |ctx| ctx.chosen = Some(chosen));
-                // SAFETY: dialog 为当前线程的活动模态对话框，EndDialog 结束本模态循环。
-                let _ = unsafe { EndDialog(dialog, chosen as isize) };
-                return LRESULT(0);
-            }
+        if let Ok(dialog) = unsafe { GetParent(control) }
+            && let Some(chosen) = shortcut_action_for_key(dialog, wparam.0 as u32)
+        {
+            let _ = with_context(dialog, |ctx| ctx.chosen = Some(chosen));
+            // SAFETY: dialog 为当前线程的活动模态对话框，EndDialog 结束本模态循环。
+            let _ = unsafe { EndDialog(dialog, chosen as isize) };
+            return LRESULT(0);
         }
     } else if message == WM_NCDESTROY {
         // SAFETY: 控件销毁前卸载自身子类过程。

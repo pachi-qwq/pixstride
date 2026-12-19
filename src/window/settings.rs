@@ -1286,37 +1286,37 @@ unsafe extern "system" fn page_host_proc(
         }
         WM_COMMAND => {
             // SAFETY: GetParent 只读本子对话框父句柄，SendMessageW 在同一线程内分发。
-            if let Ok(parent) = unsafe { GetParent(page) } {
-                if !parent.is_invalid() {
-                    let _ = unsafe { SendMessageW(parent, WM_COMMAND, Some(wparam), Some(lparam)) };
-                    return 1;
-                }
+            if let Ok(parent) = unsafe { GetParent(page) }
+                && !parent.is_invalid()
+            {
+                let _ = unsafe { SendMessageW(parent, WM_COMMAND, Some(wparam), Some(lparam)) };
+                return 1;
             }
             0
         }
         WM_VSCROLL => {
             // SAFETY: 同步转发垂直滚动请求给主设置对话框处理。
-            if let Ok(parent) = unsafe { GetParent(page) } {
-                if !parent.is_invalid() {
-                    let _ = unsafe {
-                        SendMessageW(parent, WM_APP_PAGE_SCROLL, Some(wparam), Some(LPARAM(0)))
-                    };
-                    return 1;
-                }
+            if let Ok(parent) = unsafe { GetParent(page) }
+                && !parent.is_invalid()
+            {
+                let _ = unsafe {
+                    SendMessageW(parent, WM_APP_PAGE_SCROLL, Some(wparam), Some(LPARAM(0)))
+                };
+                return 1;
             }
             0
         }
         WM_MOUSEWHEEL => {
             // SAFETY: 同步转发滚轮滚动请求给主设置对话框处理。
-            if let Ok(parent) = unsafe { GetParent(page) } {
-                if !parent.is_invalid() {
-                    let handled = unsafe {
-                        SendMessageW(parent, WM_APP_PAGE_SCROLL, Some(wparam), Some(LPARAM(1)))
-                    }
-                    .0;
-                    if handled != 0 {
-                        return 1;
-                    }
+            if let Ok(parent) = unsafe { GetParent(page) }
+                && !parent.is_invalid()
+            {
+                let handled = unsafe {
+                    SendMessageW(parent, WM_APP_PAGE_SCROLL, Some(wparam), Some(LPARAM(1)))
+                }
+                .0;
+                if handled != 0 {
+                    return 1;
                 }
             }
             0
@@ -1404,14 +1404,14 @@ unsafe extern "system" fn dialog_proc(
                     // SAFETY: tab_hwnd 为本对话框创建的 SysTabControl32。
                     let selected =
                         unsafe { SendMessageW(session.tab_hwnd, TCM_GETCURSEL, None, None) }.0;
-                    if let Some(next) = Tab::from_index(selected) {
-                        if next != session.tab {
-                            session.tab = next;
-                            session.page_scroll_y = 0;
-                            apply_tab(dialog, session);
-                            if next == Tab::Defaults && !session.probing {
-                                start_probe(dialog, session);
-                            }
+                    if let Some(next) = Tab::from_index(selected)
+                        && next != session.tab
+                    {
+                        session.tab = next;
+                        session.page_scroll_y = 0;
+                        apply_tab(dialog, session);
+                        if next == Tab::Defaults && !session.probing {
+                            start_probe(dialog, session);
                         }
                     }
                 });
@@ -3239,10 +3239,10 @@ fn handle_command(
         }
         (CHK_CACHE_ASK, BN_CLICKED) => (true, toggle_ask_before_large_cache(session)),
         (BTN_CONFIG_OPEN_FOLDER, BN_CLICKED) => {
-            if let Some(path) = session.config_path.as_deref() {
-                if let Some(dir) = Path::new(path).parent() {
-                    return (true, DeferredAction::OpenShell(dir.display().to_string()));
-                }
+            if let Some(path) = session.config_path.as_deref()
+                && let Some(dir) = Path::new(path).parent()
+            {
+                return (true, DeferredAction::OpenShell(dir.display().to_string()));
             }
             (true, DeferredAction::None)
         }

@@ -640,10 +640,10 @@ pub(crate) fn decode_wic_reserved(
     if !is_supported_path(path) {
         bail!("不支持的图片扩展名：{}", path.display());
     }
-    if identity.content == ImageContent::Static {
-        if let Some(decoded) = static_formats::decode(identity, budget, &is_current, allocate)? {
-            return Ok(decoded);
-        }
+    if identity.content == ImageContent::Static
+        && let Some(decoded) = static_formats::decode(identity, budget, &is_current, allocate)?
+    {
+        return Ok(decoded);
     }
     let identity = identity.clone();
     // 24-bit 无压缩 BMP 走零 COM 快速路径；PNG 实测 WIC 更快，其余格式统一由 WIC 解码。
@@ -652,12 +652,10 @@ pub(crate) fn decode_wic_reserved(
             .path
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("bmp"))
-    {
-        if let Some(decoded) =
+        && let Some(decoded) =
             try_decode_bmp_fast(&identity, budget, &record, &is_current, allocate)?
-        {
-            return Ok(decoded);
-        }
+    {
+        return Ok(decoded);
     }
     // WebP 走纯 Rust 内置解码，不经过 WIC：windows-latest 没有微软商店 WebP Image Extension，
     // WIC 对 WebP 报 HRESULT 0x88982F8B，会让静态与动图 WebP 在 CI 上红掉。这里把**真** WebP
@@ -1081,12 +1079,12 @@ fn parse_jpeg_exif_orientation_bytes(data: &[u8]) -> u16 {
             for idx in 0..entries.min(256) {
                 let entry = ifd + 2 + idx * 12;
                 if rd16(entry) == Some(274) {
-                    if rd16(entry + 2) == Some(3) && rd32(entry + 4) == Some(1) {
-                        if let Some(value) = rd16(entry + 8) {
-                            if (1..=8).contains(&value) {
-                                return value;
-                            }
-                        }
+                    if rd16(entry + 2) == Some(3)
+                        && rd32(entry + 4) == Some(1)
+                        && let Some(value) = rd16(entry + 8)
+                        && (1..=8).contains(&value)
+                    {
+                        return value;
                     }
                     return 1;
                 }

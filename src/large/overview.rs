@@ -101,7 +101,7 @@ impl<'a> OverviewCollector<'a> {
     }
 
     fn on_sampled_row(&mut self, y: u32, bgra: &[u8], sample_step: u32) {
-        if self.sink.is_none() || y % self.factor != 0 || y / self.factor < self.rows {
+        if self.sink.is_none() || !y.is_multiple_of(self.factor) || y / self.factor < self.rows {
             return;
         }
         let row = (y / self.factor) as usize;

@@ -140,10 +140,10 @@ impl ArchiveReader {
         let mut staging = self.0.staging.lock().unwrap_or_else(|e| e.into_inner());
         check_decode_current(&is_current)?;
         for slot in &staging.files {
-            if slot.index == index {
-                if let Some(lease) = slot.lease.upgrade() {
-                    return Ok(StagedPage(lease));
-                }
+            if slot.index == index
+                && let Some(lease) = slot.lease.upgrade()
+            {
+                return Ok(StagedPage(lease));
             }
         }
         staging.files.retain(|slot| {

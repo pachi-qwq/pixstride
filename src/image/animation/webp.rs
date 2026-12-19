@@ -864,20 +864,18 @@ impl Composer {
                 && layer.decoded == [w, h],
             "WebP 帧布局非法"
         );
-        if let Some((rect, restore)) = self.previous.take() {
-            if restore {
-                // 上一帧 dispose=1：把**它的**矩形恢复成背景。`Viewer` 是 alpha 0（棋盘透出），
-                // `Solid` 是 ANIM 自带的背景色——与 GIF disposal 2 在这条流水线上同一策略，
-                // 也是本机 WIC 唯一做错的地方（它一律恢复透明，见模块头实测第 4 条）。
-                let fill = self.background.pixel();
-                for row in 0..rect[3] {
-                    check_decode_current(current)?;
-                    let at = (((rect[1] + row) * self.width + rect[0]) * 4) as usize;
-                    for pixel in
-                        self.canvas.data[at..at + (rect[2] * 4) as usize].chunks_exact_mut(4)
-                    {
-                        pixel.copy_from_slice(&fill);
-                    }
+        if let Some((rect, restore)) = self.previous.take()
+            && restore
+        {
+            // 上一帧 dispose=1：把**它的**矩形恢复成背景。`Viewer` 是 alpha 0（棋盘透出），
+            // `Solid` 是 ANIM 自带的背景色——与 GIF disposal 2 在这条流水线上同一策略，
+            // 也是本机 WIC 唯一做错的地方（它一律恢复透明，见模块头实测第 4 条）。
+            let fill = self.background.pixel();
+            for row in 0..rect[3] {
+                check_decode_current(current)?;
+                let at = (((rect[1] + row) * self.width + rect[0]) * 4) as usize;
+                for pixel in self.canvas.data[at..at + (rect[2] * 4) as usize].chunks_exact_mut(4) {
+                    pixel.copy_from_slice(&fill);
                 }
             }
         }

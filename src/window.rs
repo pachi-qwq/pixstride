@@ -1104,10 +1104,10 @@ pub(crate) fn copy_image_to_clipboard(hwnd: HWND, dib: &[u8], png: Option<&[u8]>
             }
         }
         put_global(CLIPBOARD_FORMAT_DIB, dib)?;
-        if let Some(png_bytes) = png {
-            if png_format != 0 {
-                put_global(png_format, png_bytes)?;
-            }
+        if let Some(png_bytes) = png
+            && png_format != 0
+        {
+            put_global(png_format, png_bytes)?;
         }
         Ok(())
     })();

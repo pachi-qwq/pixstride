@@ -410,10 +410,10 @@ impl Shared {
             .retired_animation_worker
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(worker) = slot.as_mut() {
-            if !worker.join_completed()? {
-                return Ok(false);
-            }
+        if let Some(worker) = slot.as_mut()
+            && !worker.join_completed()?
+        {
+            return Ok(false);
         }
         slot.take();
         Ok(true)
@@ -1100,8 +1100,8 @@ impl Shared {
         };
         self.publish(origin, |pending| {
             if width > 0 && height > 0 {
-                if let Some(viewed) = pending.view_image {
-                    if let Some(pan) = crate::view_transform::resized_pan_oriented(
+                if let Some(viewed) = pending.view_image
+                    && let Some(pan) = crate::view_transform::resized_pan_oriented(
                         pending.spread_size.unwrap_or(viewed.source),
                         pending.last_viewport,
                         (width, height),
@@ -1109,9 +1109,9 @@ impl Shared {
                         pending.snapshot.zoom,
                         pending.snapshot.pan,
                         pending.snapshot.orientation,
-                    ) {
-                        pending.snapshot.pan = pan;
-                    }
+                    )
+                {
+                    pending.snapshot.pan = pan;
                 }
                 pending.last_viewport = (width, height);
             }
@@ -2140,11 +2140,9 @@ pub(crate) fn run() -> Result<()> {
             handles.push(loader.identity_completed_handle());
             targets.push(WaitTarget::IdentityDone);
         }
-        if !animation_done {
-            if let Some(handle) = shared.animation_done_handle() {
-                handles.push(handle);
-                targets.push(WaitTarget::AnimationDone);
-            }
+        if !animation_done && let Some(handle) = shared.animation_done_handle() {
+            handles.push(handle);
+            targets.push(WaitTarget::AnimationDone);
         }
         let timeout = loader_shutdown_started
             .map(remaining_worker_shutdown_ms)
@@ -2792,14 +2790,13 @@ fn rescan_if_order_changed(context: &WindowContext, loader: &ImageLoader) {
     if context.navigation.archive.is_none()
         && context.navigation.archive_target.is_none()
         && context.navigation.directory_order != Some(context.preferences.sort)
+        && let Some(path) = context.navigation.current_path.as_ref()
     {
-        if let Some(path) = context.navigation.current_path.as_ref() {
-            loader.rescan(
-                context.navigation.generation,
-                path.clone(),
-                context.preferences.sort,
-            );
-        }
+        loader.rescan(
+            context.navigation.generation,
+            path.clone(),
+            context.preferences.sort,
+        );
     }
 }
 
@@ -2873,36 +2870,35 @@ fn choose_recent_folder(
         }),
         count_template: crate::page_text::PageKey::RecentTotal,
     };
-    if let Some(index) = choose_list(context, hwnd, &request) {
-        if let Err(error) = request_open_target(context, loader, hwnd, paths[index].clone()) {
-            show_error(
-                hwnd,
-                &crate::page_text::formatted(
-                    crate::page_text::PageKey::ErrorFolderOpen,
-                    &[&format!("{error:#}")],
-                ),
-            );
-        }
+    if let Some(index) = choose_list(context, hwnd, &request)
+        && let Err(error) = request_open_target(context, loader, hwnd, paths[index].clone())
+    {
+        show_error(
+            hwnd,
+            &crate::page_text::formatted(
+                crate::page_text::PageKey::ErrorFolderOpen,
+                &[&format!("{error:#}")],
+            ),
+        );
     }
 }
 
 /// 推算双模式跳转「按路径打开」的默认起始目录：
 /// 优先当前打开的目录或压缩包所在目录，其次最近浏览目录，最后回退到 `%USERPROFILE%\Pictures`。
 fn jump_initial_dir(context: &WindowContext) -> Option<PathBuf> {
-    if let Some(directory) = &context.navigation.directory {
-        if let Some(parent) = directory
+    if let Some(directory) = &context.navigation.directory
+        && let Some(parent) = directory
             .files
             .get(directory.selected)
             .or_else(|| directory.files.first())
             .and_then(|path| path.parent())
-        {
-            return Some(parent.to_path_buf());
-        }
+    {
+        return Some(parent.to_path_buf());
     }
-    if let Some(archive) = &context.navigation.archive {
-        if let Some(parent) = archive.reader.source().parent() {
-            return Some(parent.to_path_buf());
-        }
+    if let Some(archive) = &context.navigation.archive
+        && let Some(parent) = archive.reader.source().parent()
+    {
+        return Some(parent.to_path_buf());
     }
     if let Some(parent) = context
         .navigation
@@ -3078,12 +3074,12 @@ fn choose_list(
 /// 跳到目录内的绝对位置（Home / End）。越界由 `jump_to` 钳制；位置没变就不重复调度。
 fn navigate_to(context: &mut WindowContext, loader: &ImageLoader, index: usize) {
     if let Some(page) = context.navigation.tiff {
-        if let Some(turn) = page.target(context.navigation.tiff_target, index) {
-            if let Some(path) = context.navigation.current_path.clone() {
-                stop_navigation(context, loader);
-                context.navigation.tiff_target = Some(turn);
-                schedule_selection_with_kind(context, loader, path, LoadingKind::Image, None);
-            }
+        if let Some(turn) = page.target(context.navigation.tiff_target, index)
+            && let Some(path) = context.navigation.current_path.clone()
+        {
+            stop_navigation(context, loader);
+            context.navigation.tiff_target = Some(turn);
+            schedule_selection_with_kind(context, loader, path, LoadingKind::Image, None);
         }
         return;
     }
@@ -3762,39 +3758,40 @@ fn process_large_progress(context: &mut WindowContext, hwnd: windows::Win32::Fou
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take();
-    if let Some((generation, stage, elapsed)) = progress {
-        if !context.close_started && context.shared.is_image_generation_current(generation) {
-            if stage == crate::large::progress::Stage::Ready {
-                context.navigation.large_stage = None;
-                if let Some(path) = context.navigation.current_path.as_ref() {
-                    refresh_image_title(context, hwnd, path.as_ref());
-                }
-            } else {
-                // 把最新阶段留在 UI 线程状态中，保证紧随其后的 `sync_feedback` 能读到真实计数。
-                context.navigation.large_stage = Some((generation, stage));
-                if elapsed >= LOADING_NOTICE_DELAY {
-                    let now = Instant::now();
-                    let wait = context.navigation.loading.get_or_insert(LoadingWait {
-                        since: now.checked_sub(elapsed).unwrap_or(now),
-                        revealed: true,
-                    });
-                    wait.revealed = true;
-                }
-                if context.navigation.loading.is_some_and(|wait| wait.revealed) {
-                    if let Some(path) = context.navigation.current_path.as_ref() {
-                        set_window_title(
-                            hwnd,
-                            &crate::page_text::formatted(
-                                crate::page_text::PageKey::TitleLargeProgress,
-                                &[
-                                    &path.file_name().unwrap_or_default().to_string_lossy(),
-                                    &stage.description(),
-                                    &format!("{:.1}", elapsed.as_secs_f64()),
-                                ],
-                            ),
-                        );
-                    }
-                }
+    if let Some((generation, stage, elapsed)) = progress
+        && !context.close_started
+        && context.shared.is_image_generation_current(generation)
+    {
+        if stage == crate::large::progress::Stage::Ready {
+            context.navigation.large_stage = None;
+            if let Some(path) = context.navigation.current_path.as_ref() {
+                refresh_image_title(context, hwnd, path.as_ref());
+            }
+        } else {
+            // 把最新阶段留在 UI 线程状态中，保证紧随其后的 `sync_feedback` 能读到真实计数。
+            context.navigation.large_stage = Some((generation, stage));
+            if elapsed >= LOADING_NOTICE_DELAY {
+                let now = Instant::now();
+                let wait = context.navigation.loading.get_or_insert(LoadingWait {
+                    since: now.checked_sub(elapsed).unwrap_or(now),
+                    revealed: true,
+                });
+                wait.revealed = true;
+            }
+            if context.navigation.loading.is_some_and(|wait| wait.revealed)
+                && let Some(path) = context.navigation.current_path.as_ref()
+            {
+                set_window_title(
+                    hwnd,
+                    &crate::page_text::formatted(
+                        crate::page_text::PageKey::TitleLargeProgress,
+                        &[
+                            &path.file_name().unwrap_or_default().to_string_lossy(),
+                            &stage.description(),
+                            &format!("{:.1}", elapsed.as_secs_f64()),
+                        ],
+                    ),
+                );
             }
         }
     }
