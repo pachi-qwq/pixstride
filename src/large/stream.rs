@@ -1194,24 +1194,30 @@ pub(crate) mod tests {
     use super::*;
     use std::io::Write;
 
-    /// 大图表语的仓库外根目录：与 `image::gif_tests::Directory` 同一套独占申请口径。
-    /// 墙钟只以 100ns 前进，只靠「进程号 + 时间」会让并发用例拿到同一个根目录，
-    /// 共用 `tiles` 根之后一条用例的清理会直接打到另一条正在用的缓存上。
-    pub(crate) fn root(name: &str) -> std::path::PathBuf {
+    /// 测试暂存根目录的命名公式（纯函数，同 tick 唯一性用例直接喂参数）。
+    /// pid 挡进程间撞名，墙钟 tick 挡进程重启后撞旧目录，seq 挡同进程同 tick 的并发撞名——
+    /// 少了 seq 就是 2026-12-18 那批红形的来源：Windows 墙钟按 100ns 甚至更粗粒度前进，
+    /// 两条线程落在同一个 tick 会拿到逐字符相同的名字。
+    fn scratch_dir_name(prefix: &str, pid: u32, tick: u128, seq: u64) -> String {
+        format!("{prefix}-{pid}-{tick}-{seq}")
+    }
+
+    /// 全仓测试共用的独占暂存根目录：`PIXSTRIDE_TEST_ROOT` 存在则落在仓库外，
+    /// 命名 `前缀-pid-墙钟纳秒-进程内序号`，`create_dir` 独占创建，
+    /// 撞 `AlreadyExists` 换序号重试（预算 `ROOT_RETRY_BUDGET`）。
+    /// 各测试模块的本地 Scratch/TempDir 一律转发到这里，不再各自拼名字。
+    pub(crate) fn scratch_root(prefix: &str) -> std::path::PathBuf {
         let base = std::env::var_os("PIXSTRIDE_TEST_ROOT")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
         std::fs::create_dir_all(&base).unwrap();
         for _ in 0..ROOT_RETRY_BUDGET {
             let seq = NEXT_ROOT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let p = base.join(format!(
-                "stage-c-{name}-{}-{}-{seq}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
+            let tick = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let p = base.join(scratch_dir_name(prefix, std::process::id(), tick, seq));
             match std::fs::create_dir(&p) {
                 Ok(()) => return p,
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -1222,6 +1228,64 @@ pub(crate) mod tests {
             "测试根目录连续 {ROOT_RETRY_BUDGET} 次独占创建都撞到已存在路径：{}",
             base.display()
         )
+    }
+
+    /// 大图表语的仓库外根目录（前缀 `stage-c-` 是门禁与探针日志既有的指认形状）。
+    pub(crate) fn root(name: &str) -> std::path::PathBuf {
+        scratch_root(&format!("stage-c-{name}"))
+    }
+
+    /// 同一 pid + 同一 tick 下，序号必须把名字逐个分开；负面对照行演示旧裸公式的形状。
+    #[test]
+    fn scratch_dir_names_are_unique_within_one_clock_tick() {
+        let tick = 1_797_000_000_000_000_000; // 任意固定值：这里测的正是「tick 相同」时的行为
+        let names: Vec<String> = (0..64)
+            .map(|seq| scratch_dir_name("pixstride-formats-jpg", 4242, tick, seq))
+            .collect();
+        let distinct: std::collections::HashSet<&String> = names.iter().collect();
+        assert_eq!(distinct.len(), names.len(), "同 tick 下 64 个序号得到重名");
+        // 负面对照：旧形状（前缀+tick，无序号、无 pid 之外维度）同 tick 必同名。
+        let old_a = format!("pixstride-formats-jpg-{tick}");
+        let old_b = format!("pixstride-formats-jpg-{tick}");
+        assert_eq!(old_a, old_b, "对照行本身要能演示撞名，否则这条证据是空的");
+    }
+
+    /// 栅栏同刻放行 64 线程 × 8 轮独占创建：路径两两不同且真实存在。
+    /// 与 `image::navigation::tests::concurrent_scratch_directories_never_collide` 同配方；
+    /// 不加栅栏的散循环抓不住同 tick 撞车（2026-12-18 实测三轮全绿放行过旧命名）。
+    #[test]
+    fn scratch_roots_never_collide_across_barriered_threads() {
+        const THREADS: usize = 64;
+        const ROUNDS: usize = 8;
+        let mut created: Vec<std::path::PathBuf> = Vec::new();
+        for _ in 0..ROUNDS {
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+            let handles: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    let barrier = std::sync::Arc::clone(&barrier);
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        scratch_root("race-stream")
+                    })
+                })
+                .collect();
+            for h in handles {
+                created.push(h.join().unwrap());
+            }
+        }
+        let distinct: std::collections::HashSet<&std::path::PathBuf> = created.iter().collect();
+        assert_eq!(
+            distinct.len(),
+            created.len(),
+            "{} 次独占申请里出现共享目录",
+            created.len()
+        );
+        for p in &created {
+            assert!(p.is_dir(), "独占申请返回了不存在的目录 {p:?}");
+        }
+        for p in &created {
+            let _ = std::fs::remove_dir_all(p);
+        }
     }
 
     /// 独占创建的重试预算，与 `image::gif_tests::NEXT_FIXTURE_RETRY_BUDGET` 同口径。

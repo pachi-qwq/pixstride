@@ -23,15 +23,12 @@ use windows::Win32::System::Com::{
 use windows::core::PCWSTR;
 
 fn temp_root(tag: &str) -> Result<std::path::PathBuf> {
-    let root = std::env::temp_dir().join(format!(
-        "pixstride-{tag}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos()
-    ));
-    fs::create_dir_all(&root)?;
-    Ok(root)
+    // 独占命名统一走 `scratch_root`（理由见 `image::formats_tests::Scratch`）。
+    // 顺带改为尊重 `PIXSTRIDE_TEST_ROOT`：回收站/共享删除语义与目录位置无关，
+    // 但探针产物落进取证目录才是这套隔离环境本来的目的。
+    Ok(crate::large::stream::tests::scratch_root(&format!(
+        "pixstride-{tag}"
+    )))
 }
 
 fn widen(path: &std::path::Path) -> Vec<u16> {
@@ -146,4 +143,36 @@ fn wic_ondemand_decoder_blocks_rename_until_dropped() -> Result<()> {
     rename_ok(&file, &target)?;
     let _ = fs::remove_dir_all(&root);
     Ok(())
+}
+
+/// `temp_root` 的同 tick 独占性：32 线程栅栏同刻申请，路径两两不同且真实存在，收尾删净。
+#[test]
+fn temp_roots_are_exclusive_under_one_clock_tick() {
+    const THREADS: usize = 32;
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+    let handles: Vec<_> = (0..THREADS)
+        .map(|_| {
+            let barrier = std::sync::Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                temp_root("race")
+            })
+        })
+        .collect();
+    let paths: Vec<std::path::PathBuf> = handles
+        .into_iter()
+        .map(|h| h.join().unwrap().unwrap())
+        .collect();
+    let distinct: std::collections::HashSet<&std::path::PathBuf> = paths.iter().collect();
+    assert_eq!(
+        distinct.len(),
+        paths.len(),
+        "同刻申请的 temp_root 出现共享目录"
+    );
+    for path in &paths {
+        assert!(path.is_dir());
+    }
+    for path in &paths {
+        let _ = fs::remove_dir_all(path);
+    }
 }

@@ -14,15 +14,12 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(tag: &str) -> Result<Self> {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos();
-        let root = std::env::var_os("PIXSTRIDE_TEST_ROOT")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-            .join(format!("pixstride-formats-{tag}-{unique}"));
-        fs::create_dir_all(&root)?;
-        Ok(Self(root))
+        // 命名与独占创建交给全仓共用的 `scratch_root`：裸墙钟在 100ns 粒度下会让
+        // 同 tick 起跑的两条用例拿到同一个目录（`create_dir_all` 不报错，直接共享），
+        // 一方清理打到另一方的夹具。pid+tick+seq+独占创建的纪律见 `large::stream`。
+        Ok(Self(crate::large::stream::tests::scratch_root(&format!(
+            "pixstride-formats-{tag}"
+        ))))
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -453,4 +450,32 @@ fn declared_oversize_tiff_is_rejected_without_allocating() -> Result<()> {
         "超大 TIFF 的提示应能指向原因：{text}"
     );
     Ok(())
+}
+
+/// 同 tick 起跑的用例各得独占目录：32 线程栅栏同刻放行调 `Scratch::new`，路径两两不同。
+/// 判据先于修复演示过——本用例配旧裸墙钟公式（`create_dir_all`）会撞出共享目录（变异记录见提交说明）。
+#[test]
+fn scratch_dirs_are_exclusive_under_one_clock_tick() {
+    const THREADS: usize = 32;
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+    let handles: Vec<_> = (0..THREADS)
+        .map(|_| {
+            let barrier = std::sync::Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                Scratch::new("race").map(|scratch| scratch.0.clone())
+            })
+        })
+        .collect();
+    let paths: Vec<PathBuf> = handles
+        .into_iter()
+        .map(|h| h.join().unwrap().unwrap())
+        .collect();
+    let distinct: std::collections::HashSet<&PathBuf> = paths.iter().collect();
+    assert_eq!(
+        distinct.len(),
+        paths.len(),
+        "{} 个同刻申请的 Scratch 里出现共享目录",
+        paths.len()
+    );
 }
