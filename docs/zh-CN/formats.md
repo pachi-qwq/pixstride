@@ -1,6 +1,6 @@
 [English](../en/formats.md) | [简体中文](formats.md)
 
-<!-- doc-id: formats; revision: 12; status: active -->
+<!-- doc-id: formats; revision: 13; status: active -->
 
 # 支持的格式
 
@@ -122,11 +122,12 @@ cargo test --locked -- --ignored --exact image::formats_tests::release_avif_heic
 测量机（`Microsoft.HEIFImageExtension 1.2.70.0`）上，12 位 PQ 样本 `tests/fixtures/pq12.heic`
 能被 WIC 打开并识别，但请求 HDR10 的 `CopyPixels` 返回 `0xC00D3E8C`。此时查看器尝试一个
 内置的有界回退：仅覆盖带直接图像项的单幅 `heix`/`hvc1`、单 IDR、12 位 4:2:0 全范围、
-nclx 9/16/9 的码流，结果写入同一块 16 位 PQ 缓冲。回退拒绝分片（tiles）和并行波前（WPP）
-排列的 HEVC 码流，拒绝按 64 像素对齐向上取整后超过可见面积两倍的尺寸，并在解码前核对
-NAL 副本与位置表的实际容量。即便接受了单条码流，也不保证每个 CTB 都已解出，不宣称图像
-完整性已验证；可回退读取的 HEIC 受这些结构和额度限制，而非任意尺寸、任意排布都可读。
-AVIF、10 位与 SDR 输入不在回退范围内。
+nclx 9/16/9 的码流，结果写入同一块 16 位 PQ 缓冲。分片（tiles）排列的 HEVC 码流不支持；
+单切片并行波前（WPP）码流在尺寸限额内仍可读取，但按 64 像素对齐向上取整后超过可见面积
+两倍的尺寸会被拒绝。被接受的图像必须每个 CTB 都成功解出：存在未解出或无法核对区域的
+文件按失败报告，不会用填充补齐后发布；此类发布前检查也不能检出一切形式的损坏。可回退
+读取的 HEIC 受上述结构和额度限制，而非任意尺寸、任意排布都可读。AVIF、10 位与 SDR
+输入不在回退范围内。
 回退仍要求系统组件能打开并识别容器；在 WIC HDR10 拷贝成功的机器上，WIC 保持优先。回退
 判定码流不适用或无效时，仍按原始 WIC 错误与 HRESULT 报告失败。在测量机上，该回退已用
 `tests/fixtures/pq12.heic` 通过入口级测试；取消或源文件变化都不发布像素，显示端行为仍未验证。

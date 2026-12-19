@@ -1,6 +1,6 @@
 [English](formats.md) | [简体中文](../zh-CN/formats.md)
 
-<!-- doc-id: formats; revision: 12; status: active -->
+<!-- doc-id: formats; revision: 13; status: active -->
 
 # Supported formats
 
@@ -145,11 +145,12 @@ On the measurement machine (`Microsoft.HEIFImageExtension 1.2.70.0`), the 12-bit
 `tests/fixtures/pq12.heic` opens and is recognised by WIC, yet the HDR10 `CopyPixels` call
 returns `0xC00D3E8C`. There Pixstride then attempts a bounded built-in fallback covering only
 single-image `heix`/`hvc1` streams with a direct image item, one IDR picture, 12-bit 4:2:0
-full-range samples and nclx 9/16/9, writing into the same 16-bit PQ buffer. The fallback rejects
-tiled and wavefront (WPP) HEVC arrangements and picture dimensions that, after rounding up to
-64-pixel alignment, exceed twice the visible area, and it validates the NAL copies and position
-table capacity before decoding. Even for an accepted single stream it does not guarantee that
-every CTB was decoded, so completeness of the image is not claimed; readable HEIC files are
+full-range samples and nclx 9/16/9, writing into the same 16-bit PQ buffer. Tiled HEVC layouts
+are rejected; a single-slice wavefront (WPP) stream may still be read within the size limits,
+while picture dimensions that, after rounding up to 64-pixel alignment, exceed twice the visible
+area are not. An accepted image must come out with every CTB decoded: files with undecoded or
+unverifiable regions are reported as failures rather than published with filled gaps, though no
+pre-publication check of this kind detects every form of corruption. Readable HEIC files are
 limited to these structures and budgets rather than any size or layout. AVIF, 10-bit and SDR
 inputs stay outside this fallback. The fallback still requires the system codec to open and
 recognise the container; on systems where the WIC HDR10 copy succeeds, WIC keeps priority. When
