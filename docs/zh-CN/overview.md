@@ -1,10 +1,13 @@
 [English](../en/overview.md) | [简体中文](overview.md)
 
-<!-- doc-id: overview; revision: 11; status: active -->
+<!-- doc-id: overview; revision: 12; status: active -->
 
 # 概述
 
 Pixstride 是一个用 Rust 编写的 Windows 原生图片查看器，目标平台为 Windows 10 和 11 x64。
+可执行文件静态导入了 `SetProcessDpiAwarenessContext`，它与所选的 Per Monitor V2 感知要求至少
+Windows 10 1703 版，因此加载期 API 下限为 1703。Windows 10 实机仍未验证；此句陈述的是 API
+必要条件，不构成兼容性承诺。
 项目优先保证启动快、大图解码时输入跟手、资源占用有上限。
 
 技术栈为 Rust Stable（edition 2024，最低 rust 1.88）、通过 `windows-rs` 0.62 调用 Win32、

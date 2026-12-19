@@ -1,10 +1,14 @@
 [English](overview.md) | [简体中文](../zh-CN/overview.md)
 
-<!-- doc-id: overview; revision: 11; status: active -->
+<!-- doc-id: overview; revision: 12; status: active -->
 
 # Overview
 
 Pixstride is a native Windows image viewer written in Rust. It targets Windows 10 and 11 on x64.
+The statically imported `SetProcessDpiAwarenessContext` and the Per Monitor V2 awareness it
+selects require at least Windows 10 version 1703, which is therefore the load-time API minimum.
+Windows 10 has not been verified on real hardware; this states an API requirement, not a
+compatibility promise.
 The project prioritises fast startup, responsive input during large-image decoding, and bounded
 resource use.
 

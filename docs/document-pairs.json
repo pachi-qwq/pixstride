@@ -5,7 +5,7 @@
       "id": "readme",
       "en": "README.md",
       "zh-CN": "README.zh-CN.md",
-      "revision": 32,
+      "revision": 33,
       "shared_literals": [
         "MIT OR Apache-2.0",
         "0.2.0",
@@ -47,7 +47,7 @@
       "id": "overview",
       "en": "docs/en/overview.md",
       "zh-CN": "docs/zh-CN/overview.md",
-      "revision": 11,
+      "revision": 12,
       "shared_literals": [
         "MIT OR Apache-2.0",
         "0.2.0",

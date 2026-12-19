@@ -1,10 +1,13 @@
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-<!-- doc-id: readme; revision: 32; status: active -->
+<!-- doc-id: readme; revision: 33; status: active -->
 
 # Pixstride
 
-A native Windows image viewer written in Rust. Targets Windows 10 and 11 on x64. The stack is
+A native Windows image viewer written in Rust. Targets Windows 10 and 11 on x64. The statically
+imported `SetProcessDpiAwarenessContext` and the Per Monitor V2 awareness it selects require at
+least Windows 10 version 1703, which is therefore the load-time API minimum. Windows 10 has not
+been verified on real hardware; this states an API requirement, not a compatibility promise. The stack is
 Rust Stable (edition 2024, minimum 1.88), Win32 through `windows-rs` 0.62, Direct3D 11, and a
 DXGI Flip Model swap chain. No Electron, no web view, no cross-platform layer.
 
