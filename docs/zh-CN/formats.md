@@ -1,6 +1,6 @@
 [English](../en/formats.md) | [简体中文](formats.md)
 
-<!-- doc-id: formats; revision: 2; status: active -->
+<!-- doc-id: formats; revision: 3; status: active -->
 
 # 支持的格式
 
@@ -24,7 +24,7 @@ WIC 编解码组件，见下一节。
 
 | 格式 | 扩展名 | 路径 | 备注 |
 |---|---|---|---|
-| JPEG | `.jpg`、`.jpeg` | WIC 或流式 | 瓦片路径校正 EXIF 方向 |
+| JPEG | `.jpg`、`.jpeg` | WIC 或流式 | 瓦片路径校正 EXIF 方向，1–8 逐档接受 |
 | PNG | `.png` | WIC 或流式 | `.apng` 共用 PNG 属性检查 |
 | BMP | `.bmp` | WIC | |
 | GIF | `.gif` | Rust 原生 | 海报与动画是不同的内容标签 |
@@ -36,6 +36,16 @@ WIC 编解码组件，见下一节。
 | TIFF | `.tif`、`.tiff` | WIC 或流式 | 仅第一页；支持 BigTIFF |
 | AVIF | `.avif` | WIC | 需要系统 WIC 组件；不进大图流式路径 |
 | HEIC / HEIF | `.heic`、`.heif` | WIC | 需要系统 WIC 组件；不进大图流式路径 |
+
+## 超大 JPEG 的方向
+
+超大 JPEG 的方向不是被拒掉的：条带行来源永远按解码序交付，原生方向随 `StreamSize` 进磁盘索引，
+画面转向在视图层复合。这条有两处锚点——默认套件
+`large::stream::tests::exif_oriented_jpegs_stream_in_decode_order_and_match_the_baked_reference`
+（`for code in 1..=8u16`，几何保持原生、像素保持解码序、并与已烘焙方向的静态整帧逐像素相等），
+以及门禁步骤 `probe-tile-exif-gpu-readback`（探针
+`renderer::d3d11::tests::release_tile_exif_orientation_gpu_readback`，同样 1 到 8 逐档 GPU 回读）。
+CHANGELOG 0.2.0 曾写着「方向 2 到 8 在分配前被拒绝」——那句在写下时就已经是假的，本轮删掉。
 
 ## 依赖系统组件的格式
 

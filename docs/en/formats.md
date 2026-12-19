@@ -1,6 +1,6 @@
 [English](formats.md) | [简体中文](../zh-CN/formats.md)
 
-<!-- doc-id: formats; revision: 2; status: active -->
+<!-- doc-id: formats; revision: 3; status: active -->
 
 # Supported formats
 
@@ -26,7 +26,7 @@ them into the tile pyramid without materialising the full frame in memory.
 
 | Format | Extension | Path | Notes |
 |---|---|---|---|
-| JPEG | `.jpg`, `.jpeg` | WIC or streaming | EXIF orientation corrected on tile path |
+| JPEG | `.jpg`, `.jpeg` | WIC or streaming | EXIF orientation corrected on tile path, accepted for codes 1-8 |
 | PNG | `.png` | WIC or streaming | `.apng` shares the PNG property check |
 | BMP | `.bmp` | WIC | |
 | GIF | `.gif` | Rust native | Poster and animation are distinct content tags |
@@ -38,6 +38,19 @@ them into the tile pyramid without materialising the full frame in memory.
 | TIFF | `.tif`, `.tiff` | WIC or streaming | First page only; BigTIFF supported |
 | AVIF | `.avif` | WIC | Needs a system WIC codec; not part of the large-image path |
 | HEIC / HEIF | `.heic`, `.heif` | WIC | Needs a system WIC codec; not part of the large-image path |
+
+## Super-large JPEG directions
+
+A super-large JPEG whose EXIF direction is 2 to 8 is not refused. Band rows always arrive in decode
+order, the native direction travels with `StreamSize` into the disk index, and the turn is composed
+in the view. Two anchors hold that: the default-suite
+`large::stream::tests::exif_oriented_jpegs_stream_in_decode_order_and_match_the_baked_reference`
+(loop `for code in 1..=8u16`; geometry stays native, pixels stay in decode order, and the result is
+pixel-equal to a static full-frame decode whose direction was baked in) and the gate step
+`probe-tile-exif-gpu-readback` (probe `renderer::d3d11::tests::release_tile_exif_orientation_gpu_readback`,
+same 1-to-8 coverage, read back from the GPU). The 0.2.0 Known limits entry claiming the tiled path
+refused those directions before allocation was already false when it was written, so it is removed
+rather than reworded.
 
 ## Formats that depend on a system component
 

@@ -31,7 +31,7 @@
       "id": "changelog",
       "en": "CHANGELOG.md",
       "zh-CN": "CHANGELOG.zh-CN.md",
-      "revision": 5,
+      "revision": 6,
       "shared_literals": [
         "0.1.0",
         "0.2.0",
@@ -93,7 +93,7 @@
       "id": "formats",
       "en": "docs/en/formats.md",
       "zh-CN": "docs/zh-CN/formats.md",
-      "revision": 2,
+      "revision": 3,
       "shared_literals": [
         "GUID_WICPixelFormat32bppPBGRA",
         "image-webp",
