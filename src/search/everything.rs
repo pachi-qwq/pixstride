@@ -31,7 +31,7 @@ use windows::{
     core::{PCWSTR, w},
 };
 
-use crate::image::{archive, openable_extensions, is_supported_path};
+use crate::image::{archive, is_supported_path, openable_extensions};
 
 /// 通知只唤醒对话框，数据留在邮箱里，已销毁的窗口没有需要回收的消息载荷。
 pub(crate) const WM_APP_EVERYTHING_RESULTS: u32 = WM_APP + 0x22;
