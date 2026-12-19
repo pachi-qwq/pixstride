@@ -1824,7 +1824,7 @@ fn heic_pq12_opens_with_highlights_and_sdr_mapping() -> Result<()> {
     let red = [0, 256, 511].map(|x| sdr[x * 4 + 2]);
     println!("PQ12 HEIC: SDR 红分量 {red:?}");
     assert!(red[0] < red[1] && red[1] < red[2] && red[2] > 239);
-    assert!(sdr.chunks_exact(4).all(|pixel| pixel[3] == 255));
+    assert!(sdr.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 255));
     drop(image);
     assert_eq!(pool.usage().total, 0);
 
@@ -2030,7 +2030,10 @@ fn check_pq12_ctb_coverage(path: &str, complete: bool) -> Result<()> {
     if complete {
         // 全范围 12 位输入 2048，映射为 PQ16 32776，Alpha 为 65535。
         let gray = [8, 128, 8, 128, 8, 128, 255, 255];
-        assert!(pixels.chunks_exact(8).all(|pixel| pixel == gray), "{path}");
+        assert!(
+            pixels.as_chunks::<8>().0.iter().all(|pixel| *pixel == gray),
+            "{path}"
+        );
     } else {
         assert!(pixels.iter().all(|&byte| byte == 0xa5), "{path}");
     }

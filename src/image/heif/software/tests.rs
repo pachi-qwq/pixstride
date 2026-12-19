@@ -39,7 +39,7 @@ fn every_pixel_and_highlights() {
     let mut worst = [0; 2];
     let mut original_gate = 0;
     let mut levels = std::collections::BTreeSet::new();
-    for (i, pixel) in out.chunks_exact(8).enumerate() {
+    for (i, pixel) in out.as_chunks::<8>().0.iter().enumerate() {
         let (x, y) = (i % 512, i / 512);
         let rgba = [0, 2, 4, 6].map(|j| u16::from_le_bytes([pixel[j], pixel[j + 1]]));
         assert_eq!(rgba[3], 65535);

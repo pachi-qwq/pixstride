@@ -112,7 +112,7 @@ impl<'a> Plan<'a> {
         let cb = frame.u.as_u16().ok_or(Error::Decode)?;
         let cr = frame.v.as_u16().ok_or(Error::Decode)?;
         // 全范围 BT.2020 非恒定亮度。每组 2×2 像素共享同一对色差样本。
-        for (i, pixel) in dst.chunks_exact_mut(8).enumerate() {
+        for (i, pixel) in dst.as_chunks_mut::<8>().0.iter_mut().enumerate() {
             let j = i / w / 2 * (w / 2) + (i % w) / 2;
             let l = f64::from(y[i]);
             let u = f64::from(cb[j]) - 2048.;
@@ -120,7 +120,12 @@ impl<'a> Plan<'a> {
             let r = l + 2. * (1. - 0.2627) * v;
             let b = l + 2. * (1. - 0.0593) * u;
             let g = (l - 0.2627 * r - 0.0593 * b) / 0.678;
-            for (sample, code) in pixel.chunks_exact_mut(2).zip([r, g, b, 4095.]) {
+            for (sample, code) in pixel
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip([r, g, b, 4095.])
+            {
                 let value = (code.clamp(0., 4095.) * 65535. / 4095.).round() as u16;
                 sample.copy_from_slice(&value.to_le_bytes());
             }
