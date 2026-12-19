@@ -5,11 +5,11 @@
       "id": "readme",
       "en": "README.md",
       "zh-CN": "README.zh-CN.md",
-      "revision": 24,
+      "revision": 25,
       "shared_literals": [
         "MIT OR Apache-2.0",
         "0.2.0",
-        "0.3.0",
+        "0.3.1",
         "windows-rs",
         "D3D11",
         "DXGI",
@@ -31,11 +31,12 @@
       "id": "changelog",
       "en": "CHANGELOG.md",
       "zh-CN": "CHANGELOG.zh-CN.md",
-      "revision": 3,
+      "revision": 4,
       "shared_literals": [
         "0.1.0",
         "0.2.0",
         "0.3.0",
+        "0.3.1",
         "492",
         "MIT OR Apache-2.0"
       ]
@@ -44,11 +45,11 @@
       "id": "overview",
       "en": "docs/en/overview.md",
       "zh-CN": "docs/zh-CN/overview.md",
-      "revision": 3,
+      "revision": 4,
       "shared_literals": [
         "MIT OR Apache-2.0",
         "0.2.0",
-        "0.3.0",
+        "0.3.1",
         "windows-rs",
         "D3D11",
         "DXGI",
