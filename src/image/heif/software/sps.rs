@@ -1,0 +1,50 @@
+//! 对照容器与 HEVC 序列参数集。只接受单时间层、无裁边的 12 位 4:2:0。
+struct Bits<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl Bits<'_> {
+    fn bit(&mut self) -> Option<u32> {
+        let byte = self.data.get(self.pos / 8)?;
+        let bit = (byte >> (7 - self.pos % 8)) & 1;
+        self.pos += 1;
+        Some(u32::from(bit))
+    }
+
+    // 无符号 Exp-Golomb。限制前导零，拒绝位移溢出和过长的字段。
+    fn ue(&mut self) -> Option<u32> {
+        let mut zeros = 0;
+        while self.bit()? == 0 {
+            zeros += 1;
+            if zeros > 30 {
+                return None;
+            }
+        }
+        let mut value = 1;
+        for _ in 0..zeros {
+            value = value * 2 + self.bit()?;
+        }
+        Some(value - 1)
+    }
+}
+
+/// RBSP 已由 rust_h265 去除防竞争字节。解码器分配图片前要同时核实宽和高，
+/// 仅比较总像素数无法发现等面积的伪造尺寸。
+pub(super) fn matches(rbsp: &[u8], w: usize, h: usize) -> bool {
+    // 首字节含 VPS 编号、最大子层编号和嵌套标志。单层的 profile_tier_level 占 96 位。
+    if rbsp.first().is_none_or(|b| b & 0x0e != 0) {
+        return false;
+    }
+    let mut bits = Bits {
+        data: rbsp,
+        pos: 8 + 96,
+    };
+    matches!(bits.ue(), Some(0..=15))
+        && bits.ue() == Some(1)
+        && bits.ue() == Some(w as u32)
+        && bits.ue() == Some(h as u32)
+        && bits.bit() == Some(0)
+        && bits.ue() == Some(4)
+        && bits.ue() == Some(4)
+}
