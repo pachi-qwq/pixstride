@@ -362,3 +362,5 @@ fn renamed_png_and_jpeg_report_the_detected_format() -> Result<()> {
     }
     Ok(())
 }
+
+mod camera_samples;
