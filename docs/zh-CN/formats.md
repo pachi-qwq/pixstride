@@ -1,6 +1,6 @@
 [English](../en/formats.md) | [简体中文](formats.md)
 
-<!-- doc-id: formats; revision: 3; status: active -->
+<!-- doc-id: formats; revision: 4; status: active -->
 
 # 支持的格式
 
@@ -51,14 +51,15 @@ CHANGELOG 0.2.0 曾写着「方向 2 到 8 在分配前被拒绝」——那句�
 
 AVIF、HEIC、HEIF 出现在文件打开对话框、目录列表和浏览路径里，解码交给系统装的 WIC 编解码
 组件。组件缺失时浏览器显示按界面语言给出的可读提示和原始 HRESULT，不崩溃也不静默过滤
-（`src/image.rs:529` 的扩展名准入、`src/image.rs:453` 的 `wic_open_hint`）。
+（`src/image.rs:538` 的扩展名准入、`src/image.rs:460` 的 `wic_open_hint`）。
 
-缺组件有两种实测到的形态：系统里没有认领该容器的组件时 WIC 报
+缺组件有两种实测到的形态，各给各的一句话：系统里没有认领该容器的组件时 WIC 报
 `WINCODEC_ERR_COMPONENTNOTFOUND 0x88982F50`（或 `REGDB_E_CLASSNOTREG 0x80040154`），提示会点名
 要装的图像扩展；GitHub CI 的 `windows-latest` 镜像没装 HEIF/AVIF 商店包，实测报
-`WINCODEC_ERR_COMPONENTINITIALIZEFAILURE 0x88982F8B`（和缺 WebP 组件时同一个码），
-`wic_open_hint` 目前把它归到通用的「WIC 无法打开图片」而不是猜成缺组件——这条文案能不能对
-0x88982F8B 点名组件，是一个待定的判断题（见本轮 ticket），两种形态都由
+`WINCODEC_ERR_COMPONENTINITIALIZEFAILURE 0x88982F8B`（和缺 WebP 组件时同一个码），提示会说
+「解码组件未能启动」，给出的动作是安装或重装。这句没有并进「缺少组件」那条：按 SDK 语义这个码
+是初始化失败，组件装了但起不来也回它，而验证用的这台机器装了组件、走不到那条分支，没有证据把
+原因锁死成一种。原始 HRESULT 两种形态都照旧显示。两种形态都由
 `avif_and_heic_either_show_the_recorded_picture_or_name_the_missing_codec` 的失败分支钉住。
 
 2026-12-19 在一台 Windows 11 build 26300 上实测（装了 `Microsoft.HEIFImageExtension 1.2.70.0`，

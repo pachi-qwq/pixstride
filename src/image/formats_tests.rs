@@ -659,8 +659,8 @@ fn channel_mean(
 /// * G 管上下（y < 24 亮、否则暗）——被垂直翻转就会红；
 /// * B 管沿 x 递增的渐变——被换轴（转置）就会红，纵向读不出单调性。
 ///
-/// 失败分支同样有牙：必须落在"缺系统组件"那一类（`wic_open_hint` 的两个码）、带原始 HRESULT、
-/// 含中文。若有人把 AVIF/HEIC 从 `is_supported_path` 摘掉，文案会变成"不支持的图片扩展名"，
+/// 失败分支同样有牙：必须落在 `wic_open_hint` 认得的两个类别里（缺组件的两个码，或组件初始化
+/// 失败那一个码）、带原始 HRESULT、含中文。若有人把 AVIF/HEIC 从 `is_supported_path` 摘掉，文案会变成"不支持的图片扩展名"，
 /// 这条当场红——分发一改文档就说谎，正是本轮要防的形状。
 #[test]
 fn avif_and_heic_either_show_the_recorded_picture_or_name_the_missing_codec() -> Result<()> {
@@ -736,8 +736,10 @@ fn avif_and_heic_either_show_the_recorded_picture_or_name_the_missing_codec() ->
                 //    "系统缺少解码该图片格式的组件"，文案会点名要装的组件。
                 // ② 组件位子在但起不来：`WINCODEC_ERR_COMPONENTINITIALIZEFAILURE 0x88982F8B`。
                 //    GitHub CI 的 windows-latest 镜像（没装 HEIF/AVIF 商店包）实测就是这个码——
-                //    `image::tests` 记的 WebP 缺组件也是同一个码，`wic_open_hint` 目前把它落到
-                //    通用的"WIC 无法打开图片"（不做猜测性归因，见该函数注释）。
+                //    `image::tests` 记的 WebP 缺组件也是同一个码。`wic_open_hint` 给它单独一句
+                //    "解码组件未能启动"（并给安装或重装的行动），不并进①那一类：按 SDK 语义这个
+                //    码是初始化失败，装了组件起不来也回它，本机装了组件走不到那条分支，
+                //    没有证据把原因锁死成"没装"。见该函数注释。
                 // 两种都必须带原始 HRESULT、都有中文、都不能是分发层的"不支持的图片扩展名"。
                 let text = format!("{error:#}");
                 let names_component = text.contains("系统缺少解码该图片格式的组件")

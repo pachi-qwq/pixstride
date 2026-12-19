@@ -445,13 +445,21 @@ pub(crate) fn checked_layout(
 /// 后者重存或换文件。未知码保留原始 HRESULT 交给调用方显示，不做猜测性归因。
 ///
 /// 码值逐个对过 Windows SDK 10.0.26100.0 的 `winerror.h` 原文（不是照抄名字）：
-/// `WINCODEC_ERR_COMPONENTNOTFOUND 0x88982F50`、`WINCODEC_ERR_BADIMAGE 0x88982F60`
-/// （"the image is unrecognized"）、`WINCODEC_ERR_BADHEADER 0x88982F61`。
+/// `WINCODEC_ERR_COMPONENTNOTFOUND 0x88982F50`（60654 行）、
+/// `WINCODEC_ERR_COMPONENTINITIALIZEFAILURE 0x88982F8B`（60780 行）、
+/// `WINCODEC_ERR_BADIMAGE 0x88982F60`（"the image is unrecognized"）、
+/// `WINCODEC_ERR_BADHEADER 0x88982F61`。
 /// 早期版本这里把 `0x88982F51` 写成 `WINCODEC_ERR_WRONGHEADER`——那个符号在 SDK 里**不存在**，
 /// `0x88982F51` 实为 `WINCODEC_ERR_IMAGESIZEOUTOFRANGE`（尺寸越界），归到"文件损坏"会把
 /// "图太大 WIC 不支持"误报成"文件坏了"；头损坏该认的是 `0x88982F61 BADHEADER`，现已改用。
+///
+/// `0x88982F8B` 单独成一句而不是并进"缺组件"：CI 的 `windows-latest` 没装 HEIF/AVIF 商店包时
+/// 回的就是这个码（与 WebP 缺组件同码，见 `animation::webp` 的三码说明），但按 SDK 语义它是
+/// "组件初始化失败"，装了组件却起不来也会回它。本机装了组件、走不到这条分支，所以没有证据把
+/// 原因锁死成"没装"。文案因此两种可能都摆出来，动作（装或重装）对两边都成立，不替用户下结论。
 pub(crate) fn wic_open_hint(code: windows::core::HRESULT) -> &'static str {
     const WINCODEC_ERR_COMPONENTNOTFOUND: i32 = 0x8898_2F50u32 as i32;
+    const WINCODEC_ERR_COMPONENTINITIALIZEFAILURE: i32 = 0x8898_2F8Bu32 as i32;
     const WINCODEC_ERR_BADIMAGE: i32 = 0x8898_2F60u32 as i32;
     const WINCODEC_ERR_BADHEADER: i32 = 0x8898_2F61u32 as i32;
     const REGDB_E_CLASSNOTREG: i32 = 0x8004_0154u32 as i32;
@@ -462,6 +470,13 @@ pub(crate) fn wic_open_hint(code: windows::core::HRESULT) -> &'static str {
                 "Missing system codec for this image format. Install the matching image extension in Settings > Apps > Optional features or Microsoft Store"
             } else {
                 "系统缺少解码该图片格式的组件，可在「设置 > 应用 > 可选功能」或 Microsoft Store 安装对应图像扩展"
+            }
+        }
+        WINCODEC_ERR_COMPONENTINITIALIZEFAILURE => {
+            if en {
+                "The image codec for this format is installed but failed to start. Repair or reinstall it in Settings > Apps > Optional features or Microsoft Store"
+            } else {
+                "该图片格式的解码组件未能启动（可能没有安装，也可能已安装但启动失败），可在「设置 > 应用 > 可选功能」或 Microsoft Store 安装或重装对应图像扩展"
             }
         }
         WINCODEC_ERR_BADIMAGE | WINCODEC_ERR_BADHEADER => {
@@ -1595,14 +1610,47 @@ mod tests {
             "WIC 无法打开图片",
             "尺寸越界不该被归因成文件损坏"
         );
+        // 0x88982F8B = COMPONENTINITIALIZEFAILURE，CI 上没装 HEIF/AVIF 商店包时回的就是它。
+        // 它必须有自己的一句：既不能和"缺组件"同一句（本机无证据排除"装了但起不来"），
+        // 也不能退回通用文案（那样用户拿不到任何可做的动作）。
+        let init_failure = wic_open_hint(windows::core::HRESULT(0x8898_2F8Bu32 as i32));
+        assert!(
+            init_failure.contains("未能启动"),
+            "组件初始化失败应说明是没启动起来：{init_failure}"
+        );
+        assert!(
+            init_failure.contains("安装或重装"),
+            "给出的动作要对\"没装\"和\"装了起不来\"两种原因都成立：{init_failure}"
+        );
+        assert!(init_failure.contains("Microsoft Store"));
+        assert_ne!(
+            init_failure, missing,
+            "两种原因不同，不能共用\"缺组件\"那一句"
+        );
+        assert_ne!(init_failure, corrupt, "组件问题不该被报成文件损坏");
+        assert_ne!(
+            init_failure, "WIC 无法打开图片",
+            "已知码不该落回没有动作的通用文案"
+        );
         crate::i18n::with_locale(crate::i18n::Locale::En, || {
-            for code in [0x8898_2F50u32, 0x8004_0154, 0x8898_2F60, 0x8898_2F51] {
+            for code in [
+                0x8898_2F50u32,
+                0x8004_0154,
+                0x8898_2F60,
+                0x8898_2F51,
+                0x8898_2F8B,
+            ] {
                 let text = wic_open_hint(windows::core::HRESULT(code as i32));
                 assert!(
                     text.is_ascii() && !text.is_empty(),
                     "英文界面下 WIC 提示不应混入中文：{text:?}"
                 );
             }
+            assert_ne!(
+                wic_open_hint(windows::core::HRESULT(0x8898_2F8Bu32 as i32)),
+                wic_open_hint(windows::core::HRESULT(0x8898_2F50u32 as i32)),
+                "英文界面下两个码也各自一句"
+            );
         });
     }
 
