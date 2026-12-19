@@ -30,7 +30,6 @@ use windows::Win32::{
             DRAWITEMSTRUCT, ODS_FOCUS, ODS_SELECTED, PBM_GETPOS, PBM_GETRANGE, PBM_SETMARQUEE,
             PBM_SETPOS, PBM_SETRANGE32, PBS_SMOOTH, WM_MOUSELEAVE,
         },
-        HiDpi::GetDpiForWindow,
         Input::KeyboardAndMouse::{
             GetFocus, GetKeyState, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
             VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_TAB,
@@ -171,14 +170,14 @@ const ID_OPEN: u32 = 600;
 const ID_RECENT_FOLDERS: u32 = 601;
 const ID_PREVIOUS: u32 = 602;
 const ID_NEXT: u32 = 603;
-const ID_DISMISS: u32 = 610;
+pub(crate) const ID_DISMISS: u32 = 610;
 const ID_TOGGLE_PLAY: u32 = 620;
 const ID_FRAME_BACK: u32 = 621;
 const ID_FRAME_FORWARD: u32 = 622;
 /// 展开 / 收起错误原文。层内自处理，不映射 `NoticeIntent`。
 const ID_ALERT_DETAILS: u32 = 631;
 
-const ID_TEXT_HEADING: u32 = 640;
+pub(crate) const ID_TEXT_HEADING: u32 = 640;
 const ID_TEXT_SUBJECT: u32 = 641;
 const ID_TEXT_READOUT: u32 = 642;
 const ID_TEXT_DETAIL: u32 = 643;
@@ -1777,9 +1776,9 @@ impl Notices {
             self.teardown();
             return;
         }
-        // SAFETY: owner 属于当前 UI 线程，只读 DPI 与客户区矩形。
-        let dpi = unsafe { GetDpiForWindow(owner) }.max(96);
+        let dpi = super::window_dpi(owner).max(96);
         let mut bounds = RECT::default();
+        // SAFETY: owner 属于本线程，bounds 是本次调用的可写缓冲区。
         if unsafe { GetClientRect(owner, &mut bounds) }.is_err() {
             return;
         }
@@ -2797,7 +2796,7 @@ mod tests {
         notices.sync(owner.0, Some(&third)).unwrap();
         assert!(!notices.card_hwnd().is_invalid());
         // SAFETY: owner.0 为本测试线程持有的宿主窗口，GetDpiForWindow 只读其 DPI。
-        let expected_dpi = unsafe { GetDpiForWindow(owner.0) }.max(96);
+        let expected_dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(owner.0) }.max(96);
         assert_eq!(notices.fonts.dpi, expected_dpi);
         notices.destroy();
         assert!(notices.card_hwnd().is_invalid());

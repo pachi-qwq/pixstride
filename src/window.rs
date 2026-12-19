@@ -133,8 +133,34 @@ pub(crate) fn focus_canvas(hwnd: HWND) {
     let _ = unsafe { SetFocus(Some(hwnd)) };
 }
 
+#[cfg(test)]
+thread_local! {
+    // 合成消息不会改变 User32 记录的 DPI。仅覆盖本线程正在测试的 HWND。
+    static TEST_DPI: std::cell::Cell<Option<(HWND, u32)>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn send_test_dpi(hwnd: HWND, dpi: u32, mut suggested: RECT) {
+    use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+    let old = TEST_DPI.replace(Some((hwnd, dpi)));
+    // SAFETY: 测试线程拥有隐藏主窗口，建议矩形在同步分派及嵌套的尺寸消息期间有效。
+    unsafe {
+        SendMessageW(
+            hwnd,
+            WM_DPICHANGED,
+            Some(WPARAM((dpi | dpi << 16) as usize)),
+            Some(LPARAM((&raw mut suggested) as isize)),
+        )
+    };
+    TEST_DPI.set(old);
+}
+
 /// 窗口当前的 DPI。取不到（窗口还没关联 DPI 上下文）时按 96 处理，绝不让 0 参与除法。
 pub(crate) fn window_dpi(hwnd: HWND) -> u32 {
+    #[cfg(test)]
+    if let Some((_, dpi)) = TEST_DPI.get().filter(|(window, _)| *window == hwnd) {
+        return dpi;
+    }
     // SAFETY: 只查询窗口属性，不改动窗口状态。
     let dpi = unsafe { GetDpiForWindow(hwnd) };
     if dpi == 0 { 96 } else { dpi }
