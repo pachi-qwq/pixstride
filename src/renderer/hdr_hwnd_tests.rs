@@ -95,7 +95,9 @@ fn upload(
                 path: p,
                 requested_at,
                 result,
+                raw_mismatch,
             }) if g == generation => {
+                assert!(raw_mismatch.is_none());
                 assert_eq!(p, path);
                 let (image, hit) = result.map_err(anyhow::Error::msg)?;
                 if restore {
