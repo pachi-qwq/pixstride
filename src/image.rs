@@ -938,7 +938,33 @@ pub(crate) fn decode_wic_reserved(
     if let Some(hdr) = heif_hdr {
         match hdr {
             heif::HdrSource::Hdr10 { transform, hevc12 } => {
-                heif::copy_hdr10(&transform, source_width, source_height, &mut pixels, hevc12)?;
+                if let Err(wic_error) =
+                    heif::copy_hdr10(&transform, source_width, source_height, &mut pixels, hevc12)
+                {
+                    // WIC 识别了这类 HEVC 帧，却在读取像素时拒绝该编码。损坏文件、
+                    // 缺组件和其他 WIC 错误继续走原错误路径。
+                    if !hevc12
+                        || wic_error
+                            .downcast_ref::<windows::core::Error>()
+                            .is_none_or(|error| error.code().0 as u32 != heif::MF_E_INVALID_FORMAT)
+                    {
+                        return Err(wic_error);
+                    }
+                    check_decode_current(&is_current)?;
+                    if identity != SourceIdentity::read(&identity.path)? {
+                        bail!("图片在解码期间发生变化，已丢弃本次结果");
+                    }
+                    if !heif::software::copy_pq12(
+                        &identity.path,
+                        source_width,
+                        source_height,
+                        &mut pixels,
+                        allocate,
+                        &is_current,
+                    )? {
+                        return Err(wic_error);
+                    }
+                }
             }
             heif::HdrSource::P3PqScRgb => heif::copy_p3_pq(&frame, source_stride, &mut pixels)?,
         }

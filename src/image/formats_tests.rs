@@ -1775,3 +1775,235 @@ fn heif_hlg_keeps_the_existing_sdr_output() -> Result<()> {
     assert!(red(256) > red(0) && red(511) > red(256));
     Ok(())
 }
+
+const PQ12_HEIC: &str = "tests/fixtures/pq12.heic";
+
+#[test]
+fn heic_pq12_opens_with_highlights_and_sdr_mapping() -> Result<()> {
+    let _com = ComMta::initialize()?;
+    let path = Path::new(PQ12_HEIC);
+    let identity = super::SourceIdentity::read(path)?;
+    let pool = super::memory::CpuMemory::new(8 * 1024 * 1024);
+    let mut reserve = |len| super::memory::allocate(len, pool.reserve(len as u64, false)?);
+    let image = match super::decode_wic_reserved(
+        path,
+        &identity,
+        super::ImageBudget::default(),
+        |_, _| {},
+        || true,
+        &mut reserve,
+    ) {
+        Ok(image) => image,
+        Err(error) if unavailable_codec(&error) => {
+            println!("{PQ12_HEIC} 系统组件不可用");
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
+    assert_eq!(image.format, super::PixelFormat::Rgba16Pq2020);
+    assert_eq!((image.width, image.height, image.stride), (512, 64, 4096));
+    assert_eq!(image.byte_cost(), 262144);
+    let output = image.byte_cost();
+    let peak = pool.usage().peak;
+    assert_eq!(pool.usage().total, output);
+    let code = |x: usize, y: usize| {
+        let at: usize = y * 4096 + x * 8;
+        u16::from_le_bytes(image.pixels[at..at + 2].try_into().unwrap())
+    };
+    let highlights = [code(511, 8), code(448, 48)];
+    let nits = highlights.map(pq16_to_reference_nits);
+    println!("PQ12 HEIC: PQ={highlights:?} nits={nits:?} pool_peak={peak}");
+    if peak > output {
+        assert_eq!(highlights, [49099, 57613]);
+    } else {
+        assert!(highlights[0].abs_diff(49099) <= 256);
+        assert!(highlights[1].abs_diff(57613) <= 256);
+    }
+    assert!(nits[0] > 930. && nits[1] > 3100.);
+    let sdr = image.sdr_row(8);
+    let red = [0, 256, 511].map(|x| sdr[x * 4 + 2]);
+    println!("PQ12 HEIC: SDR 红分量 {red:?}");
+    assert!(red[0] < red[1] && red[1] < red[2] && red[2] > 239);
+    assert!(sdr.chunks_exact(4).all(|pixel| pixel[3] == 255));
+    drop(image);
+    assert_eq!(pool.usage().total, 0);
+
+    if peak > output {
+        for cap in [peak - 1, peak] {
+            let pool = super::memory::CpuMemory::new(cap);
+            let result = super::decode_wic_reserved(
+                path,
+                &identity,
+                super::ImageBudget::default(),
+                |_, _| {},
+                || true,
+                &mut |len| super::memory::allocate(len, pool.reserve(len as u64, false)?),
+            );
+            if cap == peak {
+                assert_eq!(result?.byte_cost(), output);
+                assert_eq!(pool.usage().peak, peak);
+            } else {
+                let error = result.unwrap_err();
+                println!("PQ12 HEIC: 池上限 {cap}，{error:#}");
+                assert!(error.to_string().contains("CPU 像素额度不足"));
+            }
+            assert_eq!(pool.usage().total, 0);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn heic_pq12_does_not_publish_cancelled_or_changed_source() -> Result<()> {
+    use std::{cell::Cell, os::windows::fs::OpenOptionsExt};
+
+    let _com = ComMta::initialize()?;
+    let path = Path::new(PQ12_HEIC);
+    let identity = super::SourceIdentity::read(path)?;
+    let pool = super::memory::CpuMemory::new(8 * 1024 * 1024);
+    let allocations = Cell::new(0);
+    let result = super::decode_wic_reserved(
+        path,
+        &identity,
+        super::ImageBudget::default(),
+        |_, _| {},
+        || allocations.get() < 2,
+        &mut |len| {
+            allocations.set(allocations.get() + 1);
+            super::memory::allocate(len, pool.reserve(len as u64, false)?)
+        },
+    );
+    let uses_software = match result {
+        Err(error) if unavailable_codec(&error) => return Ok(()),
+        Err(error) => {
+            assert!(error.is::<super::DecodeCancelled>(), "{error:#}");
+            assert_eq!(allocations.get(), 2);
+            true
+        }
+        Ok(image) => {
+            assert_eq!(image.format, super::PixelFormat::Rgba16Pq2020);
+            assert_eq!(allocations.get(), 1);
+            false
+        }
+    };
+    assert_eq!(pool.usage().total, 0);
+
+    let scratch = Scratch::new("heic-source-revision")?;
+    let copy = scratch.path("pq12.heic");
+    fs::copy(path, &copy)?;
+    let identity = super::SourceIdentity::read(&copy)?;
+    // 解码所用的像素内容不变，时间戳变化代表文件修订已过期。
+    let then = fs::metadata(&copy)?.modified()? + std::time::Duration::from_secs(10);
+    let changed = Cell::new(false);
+    let update = fs::OpenOptions::new()
+        .access_mode(windows::Win32::Storage::FileSystem::FILE_WRITE_ATTRIBUTES.0)
+        .open(&copy)?;
+    let error = super::decode_wic_reserved(
+        &copy,
+        &identity,
+        super::ImageBudget::default(),
+        |metric, _| {
+            if matches!(metric, crate::diagnostics::Metric::WicCopyPixels) {
+                update.set_modified(then).expect("修改合成测试文件的修订");
+                changed.set(true);
+            }
+        },
+        || true,
+        &mut |len| super::memory::allocate(len, pool.reserve(len as u64, false)?),
+    )
+    .unwrap_err();
+    assert!(changed.get());
+    assert_ne!(identity, super::SourceIdentity::read(&copy)?);
+    assert!(
+        error.to_string().contains("图片在解码期间发生变化"),
+        "{error:#}"
+    );
+    assert_eq!(pool.usage().total, 0);
+    println!("PQ12 HEIC: 软件取消={uses_software}，过期文件像素未发布");
+    Ok(())
+}
+
+#[test]
+fn heic_pq12_refuses_missing_payload() -> Result<()> {
+    let _com = ComMta::initialize()?;
+    let dir = Scratch::new("heic-pq12-broken")?;
+    let path = dir.path("missing-payload.heic");
+    let data = fs::read(PQ12_HEIC)?;
+    let marker = data
+        .windows(4)
+        .position(|w| w == b"mdat")
+        .expect("夹具应有 mdat");
+    fs::write(&path, &data[..marker + 4])?;
+    let pool = super::memory::CpuMemory::new(8 * 1024 * 1024);
+    let allocations = std::cell::Cell::new(0);
+    let error = super::decode_wic_reserved(
+        &path,
+        &super::SourceIdentity::read(&path)?,
+        super::ImageBudget::default(),
+        |_, _| {},
+        || true,
+        &mut |len| {
+            allocations.set(allocations.get() + 1);
+            super::memory::allocate(len, pool.reserve(len as u64, false)?)
+        },
+    )
+    .unwrap_err();
+    println!("PQ12 HEIC 缺失 mdat 负载：{error:#}");
+    assert_eq!(pool.usage().total, 0);
+    if error
+        .downcast_ref::<windows::core::Error>()
+        .is_some_and(|e| e.code().0 as u32 == 0xC00D_36BE)
+    {
+        assert!(error.to_string().contains("图像数据损坏"));
+        assert!(allocations.get() <= 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn heic_pq12_keeps_wic_hresult_when_software_declines() -> Result<()> {
+    let _com = ComMta::initialize()?;
+    let dir = Scratch::new("heic-pq12-declined")?;
+    let path = dir.path("different-matrix.heic");
+    let mut data = fs::read(PQ12_HEIC)?;
+    let nclx = data
+        .windows(4)
+        .position(|w| w == b"nclx")
+        .expect("夹具应有 nclx");
+    // 将矩阵改为 BT.709，软件解码只接受 BT.2020 非恒定亮度矩阵。
+    data[nclx + 9] = 1;
+    fs::write(&path, data)?;
+    let pool = super::memory::CpuMemory::new(8 * 1024 * 1024);
+    let allocations = std::cell::Cell::new(0);
+    let result = super::decode_wic_reserved(
+        &path,
+        &super::SourceIdentity::read(&path)?,
+        super::ImageBudget::default(),
+        |_, _| {},
+        || true,
+        &mut |len| {
+            allocations.set(allocations.get() + 1);
+            super::memory::allocate(len, pool.reserve(len as u64, false)?)
+        },
+    );
+    match result {
+        Ok(image) => {
+            // 若这台机器的 WIC 能解码，软件路径依然不会接手。
+            assert_eq!(allocations.get(), 1);
+            drop(image);
+        }
+        Err(error) if allocations.get() > 1 => {
+            let wic = error
+                .downcast_ref::<windows::core::Error>()
+                .expect("应保留原 WIC 错误");
+            assert_eq!(wic.code().0 as u32, 0xC00D_3E8C);
+            assert!(error.to_string().contains("12 位 HEIC"));
+            println!("后备拒绝非 BT.2020 矩阵，保留 {error:#}");
+        }
+        Err(error) => {
+            assert!(error.is::<windows::core::Error>(), "{error:#}");
+        }
+    }
+    assert_eq!(pool.usage().total, 0);
+    Ok(())
+}

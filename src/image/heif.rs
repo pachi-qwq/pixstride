@@ -1,5 +1,7 @@
 //! 从 WIC 的 HEIF 解码帧读取 PQ 高精度像素。
 
+pub(super) mod software;
+
 use anyhow::{Context, Result, bail, ensure};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -8,6 +10,8 @@ use windows::Win32::Graphics::Imaging::{
     IWICBitmapFrameDecode, IWICBitmapSourceTransform, WICBitmapTransformRotate0,
 };
 use windows::core::Interface;
+
+pub(super) const MF_E_INVALID_FORMAT: u32 = 0xC00D_3E8C;
 
 pub(super) enum HdrSource {
     Hdr10 {
@@ -104,7 +108,7 @@ pub(super) fn copy_hdr10(
 fn pixel_error(error: windows::core::Error, hevc12: bool) -> anyhow::Error {
     let code = error.code().0 as u32;
     let hint = match (code, hevc12) {
-        (0xC00D_3E8C, true) => "Windows 解码器拒绝了 12 位 HEIC 图像数据",
+        (MF_E_INVALID_FORMAT, true) => "Windows 解码器拒绝了 12 位 HEIC 图像数据",
         (0xC00D_36BE | 0x8898_2F60 | 0x8898_2F61, _) => "HDR HEIF 文件头或图像数据损坏",
         _ => "WIC 无法解码 HDR HEIF 像素",
     };
