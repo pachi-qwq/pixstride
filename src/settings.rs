@@ -859,6 +859,11 @@ const KEYS: &[(Preference, &str)] = &[
     (Preference::ConfirmRecycle, "confirm_recycle"),
 ];
 
+/// 1.0 验收补充用例：外部编辑器写过的 settings.ini（升级与损坏输入）。
+#[cfg(test)]
+#[path = "settings_upgrade_tests.rs"]
+mod upgrade_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
