@@ -1527,3 +1527,117 @@ fn multipage_bigtiff_uses_selected_ifd_pixels_and_orientation() -> Result<()> {
     assert!(super::tiff::identify(&path, 2, || true).is_err());
     Ok(())
 }
+
+const HDR_AVIF: &str = "tests/fixtures/pq10.avif";
+const HDR_HEIC: &str = "tests/fixtures/pq10.heic";
+
+// 只有 WIC 在打开阶段报告已知组件错误时，允许跳过依赖该组件的像素判据。
+fn unavailable_codec(error: &anyhow::Error) -> bool {
+    let Some(code) = error
+        .downcast_ref::<windows::core::Error>()
+        .map(|e| e.code())
+    else {
+        return false;
+    };
+    wic_open_failure_shape(code.0 as u32).is_some()
+        && error.to_string().contains(super::wic_open_hint(code))
+        && error
+            .to_string()
+            .contains(&format!("0x{:08X}", code.0 as u32))
+}
+
+#[test]
+fn hdr_heif_keeps_pq_codes_and_charges_the_rgba16_layout() -> Result<()> {
+    let _com = ComMta::initialize()?;
+    for file in [HDR_AVIF, HDR_HEIC] {
+        let path = Path::new(file);
+        let image = match decode(path) {
+            Ok(image) => image,
+            Err(error) if unavailable_codec(&error) => {
+                println!("{file} WIC 组件不可用，像素未验");
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        assert_eq!(image.format, super::PixelFormat::Rgba16Pq2020);
+        assert_eq!((image.width, image.height, image.stride), (512, 64, 4096));
+        assert_eq!(image.byte_cost(), 512 * 64 * 8);
+        let pixel = |x: usize, y: usize| {
+            let base = y * image.stride as usize + x * 8;
+            [0, 2, 4, 6].map(|offset| {
+                let i = base + offset;
+                u16::from_le_bytes([image.pixels[i], image.pixels[i + 1]])
+            })
+        };
+        // 编码前的渐变为 256..767。核对每个位置和相邻码值，只统计灰阶数会把抖动也算进去。
+        let mut levels = std::collections::HashSet::new();
+        let mut worst = 0;
+        for x in 0..512 {
+            let p = pixel(x, 8);
+            assert_eq!(p[3], u16::MAX);
+            levels.insert(p[0]);
+            let expected = ((x + 256) * 65535 / 1023) as u16;
+            for v in &p[..3] {
+                worst = worst.max(v.abs_diff(expected));
+            }
+        }
+        println!(
+            "{file} 红分量灰阶数={}，16 位最大码差={worst}",
+            levels.len()
+        );
+        assert!(
+            levels.len() > 256 && worst <= 4 * 65,
+            "{file} 灰阶丢失或偏移"
+        );
+        for (i, expected) in [[800, 180, 180], [180, 800, 180], [180, 180, 800], [900; 3]]
+            .into_iter()
+            .enumerate()
+        {
+            let p = pixel(i * 128 + 64, 48);
+            assert_eq!(p[3], u16::MAX);
+            for (actual, value) in p.into_iter().zip(expected) {
+                let code = (value * 65535u32 / 1023) as u16;
+                assert!(actual.abs_diff(code) <= 4 * 65, "{file} 色块 {i} 为 {p:?}");
+            }
+        }
+        let budget = super::ImageBudget {
+            max_decoded_bytes: 512 * 64 * 4,
+            ..Default::default()
+        };
+        let error = super::decode_wic_reserved(
+            path,
+            &super::SourceIdentity::read(path)?,
+            budget,
+            |_, _| {},
+            || true,
+            &mut |_| panic!("超出 RGBA16 预算时不应分配像素"),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<super::BudgetRejection>(),
+            Some(super::BudgetRejection::DecodedBytes { bytes: 262144, .. })
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn hdr_heif_rejects_truncation_and_eight_bit_pq() -> Result<()> {
+    let _com = ComMta::initialize()?;
+    let dir = Scratch::new("heif-hdr")?;
+    let low = Path::new("tests/fixtures/pq8.heic");
+    match decode(low) {
+        Err(error) if unavailable_codec(&error) => println!("HEIC 组件不可用，8 位 PQ 未验"),
+        Err(error) => assert!(format!("{error:#}").contains("8 位"), "{error:#}"),
+        Ok(image) => assert_ne!(image.format, super::PixelFormat::Rgba16Pq2020),
+    }
+    for file in [HDR_AVIF, HDR_HEIC] {
+        let data = fs::read(file)?;
+        let broken = dir.0.join(Path::new(file).file_name().unwrap());
+        let at = data.windows(4).position(|w| w == b"mdat").unwrap();
+        fs::write(&broken, &data[..at + 4])?;
+        let err = decode(&broken).expect_err("缺失图像数据时必须失败");
+        println!("{file} 缺少图像数据时 {err:#}");
+    }
+    Ok(())
+}

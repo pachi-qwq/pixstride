@@ -14,6 +14,7 @@ pub(crate) mod formats_tests;
 mod gif;
 #[cfg(test)]
 pub(crate) mod gif_tests;
+mod heif;
 pub(crate) mod memory;
 pub(crate) mod navigation;
 #[cfg(test)]
@@ -824,13 +825,19 @@ pub(crate) fn decode_wic_reserved(
     } else {
         None
     };
-    let profile = if animation_poster.is_none() && cicp.is_none() {
+    let heif_hdr = if container == wic::GUID_ContainerFormatHeif {
+        heif::hdr_transform(&frame, &identity.path)?
+    } else {
+        None
+    };
+    let profile = if animation_poster.is_none() && cicp.is_none() && heif_hdr.is_none() {
         color::embedded_profile(&factory, &frame)
     } else {
         None
     };
-    let format = if native_png.is_some() && profile.as_ref().is_some_and(color::Profile::display_p3)
-    {
+    let format = if heif_hdr.is_some() {
+        PixelFormat::Rgba16Pq2020
+    } else if native_png.is_some() && profile.as_ref().is_some_and(color::Profile::display_p3) {
         PixelFormat::Rgba16DisplayP3
     } else {
         cicp.unwrap_or(base_format)
@@ -890,7 +897,7 @@ pub(crate) fn decode_wic_reserved(
     };
     let gray = native_png == Some(wic::GUID_WICPixelFormat16bppGray) && converted.is_none();
     let converter;
-    let pixels_source: &wic::IWICBitmapSource = if gray {
+    let pixels_source: &wic::IWICBitmapSource = if gray || heif_hdr.is_some() {
         source
     } else {
         // SAFETY: Factory 与 source 属于当前 MTA 线程；始终按原始方向顺序解码，
@@ -919,22 +926,26 @@ pub(crate) fn decode_wic_reserved(
     drop(allocation_timer);
     check_decode_current(&is_current)?;
     let copy_timer = timer(Metric::WicCopyPixels);
-    // WIC 将 Gray16 转为预乘 RGBA16 时会改变最低位。原生灰度先写入缓冲前四分之一，
-    // 再从末尾向前扩展，不会覆盖尚未读取的样本，也无需额外的整图分配。
-    let divisor = if gray { 4 } else { 1 };
-    // SAFETY: Gray16 每像素两字节，其余格式按目标跨度写入。切片长度等于传入跨度乘以原始高度。
-    unsafe {
-        pixels_source.CopyPixels(
-            std::ptr::null(),
-            source_stride / divisor,
-            &mut pixels[..buffer_len / divisor as usize],
-        )
-    }
-    .context("WIC 解码图片像素失败")?;
-    if gray {
-        for i in (0..buffer_len / 8).rev() {
-            let (lo, hi) = (pixels[2 * i], pixels[2 * i + 1]);
-            pixels[i * 8..i * 8 + 8].copy_from_slice(&[lo, hi, lo, hi, lo, hi, 255, 255]);
+    if let Some(transform) = heif_hdr {
+        heif::copy_hdr10(&transform, source_width, source_height, &mut pixels)?;
+    } else {
+        // WIC 将 Gray16 转为预乘 RGBA16 时会改变最低位。原生灰度先写入缓冲前四分之一，
+        // 再从末尾向前扩展，不会覆盖尚未读取的样本，也无需额外的整图分配。
+        let divisor = if gray { 4 } else { 1 };
+        // SAFETY: Gray16 每像素两字节，其余格式按目标跨度写入。切片长度等于传入跨度乘以原始高度。
+        unsafe {
+            pixels_source.CopyPixels(
+                std::ptr::null(),
+                source_stride / divisor,
+                &mut pixels[..buffer_len / divisor as usize],
+            )
+        }
+        .context("WIC 解码图片像素失败")?;
+        if gray {
+            for i in (0..buffer_len / 8).rev() {
+                let (lo, hi) = (pixels[2 * i], pixels[2 * i + 1]);
+                pixels[i * 8..i * 8 + 8].copy_from_slice(&[lo, hi, lo, hi, lo, hi, 255, 255]);
+            }
         }
     }
     if orientation != 1 {
