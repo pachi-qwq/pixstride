@@ -95,7 +95,7 @@
       "id": "formats",
       "en": "docs/en/formats.md",
       "zh-CN": "docs/zh-CN/formats.md",
-      "revision": 5,
+      "revision": 6,
       "shared_literals": [
         "GUID_WICPixelFormat32bppPBGRA",
         "image-webp",

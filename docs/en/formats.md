@@ -1,6 +1,6 @@
 [English](formats.md) | [简体中文](../zh-CN/formats.md)
 
-<!-- doc-id: formats; revision: 5; status: active -->
+<!-- doc-id: formats; revision: 6; status: active -->
 
 # Supported formats
 
@@ -10,7 +10,7 @@ Pixstride uses three decoding paths. The choice depends on file size and format.
 
 **WIC single-frame path.** JPEG, PNG, BMP, static WebP, ICO, CUR, TIFF, AVIF, HEIC, and HEIF go
 through the Windows Imaging Component. The decoder produces `GUID_WICPixelFormat32bppPBGRA`
-pixels. EXIF orientation is applied after decode. ICO selects the largest frame in the directory
+pixels. Pixstride applies JPEG EXIF orientation after decoding. ICO selects the largest frame in the directory
 rather than the first entry. Multi-page TIFF uses its first page. AVIF, HEIC and HEIF need a WIC
 codec installed on the system, which the next section measures.
 
@@ -32,10 +32,10 @@ them into the tile pyramid without materialising the full frame in memory.
 | GIF | `.gif` | Rust native | Poster and animation are distinct content tags |
 | WebP (static) | `.webp` | WIC | |
 | WebP (animated) | `.webp` | `image-webp` 0.2.5 | Same animation pipeline as GIF |
-| APNG | `.png`, `.apng` | Rust native | `.apng` extension forces animation path |
+| APNG | `.apng` | Rust native | With a `.png` extension, the viewer shows the static default image |
 | ICO | `.ico` | WIC | Largest frame selected |
 | CUR | `.cur` | WIC | |
-| TIFF | `.tif`, `.tiff` | WIC or streaming | First page only; BigTIFF supported |
+| TIFF | `.tif`, `.tiff` | WIC or streaming | First page only. Streaming accepts classic TIFF and rejects BigTIFF. |
 | AVIF | `.avif` | WIC | Needs a system WIC codec; not part of the large-image path |
 | HEIC / HEIF | `.heic`, `.heif` | WIC | Needs a system WIC codec; not part of the large-image path |
 

@@ -1,6 +1,6 @@
 [English](../en/formats.md) | [简体中文](formats.md)
 
-<!-- doc-id: formats; revision: 5; status: active -->
+<!-- doc-id: formats; revision: 6; status: active -->
 
 # 支持的格式
 
@@ -9,8 +9,8 @@
 Pixstride 使用三条解码路径，按文件大小和格式选择。
 
 **WIC 单帧路径。** JPEG、PNG、BMP、静态 WebP、ICO、CUR、TIFF、AVIF、HEIC、HEIF 走
-Windows Imaging Component。解码器产出 `GUID_WICPixelFormat32bppPBGRA` 像素。EXIF 方向在解码后
-应用。ICO 选目录中最大的帧而非第一个条目。多页 TIFF 使用第一页。AVIF/HEIC/HEIF 依赖系统里装的
+Windows Imaging Component。解码器产出 `GUID_WICPixelFormat32bppPBGRA` 像素。Pixstride 在解码后
+按 EXIF 方向校正 JPEG。ICO 选目录中最大的帧。多页 TIFF 使用第一页。AVIF/HEIC/HEIF 依赖系统里装的
 WIC 编解码组件，见下一节。
 
 **Rust 原生路径。** GIF 用内置解码器（`src/image/gif.rs`）。动图 WebP 用 `image-webp`
@@ -30,10 +30,10 @@ WIC 编解码组件，见下一节。
 | GIF | `.gif` | Rust 原生 | 海报与动画是不同的内容标签 |
 | WebP（静态） | `.webp` | WIC | |
 | WebP（动图） | `.webp` | `image-webp` 0.2.5 | 与 GIF 共用动画管线 |
-| APNG | `.png`、`.apng` | Rust 原生 | `.apng` 扩展名强制走动画路径 |
+| APNG | `.apng` | Rust 原生 | 扩展名为 `.png` 时只显示静态默认图 |
 | ICO | `.ico` | WIC | 选最大帧 |
 | CUR | `.cur` | WIC | |
-| TIFF | `.tif`、`.tiff` | WIC 或流式 | 仅第一页；支持 BigTIFF |
+| TIFF | `.tif`、`.tiff` | WIC 或流式 | 仅读取第一页。流式解码支持经典 TIFF，拒绝 BigTIFF。 |
 | AVIF | `.avif` | WIC | 需要系统 WIC 组件；不进大图流式路径 |
 | HEIC / HEIF | `.heic`、`.heif` | WIC | 需要系统 WIC 组件；不进大图流式路径 |
 
