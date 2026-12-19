@@ -1,4 +1,4 @@
-//! 仅供隔离桌面显式执行。真实 HWND 不显示、不激活，读回的是 Present 前的后缓冲。
+//! 仅供隔离桌面显式执行。严格版显示窗口但不激活，离屏版保持隐藏。两者均在 Present 前读回后缓冲。
 
 use super::*;
 use crate::image::{
@@ -249,7 +249,7 @@ fn verify_present(
 }
 
 #[test]
-#[ignore = "仅隔离桌面，真实隐藏 HWND 交换链、颜色读回与设备重建"]
+#[ignore = "仅限隔离桌面，显示 HWND 但不激活，严格要求每次原始 Present 返回 S_OK"]
 fn release_hdr_hwnd_recovery() -> Result<()> {
     run_recovery(Check::Strict)
 }
@@ -285,6 +285,20 @@ fn run_recovery(check: Check) -> Result<()> {
     shared.set_view_mode(ViewMode::NativePixels);
     let loader = ImageLoader::start(ImageBudget::default(), shared.clone())?;
     let window = tests::ProbeWindow::new()?;
+    if check == Check::Strict {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            IsWindowVisible, SW_SHOWNOACTIVATE, ShowWindow,
+        };
+        // 仅限隔离桌面。隐藏的 HWND 可能收到 DXGI_STATUS_OCCLUDED，严格版仍要求 S_OK。
+        // SAFETY: 当前测试线程持有刚创建的 HWND，窗口在 Renderer 之后销毁。只显示自己的
+        // 窗口且不激活。ShowWindow 返回之前的可见状态，调用后另查当前状态。
+        let visible = unsafe {
+            let _ = ShowWindow(window.0, SW_SHOWNOACTIVATE);
+            IsWindowVisible(window.0).as_bool()
+        };
+        assert!(visible, "严格版探针窗口未显示");
+        println!("HDR_HWND visible={visible} show=SW_SHOWNOACTIVATE");
+    }
     let mut r = Renderer::new(window.0, &shared, Instant::now())?;
     r.resize_resources(WIDTH, HEIGHT, false, &shared)?;
     r.hdr_probe = Some(Probe::default());
