@@ -383,6 +383,11 @@ fn copy_exact(
     Ok(())
 }
 
+/// 1.0 验收补充用例：目录审计、资源上限、异形成员形状与跨包切换（独立文件，不动既有断言）。
+#[cfg(test)]
+#[path = "archive_limits_tests.rs"]
+mod limits_tests;
+
 #[cfg(test)]
 mod tests {
     use std::io::Write;
