@@ -587,6 +587,11 @@ impl Drop for Apartment {
     }
 }
 
+/// 1.0 验收补充用例：只读侧的关联契约（候选类型可打开、注册表标识稳定、版本探测可用）。
+#[cfg(test)]
+#[path = "associations_contract_tests.rs"]
+mod contract_tests;
+
 #[cfg(test)]
 mod tests {
     use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf, time::SystemTime};
