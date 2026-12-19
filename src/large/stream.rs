@@ -283,9 +283,8 @@ fn inspect_png(file: &mut File) -> Result<(StreamSize, bool)> {
     ))
 }
 
-/// 从 JPEG 段表里取 SOF 的几何**与原生 EXIF 方向**。基线（C0）、扩展（C1）与渐进（C2）都支持；
-/// 精度非 8-bit、CMYK（4 分量）与找不到 SOF 一律在分配前拒绝，错误文案说明是"暂不支持"而不是
-/// "文件损坏"。方向 2..8 不拒绝，只记录（见函数内注释）：像素按解码序交付，方向留给视图复合。
+/// 从 JPEG 段表读取帧尺寸和原生 EXIF 方向。
+/// 四分量帧还要检查 Adobe APP14 和第一个 SOS，确认四分量共用一个基线扫描。
 fn inspect_jpeg(path: &Path, file: &mut File, length: u64) -> Result<StreamSize> {
     // SOI 之后的可用字节数；写成 `length.min(cap)` 会在小文件上多读两字节，让 `read_exact`
     // 因为撞到 EOF 而失败——4 KiB 的测试夹具正好会踩到。
@@ -306,6 +305,9 @@ fn inspect_jpeg(path: &Path, file: &mut File, length: u64) -> Result<StreamSize>
     file.seek(SeekFrom::Start(2))?;
     file.read_exact(&mut head)?;
     let mut at = 0usize;
+    let mut cmyk = None;
+    let mut adobe_count = 0;
+    let mut adobe_transform = None;
     // 段表上限按"每段至少 2 字节"给，防止被零长度段拖成死循环。
     for _ in 0..head_len / 2 + 1 {
         while at < head_len && head[at] != 0xff {
@@ -317,8 +319,9 @@ fn inspect_jpeg(path: &Path, file: &mut File, length: u64) -> Result<StreamSize>
         anyhow::ensure!(at < head_len, "JPEG 段表被截断");
         let marker = head[at];
         at += 1;
-        // 独立标记（RST、SOI、EOI、TEM）没有长度字段；熵编码数据一旦开始就再也找不到 SOF。
-        if marker == 0x01 || (0xd0..=0xd9).contains(&marker) {
+        ensure!(marker != 0xd9, "JPEG 段表在 SOF 或 SOS 之前结束");
+        // RST、SOI 与 TEM 没有长度字段。
+        if marker == 0x01 || (0xd0..=0xd8).contains(&marker) {
             continue;
         }
         anyhow::ensure!(at + 2 <= head_len, "JPEG 段长度被截断");
@@ -326,6 +329,11 @@ fn inspect_jpeg(path: &Path, file: &mut File, length: u64) -> Result<StreamSize>
         anyhow::ensure!(size >= 2, "JPEG 段长度非法");
         let body = at + 2;
         anyhow::ensure!(body + size - 2 <= head_len, "JPEG 段超出头部范围");
+        let end = body + size - 2;
+        if marker == 0xee && head[body..end].starts_with(b"Adobe") {
+            adobe_count += 1;
+            adobe_transform = head[body..end].get(11).copied();
+        }
         let is_sof = (0xc0..=0xcf).contains(&marker) && !matches!(marker, 0xc4 | 0xc8 | 0xcc);
         if is_sof {
             anyhow::ensure!(size >= 8, "JPEG SOF 段过短");
@@ -336,12 +344,12 @@ fn inspect_jpeg(path: &Path, file: &mut File, length: u64) -> Result<StreamSize>
             );
             let components = head[body + 5];
             ensure!(
-                components != 4,
-                "超大 JPEG 路径暂不支持 CMYK JPEG（4 分量），请另存为 RGB JPEG"
+                matches!(components, 1 | 3 | 4),
+                "JPEG SOF 分量数非法：{components}"
             );
             ensure!(
-                components == 1 || components == 3,
-                "JPEG SOF 分量数非法：{components}"
+                size == 8 + 3 * usize::from(components) && cmyk.is_none(),
+                "JPEG SOF 长度或段数量非法"
             );
             let height = u16::from_be_bytes(head[body + 1..body + 3].try_into()?) as u32;
             let width = u16::from_be_bytes(head[body + 3..body + 5].try_into()?) as u32;
@@ -358,12 +366,51 @@ fn inspect_jpeg(path: &Path, file: &mut File, length: u64) -> Result<StreamSize>
             // 那需要一份等长缓冲，也就是攒整幅帧——正是这条路径不能做的事。两条路径因此
             // 在"显示结果"这一层相等，而不是在"字节序"这一层相等；等价性判据按前者写。
             let orientation = crate::image::parse_jpeg_exif_orientation(path);
-            return StreamSize::oriented(width, height, orientation);
+            let geometry = StreamSize::oriented(width, height, orientation)?;
+            if components != 4 {
+                return Ok(geometry);
+            }
+            // 渐进 CMYK 的大图样本在 WIC 中占用超过 500 MiB。这里只接受基线编码。
+            ensure!(
+                marker == 0xc0,
+                "超大 CMYK JPEG 仅支持基线编码（SOF 0xC0），请另存为基线 JPEG"
+            );
+            cmyk = Some((
+                geometry,
+                [
+                    head[body + 6],
+                    head[body + 9],
+                    head[body + 12],
+                    head[body + 15],
+                ],
+            ));
         }
         if marker == 0xda {
-            bail!("JPEG 头部没有 SOF 段，无法确定尺寸");
+            let (geometry, mut frame_ids) = cmyk.context("JPEG 头部没有 SOF 段，无法确定尺寸")?;
+            // Adobe APP14 的 0 表示反相 CMYK，2 表示 YCCK。WIC 会处理这两种编码。
+            ensure!(
+                adobe_count == 1 && matches!(adobe_transform, Some(0 | 2)),
+                "超大 CMYK JPEG 需要 Adobe APP14（CMYK 或 YCCK）"
+            );
+            ensure!(
+                size == 14 && head[body] == 4 && head[end - 3..end] == [0, 63, 0],
+                "超大 CMYK JPEG 需要在同一个基线扫描中存储四个分量"
+            );
+            let mut scan_ids = [
+                head[body + 1],
+                head[body + 3],
+                head[body + 5],
+                head[body + 7],
+            ];
+            frame_ids.sort_unstable();
+            scan_ids.sort_unstable();
+            ensure!(
+                frame_ids == scan_ids && frame_ids.windows(2).all(|pair| pair[0] != pair[1]),
+                "CMYK JPEG 的 SOS 与 SOF 分量不符"
+            );
+            return Ok(geometry);
         }
-        at = body + size - 2;
+        at = end;
     }
     bail!("JPEG 头部 {} 字节内找不到 SOF 段", head_len)
 }
@@ -380,12 +427,12 @@ fn inspect_tiff(file: &mut File) -> Result<StreamSize> {
     let height = height.context("TIFF IFD 缺少 ImageLength 标签")?;
     let bits = bits.context("TIFF IFD 缺少 BitsPerSample 标签")?;
     let samples = samples.unwrap_or(1);
-    // PhotometricInterpretation 5 = Separate，配合 4 个分量就是 CMYK；WIC 会给出四通道像素，
-    // 而本路径的 BGRA8 契约需要 RGB 语义，所以在分配前明确拒绝。
-    ensure!(
-        !(samples == 4 && photometric == Some(5)),
-        "超大 TIFF 路径暂不支持 CMYK TIFF，请另存为 RGB TIFF"
-    );
+    if photometric == Some(5) {
+        ensure!(
+            samples == 4 && bits == 8 && dir.is_cmyk_strip_layout(file)?,
+            "超大 CMYK TIFF 仅支持按条带存储的 8-bit 交错 CMYK（无压缩或 LZW）"
+        );
+    }
     ensure!(
         matches!(samples, 1 | 3 | 4),
         "TIFF SamplesPerPixel 非法：{samples}"
@@ -488,6 +535,7 @@ fn wic_error(action: &str, path: &Path, error: windows::core::Error) -> anyhow::
 /// 3. 像素格式由 WIC 一次到位：始终转 `GUID_WICPixelFormat32bppPBGRA`，与 `src/image.rs`
 ///    静态路径用的是同一个目标 GUID。两边若选了不同格式，等价性测试就会去比两套不同的舍入，
 ///    "流式结果等于 WIC 全幅结果"这条判据立刻失效。
+///    CMYK 也由同一转换器处理。瓦片使用 WIC 默认颜色转换，未读取嵌入的 ICC profile。
 fn scan_wic_bands(
     path: &Path,
     container: Container,
@@ -1448,6 +1496,134 @@ pub(crate) mod tests {
         )
     }
 
+    fn cmyk_fixture(name: &str) -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/cmyk")
+            .join(name)
+    }
+
+    fn assert_cmyk_bands(
+        path: &Path,
+        container: Container,
+        width: u32,
+        height: u32,
+        orientation: u16,
+        budget: StreamBudget,
+    ) -> Result<()> {
+        let size = inspect(path)?;
+        assert_eq!(
+            (size.width, size.height, size.exif_orientation()),
+            (width, height, orientation)
+        );
+        let mut next = 0;
+        let mut colors = [[0; 4]; 6];
+        super::reset_pixel_allocations();
+        let report = scan(
+            path,
+            budget,
+            || true,
+            |y, row, geometry| {
+                assert_eq!((y, geometry), (next, size));
+                assert_eq!(row.len(), width as usize * 4);
+                next += 1;
+                if y == height / 4 || y == height * 3 / 4 {
+                    for (slot, x) in [width / 6, width / 2, width * 5 / 6]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let i = usize::from(y >= height / 2) * 3 + slot;
+                        let at = x as usize * 4;
+                        colors[i].copy_from_slice(&row[at..at + 4]);
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        let (buffers, bytes) = super::pixel_allocations();
+        assert_eq!(
+            (next, report.rows, report.container, buffers),
+            (height, height, container, 1)
+        );
+        assert_eq!(report.owned_row_bytes, bytes);
+        assert!(
+            bytes > 0
+                && bytes <= budget.row_bytes
+                && (bytes as u64) < u64::from(width) * u64::from(height) * 4
+        );
+
+        // WIC 的默认 CMYK 转换使用系统颜色。用色块关系核对反相、各墨色与 K。
+        let [white, cyan, magenta, yellow, black, mixed] = colors;
+        assert!(colors.iter().all(|pixel| pixel[3] == 255), "{colors:?}");
+        assert!(white[..3].iter().all(|&v| v > 230), "{colors:?}");
+        assert!(black[..3].iter().all(|&v| v < 70), "{colors:?}");
+        assert!(cyan[0] > 120 && cyan[1] > 100 && cyan[2] < 80, "{colors:?}");
+        assert!(
+            magenta[0] > 80 && magenta[1] < 90 && magenta[2] > 150,
+            "{colors:?}"
+        );
+        assert!(
+            yellow[0] < 80 && yellow[1] > 160 && yellow[2] > 160,
+            "{colors:?}"
+        );
+        assert!(mixed[0] < mixed[1] && mixed[1] < mixed[2], "{colors:?}");
+        println!("{} {report:?} BGRA={colors:?}", path.display());
+        Ok(())
+    }
+
+    #[test]
+    fn cmyk_jpeg_bands_match_the_small_image_and_adobe_colors() -> Result<()> {
+        let budget = StreamBudget {
+            row_bytes: 96 * 4 * 7,
+            ..StreamBudget::default()
+        };
+        for (name, orientation) in [("adobe-cmyk.jpg", 6), ("adobe-ycck.jpg", 1)] {
+            let path = cmyk_fixture(name);
+            assert_cmyk_bands(&path, Container::Jpeg, 96, 80, orientation, budget)?;
+            println!(
+                "{name} 与小图的最大通道差为 {}",
+                assert_matches_full_decode(&path, budget, Container::Jpeg)?
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cmyk_tiff_bands_match_the_small_image_and_ink_colors() -> Result<()> {
+        let budget = StreamBudget {
+            row_bytes: 96 * 4 * 7,
+            ..StreamBudget::default()
+        };
+        for name in ["cmyk-raw.tif", "cmyk-lzw.tif"] {
+            let path = cmyk_fixture(name);
+            assert_cmyk_bands(&path, Container::Tiff, 96, 80, 1, budget)?;
+            println!(
+                "{name} 与小图的最大通道差为 {}",
+                assert_matches_full_decode(&path, budget, Container::Tiff)?
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "通过 PIXSTRIDE_STRESS_IMAGE 指定仓库外的 CMYK 合成大图"]
+    fn cmyk_large_wic_probe() -> Result<()> {
+        let path = std::path::PathBuf::from(
+            std::env::var_os("PIXSTRIDE_STRESS_IMAGE").context("缺少 PIXSTRIDE_STRESS_IMAGE")?,
+        );
+        let (w, h) = (8192, 8256);
+        let (container, orientation) = match path.file_name().and_then(|name| name.to_str()) {
+            Some("adobe-cmyk.jpg") => (Container::Jpeg, 6),
+            Some("adobe-ycck.jpg") => (Container::Jpeg, 1),
+            Some("cmyk-raw.tif" | "cmyk-lzw.tif") => (Container::Tiff, 1),
+            _ => bail!("请指定 make_cmyk.py --large 生成的基线 JPEG 或 TIFF"),
+        };
+        assert!(
+            u64::from(w) * u64::from(h) * 4
+                > crate::image::ImageBudget::default().max_decoded_bytes
+        );
+        assert_cmyk_bands(&path, container, w, h, orientation, StreamBudget::default())
+    }
+
     /// 用 WIC 读出全幅预乘 BGRA，作为流式结果的对照；与 PNG 等价性测试同一套判据。
     fn wic_full_decode(path: &Path) -> Result<crate::image::DecodedImage> {
         let _com = crate::image::ComMta::initialize()?;
@@ -1856,9 +2032,9 @@ pub(crate) mod tests {
         let odd = root.join("twelve.tif");
         write_raw_tiff(&odd, 64, 48, 12, 3, 2)?;
         expect_error(&odd, "位深", "12-bit TIFF")?;
-        // CMYK TIFF（PhotometricInterpretation 5 + 4 分量）同理。
+        // 16-bit CMYK TIFF 超出已验证的 8-bit 范围。
         let cmyk = root.join("cmyk.tif");
-        write_raw_tiff(&cmyk, 64, 48, 8, 4, 5)?;
+        write_raw_tiff(&cmyk, 64, 48, 16, 4, 5)?;
         expect_error(&cmyk, "CMYK", "CMYK TIFF")?;
         // 头声明了像素、文件里却没有：IFD 自洽所以头检放行，失败发生在 WIC 交付像素时，
         // 这条才是"必须带 HRESULT"的那个契约——读不出像素的唯一格式。
@@ -1873,7 +2049,7 @@ pub(crate) mod tests {
     }
 
     /// 手写最小 TIFF：只有头部、一个 IFD 与交错未压缩像素，用来合成 WIC 编码器给不了的子格式
-    /// （非 8-bit 位深、CMYK）。多页 TIFF 用上面的 `generate_tiff`，那条才是"取第 0 页"的判据。
+    /// （非 8-bit 位深、16-bit CMYK）。多页 TIFF 用上面的 `generate_tiff`，那条才是"取第 0 页"的判据。
     fn write_raw_tiff(
         path: &Path,
         width: u32,
@@ -2138,7 +2314,7 @@ pub(crate) mod tests {
     #[test]
     fn unsupported_encodings_are_refused_before_any_pixel_buffer() -> Result<()> {
         let root = root("unsupported-encodings");
-        // CMYK JPEG：把 SOF 的分量数改成 4（`FF` 位置 + 9）。
+        // 伪造 SOF 分量数，段长度和分量表仍是原来的三分量。
         let jpeg = root.join("cmyk.jpg");
         generate_jpeg(&jpeg, 337, 211)?;
         let mut bytes = std::fs::read(&jpeg)?;
@@ -2157,22 +2333,26 @@ pub(crate) mod tests {
         // BigTIFF 的 8 字节 IFD 偏移缺失，必须在分配前报告截断。
         let bigtiff = root.join("big.tif");
         std::fs::write(&bigtiff, b"II\x2b\x00\x08\x00\x00\x00")?;
-        // 12-bit TIFF 与 CMYK TIFF：WIC 编码器写不出这两种子格式，用手写最小 TIFF 合成。
+        // 手写 12-bit RGB 与 16-bit CMYK TIFF 的头部。
         let twelve = root.join("twelve.tif");
         write_raw_tiff(&twelve, 64, 48, 12, 3, 2)?;
         let cmyk_tiff = root.join("cmyk.tif");
-        write_raw_tiff(&cmyk_tiff, 64, 48, 8, 4, 5)?;
+        write_raw_tiff(&cmyk_tiff, 64, 48, 16, 4, 5)?;
         // 尾检：砍掉后三分之二的码流（EOI 随之消失）同样不得进入像素分配。
         let truncated = root.join("truncated.jpg");
         let whole = std::fs::read(&plain)?;
         std::fs::write(&truncated, &whole[..whole.len() / 3])?;
 
+        let direct = cmyk_fixture("direct-cmyk.jpg");
+        let progressive = cmyk_fixture("adobe-cmyk-progressive.jpg");
         for (case, path, need) in [
-            ("CMYK JPEG", &jpeg, "CMYK"),
+            ("伪造 CMYK JPEG", &jpeg, "SOF"),
+            ("没有 Adobe APP14 的 CMYK JPEG", &direct, "APP14"),
+            ("渐进 CMYK JPEG", &progressive, "基线编码"),
             ("算术编码 JPEG", &arithmetic, "SOF 0xC9"),
             ("BigTIFF", &bigtiff, "BigTIFF"),
             ("12-bit TIFF", &twelve, "位深"),
-            ("CMYK TIFF", &cmyk_tiff, "CMYK"),
+            ("16-bit CMYK TIFF", &cmyk_tiff, "CMYK"),
             ("截断 JPEG", &truncated, "截断"),
         ] {
             // 先验头检本身（分配前的那道门），再验整条扫描：两条都必须失败。
@@ -2209,7 +2389,7 @@ pub(crate) mod tests {
             anyhow::ensure!(text.contains(need), "{case} 的扫描文案应同指一处：{text}");
             println!("{case} → {head}（pixels=0 rows=0）");
         }
-        // 正对照（缺了它上面六条 "pixels=0" 就只是在断言一个恒零的计数器）：
+        // 成功扫描作为像素缓冲计数的正对照。
         // 同一线程上一条**成功**的扫描必须把计数推到非零。计数是 thread-local 的，
         // 所以这里同时证明了两件事——JPEG 条带在调用线程分配，PNG 的行批池也在调用线程初始化
         // （`scan_png` 在 `thread::scope` 之前就把 DECODE_BATCH_POOL 个缓冲 send 进队列）。

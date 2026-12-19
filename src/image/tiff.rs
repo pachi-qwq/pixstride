@@ -70,6 +70,20 @@ impl Directory {
             .find(|e| self.uint(&e[..2]) == u64::from(tag))
     }
 
+    /// 仅在经典 TIFF 的四分色路径使用，防止 WIC 把额外分量或其他油墨解释为 CMYK。
+    pub(crate) fn is_cmyk_strip_layout(&self, file: &mut File) -> Result<bool> {
+        Ok(self.slot == 4
+            && self.entry(258).is_some_and(|e| self.uint(&e[4..8]) == 4)
+            && matches!(self.uniform(file, 259)?.unwrap_or(1), 1 | 5)
+            && self.uniform(file, 284)?.unwrap_or(1) == 1
+            && self.uniform(file, 332)?.unwrap_or(1) == 1
+            && self.uniform(file, 339)?.unwrap_or(1) == 1
+            && self.uniform(file, 334)?.unwrap_or(4) == 4
+            && (322..=325)
+                .chain([338])
+                .all(|tag| self.entry(tag).is_none()))
+    }
+
     /// Orientation 只接受一个 SHORT，缺失或非法时按正向显示。
     pub(crate) fn orientation(&self) -> u16 {
         self.entry(274)
