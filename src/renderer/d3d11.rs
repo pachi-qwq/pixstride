@@ -2280,6 +2280,11 @@ fn create_rasterizer(device: &ID3D11Device) -> Result<ID3D11RasterizerState> {
     rasterizer.context("D3D11 未返回 Rasterizer State")
 }
 
+/// 1.0 验收补充用例：WARP 软件渲染回退底线（不建窗口、不建 SwapChain）。
+#[cfg(test)]
+#[path = "d3d11_warp_tests.rs"]
+mod warp_tests;
+
 #[cfg(test)]
 mod tests {
     use super::fit_viewport;
