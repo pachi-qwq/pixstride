@@ -106,10 +106,11 @@ impl Default for ImageBudget {
     }
 }
 
-/// 当前解码契约使用 WIC 的 32-bit premultiplied BGRA 像素。
+/// 像素按行紧密排列。两种位深都在编码空间内预乘 Alpha。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PixelFormat {
     Bgra8Premultiplied,
+    Rgba16Srgb,
 }
 
 /// 缓存内容的固定语义；GIF poster 不与原始局部帧或未来动画帧共用身份。
@@ -199,8 +200,8 @@ impl SourceIdentity {
 
 /// WIC 解码后的、可在线程间安全传递的拥有型像素数据。
 ///
-/// `pixels` 采用 premultiplied BGRA8，`stride` 是每行字节数；数据不包含 WIC COM 接口，
-/// 因而可以通过 `Arc` 交给渲染线程。GPU 纹理创建使用相同的 BGRA 通道顺序。
+/// 像素顺序和位深见 PixelFormat，`stride` 是每行字节数；数据不包含 WIC COM 接口，
+/// 因而可以通过 `Arc` 交给渲染线程。GPU 纹理沿用相同的字节顺序。
 #[derive(Debug)]
 pub(crate) struct DecodedImage {
     pub(crate) source: SourceIdentity,
@@ -245,7 +246,7 @@ pub(crate) const SOURCE_SHARE_MODE_RW: u32 = 1 | 2 | 4;
 ///   必须逐行倒置搬运。P6 曾取负高度（字节原样搬），人工验收换来的是"画图能贴、QQ 拒收"：
 ///   top-down 的兼容风险摊在接收端各家解析器上，而主流查看器（IrfanView/ShareX）交出的
 ///   都是 bottom-up——剪贴板是对外契约，正统方向是成本最低的确定性。
-/// - 行宽 `width * 4` 天然 4 字节对齐，因此不需要补 pad（`checked_layout` 保证 stride 就是这个值）。
+/// - 行宽 `width * 4` 天然 4 字节对齐，因此不需要补 pad，高精度行先转为 BGRA8。
 /// - alpha 保留解码端的**预乘**语义。Windows 并未规定 32bpp CF_DIB 的 alpha 该怎么解释，
 ///   反预乘要引入有损除法；需要同质 alpha 契约的接收端走同一次复制里的 `"PNG"` 负载
 ///   （见 `build_png`），忽略 alpha 的 GDI 接收端则不受影响。完全透明像素仍是 `[0,0,0,0]`。
@@ -253,7 +254,7 @@ pub(crate) const SOURCE_SHARE_MODE_RW: u32 = 1 | 2 | 4;
 /// 缓冲长度与表头不符时（只可能来自 cfg(test) 手工构造的极小 Fixture）按表头补齐或截断，
 /// 让返回值永远自洽，而不是叫接收端读到半张图。
 pub(crate) fn build_dib(image: &DecodedImage) -> Vec<u8> {
-    let row_bytes = image.stride as usize;
+    let row_bytes = image.width as usize * 4;
     let payload_bytes = row_bytes.saturating_mul(image.height as usize);
     let mut out = Vec::with_capacity(DIB_HEADER_BYTES + payload_bytes);
     out.extend_from_slice(&40u32.to_le_bytes()); // biSize
@@ -267,17 +268,12 @@ pub(crate) fn build_dib(image: &DecodedImage) -> Vec<u8> {
     out.extend_from_slice(&0u32.to_le_bytes()); // biYPelsPerMeter
     out.extend_from_slice(&0u32.to_le_bytes()); // biClrUsed
     out.extend_from_slice(&0u32.to_le_bytes()); // biClrImportant
-    debug_assert_eq!(
-        row_bytes,
-        usize::try_from(image.width).unwrap_or(usize::MAX) * 4,
-        "CF_DIB 假定行宽就是 width*4；stride 变了就要逐行补 pad"
-    );
     // bottom-up 复制：负载第 0 行是源图最底行。短缓冲逐行补零、多给的尾巴丢弃，
     // 与旧实现"整段搬运再 truncate/resize"在缺失/多余语义上等价。
     for row in (0..image.height as usize).rev() {
-        let start = row.saturating_mul(row_bytes).min(image.pixels.len());
-        let take = (image.pixels.len() - start).min(row_bytes);
-        out.extend_from_slice(&image.pixels[start..start + take]);
+        let bytes = image.sdr_row(row);
+        let take = bytes.len();
+        out.extend_from_slice(&bytes);
         if take < row_bytes {
             out.resize(out.len() + (row_bytes - take), 0);
         }
@@ -293,19 +289,15 @@ pub(crate) fn build_dib(image: &DecodedImage) -> Vec<u8> {
 /// 舍入损耗是格式要求，不是本函数的选择。Chromium 系应用（新版 QQ / 微信 / Discord）
 /// 粘贴图像时优先读这个格式。长度语义与 `build_dib` 同一套：缺行补零、尾巴丢弃。
 pub(crate) fn build_png(image: &DecodedImage) -> Result<Vec<u8>> {
-    let row_bytes = image.stride as usize;
     let width = image.width as usize;
     let height = image.height as usize;
     // PNG 是直通 alpha：先整幅还原（BGRA 预乘 → RGBA 直通），再一次性编码。
     let mut rgba = vec![0u8; width * height * 4];
     for y in 0..height {
-        let start = y.saturating_mul(row_bytes).min(image.pixels.len());
+        let row = image.sdr_row(y);
         for x in 0..width {
-            let offset = start + x * 4;
-            let quad = image
-                .pixels
-                .get(offset..offset + 4)
-                .unwrap_or([0; 4].as_slice());
+            let offset = x * 4;
+            let quad = row.get(offset..offset + 4).unwrap_or([0; 4].as_slice());
             let (blue, green, red, alpha) = (quad[0], quad[1], quad[2], quad[3]);
             let (straight_b, straight_g, straight_r) = if alpha == 0 {
                 (0u8, 0u8, 0u8)
@@ -413,6 +405,15 @@ pub(crate) fn checked_layout(
     height: u32,
     budget: ImageBudget,
 ) -> Result<(u32, usize, u64)> {
+    checked_pixel_layout(width, height, budget, 4)
+}
+
+fn checked_pixel_layout(
+    width: u32,
+    height: u32,
+    budget: ImageBudget,
+    bytes_per_pixel: u64,
+) -> Result<(u32, usize, u64)> {
     if width == 0 || height == 0 {
         bail!("图片尺寸不能为零");
     }
@@ -425,7 +426,7 @@ pub(crate) fn checked_layout(
         .into());
     }
     let stride = u64::from(width)
-        .checked_mul(4)
+        .checked_mul(bytes_per_pixel)
         .context("图片行跨度计算溢出")?;
     let bytes = stride
         .checked_mul(u64::from(height))
@@ -773,7 +774,32 @@ pub(crate) fn decode_wic_reserved(
     // SAFETY: 两个输出槽是有效 u32，frame 始终由当前 MTA 线程持有。
     unsafe { frame.GetSize(&mut source_width, &mut source_height) }
         .context("读取图片原始尺寸失败")?;
-    let (source_stride, buffer_len, _) = checked_layout(source_width, source_height, budget)?;
+    use windows::Win32::Graphics::Imaging as wic;
+    let high = container == wic::GUID_ContainerFormatPng && animation_poster.is_none() && {
+        // SAFETY: 当前线程持有解码帧，返回的格式 GUID 按值复制。
+        let native = unsafe { frame.GetPixelFormat() }?;
+        [
+            wic::GUID_WICPixelFormat48bppRGB,
+            wic::GUID_WICPixelFormat64bppRGBA,
+            wic::GUID_WICPixelFormat16bppGray,
+        ]
+        .contains(&native)
+    };
+    let (format, output, bytes) = if high {
+        (
+            PixelFormat::Rgba16Srgb,
+            wic::GUID_WICPixelFormat64bppPRGBA,
+            8,
+        )
+    } else {
+        (
+            PixelFormat::Bgra8Premultiplied,
+            GUID_WICPixelFormat32bppPBGRA,
+            4,
+        )
+    };
+    let (source_stride, buffer_len, _) =
+        checked_pixel_layout(source_width, source_height, budget, bytes)?;
     drop(source_budget_timer);
     let exif_timer = timer(Metric::WicExif);
     let orientation = if container == windows::Win32::Graphics::Imaging::GUID_ContainerFormatJpeg {
@@ -800,13 +826,13 @@ pub(crate) fn decode_wic_reserved(
     } else {
         (source_width, source_height)
     };
-    let (stride, _, _) = checked_layout(width, height, budget)?;
+    let (stride, _, _) = checked_pixel_layout(width, height, budget, bytes)?;
     drop(layout_timer);
     check_decode_current(&is_current)?;
 
     let conversion_timer = timer(Metric::PixelFormatConversion);
     let converted = if animation_poster.is_none() {
-        color::to_srgb(&factory, &frame)
+        color::to_srgb(&factory, &frame, high)
     } else {
         None
     };
@@ -823,14 +849,14 @@ pub(crate) fn decode_wic_reserved(
     unsafe {
         converter.Initialize(
             source,
-            &GUID_WICPixelFormat32bppPBGRA,
+            &output,
             WICBitmapDitherTypeNone,
             None,
             0.0,
             WICBitmapPaletteTypeCustom,
         )
     }
-    .context("将图片转换为 premultiplied BGRA8 失败")?;
+    .context("转换为预乘 Alpha 像素失败")?;
     drop(conversion_timer);
     check_decode_current(&is_current)?;
 
@@ -839,7 +865,7 @@ pub(crate) fn decode_wic_reserved(
     drop(allocation_timer);
     check_decode_current(&is_current)?;
     let copy_timer = timer(Metric::WicCopyPixels);
-    // SAFETY: source_stride 与原始宽度匹配 BGRA8，已分配长度等于 source_stride × source_height。
+    // SAFETY: source_stride 与原始宽度及输出位深匹配，已分配长度等于 source_stride × source_height。
     unsafe { converter.CopyPixels(std::ptr::null(), source_stride, &mut pixels) }
         .context("WIC 解码图片像素失败")?;
     if orientation != 1 {
@@ -868,7 +894,7 @@ pub(crate) fn decode_wic_reserved(
         source: identity,
         width,
         height,
-        format: PixelFormat::Bgra8Premultiplied,
+        format,
         stride,
         pixels,
         animation_poster,

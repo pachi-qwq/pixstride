@@ -84,3 +84,84 @@ fn untagged_png_keeps_original_premultiplied_bytes() -> Result<()> {
     );
     Ok(())
 }
+
+fn write_16(path: &std::path::Path, profile: Option<Vec<u8>>) -> Result<()> {
+    let mut info = png::Info::with_size(3, 1);
+    info.color_type = png::ColorType::Rgba;
+    info.bit_depth = png::BitDepth::Sixteen;
+    info.icc_profile = profile.map(Into::into);
+    let mut writer = png::Encoder::with_info(File::create(path)?, info)?.write_header()?;
+    let data: Vec<u8> = [
+        32768u16, 16384, 8192, 65535, 32769, 16384, 8192, 65535, 65535, 0, 0, 32768,
+    ]
+    .into_iter()
+    .flat_map(u16::to_be_bytes)
+    .collect();
+    writer.write_image_data(&data)?;
+    writer.finish()?;
+    Ok(())
+}
+
+#[test]
+fn png16_preserves_low_bits_and_alpha_and_charges_eight_bytes() -> Result<()> {
+    let _com = ComMta::initialize()?;
+    let dir = Directory::new()?;
+    let path = dir.0.join("ramp.png");
+    write_16(&path, None)?;
+    let image = decode(&path)?;
+    assert_eq!(image.byte_cost(), 24);
+    assert_eq!(image.stride, 24);
+    let values: Vec<_> = image
+        .pixels
+        .chunks_exact(2)
+        .map(|p| u16::from_le_bytes([p[0], p[1]]))
+        .collect();
+    assert_eq!(
+        &values[..8],
+        &[32768, 16384, 8192, 65535, 32769, 16384, 8192, 65535]
+    );
+    // WIC 在预乘时可能向下取整，Alpha 本身及不透明像素必须精确。
+    assert!(values[8].abs_diff(32768) <= 1);
+    assert_eq!(&values[9..], &[0, 0, 32768]);
+    Ok(())
+}
+
+#[test]
+fn png16_icc_stays_high_precision() -> Result<()> {
+    let _com = ComMta::initialize()?;
+    let dir = Directory::new()?;
+    let path = dir.0.join("linear.png");
+    write_16(&path, Some(linear_profile()))?;
+    let image = decode(&path)?;
+    assert_eq!(image.byte_cost(), 24);
+    let r = u16::from_le_bytes([image.pixels[0], image.pixels[1]]);
+    assert!(r.abs_diff(48192) < 150, "{r}");
+    assert_ne!(r % 257, 0);
+    Ok(())
+}
+
+#[test]
+fn png16_rejects_before_allocation_when_only_bgra_fits() -> Result<()> {
+    let _com = ComMta::initialize()?;
+    let dir = Directory::new()?;
+    let path = dir.0.join("over.png");
+    write_16(&path, None)?;
+    let budget = super::ImageBudget {
+        max_decoded_bytes: 16,
+        ..Default::default()
+    };
+    let err = super::decode_wic_reserved(
+        &path,
+        &super::SourceIdentity::read(&path)?,
+        budget,
+        |_, _| {},
+        || true,
+        &mut |_| panic!("不应分配超限像素"),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<super::BudgetRejection>(),
+        Some(super::BudgetRejection::DecodedBytes { bytes: 24, .. })
+    ));
+    Ok(())
+}

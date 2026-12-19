@@ -1784,9 +1784,11 @@ impl Renderer {
         } else {
             crate::diagnostics::Counter::GpuPreloadMiss
         });
-        if image.format != PixelFormat::Bgra8Premultiplied {
-            bail!("Renderer 收到不支持的像素格式");
-        }
+        use windows::Win32::Graphics::Dxgi::Common as dxgi;
+        let texture_format = match image.format {
+            PixelFormat::Bgra8Premultiplied => dxgi::DXGI_FORMAT_B8G8R8A8_UNORM,
+            PixelFormat::Rgba16Srgb => dxgi::DXGI_FORMAT_R16G16B16A16_UNORM,
+        };
         let started = Instant::now();
         let byte_cost = u64::from(image.stride) * u64::from(image.height);
         self.animation_gpu.collect(&self.context)?;
@@ -1819,7 +1821,7 @@ impl Renderer {
             Height: image.height,
             MipLevels: 1,
             ArraySize: 1,
-            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+            Format: texture_format,
             SampleDesc: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,
