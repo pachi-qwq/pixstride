@@ -1080,3 +1080,157 @@ fn tiff_large_directory_keeps_decodable_wic_pixels() -> Result<()> {
     assert_eq!(&image.pixels[4..8], &[17, 21, 31, 255]);
     Ok(())
 }
+
+/// 生成 BigTIFF，行数据按条带或 16×16 瓦片排列，边缘瓦片也写满。
+pub(crate) fn write_bigtiff(
+    path: &Path,
+    width: u32,
+    height: u32,
+    big_endian: bool,
+    tiled: bool,
+    deflate: bool,
+) -> Result<()> {
+    use flate2::{Compression, write::ZlibEncoder};
+    let number = |v: u64, n: usize| {
+        if big_endian {
+            v.to_be_bytes()[8 - n..].to_vec()
+        } else {
+            v.to_le_bytes()[..n].to_vec()
+        }
+    };
+    let mut bytes = if big_endian {
+        b"MM".to_vec()
+    } else {
+        b"II".to_vec()
+    };
+    bytes.extend(number(43, 2));
+    bytes.extend(number(8, 2));
+    bytes.extend([0; 2]);
+    bytes.extend(number(16, 8));
+    let (cw, ch) = if tiled { (16, 16) } else { (width, 3) };
+    let mut chunks = Vec::new();
+    for j in 0..height.div_ceil(ch) {
+        for i in 0..width.div_ceil(cw) {
+            let mut raw = Vec::new();
+            for y in j * ch..(j + 1) * ch {
+                if y >= height && !tiled {
+                    break;
+                }
+                for x in i * cw..(i + 1) * cw {
+                    raw.extend(tiff_pixel(x, y, 20));
+                }
+            }
+            if deflate {
+                let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+                encoder.write_all(&raw)?;
+                raw = encoder.finish()?;
+            }
+            chunks.push(raw);
+        }
+    }
+    let count = chunks.len() as u64;
+    let tags = if tiled { 11 } else { 10 };
+    let table_end = 16 + 8 + tags * 20 + 8;
+    let mut offset = table_end + if count > 1 { count * 16 } else { 0 };
+    let mut offsets = Vec::new();
+    for chunk in &chunks {
+        offsets.push(offset);
+        offset += chunk.len() as u64;
+    }
+    let starts = if count == 1 { offsets[0] } else { table_end };
+    let lengths = if count == 1 {
+        chunks[0].len() as u64
+    } else {
+        table_end + count * 8
+    };
+    let mut entries = vec![
+        (256, 4, 1, width as u64),
+        (257, 4, 1, height as u64),
+        (258, 3, 3, 8),
+        (259, 3, 1, if deflate { 8 } else { 1 }),
+        (262, 3, 1, 2),
+        (274, 3, 1, 6),
+        (277, 3, 1, 3),
+    ];
+    if tiled {
+        entries.extend([
+            (322, 4, 1, 16),
+            (323, 4, 1, 16),
+            (324, 16, count, starts),
+            (325, 16, count, lengths),
+        ]);
+    } else {
+        entries.extend([
+            (273, 16, count, starts),
+            (278, 4, 1, ch as u64),
+            (279, 16, count, lengths),
+        ]);
+    }
+    entries.sort_unstable();
+    bytes.extend(number(tags, 8));
+    for (tag, kind, n, value) in entries {
+        bytes.extend(number(tag, 2));
+        bytes.extend(number(kind, 2));
+        bytes.extend(number(n, 8));
+        let mut data = match kind {
+            3 => number(value, 2).repeat(n as usize),
+            4 => number(value, 4),
+            _ => number(value, 8),
+        };
+        data.resize(8, 0);
+        bytes.extend(data);
+    }
+    bytes.extend([0; 8]);
+    if count > 1 {
+        for offset in offsets {
+            bytes.extend(number(offset, 8));
+        }
+        for chunk in &chunks {
+            bytes.extend(number(chunk.len() as u64, 8));
+        }
+    }
+    for chunk in chunks {
+        bytes.extend(chunk);
+    }
+    fs::write(path, bytes)?;
+    Ok(())
+}
+
+#[test]
+fn bigtiff_pixels_match_for_both_byte_orders_strips_and_tiles() -> Result<()> {
+    let _com = ComMta::initialize()?;
+    let scratch = Scratch::new("big-tiff")?;
+    let path = scratch.path("big.tiff");
+    for big_endian in [false, true] {
+        for tiled in [false, true] {
+            for deflate in [false, true] {
+                write_bigtiff(&path, 21, 17, big_endian, tiled, deflate)?;
+                let image = decode(&path)?;
+                assert_eq!((image.width, image.height), (17, 21));
+                for y in 0..17 {
+                    for x in 0..21 {
+                        let [r, g, b] = tiff_pixel(x, y, 20);
+                        let at = ((x * 17 + 16 - y) * 4) as usize;
+                        assert_eq!(&image.pixels[at..at + 4], &[b, g, r, 255]);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn bigtiff_rejects_truncation_and_out_of_range_long8_offsets() -> Result<()> {
+    let _com = ComMta::initialize()?;
+    let scratch = Scratch::new("big-tiff-invalid")?;
+    let path = scratch.path("bad.tif");
+    write_bigtiff(&path, 4, 2, false, false, false)?;
+    let mut bytes = fs::read(&path)?;
+    fs::write(&path, &bytes[..bytes.len() - 1])?;
+    assert!(decode(&path).is_err());
+    bytes[24 + 5 * 20 + 12..24 + 6 * 20].copy_from_slice(&u64::MAX.to_le_bytes());
+    fs::write(&path, bytes)?;
+    assert!(decode(&path).is_err());
+    Ok(())
+}

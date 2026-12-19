@@ -1,7 +1,7 @@
 //! 逐行读取超大静态图片（非隔行 PNG、JPEG、TIFF 首页），输出借用的 BGRA8 预乘像素；
 //! 调用方不得将它当作完整图片缓冲区。
 //!
-//! PNG 走 `png` crate 的行解码 + 行批流水线；JPEG/TIFF 走 WIC 的条带（band）`CopyPixels`。
+//! PNG 走 `png` crate 的行解码 + 行批流水线；BigTIFF 按条带或瓦片读取，JPEG 和经典 TIFF 走 WIC 的条带（band）`CopyPixels`。
 //! 两条行来源共用同一个输出契约：按行号升序、每行 `width * 4` 字节的预乘 BGRA，恰好交付
 //! `height` 行。容器一律由魔术字节判定，不看扩展名。
 //!
@@ -40,6 +40,7 @@ pub(crate) enum Container {
     Png,
     Jpeg,
     Tiff,
+    BigTiff,
 }
 
 impl Container {
@@ -49,6 +50,7 @@ impl Container {
             Self::Png => "PNG",
             Self::Jpeg => "JPEG",
             Self::Tiff => "TIFF",
+            Self::BigTiff => "BigTIFF",
         }
     }
 }
@@ -219,8 +221,6 @@ fn container_of(magic: &[u8]) -> Result<Container> {
     if magic.len() >= 3 && magic[..3] == [0xff, 0xd8, 0xff] {
         return Ok(Container::Jpeg);
     }
-    // BigTIFF（版本号 43）的 IFD 是 8 字节偏移，按版本 42 解析会把偏移读成垃圾；这里显式拒绝，
-    // 绝不"当成 TIFF 试一下"，那只会产生看起来成功、像素全错的结果。
     let little = magic.len() >= 2 && magic[..2] == *b"II";
     let big = magic.len() >= 2 && magic[..2] == *b"MM";
     if magic.len() >= 4 && (little || big) {
@@ -229,10 +229,9 @@ fn container_of(magic: &[u8]) -> Result<Container> {
         } else {
             u16::from_be_bytes(magic[2..4].try_into()?)
         };
-        ensure!(
-            version != 43,
-            "超大图片流式瓦片路径暂不支持 BigTIFF（TIFF 版本 43），请另存为 TIFF 版本 42"
-        );
+        if version == 43 {
+            return Ok(Container::BigTiff);
+        }
         if version == 42 {
             return Ok(Container::Tiff);
         }
@@ -393,7 +392,7 @@ fn inspect_container(path: &Path) -> Result<(Container, StreamSize)> {
     let size = match container {
         Container::Png => inspect_png(&mut file)?,
         Container::Jpeg => inspect_jpeg(path, &mut file, length)?,
-        Container::Tiff => inspect_tiff(&mut file)?,
+        Container::Tiff | Container::BigTiff => inspect_tiff(&mut file)?,
     };
     layout(size, StreamBudget::default(), container.label())?;
     Ok((container, size))
@@ -656,7 +655,7 @@ const DECODE_BATCH_POOL: usize = 3;
 /// 时 17.0-18.9ms，等满 87 行则要 48-56ms。
 const FIRST_BATCH_ROWS: u32 = 4;
 
-/// 依次借出一行 PBGRA8；容器由魔术字节决定，PNG 走行批流水线，JPEG/TIFF 走 WIC 条带。
+/// 依次借出一行 PBGRA8；容器由魔术字节决定，PNG 走行批流水线，BigTIFF 按条带或瓦片读取，JPEG 和经典 TIFF 走 WIC 条带。
 ///
 /// 两条行来源对外契约完全一致：`visit(y, row, size)` 按 `y` 升序恰好调用 `height` 次，每次给出
 /// 一行 `width * 4` 字节、预乘 BGRA8、只在回调期间有效的切片。取消一律 cooperative：
@@ -670,6 +669,7 @@ pub(crate) fn scan(
     let (container, size) = inspect_container(path)?;
     match container {
         Container::Png => scan_png(path, budget, valid, visit),
+        Container::BigTiff => crate::image::tiff::scan_big(path, size, budget, valid, visit),
         container => scan_wic_bands(path, container, size, budget, valid, visit),
     }
 }
@@ -2090,7 +2090,7 @@ pub(crate) mod tests {
         let sof = jpeg_sof_offset(&bytes)?;
         bytes[sof + 1] = 0xc9;
         std::fs::write(&arithmetic, &bytes)?;
-        // BigTIFF：版本号 43，IFD 偏移是 8 字节，按 42 解析会把像素读歪，所以显式拒绝。
+        // BigTIFF 的 8 字节 IFD 偏移缺失，必须在分配前报告截断。
         let bigtiff = root.join("big.tif");
         std::fs::write(&bigtiff, b"II\x2b\x00\x08\x00\x00\x00")?;
         // 12-bit TIFF 与 CMYK TIFF：WIC 编码器写不出这两种子格式，用手写最小 TIFF 合成。

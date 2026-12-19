@@ -2993,6 +2993,27 @@ mod tests {
     }
 
     #[test]
+    fn bigtiff_over_texture_limit_builds_real_tiles_and_reopens() -> Result<()> {
+        let root = root("big-tiff");
+        let path = root.join("big.tif");
+        crate::image::formats_tests::write_bigtiff(&path, 16_385, 7, false, false, true)?;
+        assert!(
+            crate::image::checked_layout(16_385, 7, crate::image::ImageBudget::default()).is_err()
+        );
+        for hit in [false, true] {
+            let (cache, report) =
+                build_or_open(&path, &root.join("tiles"), CacheBudget::default(), || true)?;
+            assert_eq!(report.cache_hit, hit);
+            assert_eq!(cache.plan.size.exif_orientation(), 6);
+            let tile = cache.read_tile(cache.plan.levels[0].first)?;
+            let at = (tile.width as usize + 2) * 4;
+            assert_eq!(&tile.bytes[at..at + 4], &[17, 21, 31, 255]);
+        }
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
     fn tiff_rebuilds_legacy_upright_index_and_reopens_corrected_tiles() -> Result<()> {
         let root = root("tiff-index");
         let path = root.join("rotated.tif");

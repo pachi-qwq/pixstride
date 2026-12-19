@@ -641,6 +641,12 @@ pub(crate) fn decode_wic_reserved(
     {
         return decode_webp_builtin_reserved(&identity, budget, &record, &is_current, allocate);
     }
+    let tiff_name = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("tiff") || e.eq_ignore_ascii_case("tif"));
+    if tiff_name && tiff::has_big_header(&identity.path) {
+        return tiff::decode_big(&identity, budget, is_current, allocate);
+    }
     let gif = if identity.content == ImageContent::GifPosterV1 {
         let started = Instant::now();
         let result = gif::check_file(&identity.path, budget, &is_current);
@@ -668,6 +674,9 @@ pub(crate) fn decode_wic_reserved(
     let decoder = match opened {
         Ok(decoder) => decoder,
         Err(error) => {
+            if !tiff_name && gif.is_none() && tiff::has_big_header(&identity.path) {
+                return tiff::decode_big(&identity, budget, is_current, allocate);
+            }
             // 保留原始 HRESULT：缺组件、文件损坏与权限问题对用户是三件事，只有已知码才翻译成
             // 中文建议，未知码不猜语义。错误链同时带上路径，便于状态栏与日志复用同一句文案。
             let code = error.code();
