@@ -112,9 +112,8 @@ pub(crate) enum PixelFormat {
 /// WebP 动画帧同样有独立语义：`WebPAnimationV1` 只描述动画流水线输出的整幅合成画布，
 /// 与静态单帧 WebP 的 `Static` 互不冒充——一帧 WebP 绝不能顶着 GIF 的标签进缓存或被渲染侧接受。
 ///
-/// `ApngAnimationV1` 是第三条容器的标签，只在 `.apng` 入口的动画 Session 里出现（见
-/// `image/animation/apng.rs`）。带 `.png` 后缀的 APNG 文件仍然是 `Static`：按 PNG 自己的后向
-/// 兼容定义显示为静态默认图，本仓库不嗅探 `.png` 里的 `acTL`。
+/// `ApngAnimationV1` 只描述 APNG Session 的合成画布。WIC 交付的 PNG 默认图仍使用
+/// `Static` 缓存身份，动画帧数和时长由 `AnimationPoster` 携带。
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum ImageContent {
     Static,
@@ -704,14 +703,9 @@ pub(crate) fn decode_wic_reserved(
     // 动画 WebP 仍然走这条静态单帧路径（WIC 的第 0 帧就是合成好的首帧，与改动前显示的内容相同），
     // 只是额外把"多少帧、首帧多久"作为 poster 元数据带下去，渲染侧才知道要不要起动画 Session。
     // 探测只看容器头，不建帧表、不改 `SourceIdentity` 的 `Static` 标签，因此缓存身份不变。
-    //
-    // APNG 走同一形状但入口判据不同：只看 `.apng` 扩展名，不看容器 GUID（容器就是 PNG）。
-    // 于是带 `acTL` 的 `.png` 在这条路径上仍然是"一张静态默认图"，正是 PNG 规范规定的后向
-    // 兼容行为，也是本轮的范围边界（见 `image/animation/apng.rs` 模块头）。
-    let animation_poster = if identity
-        .path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("apng"))
+    let animation_poster = if container
+        == windows::Win32::Graphics::Imaging::GUID_ContainerFormatPng
+        && animation::is_png_entry(&identity.path)
     {
         animation::apng_poster(&identity.path)
     } else if container == windows::Win32::Graphics::Imaging::GUID_ContainerFormatWebp {
