@@ -5101,6 +5101,11 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
 
+/// 1.0 验收补充用例：对话框布局在 125%/150%/175%/200%/300%/400% 等 DPI 档下的自洽性。
+#[cfg(test)]
+#[path = "choice_dpi_tests.rs"]
+mod dpi_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
