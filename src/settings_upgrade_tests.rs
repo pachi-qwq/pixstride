@@ -122,6 +122,8 @@ fn the_last_writing_wins_and_garbage_lines_are_dropped_without_losing_the_rest()
 fn hostile_and_oversized_values_never_produce_an_invalid_preference() {
     // 每个键喂一轮恶意值：不许 panic，也不许交出「枚举之外」的状态。
     let long_line = "x".repeat(4096);
+    // 盘符走 `concat!` 拼接（仓库既有写法），避免测试源码里出现可直接定位本机用户的绝对路径。
+    let quoted = format!("\"{}\"", concat!("E:", r"\tiles"));
     let junk = [
         "",
         "   ",
@@ -137,7 +139,7 @@ fn hostile_and_oversized_values_never_produce_an_invalid_preference() {
         "NaN",
         "\u{0}",
         "\u{7}",
-        "\"E:\\tiles\"",
+        quoted.as_str(),
         "..\\..\\windows",
         "C:",
         "relative/path",
