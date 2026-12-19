@@ -86,8 +86,10 @@ fn highlights_interpolate_after_rotation_and_icc() -> Result<()> {
     let mut max_error = 0_f64;
     for (i, (base, pixel)) in reference
         .pixels
-        .chunks_exact(4)
-        .zip(hdr.pixels.chunks_exact(8))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(hdr.pixels.as_chunks::<8>().0.iter())
         .enumerate()
     {
         let y = i / 64;
@@ -111,8 +113,8 @@ fn highlights_interpolate_after_rotation_and_icc() -> Result<()> {
             0.069097 * r + 0.919540 * g + 0.011363 * b,
             0.016391 * r + 0.088013 * g + 0.895596 * b,
         ];
-        for (pair, want) in pixel.chunks_exact(2).zip(expected) {
-            let actual = nits(u16::from_le_bytes(pair.try_into()?));
+        for (pair, want) in pixel.as_chunks::<2>().0.iter().zip(expected) {
+            let actual = nits(u16::from_le_bytes(*pair));
             max_error = max_error.max((actual - want).abs());
             assert!(
                 (actual - want).abs() < 0.2,
@@ -269,7 +271,9 @@ fn android_samples() -> Result<()> {
         assert_eq!(image.width * image.height, 4080 * 3072);
         let peak = image
             .pixels
-            .chunks_exact(8)
+            .as_chunks::<8>()
+            .0
+            .iter()
             .map(|p| u16::from_le_bytes([p[0], p[1]]))
             .max()
             .unwrap();
@@ -324,8 +328,13 @@ fn rgb_gain_uses_gamma_and_both_offsets() -> Result<()> {
         0.069097 * r + 0.919540 * g + 0.011363 * b,
         0.016391 * r + 0.088013 * g + 0.895596 * b,
     ];
-    for (p, want) in image.pixels[8 * i..].chunks_exact(2).zip(expected) {
-        let actual = nits(u16::from_le_bytes(p.try_into()?));
+    for (p, want) in image.pixels[8 * i..]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(expected)
+    {
+        let actual = nits(u16::from_le_bytes(*p));
         assert!((actual - want).abs() < 0.2, "实际 {actual} 预期 {want}");
     }
     Ok(())

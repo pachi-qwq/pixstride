@@ -67,7 +67,7 @@ pub(super) fn copy_hdr10(
         let word = u32::from_le_bytes(pixels[i * 4..i * 4 + 4].try_into().unwrap());
         let alpha = (word >> 30) * 21845;
         let dst = &mut pixels[i * 8..i * 8 + 8];
-        for (channel, shift) in dst.chunks_exact_mut(2).zip([0, 10, 20]) {
+        for (channel, shift) in dst.as_chunks_mut::<2>().0.iter_mut().zip([0, 10, 20]) {
             let code = (word >> shift) & 1023;
             let premultiplied = ((code * alpha + 511) / 1023) as u16;
             channel.copy_from_slice(&premultiplied.to_le_bytes());

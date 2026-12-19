@@ -186,8 +186,10 @@ pub(super) fn reconstruct(
         check_decode_current(current)?;
         let (top, bottom, fy) = axis(y, map.height, image.height as usize);
         for (x, (base, out)) in row
-            .chunks_exact(4)
-            .zip(output.chunks_exact_mut(8))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(output.as_chunks_mut::<8>().0.iter_mut())
             .enumerate()
         {
             let (left, right, fx) = axis(x, map.width, image.width as usize);
