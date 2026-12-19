@@ -8,6 +8,9 @@ mod color_output;
 #[cfg(test)]
 #[path = "color_tests.rs"]
 mod color_tests;
+#[cfg(test)]
+#[path = "hdr_hwnd_tests.rs"]
+mod hdr_hwnd_tests;
 
 #[cfg(test)]
 #[path = "gif_tests.rs"]
@@ -227,6 +230,8 @@ struct Renderer {
     /// 时恒为 0——探针用它证明"产品路径没被缝碰过"。
     #[cfg(test)]
     present_seam_fired: u64,
+    #[cfg(test)]
+    hdr_probe: Option<hdr_hwnd_tests::Probe>,
 }
 
 /// `build_device_objects` 的产物：一整套绑在同一个 device 上的绘制对象。
@@ -652,6 +657,8 @@ impl Renderer {
             present_calls: 0,
             #[cfg(test)]
             present_seam_fired: 0,
+            #[cfg(test)]
+            hdr_probe: None,
         };
 
         let snapshot = shared.current_snapshot();
@@ -1541,13 +1548,18 @@ impl Renderer {
                 Some(&mut mapped),
             )?;
         }
+        let pixel_bytes = match desc.Format {
+            DXGI_FORMAT_R8G8B8A8_UNORM => 4,
+            windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT => 8,
+            _ => unreachable!("未知的回读格式"),
+        };
         let mut bytes = Vec::new();
         for y in 0..desc.Height as usize {
             // SAFETY: Map 已成功，行数/宽度来自同一纹理；RowPitch 保证有效行容量，借用不越过 Unmap。
             bytes.extend_from_slice(unsafe {
                 std::slice::from_raw_parts(
                     (mapped.pData as *const u8).add(y * mapped.RowPitch as usize),
-                    desc.Width as usize * 4,
+                    desc.Width as usize * pixel_bytes,
                 )
             });
         }
@@ -1576,7 +1588,16 @@ impl Renderer {
         if self.output.needs_resize(
             high_visible,
             high_visible && shared.take_output_change(),
-            || color_output::display_levels(self.hwnd),
+            || {
+                #[cfg(test)]
+                if let Some(probe) = self.hdr_probe.as_mut() {
+                    probe.queries += 1;
+                    if probe.simulate_sdr {
+                        return color_output::Levels::default();
+                    }
+                }
+                color_output::display_levels(self.hwnd)
+            },
         ) {
             self.resize_resources(snapshot.width, snapshot.height, false, shared)?;
         }
@@ -1596,6 +1617,12 @@ impl Renderer {
                     &self.target_pixels()?,
                 )?;
             }
+        }
+        #[cfg(test)]
+        if let Some(mut probe) = self.hdr_probe.take() {
+            // FLIP_DISCARD 在 Present 后不再保证后缓冲内容，必须在这里复制。
+            probe.bytes = self.target_pixels()?;
+            self.hdr_probe = Some(probe);
         }
         if !self.first_present_reported {
             crate::diagnostics::cold_start_mark("content_drawn");
@@ -1635,11 +1662,15 @@ impl Renderer {
         // `DXGI_ERROR_DEVICE_REMOVED`。未设置该变量时 `apply_seam` 恒返回 `None`（默认套件里
         // `seam_stays_inert_until_the_env_var_names_a_frame` 用替换次数=0 钉住这一点），
         // 于是这一次 Present 的处置与改动前逐字节一致。
-        let present_status = match device_lost::apply_seam(
-            raw_status,
-            self.present_calls,
-            device_lost::seam_frame(),
-        ) {
+        let seam = device_lost::seam_frame();
+        #[cfg(test)]
+        let seam = if let Some(probe) = self.hdr_probe.as_mut() {
+            probe.raw = Some(raw_status);
+            probe.inject_at
+        } else {
+            seam
+        };
+        let present_status = match device_lost::apply_seam(raw_status, self.present_calls, seam) {
             Some(injected) => {
                 #[cfg(test)]
                 {
@@ -3765,10 +3796,10 @@ mod tests {
     /// 隐藏窗口。客户区故意不等于回读尺寸（与 `interaction_tests` 同一手法），这样
     /// `ResizeBuffers` 必须真的参与，比对的两侧才是同一块画布，而不是各自躺在 HWND
     /// 初始客户区上把差异糊过去。
-    struct ProbeWindow(windows::Win32::Foundation::HWND);
+    pub(super) struct ProbeWindow(pub(super) windows::Win32::Foundation::HWND);
 
     impl ProbeWindow {
-        fn new() -> anyhow::Result<Self> {
+        pub(super) fn new() -> anyhow::Result<Self> {
             use windows::{
                 Win32::UI::WindowsAndMessaging::{CreateWindowExW, WS_OVERLAPPEDWINDOW},
                 core::w,

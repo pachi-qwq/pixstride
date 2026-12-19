@@ -267,7 +267,7 @@ fn composition_chain_switches_fp16_and_restores_sdr() -> Result<()> {
 }
 
 // 读出有限正规数和零。次正规数按指数 -14、无隐含首位处理。
-fn half(bytes: &[u8], i: usize) -> f32 {
+pub(super) fn half(bytes: &[u8], i: usize) -> f32 {
     let bits = u16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]]);
     let exponent = i32::from((bits >> 10) & 31);
     assert!(exponent < 31);
