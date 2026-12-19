@@ -1,6 +1,6 @@
 [English](verification.md) | [简体中文](../zh-CN/verification.md)
 
-<!-- doc-id: verification; revision: 2; status: active -->
+<!-- doc-id: verification; revision: 3; status: active -->
 
 # Verification
 
@@ -125,10 +125,9 @@ These areas have no automated or manual verification at this time:
   freshly created renderer on the same content. What no test can show here is the driver actually
   going away: the seam replaces the `Present` return code, and the debug layer's
   `D3D11RemoveDevice` is unavailable on this machine (`d3d11SDKLayers.dll` is not installed).
-- Cold-start vs warm-start latency comparison.
-- Input-to-photon latency.
+- Input-to-photon latency (the latency work that was measured - cold start against the warm
+  selection path, and a 29.8-minute mixed run - is recorded in [Performance](performance.md)).
 - PresentMon capture and WPA analysis.
-- Long-duration stability.
 - Monitors and scaling factors other than 168 DPI.
 - Human visual inspection of animated WebP and APNG playback.
 - Cross-program Ctrl+V paste acceptance.

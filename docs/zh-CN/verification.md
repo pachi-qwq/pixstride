@@ -1,6 +1,6 @@
 [English](../en/verification.md) | [简体中文](verification.md)
 
-<!-- doc-id: verification; revision: 2; status: active -->
+<!-- doc-id: verification; revision: 3; status: active -->
 
 # 验证
 
@@ -117,10 +117,9 @@ python -B -m unittest discover -s scripts/tests
   `DXGI_ERROR_DEVICE_REMOVED` 之后，重建出的渲染线程交回的那一帧与"同内容新建的渲染器"**逐字节相等**。
   没有任何测试能在这里替代"驱动真的没了"：测试缝改的是 `Present` 的返回码，而本机的调试层
   `D3D11RemoveDevice` 用不了（`d3d11SDKLayers.dll` 不存在）。
-- 冷热启动延迟对照。
-- Input-to-Photon 延迟。
+- Input-to-Photon 延迟（已经量到的那部分——冷启动与暖态选择路径的对照、以及 29.8 分钟混跑——
+  记在[性能](performance.md)）。
 - PresentMon 实抓与 WPA 分析。
-- 长时间稳定性。
 - 除 168 DPI 之外的显示器与缩放档位。
 - 动图 WebP 与 APNG 播放的人工目检。
 - 跨程序 Ctrl+V 粘贴验收。
