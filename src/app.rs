@@ -4127,6 +4127,7 @@ fn process_loader_batch(
                 path,
                 requested_at,
                 result,
+                raw_mismatch,
             } => {
                 let target = generation == context.navigation.generation
                     && context.navigation.current_path.as_deref() == Some(path.as_path());
@@ -4165,14 +4166,17 @@ fn process_loader_batch(
                                 crate::image::raw::preview_failure().to_owned()
                             } else {
                                 restore_navigation(context, hwnd);
-                                localized_image_failure_summary(&subject)
+                                match raw_mismatch {
+                                    Some(mismatch) => format!("{subject} · {mismatch}"),
+                                    None => localized_image_failure_summary(&subject),
+                                }
                             };
                         report_failure(
                             context,
                             hwnd,
                             crate::page_text::PageKey::ErrorImageHeading,
                             summary,
-                            Some(error),
+                            raw_mismatch.is_none().then_some(error),
                         );
                     }
                 }

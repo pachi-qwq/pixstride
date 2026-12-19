@@ -50,7 +50,43 @@ pub(super) fn open_hint(code: HRESULT) -> &'static str {
     }
 }
 
+/// 只有容器能明确排除相机 RAW 时才建议更正扩展名。通用 TIFF 解码器也可能读到 RAW 首页。
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ExtensionMismatch {
+    Png,
+    Jpeg,
+}
+
+impl std::fmt::Display for ExtensionMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (format, extension) = match self {
+            Self::Png => ("PNG", ".png"),
+            Self::Jpeg => ("JPEG", ".jpg"),
+        };
+        if crate::i18n::current_locale() == crate::i18n::Locale::En {
+            write!(
+                f,
+                "The file contains a {format} image. Change the extension to {extension} and open it again."
+            )
+        } else {
+            write!(
+                f,
+                "文件内容为 {format}，请将扩展名改为 {extension} 后重新打开"
+            )
+        }
+    }
+}
+
+impl std::error::Error for ExtensionMismatch {}
+
 pub(super) fn require_sensor_decoder(container: GUID) -> Result<()> {
+    use windows::Win32::Graphics::Imaging::{GUID_ContainerFormatJpeg, GUID_ContainerFormatPng};
+    if container == GUID_ContainerFormatPng {
+        return Err(ExtensionMismatch::Png.into());
+    }
+    if container == GUID_ContainerFormatJpeg {
+        return Err(ExtensionMismatch::Jpeg.into());
+    }
     ensure!(container == RAW_CONTAINER, "{}", codec_hint());
     Ok(())
 }

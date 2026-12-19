@@ -333,3 +333,32 @@ fn preview_survives_without_decodable_sensor_data() -> Result<()> {
     assert!(decode_wic(&path, &source, budget, |_, _| {}, || true).is_err());
     Ok(())
 }
+
+#[test]
+#[ignore = "使用 PIXSTRIDE_TEST_ROOT 写入误名样本"]
+fn renamed_png_and_jpeg_report_the_detected_format() -> Result<()> {
+    use crate::i18n::{Locale, with_locale};
+    let _com = ComMta::initialize()?;
+    let root = test_root()?;
+    let png = root.join(format!("renamed-png-{}.dng", std::process::id()));
+    let jpeg = root.join(format!("renamed-jpeg-{}.nef", std::process::id()));
+    crate::large::stream::tests::generate(&png, 32, 16)?;
+    crate::large::stream::tests::generate_jpeg(&jpeg, 32, 16)?;
+    for (path, format, suffix) in [(png, "PNG", ".png"), (jpeg, "JPEG", ".jpg")] {
+        let identity = SourceIdentity::read(&path)?;
+        let error =
+            decode_wic(&path, &identity, ImageBudget::default(), |_, _| {}, || true).unwrap_err();
+        let mismatch = error
+            .downcast_ref::<ExtensionMismatch>()
+            .expect("已知容器应提示更正扩展名");
+        for (locale, expected) in [(Locale::ZhCn, "扩展名"), (Locale::En, "extension")] {
+            let message = with_locale(locale, || mismatch.to_string());
+            println!("{format} {locale:?} {message}");
+            assert!(
+                message.contains(format) && message.contains(expected) && message.contains(suffix)
+            );
+            assert!(!message.contains("Raw Image Extension"));
+        }
+    }
+    Ok(())
+}

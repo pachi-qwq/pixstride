@@ -53,6 +53,7 @@ pub(crate) enum LoaderMessage {
         path: PathBuf,
         requested_at: Instant,
         result: std::result::Result<(Arc<DecodedImage>, bool), String>,
+        raw_mismatch: Option<super::raw::ExtensionMismatch>,
     },
     Large {
         generation: u64,
@@ -927,6 +928,11 @@ fn worker_loop(
                             generation: job.generation,
                             path: job.path,
                             requested_at: job.requested_at,
+                            raw_mismatch: result
+                                .as_ref()
+                                .err()
+                                .and_then(|e| e.downcast_ref::<super::raw::ExtensionMismatch>())
+                                .copied(),
                             result: result.map_err(|e| format!("{e:#}")),
                         }
                     };
