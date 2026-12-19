@@ -1,6 +1,6 @@
 [English](performance.md) | [简体中文](../zh-CN/performance.md)
 
-<!-- doc-id: performance; revision: 1; status: active -->
+<!-- doc-id: performance; revision: 2; status: active -->
 
 # Measured performance
 
@@ -17,7 +17,7 @@ citations - the same machine showed ±25% round-to-round spread on the hard-disk
 | Machine | RTX 4080 SUPER, 4K panel at 168 DPI (175% scaling), Windows 11 build 26300 |
 | Build | `cargo build --release --locked`, branch `main` = `b67c528` |
 | Sample volume | system drive C: (NVMe); cache directory redirected by `PIXSTRIDE_TEST_ROOT` |
-| Tools | `scripts/bench_cold_start.ps1`, probe `app::tests::release_flip_throughput_profile` |
+| Tools | `scripts/bench_cold_start.ps1`, probe `app::tests::release_flip_throughput_profile`, probe `app::tests::release_input_to_present_profile` |
 | Foreground | `LSFW_LOCK` held throughout (on this machine the lock call returns failure, a known environment fact); input is message-posted only |
 
 ## Cold start: process creation to first Present
@@ -89,10 +89,47 @@ rendering: split by pass, p95 is 235 µs and 210 µs. Cache behaviour over the r
 29 misses, 100 CPU cache hits, 101 preloads finished - the 29 misses are exactly one cold decode per
 image.
 
-Wheel zoom and drag pan have **no trustworthy readings this round**: the probe written for them hung
-during teardown and was withdrawn before merging (see the ticket's "not shipped" section). Historical
-pan/zoom figures live in the decision ledger (142/148 µs from 2026-12-06) and are not cited here, per
-the no-cross-round-citation rule above.
+## Viewport inputs: wheel zoom, drag pan, reset key
+
+Probe `app::tests::release_input_to_present_profile` (kept `#[ignore]`, run explicitly for evidence,
+not part of the gate). Build for this section = `main` at `96d2352` plus the probe itself: test code
+only, zero product-code changes. Sample: one synthetic 1920×1080 PNG. The probe opens it and waits
+until that image is genuinely on screen, then leaves a 60 ms quiet window after every input so one
+sample maps to exactly one input. The table covers **4 independent runs** of 20 samples per bucket
+per round (400 samples per bucket):
+
+| Bucket | p50 per round (4 rounds) | median p50 | p95 range | max range |
+|---|---|---|---|---|
+| `wheel_in` | 178 / 175 / 181 / 151 µs | **176 µs** | 312–338 µs | 784–4,640 µs |
+| `wheel_out` | 166 / 204 / 189 / 176 µs | 182 µs | 321–337 µs | 366–5,074 µs |
+| `pan_drag` | 76 / 125 / 123 / 78 µs | 100 µs | 97–166 µs | 133–318 µs |
+| `key_reset` (key `0`) | 185 / 188 / 196 / 172 µs | 186 µs | 304–401 µs | 368–1,972 µs |
+
+How to read it - every point below can be falsified:
+
+- Start = the moment the input message is delivered to the probe's own window; end = the UI side
+  observing that the `Present` sample count increased. This is application-side wall clock, the same
+  basis as the flip section above, and it **cannot be added to cross-thread intervals such as
+  `upload_present_us`**.
+- All four runs record n=1 for the three precondition counters in the metrics report (directory scan,
+  WIC open-and-decode including failure paths, first image `Present` returned); the probe fails closed
+  when those are zero. The two withdrawn versions from the previous round measured repaints on an
+  empty canvas instead.
+- Each sample is checked on its own: the wheel buckets must move `zoom` in the direction their label
+  claims, the pan bucket must change `pan`, and the reset bucket must land back on `zoom=1.0,
+  pan=(0,0)`. Across all four runs the count of "one input, more than one Present" was **0**.
+- The `control_idle` bucket sends `WM_MOUSEMOVE` while no button is held (it cannot change the view).
+  Across the four runs its 200 quiet 120 ms windows produced **0** new `Present` calls, so the
+  latencies above are not "eventually some frame arrived".
+- Round-to-round spread is 14–23% for the wheel and reset buckets, which sit in the same band as the
+  cached direction-key flip (180 µs). Drag pan is clearly cheaper (median 100 µs). Its four p50
+  values fall into two clusters (76–78 and 123–125 µs) while p95 within a single round stays 20–40 µs
+  above p50, so this is not an outlier effect - **the difference is unattributed this round**.
+- Extremes: individual samples of 1.4–5 ms appeared in every round set. Unattributed and not used as
+  a conclusion; the p95 column stays within 0.1–0.4 ms.
+
+The earlier figures in the decision ledger (142/148 µs from 2026-12-06) are not cited here, per the
+no-cross-round-citation rule above.
 
 ## Continuous flip throughput
 
@@ -140,8 +177,9 @@ were message-posted; no real cursor or keyboard was touched.
   does not exist, the Windows Performance Toolkit is not installed (`wpa.exe` missing; only
   `wpr.exe` is present), so this round neither captured nor analysed.
 - First launch after a reboot, and cold driver state.
-- Attribution of viewport tail latency, and anything on the display side of Present.
-- Wheel and pan latency (probe withdrawn).
+- Attribution of viewport tail latency, and anything on the display side of Present. Wheel, pan and
+  reset latency per bucket are now measured (section above); their 1.4–5 ms extremes and the
+  two-cluster `pan_drag` p50 are still unattributed.
 
 ## Re-running
 
@@ -151,4 +189,11 @@ pwsh -NoProfile -File scripts\bench_cold_start.ps1 -Runs 9 -Sensitivity
 
 # Continuous flips and the segment report
 cargo test --release --locked -- --exact --ignored app::tests::release_flip_throughput_profile --nocapture
+
+# Wheel / pan / reset latency per bucket (20 samples per bucket per round; run it 4 times to
+# reproduce the round-to-round spread in the table above)
+cargo test --release --locked -- --exact --ignored app::tests::release_input_to_present_profile --nocapture
 ```
+
+The probe prints `PERF_METRIC name=input_<bucket> ...` lines plus `INPUT_ROUND` and `INPUT_CONTROL`
+lines carrying per-round p50, max and the idle-frame control count.
