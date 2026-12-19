@@ -1,6 +1,6 @@
 [English](../en/formats.md) | [简体中文](formats.md)
 
-<!-- doc-id: formats; revision: 8; status: active -->
+<!-- doc-id: formats; revision: 9; status: active -->
 
 # 支持的格式
 
@@ -109,6 +109,8 @@ cargo test --locked -- --ignored --exact image::formats_tests::release_avif_heic
 常规 WIC 静态图在预乘透明度前尝试将内嵌 ICC 转到 sRGB。配置缺失、损坏或系统不支持时，
 沿用解码器输出。常规尺寸的 16 位静态 PNG 保留高精度采样。对于带全范围 RGB `cICP` 标记的 PNG，
 查看器能识别 Display P3 和 BT.2100 的 PQ、HLG。含受支持的 Display P3 矩阵型 ICC 的 PNG 也保留宽色域。
+
+> This product includes Gain Map technology under license by Adobe.
 
 常规尺寸的 Google Ultra HDR 1.0 JPEG 可以包含一张 SDR 主图和一张增益图。查看器读取文件头
 前 64 KiB 内的 XMP 目录，按主图方向和色彩配置重建 BT.2020 PQ。增益图的压缩数据上限为

@@ -1,5 +1,7 @@
 //! 从 Ultra HDR JPEG 的 SDR 主图和嵌入式增益图重建 BT.2020 PQ 像素。
 //! 仅在整个输出就绪后替换主图，文件损坏或内存不足时保留已校色、定向的 SDR 结果。
+//!
+//! This product includes Gain Map technology under license by Adobe.
 
 #[cfg(test)]
 mod tests;

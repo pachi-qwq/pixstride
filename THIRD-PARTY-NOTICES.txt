@@ -4,6 +4,11 @@ These terms apply to the listed dependencies. See LICENSE-MIT and LICENSE-APACHE
 以下条款适用于各项依赖。Pixstride 的许可见 LICENSE-MIT 和 LICENSE-APACHE。
 
 ========================================================================
+Adobe Gain Map / Adobe 增益图
+This product includes Gain Map technology under license by Adobe.
+https://helpx.adobe.com/camera-raw/desktop/hdr-and-advanced-output/gain-map.html
+
+========================================================================
 adler2 2.0.1 — LICENSE-0BSD
 Source: https://github.com/oyvindln/adler2
 
