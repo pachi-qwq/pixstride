@@ -171,3 +171,78 @@ fn hlg_is_not_misread_as_srgb_or_pq() -> Result<()> {
     assert!(ramp(Some([9, 18, 0, 1]), &[[32768; 4]]).is_err());
     Ok(())
 }
+
+#[test]
+fn srgb_on_linear_target_decodes_gamma_before_premultiplication() -> Result<()> {
+    let _com = ComMta::initialize()?;
+    let image = ramp(None, &[[32768, 65535, 0, 32768], [65535, 0, 0, 0]])?;
+    let data = readback(&image, DXGI_FORMAT_R16G16B16A16_FLOAT)?;
+    let halves: Vec<_> = data
+        .chunks_exact(2)
+        .map(|x| u16::from_le_bytes([x[0], x[1]]))
+        .collect();
+    // sRGB 0.5 在线性空间为 0.21404，半透明后约 0.10702。
+    assert!(halves[0].abs_diff(0x2ed9) <= 3, "{halves:x?}");
+    // 预乘的绿色分量可能比 Alpha 小一档，FP16 转换时允许相邻表示。
+    assert!(halves[1].abs_diff(0x3800) <= 1);
+    assert_eq!(&halves[2..], &[0, 0x3800, 0, 0, 0, 0]);
+    Ok(())
+}
+
+/// 合成交换链不连接 HWND 或桌面，不调用 Present。这里只验证 DXGI 接受
+/// 格式和色彩空间的实际切换，不能证明某台显示器已开启 HDR。
+#[test]
+#[ignore = "需支持 DXGI 合成交换链与 scRGB 的设备，无窗口"]
+fn composition_chain_switches_fp16_and_restores_sdr() -> Result<()> {
+    use windows::Win32::Graphics::Dxgi::{
+        DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice,
+    };
+    let (device, _, _, driver) = create_device()?;
+    let dxgi = device.cast::<IDXGIDevice>()?;
+    let desc = DXGI_SWAP_CHAIN_DESC1 {
+        Width: 16,
+        Height: 16,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+        BufferCount: 2,
+        Scaling: DXGI_SCALING_STRETCH,
+        SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+        AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+        ..Default::default()
+    };
+    // SAFETY: 工厂取自当前线程持有的设备，描述在创建期间有效，交换链不绑定任何窗口。
+    let chain: IDXGISwapChain2 = unsafe {
+        let factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
+        factory
+            .CreateSwapChainForComposition(&device, &desc, None)?
+            .cast()?
+    };
+    let mut output = color_output::Output::default();
+    for (high, size, fmt) in [
+        (true, 32, DXGI_FORMAT_R16G16B16A16_FLOAT),
+        (true, 48, DXGI_FORMAT_R16G16B16A16_FLOAT),
+        (false, 16, DXGI_FORMAT_R8G8B8A8_UNORM),
+    ] {
+        output.needs_resize(high, true, || true);
+        output.resize(&chain, size, size, DXGI_SWAP_CHAIN_FLAG(0))?;
+        // SAFETY: 交换链仍在本线程，描述按值返回，没有保留任何后缓冲引用。
+        let actual = unsafe { chain.GetDesc1() }?;
+        println!(
+            "{} composition {}x{} {:?} scRGB={}",
+            driver_type_name(driver),
+            actual.Width,
+            actual.Height,
+            actual.Format,
+            output.active
+        );
+        assert_eq!(
+            (actual.Width, actual.Height, actual.Format, output.active),
+            (size, size, fmt, high)
+        );
+    }
+    Ok(())
+}

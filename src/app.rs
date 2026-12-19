@@ -236,6 +236,9 @@ pub(crate) struct Shared {
     /// GPU 纹理缓存是否至少装过一张图片。只由 Render Thread 在写入 `image_cache` 后置真，
     /// UI 只读：冷启动首图据此跳过必然未命中的 GPU 探测往返。
     gpu_cache_ever_warm: AtomicBool,
+    // UI 只比较 HMONITOR 的数值。渲染线程收到变更通知后自行查询显示器，不持有旧句柄。
+    output_monitor: std::sync::atomic::AtomicIsize,
+    output_changed: AtomicBool,
     /// 启动后要做的那一次过期缓存清理。UI 线程在启动时按当前偏好装填，
     /// 大图 I/O 线程在 `run()` 开头**取走一次**（`take`，不是 `clone`）后执行。
     ///
@@ -1105,6 +1108,21 @@ impl Shared {
         });
     }
 
+    pub(crate) fn update_monitor(&self, monitor: isize) {
+        if self.output_monitor.swap(monitor, Ordering::Relaxed) != monitor {
+            self.invalidate_output();
+        }
+    }
+
+    pub(crate) fn invalidate_output(&self) {
+        self.output_changed.store(true, Ordering::Release);
+        self.redraw();
+    }
+
+    pub(crate) fn take_output_change(&self) -> bool {
+        self.output_changed.swap(false, Ordering::Acquire)
+    }
+
     pub(crate) fn redraw(&self) {
         self.publish(RequestOrigin::Paint, |_| {});
     }
@@ -1955,6 +1973,8 @@ pub(crate) fn run() -> Result<()> {
         animation_completion: Mutex::new(None),
         retired_animation_worker: Mutex::new(None),
         gpu_cache_ever_warm: AtomicBool::new(false),
+        output_monitor: Default::default(),
+        output_changed: AtomicBool::new(true),
         startup_cache_purge: Mutex::new(None),
     });
 
@@ -4569,6 +4589,8 @@ pub(crate) mod tests {
             animation_completion: Mutex::new(None),
             retired_animation_worker: Mutex::new(None),
             gpu_cache_ever_warm: AtomicBool::new(false),
+            output_monitor: Default::default(),
+            output_changed: AtomicBool::new(true),
             startup_cache_purge: Mutex::new(None),
         });
         Ok((shared, event))

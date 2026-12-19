@@ -88,14 +88,15 @@ use crate::{
 /// 根据主窗口所在显示器的物理分辨率与当前 DPI 更新棋盘格宽。
 pub(crate) fn sync_checker_cell_px(hwnd: HWND, shared: &crate::app::Shared) {
     let dpi = window_dpi(hwnd);
-    let (mon_w, mon_h) = monitor_physical_size(hwnd).unwrap_or((0, 0));
+    let (mon_w, mon_h) = monitor_physical_size(hwnd, shared).unwrap_or((0, 0));
     let cell_px = crate::checker::cell_px_for_screen(mon_w, mon_h, dpi);
     shared.set_checker_cell_px(cell_px);
 }
 
-fn monitor_physical_size(hwnd: HWND) -> Option<(u32, u32)> {
+fn monitor_physical_size(hwnd: HWND, shared: &crate::app::Shared) -> Option<(u32, u32)> {
     // SAFETY: MonitorFromWindow 与 GetMonitorInfoW 仅查询窗口所在显示器的几何信息。
     let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    shared.update_monitor(monitor.0 as isize);
     if monitor.0.is_null() {
         return None;
     }
@@ -649,6 +650,8 @@ unsafe extern "system" fn window_proc(
                     context.shared.resize(0, 0);
                 // SAFETY: HWND 由本 UI 线程拥有，查询真实客户区物理像素，避免 WM_SIZE 的 16 位打包截断。
                 } else if unsafe { GetClientRect(hwnd, &mut client) }.is_ok() {
+                    // 只拖动右边框也可能改变窗口占据面积最大的显示器。
+                    sync_checker_cell_px(hwnd, &context.shared);
                     context.shared.resize(
                         (client.right - client.left).max(0) as u32,
                         (client.bottom - client.top).max(0) as u32,
@@ -826,6 +829,9 @@ unsafe extern "system" fn window_proc(
         }
         // 系统高对比度方案或字体设置变化时，重排一次画布反馈层以跟上最新的系统色与字体度量。
         WM_SETTINGCHANGE | WM_THEMECHANGED if !context.close_started => {
+            if message == WM_SETTINGCHANGE {
+                context.shared.invalidate_output();
+            }
             context.notices.relayout(hwnd);
             LRESULT(0)
         }
@@ -855,6 +861,9 @@ unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         WM_DISPLAYCHANGE | WM_MOVE if !context.close_started => {
+            if message == WM_DISPLAYCHANGE {
+                context.shared.invalidate_output();
+            }
             sync_checker_cell_px(hwnd, &context.shared);
             // SAFETY: 交由系统继续完成默认的移动/显示变更处理。
             unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }

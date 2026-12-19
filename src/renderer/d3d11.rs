@@ -2,6 +2,8 @@
 
 #[path = "animation.rs"]
 mod animation;
+#[path = "color_output.rs"]
+mod color_output;
 
 #[cfg(test)]
 #[path = "color_tests.rs"]
@@ -58,10 +60,7 @@ use windows::{
                 ID3D11Texture2D, ID3D11VertexShader,
             },
             Dxgi::{
-                Common::{
-                    DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN,
-                    DXGI_SAMPLE_DESC,
-                },
+                Common::{DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC},
                 DXGI_FEATURE_PRESENT_ALLOW_TEARING, DXGI_MWA_NO_ALT_ENTER,
                 DXGI_MWA_NO_WINDOW_CHANGES, DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_STRETCH,
                 DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
@@ -144,7 +143,8 @@ pub(crate) fn render_thread_with_animation(
 #[derive(Clone, Copy)]
 struct CheckerParams {
     cell_px: f32,
-    _pad: [f32; 3],
+    scrgb: f32,
+    _pad: [f32; 2],
 }
 
 const _: () = assert!(std::mem::size_of::<CheckerParams>() == 16);
@@ -166,6 +166,7 @@ struct Renderer {
     /// 设备丢失重建期间必须能把旧交换链**释放干净**再建新的（见 `rebuild_device_objects`），
     /// 而 windows-rs 的 COM 接口没有 null 值可以替换，所以这条只能是 `Option`。
     swap_chain: Option<IDXGISwapChain2>,
+    output: color_output::Output,
     /// 帧延迟等待句柄，属于 `swap_chain`；链没了它就没意义，因此随链一起变成 `None`。
     frame_latency_handle: Option<HANDLE>,
     /// 重建要回到同一个 HWND。UI 保证渲染线程退出前窗口有效（见 `app.rs` 的完成事件顺序），
@@ -184,7 +185,7 @@ struct Renderer {
     vertex_shader: ID3D11VertexShader,
     quad_constants: ID3D11Buffer,
     pixel_shader: ID3D11PixelShader,
-    // 棋盘背景：一次全屏 Draw，仅传屏幕级标量格宽，不含任何视图状态，也不碰 t0/s0。
+    // 棋盘背景只需格宽和输出色彩空间，不绑定图片资源。
     background_vertex_shader: ID3D11VertexShader,
     background_pixel_shader: ID3D11PixelShader,
     checker_params_buffer: ID3D11Buffer,
@@ -385,7 +386,7 @@ const PAN_GESTURE_GAP: std::time::Duration = std::time::Duration::from_millis(10
 /// 两套 VS/PS + 两张常量缓冲 + 两张采样器 + blend + rasterizer。
 ///
 /// 首启（`Renderer::new`）与设备丢失重建（`rebuild_device_objects`）**必须**走这一个函数：
-/// Swap Chain 的契约字段（`DXGI_FORMAT_R8G8B8A8_UNORM`、`BufferCount = 2`、
+/// Swap Chain 的初始字段（`DXGI_FORMAT_R8G8B8A8_UNORM`、`BufferCount = 2`、
 /// `DXGI_SCALING_STRETCH`、`DXGI_SWAP_EFFECT_FLIP_DISCARD`、以及创建时协商下来的
 /// `Flags`）只在这里出现一次，重建路径不可能把它改漂；撕裂能力也在这里重新协商一次，
 /// 因为驱动重置之后回来的可能不是同一块适配器（甚至可能是 WARP）。
@@ -604,6 +605,7 @@ impl Renderer {
             device,
             context,
             swap_chain: Some(swap_chain),
+            output: Default::default(),
             frame_latency_handle: Some(frame_latency_handle),
             hwnd,
             swap_chain_flags,
@@ -750,6 +752,7 @@ impl Renderer {
         self.device = device;
         self.context = context;
         self.swap_chain = Some(swap_chain);
+        self.output = Default::default();
         self.frame_latency_handle = Some(frame_latency_handle);
         self.swap_chain_flags = swap_chain_flags;
         self.tearing_supported = tearing_supported;
@@ -1301,19 +1304,9 @@ impl Renderer {
             .context("调整缓冲区时没有可用的 Swap Chain（设备重建未完成）")?;
 
         if self.width != 0 || self.height != 0 {
-            // SAFETY: 调用前已释放旧 Render Target 并清空 Immediate Context，解除旧 Back Buffer 引用。
-            // SAFETY: Swap Chain 只由当前 Render Thread 使用，尺寸来自仍有效窗口的客户区状态。
-            unsafe {
-                // 复用创建时协商的 Flags，保证 WAITABLE 与 ALLOW_TEARING 在 resize 后不丢失。
-                swap_chain.ResizeBuffers(
-                    0,
-                    width,
-                    height,
-                    DXGI_FORMAT_UNKNOWN,
-                    self.swap_chain_flags,
-                )
-            }
-            .context("调整 DXGI Swap Chain 缓冲区失败")?;
+            self.output
+                .resize(&swap_chain, width, height, self.swap_chain_flags)?;
+            self.uploaded_checker_cell_px.set(0);
         }
 
         let back_buffer: ID3D11Texture2D =
@@ -1381,7 +1374,7 @@ impl Renderer {
             self.context.OMSetBlendState(&self.blend, None, u32::MAX);
             self.context
                 .IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            // 客户区铺满屏幕空间棋盘，空窗和图片透明区都可见；仅在格宽变化时更新 16 字节标量缓冲。
+            // 格宽变化或后缓冲重建后，更新格宽和输出色彩空间。
             let cell_px = snapshot.checker_cell_px.clamp(
                 crate::checker::CHECKER_MIN_CELL_PX,
                 crate::checker::CHECKER_MAX_CELL_PX,
@@ -1389,7 +1382,8 @@ impl Renderer {
             if self.uploaded_checker_cell_px.get() != cell_px {
                 let params = CheckerParams {
                     cell_px: cell_px as f32,
-                    _pad: [0.0; 3],
+                    scrgb: if self.output.active { 1.0 } else { 0.0 },
+                    _pad: [0.0; 2],
                 };
                 self.context.UpdateSubresource(
                     &self.checker_params_buffer,
@@ -1475,7 +1469,11 @@ impl Renderer {
         let constants = QuadConstants {
             destination,
             tile_uv,
-            swap_uv: color_flags(snapshot.orientation.swaps_axes(), format, false),
+            swap_uv: color_flags(
+                snapshot.orientation.swaps_axes(),
+                format,
+                self.output.active,
+            ),
         };
         // SAFETY: Renderer 持有所有绑定的 COM 接口；SRV/Sampler 切片覆盖调用期间。
         // QuadConstants 是 48 字节的 repr(C) 结构，和缓冲大小同源，UpdateSubresource 返回前完成复制。
@@ -1555,6 +1553,25 @@ impl Renderer {
             return Ok(DrawOutcome::Presented);
         }
         let started = Instant::now();
+        let high = |key: &SourceIdentity| {
+            self.image_cache
+                .get(key)
+                .is_some_and(|entry| entry.4 != PixelFormat::Bgra8Premultiplied)
+        };
+        let high_visible = !self.tiles.as_ref().is_some_and(|tiles| tiles.active())
+            && (self.current_image.as_ref().is_some_and(high)
+                || self
+                    .current_companion
+                    .as_ref()
+                    .filter(|k| snapshot.companion_image.as_ref() == Some(*k))
+                    .is_some_and(high));
+        if self.output.needs_resize(
+            high_visible,
+            high_visible && shared.take_output_change(),
+            || color_output::hdr_enabled(self.hwnd),
+        ) {
+            self.resize_resources(snapshot.width, snapshot.height, false, shared)?;
+        }
         self.draw_content(snapshot)?;
         if !self.first_present_reported {
             crate::diagnostics::cold_start_mark("content_drawn");

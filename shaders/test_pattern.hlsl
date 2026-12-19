@@ -142,7 +142,7 @@ float4 PSTile(TileArrayOutput input) : SV_Target
 // 全屏三角形 + 逐像素取模：格子恒为屏幕空间的 checker_cell_px 物理像素（按显示器分辨率与 DPI
 // 自动选档，1080p@100% 为 32 px、4K@175% 为 60 px），原点钉在客户区左上角，既不随图片缩放改大小，
 // 也不随平移改相位——棋盘只回答"这块是透明的"，不跟着视图跑、不喧宾夺主。
-// 常量缓冲仅携带一个标量 checker_cell_px，不含任何视图偏移/缩放/仿射；默认常量与 src/checker.rs
+// 常量缓冲只携带格宽和输出色彩空间，默认格宽与 src/checker.rs
 // 双向断言（checker::tests::hlsl_constants_match_rust），改一边即红。
 // 不用纹理、不用 SRV/Sampler，也不写 t0：图像与瓦片照常在其上混合，绑定顺序不变。
 
@@ -153,7 +153,8 @@ float4 PSTile(TileArrayOutput input) : SV_Target
 cbuffer CheckerParams : register(b0)
 {
     float checker_cell_px;
-    float3 checker_pad;
+    float checker_scrgb;
+    float2 checker_pad;
 };
 
 struct CheckerInput
@@ -170,5 +171,6 @@ float4 PSChecker(CheckerInput input) : SV_Target
     // 两轴格号相加后取模 2：负余数与 0 同样判为亮格，公式不依赖坐标符号。
     float phase = fmod(floor(input.position.x / cell) + floor(input.position.y / cell), 2.0);
     float level = phase != 0.0 ? CHECKER_LIGHT_LEVEL : CHECKER_DARK_LEVEL;
+    if (checker_scrgb != 0.0) level = srgb_to_linear(level.xxx).x;
     return float4(level, level, level, 1.0);
 }
