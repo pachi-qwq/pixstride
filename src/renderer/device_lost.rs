@@ -72,9 +72,7 @@ pub(super) enum FailureAction {
 /// 反过来，Present 交出的是一个不相干的码而设备确实被收回了，重建才是对症的处理，
 /// 此时 Present 的那个码只是设备已死之后的噪声。
 pub(super) fn classify(present: HRESULT, device_reason: HRESULT) -> FailureAction {
-    // 只有**失败的** Present 才需要处置。Present 成功时哪怕设备已经报告移除，也留给下一帧的
-    // 真实失败去分类——这里绝不因为"原因里有掉卡码"就凭空开一次重建，那会让一次成功帧变成
-    // 一次没人要求的设备推倒重来。
+    // 此处只处理失败的 Present。设备移除事件由等待循环单独处理，不改写成功帧的结果。
     if !present.is_err() {
         return FailureAction::Contract;
     }
@@ -190,20 +188,23 @@ pub(super) const ALL_POST_DRAW: [(&str, PostDraw); 2] =
 /// 文案里必须有：发生了什么、试过几次、最后一次的错误、以及用户现在能做什么。
 pub(super) fn give_up_message(
     attempts: u32,
-    present: HRESULT,
+    present: impl Into<Option<HRESULT>>,
     device_reason: Option<HRESULT>,
     last_error: &str,
 ) -> String {
+    let source = match present.into() {
+        Some(status) => format!("Present 失败 {}", hex(status)),
+        None => "收到设备移除通知".to_owned(),
+    };
     let reason = match device_reason {
         Some(reason) => format!("0x{:08X}", reason.0 as u32),
         None => "设备未报告移除原因".to_owned(),
     };
     format!(
         "显卡设备被系统收回或重置，Pixstride 已在当前窗口尝试重建 {attempts} 次仍未成功\
-         （Present 失败 0x{:08X}；DeviceRemovedReason：{reason}）。最后一步的错误：{last_error}。\
+         （{source}；DeviceRemovedReason：{reason}）。最后一步的错误：{last_error}。\
          请更新或回退显卡驱动、关闭正在独占显卡的程序，然后重新打开 Pixstride——\
          窗口可以继续使用，只是画面暂时无法送显。",
-        present.0 as u32,
     )
 }
 
@@ -519,6 +520,9 @@ mod tests {
             );
         }
         // 设备没报告原因时也要说清楚，而不是打印 0x00000000 冒充原因。
+        let idle = give_up_message(3, None, Some(DXGI_ERROR_DEVICE_REMOVED), "重建失败");
+        assert!(idle.contains("设备移除通知") && idle.contains(&hex(DXGI_ERROR_DEVICE_REMOVED)));
+        assert!(!idle.contains("Present"), "空闲移除不能误报为 Present 失败");
         let no_reason = give_up_message(1, DXGI_ERROR_DEVICE_HUNG, None, "x");
         assert!(no_reason.contains("设备未报告移除原因"), "{no_reason}");
     }

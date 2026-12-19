@@ -73,7 +73,7 @@ use windows::{
         },
         System::Threading::{INFINITE, WaitForMultipleObjects},
     },
-    core::{Error, HRESULT, Interface},
+    core::{Error, HRESULT, Interface, Owned},
 };
 
 use super::device_lost::{self, Budget, FailureAction};
@@ -152,6 +152,38 @@ struct CheckerParams {
 
 const _: () = assert!(std::mem::size_of::<CheckerParams>() == 16);
 
+/// 空闲窗口没有后续 Present。用设备自己的事件唤醒渲染线程，避免轮询。
+struct RemovalEvent {
+    device: windows::Win32::Graphics::Direct3D11::ID3D11Device4,
+    handle: Owned<HANDLE>,
+    cookie: u32,
+}
+
+impl RemovalEvent {
+    fn register(device: &ID3D11Device) -> Option<Self> {
+        use windows::Win32::{
+            Graphics::Direct3D11::ID3D11Device4, System::Threading::CreateEventW,
+        };
+        let device = device.cast::<ID3D11Device4>().ok()?;
+        // SAFETY: 新建匿名自动复位事件，Owned 唯一负责关闭。注册失败也会释放句柄。
+        let handle = unsafe { Owned::new(CreateEventW(None, false, false, None).ok()?) };
+        // SAFETY: 注册期间持有设备和事件。析构先注销同一设备返回的 cookie，再关闭事件。
+        let cookie = unsafe { device.RegisterDeviceRemovedEvent(*handle) }.ok()?;
+        Some(Self {
+            device,
+            handle,
+            cookie,
+        })
+    }
+}
+
+impl Drop for RemovalEvent {
+    fn drop(&mut self) {
+        // SAFETY: 仅渲染线程等待此事件，此刻已经退出等待，设备和句柄仍由 self 持有。
+        unsafe { self.device.UnregisterDeviceRemoved(self.cookie) };
+    }
+}
+
 struct Renderer {
     #[cfg(test)]
     batch_gate: Option<(
@@ -170,8 +202,10 @@ struct Renderer {
     /// 而 windows-rs 的 COM 接口没有 null 值可以替换，所以这条只能是 `Option`。
     swap_chain: Option<IDXGISwapChain2>,
     output: color_output::Output,
-    /// 帧延迟等待句柄，属于 `swap_chain`；链没了它就没意义，因此随链一起变成 `None`。
-    frame_latency_handle: Option<HANDLE>,
+    /// DXGI 将帧延迟句柄交给调用方关闭，重建时先结束等待再释放旧句柄。
+    frame_latency_handle: Option<Owned<HANDLE>>,
+    // 设备不支持移除通知或注册失败时，仍由 Present 报错触发恢复。
+    removal_event: Option<RemovalEvent>,
     /// 重建要回到同一个 HWND。UI 保证渲染线程退出前窗口有效（见 `app.rs` 的完成事件顺序），
     /// 所以这里存的就是那条既有的不变量，不引入新的生命周期假设。
     hwnd: HWND,
@@ -243,7 +277,7 @@ struct DeviceObjects {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     swap_chain: IDXGISwapChain2,
-    frame_latency_handle: HANDLE,
+    frame_latency_handle: Owned<HANDLE>,
     swap_chain_flags: DXGI_SWAP_CHAIN_FLAG,
     tearing_supported: bool,
     vertex_shader: ID3D11VertexShader,
@@ -404,6 +438,14 @@ const PAN_GESTURE_GAP: std::time::Duration = std::time::Duration::from_millis(10
 /// `stage` 只决定要不要记冷启动指标与时间线，见 `BuildStage`。
 fn build_device_objects(hwnd: HWND, shared: &Shared, stage: BuildStage) -> Result<DeviceObjects> {
     let device_started = Instant::now();
+    #[cfg(test)]
+    let create_device = || {
+        if device_removal_tests::active() {
+            device_removal_tests::create(stage)
+        } else {
+            create_device()
+        }
+    };
     let (device, feature_level, context, driver_type) = create_device()?;
     if stage.records_cold_start() {
         shared.record(Metric::DeviceCreation, device_started.elapsed());
@@ -485,11 +527,14 @@ fn build_device_objects(hwnd: HWND, shared: &Shared, stage: BuildStage) -> Resul
     let swap_chain: IDXGISwapChain2 = swap_chain1.cast()?;
     // SAFETY: `swap_chain` 是当前线程持有的有效 IDXGISwapChain2；渲染开始前设置帧延迟符合接口约束。
     unsafe { swap_chain.SetMaximumFrameLatency(1) }.context("设置 Swap Chain 最大帧延迟失败")?;
-    // SAFETY: 帧延迟句柄由 DXGI 管理；只要 `swap_chain` 存活，该句柄就有效。
+    // SAFETY: 交换链启用了帧延迟事件，此处只获取一次句柄。
     let frame_latency_handle = unsafe { swap_chain.GetFrameLatencyWaitableObject() };
     if frame_latency_handle.0.is_null() {
         bail!("DXGI 未提供 Frame Latency Waitable Object");
     }
+    // SAFETY: GetFrameLatencyWaitableObject 要求调用者 CloseHandle。非空句柄只交给
+    // 这一份 Owned，等待时仅借用，后续创建着色器失败或销毁交换链时也能关闭。
+    let frame_latency_handle = unsafe { Owned::new(frame_latency_handle) };
     if stage.records_cold_start() {
         shared.record(Metric::SwapChainCreation, swap_chain_started.elapsed());
         crate::diagnostics::cold_start_mark("swapchain_ready");
@@ -612,6 +657,7 @@ impl Renderer {
             animation_posters: HashMap::new(),
             poster_presented_at: None,
             selection_started: render_thread_started,
+            removal_event: RemovalEvent::register(&device),
             device,
             context,
             swap_chain: Some(swap_chain),
@@ -727,8 +773,9 @@ impl Renderer {
         self.pending_selection_present = None;
         self.gpu_cache_bytes = 0;
         shared.set_gpu_cache_bytes(0);
-        //    帧延迟句柄属于旧链：链一没，句柄就无效，留着会让 `wait_for_work` 等死在
-        //    一个已销毁的对象上。先置空，再释放链本身。
+        //    渲染线程已经退出等待，先注销移除通知并关闭帧延迟句柄，避免下一次等待仍使用
+        //    旧设备的事件。
+        self.removal_event = None;
         self.frame_latency_handle = None;
         self.swap_chain = None;
         // 3. 再清一次绑定并 Flush：上一步释放的引用（**含旧交换链**）在这里被强制销毁。
@@ -762,6 +809,7 @@ impl Renderer {
             blend,
             rasterizer,
         } = objects;
+        self.removal_event = RemovalEvent::register(&device);
         self.device = device;
         self.context = context;
         self.swap_chain = Some(swap_chain);
@@ -795,7 +843,7 @@ impl Renderer {
         Ok(())
     }
 
-    /// Present 判为设备丢失之后的有界恢复。
+    /// Present 失败或收到设备移除通知后尝试有界恢复。
     ///
     /// 成功：`Ok(())`，新设备已经装好，内容也已交回既有通道，调用方只需按当前快照重画一帧。
     /// 预算用尽：先把可读文案经既有 notice 通路（`Shared::publish_gpu_probe_reply` →
@@ -810,7 +858,7 @@ impl Renderer {
         &mut self,
         shared: &Arc<Shared>,
         snapshot: &RenderSnapshot,
-        present: HRESULT,
+        present: impl Into<Option<HRESULT>>,
         device_reason: HRESULT,
     ) -> Result<()> {
         // 显示内容要在 `rebuild_device_objects` 清空它们之前抄下来，否则补帧没有目标。
@@ -925,6 +973,24 @@ impl Renderer {
         loop {
             let wait_result = self.wait_for_work(shared, needs_render)?;
             shared.increment(crate::diagnostics::Counter::AnimationRenderWake);
+            if wait_result == WaitResult::DeviceRemoved {
+                // 事件可能在静止画面上触发，没有失败的 Present 可供记录。
+                // SAFETY: 等待期间设备由渲染线程持有，仍是注册该事件时的设备。
+                let Err(error) = (unsafe { self.device.GetDeviceRemovedReason() }) else {
+                    continue;
+                };
+                let reason = error.code();
+                if reason == windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_HUNG {
+                    shared.increment(crate::diagnostics::Counter::DeviceLostHungReported);
+                    bail!("设备挂死，无法继续绘制。请更新显卡驱动后重新打开 Pixstride。{error}");
+                }
+                eprintln!("Device removed event: reason={}", device_lost::hex(reason));
+                snapshot = shared.current_snapshot();
+                self.recover_from_device_loss(shared, &snapshot, None, reason)?;
+                snapshot = shared.current_snapshot();
+                needs_render = snapshot.width > 0 && snapshot.height > 0;
+                continue;
+            }
             if wait_result == WaitResult::Work {
                 if !self.first_present_reported {
                     crate::diagnostics::cold_start_mark("work_taken");
@@ -1124,9 +1190,12 @@ impl Renderer {
                     }
                 }
 
+                // 零尺寸期间重建会跳过渲染目标。恢复到原尺寸时也要重新取得后缓冲。
                 if snapshot.width > 0
                     && snapshot.height > 0
-                    && (snapshot.width != self.width || snapshot.height != self.height)
+                    && (self.render_target.is_none()
+                        || snapshot.width != self.width
+                        || snapshot.height != self.height)
                 {
                     crate::diagnostics::cold_start_mark("resize_buffers_start");
                     self.resize_resources(snapshot.width, snapshot.height, true, shared)?;
@@ -1248,8 +1317,15 @@ impl Renderer {
 
     fn wait_for_work(&mut self, shared: &Shared, needs_render: bool) -> Result<WaitResult> {
         let wake = HANDLE(shared.wake_event() as _);
-        let mut handles = vec![wake];
-        let mut targets = vec![WaitResult::Work];
+        let mut handles = Vec::new();
+        let mut targets = Vec::new();
+        // 同时有工作到达时先处理已经失效的设备，不消耗仍在等待的工作事件。
+        if let Some(event) = &self.removal_event {
+            handles.push(*event.handle);
+            targets.push(WaitResult::DeviceRemoved);
+        }
+        handles.push(wake);
+        targets.push(WaitResult::Work);
         if let Some(player) = &mut self.playback {
             if let Some(ready) = player.ready() {
                 handles.push(ready);
@@ -1267,13 +1343,13 @@ impl Renderer {
         if needs_render && self.render_target.is_some() && !acquired {
             // 帧延迟句柄与交换链同生共死：设备丢失重建会先把句柄置空再装新链，
             // 所以句柄缺失时只是少了"帧就绪"这一路唤醒来源，不会等在一个已销毁的句柄上。
-            if let Some(handle) = self.frame_latency_handle {
+            if let Some(&handle) = self.frame_latency_handle.as_deref() {
                 handles.push(handle);
                 targets.push(WaitResult::FrameReady);
             }
         }
 
-        // SAFETY: Shared 的工作事件、Player 保活的 Worker/Timer 和 DXGI 句柄均活到本次等待返回。
+        // SAFETY: 设备移除事件、Shared 的工作事件、Worker/Timer 和 DXGI 句柄均活到等待返回。
         // Render Thread 独占计时器和 Swap Chain，UI 在 Render join 后才释放工作事件。
         // 已取得准入时只非阻塞检查更高优先级工作/动画通知；静态空闲仍无限等待。
         // 这不是 GPU 完成 Fence，也不允许一次通知提交两帧。
@@ -1602,6 +1678,8 @@ impl Renderer {
             self.resize_resources(snapshot.width, snapshot.height, false, shared)?;
         }
         self.draw_content(snapshot)?;
+        #[cfg(test)]
+        device_removal_tests::capture(self)?;
         #[cfg(test)]
         if self.pending_selection_present.is_some() {
             let observer = shared.raw_frames.lock().unwrap().clone();
@@ -2095,6 +2173,7 @@ fn fit_viewport(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WaitResult {
+    DeviceRemoved,
     Work,
     FrameReady,
     Animation,
@@ -2342,6 +2421,10 @@ fn create_rasterizer(device: &ID3D11Device) -> Result<ID3D11RasterizerState> {
 #[cfg(test)]
 #[path = "d3d11_warp_tests.rs"]
 mod warp_tests;
+
+#[cfg(test)]
+#[path = "device_removal_tests.rs"]
+mod device_removal_tests;
 
 #[cfg(test)]
 mod tests {

@@ -68,7 +68,7 @@ fn release_empty_startup_gpu_pixels() -> Result<()> {
 #[ignore = "Windows Release：过期帧取消后保留已取得的 DXGI 准入，工作通知仍优先"]
 fn release_frame_admission_survives_stale_selection() -> Result<()> {
     use windows::Win32::{
-        Foundation::{CloseHandle, WAIT_OBJECT_0},
+        Foundation::WAIT_OBJECT_0,
         System::Threading::{CreateEventW, SetEvent, WaitForSingleObject},
     };
     // SAFETY: 系统 STATIC 类，无外部指针；当前线程拥有 HWND 并在 Renderer 后销毁。
@@ -97,6 +97,8 @@ fn release_frame_admission_survives_stale_selection() -> Result<()> {
     // 句柄随交换链一起变成 `Option`（设备丢失重建要先释放旧链），这里取出来就是同一条链的句柄。
     let latency = r
         .frame_latency_handle
+        .as_deref()
+        .copied()
         .expect("测试前提：正式出帧路径必须持有帧延迟句柄");
     assert_eq!(unsafe { WaitForSingleObject(latency, 5000) }, WAIT_OBJECT_0);
     // SAFETY: 同一存活句柄立即再次探测；未 Present，验证通知确已被消费而非始终置位。
@@ -110,7 +112,7 @@ fn release_frame_admission_survives_stale_selection() -> Result<()> {
     assert!(!shared.can_present_image_generation(1));
     // 无后续通知的确定性替身：新选择不能依赖另一次 DXGI 事件才能提交。
     // SAFETY: 此事件只由本测试使用，直到恢复 Renderer 句柄后才关闭。
-    let unsignaled = unsafe { CreateEventW(None, false, false, None) }?;
+    let unsignaled = unsafe { windows::core::Owned::new(CreateEventW(None, false, false, None)?) };
     let real = r.frame_latency_handle.replace(unsignaled);
     let result = (|| -> Result<()> {
         assert_eq!(r.wait_for_work(&shared, true)?, WaitResult::Work);
@@ -126,8 +128,6 @@ fn release_frame_admission_survives_stale_selection() -> Result<()> {
         Ok(())
     })();
     r.frame_latency_handle = real;
-    // SAFETY: Renderer 不再引用替身，当前线程是其唯一所有者。
-    unsafe { CloseHandle(unsignaled) }?;
     result?;
     println!(
         "FRAME admission stale_skipped=true next_selection_ready=true work_priority=true idle_polling=false"

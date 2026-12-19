@@ -52,6 +52,13 @@ windows = { version = "0.62.2", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[dev-dependencies]
+# 仅独立测试使用 D3D11On12 在 WARP 设备上验证移除通知。
+windows = { version = "0.62.2", features = [
+    "Win32_Graphics_Direct3D11on12",
+    "Win32_Graphics_Direct3D12",
+] }
+
 [profile.dev]
 debug = 1
 
