@@ -1,6 +1,6 @@
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-<!-- doc-id: readme; revision: 24; status: active -->
+<!-- doc-id: readme; revision: 25; status: active -->
 
 # Pixstride
 
@@ -33,7 +33,7 @@ DXGI Flip Model 交换链。没有 Electron，没有 WebView，没有跨平台�
 
 ## 状态
 
-首个公开发布是 v0.2.0，Windows x64 便携 ZIP，附 `SHA256SUMS.txt` 校验。版本 0.3.0。许可证：MIT OR Apache-2.0。
+首个公开发布是 v0.2.0，Windows x64 便携 ZIP，附 `SHA256SUMS.txt` 校验。版本 0.3.1。许可证：MIT OR Apache-2.0。
 
 ## 文档
 

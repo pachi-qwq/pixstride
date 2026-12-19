@@ -1,8 +1,25 @@
 [English](CHANGELOG.md) | [简体中文](CHANGELOG.zh-CN.md)
 
-<!-- doc-id: changelog; revision: 3; status: active -->
+<!-- doc-id: changelog; revision: 4; status: active -->
 
 # Changelog
+
+## 0.3.1 - 2026-12-19
+
+No product code changed since 0.3.0. This release carries the test-suite closure recorded right after
+the 0.3.0 tag: the last five scratch-directory helpers that still named themselves from the bare wall
+clock (`image/exif.rs`, `formats_tests`, `orientation_tests` twice, `recycle_share_tests`) now share one
+exclusive-naming utility with the rest of the suite - pid + clock tick + sequence, exclusive creation,
+bounded retry. Two tests starting inside the same 100 ns tick can no longer silently land on the same
+directory and delete each other's fixtures. Rendering, formats and behavior are identical to 0.3.0;
+the shipped build is a fresh compile from this tag.
+
+### Verification
+
+The default suite is 566 passed, 0 failed, 68 ignored. The PR gate runs 23 steps, 17 of them named GPU
+probes, green at the release commit. Each of the five converted helpers has a barrier test, and the two
+mutations (reverting one call site, reverting the shared formula) each failed exactly their own
+assertion.
 
 ## 0.3.0 - 2026-12-19
 

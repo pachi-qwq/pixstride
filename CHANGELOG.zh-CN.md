@@ -1,8 +1,21 @@
 [English](CHANGELOG.md) | [简体中文](CHANGELOG.zh-CN.md)
 
-<!-- doc-id: changelog; revision: 3; status: active -->
+<!-- doc-id: changelog; revision: 4; status: active -->
 
 # 变更日志
+
+## 0.3.1 - 2026-12-19
+
+产品代码相对 0.3.0 零改动。这一版装的是 0.3.0 打 tag 之后随即登记的测试收口：最后五处拿裸墙钟纳秒
+命名的测试暂存目录助手（`image/exif.rs`、`formats_tests`、`orientation_tests` 两处、
+`recycle_share_tests`）改用全仓同一套独占命名纪律——pid + 墙钟 tick + 进程内序号 + 独占创建 + 有界重试。
+同一 100 ns tick 里起跑的两条用例不会再悄悄共享目录、互相删夹具。渲染、格式与行为与 0.3.0 完全一致，
+发布包由本 tag 全新编译。
+
+### 验证
+
+默认套件 566 passed、0 failed、68 ignored。PR 门禁 23 步（其中 17 个具名 GPU 探针）在发布提交全绿。
+五处助手各配一条栅栏用例；两处变异（回退单个调用点、回退共享公式）各自只红自己那条断言。
 
 ## 0.3.0 - 2026-12-19
 

@@ -1,6 +1,6 @@
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-<!-- doc-id: readme; revision: 24; status: active -->
+<!-- doc-id: readme; revision: 25; status: active -->
 
 # Pixstride
 
@@ -34,7 +34,7 @@ DXGI Flip Model swap chain. No Electron, no web view, no cross-platform layer.
 
 ## Status
 
-First public release: v0.2.0, a portable Windows x64 ZIP with a `SHA256SUMS.txt` checksum. Version 0.3.0.
+First public release: v0.2.0, a portable Windows x64 ZIP with a `SHA256SUMS.txt` checksum. Version 0.3.1.
 License: MIT OR Apache-2.0.
 
 ## Documentation
