@@ -2007,3 +2007,55 @@ fn heic_pq12_keeps_wic_hresult_when_software_declines() -> Result<()> {
     assert_eq!(pool.usage().total, 0);
     Ok(())
 }
+
+fn check_pq12_ctb_coverage(path: &str, complete: bool) -> Result<()> {
+    const SIDE: u32 = 512;
+    const OUTPUT_BYTES: usize = SIDE as usize * SIDE as usize * 8;
+    let pool = super::memory::CpuMemory::new(32 * 1024 * 1024);
+    let mut allocate = |len| super::memory::allocate(len, pool.reserve(len as u64, false)?);
+    let (mut pixels, charge) = allocate(OUTPUT_BYTES)?;
+    pixels.fill(0xa5);
+
+    // 直接调用实际后备入口，确保安装不同版本的 WIC 时也能测到覆盖检查。
+    let decoded = super::heif::software::copy_pq12(
+        Path::new(path),
+        SIDE,
+        SIDE,
+        &mut pixels,
+        &mut allocate,
+        &|| true,
+    )?;
+    assert_eq!(decoded, complete, "{path}");
+    assert_eq!(pool.usage().total, OUTPUT_BYTES as u64);
+    if complete {
+        // 全范围 12 位输入 2048，映射为 PQ16 32776，Alpha 为 65535。
+        let gray = [8, 128, 8, 128, 8, 128, 255, 255];
+        assert!(pixels.chunks_exact(8).all(|pixel| pixel == gray), "{path}");
+    } else {
+        assert!(pixels.iter().all(|&byte| byte == 0xa5), "{path}");
+    }
+    drop(pixels);
+    drop(charge);
+    assert_eq!(pool.usage().total, 0);
+    Ok(())
+}
+
+#[test]
+fn heic_pq12_ctb_rejects_missing_nonwpp_slice() -> Result<()> {
+    check_pq12_ctb_coverage("tests/fixtures/pq12-ctb-nonwpp-missing.heic", false)
+}
+
+#[test]
+fn heic_pq12_ctb_rejects_missing_wpp_slice() -> Result<()> {
+    check_pq12_ctb_coverage("tests/fixtures/pq12-ctb-wpp-missing.heic", false)
+}
+
+#[test]
+fn heic_pq12_ctb_decodes_complete_nonwpp_gray() -> Result<()> {
+    check_pq12_ctb_coverage("tests/fixtures/pq12-ctb-nonwpp-gray.heic", true)
+}
+
+#[test]
+fn heic_pq12_ctb_decodes_complete_wpp_gray() -> Result<()> {
+    check_pq12_ctb_coverage("tests/fixtures/pq12-ctb-wpp-gray.heic", true)
+}
