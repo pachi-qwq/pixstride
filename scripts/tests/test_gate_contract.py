@@ -107,6 +107,10 @@ EVIDENCE = {
         "'pixels_compared=1024 equal_against_fresh_renderer=true'",
         "'seam_fired=1 present=0x887A0005'",
         "'Device lost recovery: rebuilt device and swap chain on the same HWND after 1 attempt'",
+        # 「旧链必须先销毁」的设备侧读回：两条反向对照都交出原始码，新链确实取得到 back buffer。
+        "'SECOND_CHAIN_ON_LIVE_HWND rejected 0x'",
+        "'RETAINED_OLD_CHAIN_BLOCKS_CREATE rejected 0x'",
+        "'NEW_CHAIN_BACK_BUFFER ok=1'",
     ],
 }
 

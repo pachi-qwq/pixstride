@@ -287,6 +287,13 @@ try {
         $null = Require-Pattern $deviceLost 'pixels_compared=1024 equal_against_fresh_renderer=true' 1 'probe-device-lost-rebuild'
         $null = Require-Pattern $deviceLost 'seam_fired=1 present=0x887A0005' 1 'probe-device-lost-rebuild'
         $null = Require-Pattern $deviceLost 'Device lost recovery: rebuilt device and swap chain on the same HWND after 1 attempt' 1 'probe-device-lost-rebuild'
+        # 「旧链必须先销毁」这句话的可读回证据（goal5 W2a）：本侧仍持有一条 flip 链时，
+        # 走同一条 build_device_objects 必须被 DXGI 拒绝，并交出原始 HRESULT。
+        # 这条断言之外的半边由本步已有的成功读数承担——真实重建先释放旧链，所以它建得出来、
+        # 像素对照才存在。留一份引用跨过重建会直接把新建打成 E_ACCESSDENIED（见 verification 篇）。
+        $null = Require-Pattern $deviceLost 'SECOND_CHAIN_ON_LIVE_HWND rejected 0x' 1 'probe-device-lost-rebuild'
+        $null = Require-Pattern $deviceLost 'RETAINED_OLD_CHAIN_BLOCKS_CREATE rejected 0x' 1 'probe-device-lost-rebuild'
+        $null = Require-Pattern $deviceLost 'NEW_CHAIN_BACK_BUFFER ok=1' 1 'probe-device-lost-rebuild'
     }
 
     $report.Status = 'Passed'

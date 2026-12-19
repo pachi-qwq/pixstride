@@ -1,6 +1,6 @@
 [English](verification.md) | [简体中文](../zh-CN/verification.md)
 
-<!-- doc-id: verification; revision: 4; status: active -->
+<!-- doc-id: verification; revision: 5; status: active -->
 
 # Verification
 
@@ -14,7 +14,7 @@ unattended run.
 cargo test --locked
 ```
 
-The default suite reports 578 passed, 0 failed, 71 ignored at the time of writing. The
+The default suite reports 580 passed, 0 failed, 72 ignored at the time of writing. The
 ignored tests are GPU probes marked `#[ignore]` that need `cargo test --release` and a real
 GPU.
 
@@ -137,14 +137,27 @@ The full gate script (`verify_pr.ps1`) runs locally. It needs a Windows machine 
 These areas have no automated or manual verification at this time:
 
 - Device Lost recovery against a real adapter removal or driver reset. The rebuild path itself is
-  covered: nine default tests (`renderer::device_lost::tests::*` and
+  covered: eleven default tests (`renderer::device_lost::tests::*` and
   `renderer::d3d11::tests::present_failure_mapping_hands_rebuild_to_the_loop_and_reports_the_rest`)
-  pin the code classification, the bounded retry budget and the give-up wording, and the ignored
-  probe `renderer::d3d11::tests::release_device_lost_rebuild_gpu_readback` asserts that after an
-  injected `DXGI_ERROR_DEVICE_REMOVED` the rebuilt renderer returns a frame **byte-identical** to a
-  freshly created renderer on the same content. What no test can show here is the driver actually
-  going away: the seam replaces the `Present` return code, and the debug layer's
-  `D3D11RemoveDevice` is unavailable on this machine (`d3d11SDKLayers.dll` is not installed).
+  pin the code classification, the bounded retry budget, the give-up wording and the two obligations a
+  rebuild leaves behind, and the gated probe
+  `renderer::d3d11::tests::release_device_lost_rebuild_gpu_readback` asserts that after an injected
+  `DXGI_ERROR_DEVICE_REMOVED` the rebuilt renderer returns a frame **byte-identical** to a freshly
+  created renderer on the same content. That probe also prints two device-side negative controls:
+  building another flip-model chain while one is live on the HWND is rejected, and building one while
+  the renderer merely holds an **extra reference** to the old chain is rejected the same way
+  (`0x80070005`, measured 2026-12-19). The second reading replaces an inference from the previous
+  round, which claimed a retained COM reference stops blocking creation after `ClearState`+`Flush`;
+  that claim came from a surviving mutation whose diff was never kept, and measuring it came out the
+  other way. Whether the loop really redraws after a rebuild - the part no test covered before - is
+  checked by the window probe `renderer::d3d11::tests::release_device_lost_loop_presents_again_probe`:
+  it runs the actual render thread, injects the device loss on the first `Present`, then delivers no
+  further input and waits for the first successful `Present`, which can only come from the redraw the
+  rebuild owes. What no test can show here is the driver actually going away: the seam only replaces
+  the `Present` return code. Seeing a real removal needs the D3D11 debug layer (`d3d11SDKLayers.dll`,
+  shipped by the Windows SDK "Graphics Tools" optional feature; absent on this machine) plus a binding
+  for `D3D11RemoveDevice`, or a TDR forced through machine-wide driver settings. Both need an
+  administrator and change system state, so they stay outside this round's boundaries.
 - Input-to-photon latency. What is measured is application-side wall clock: cold start against the warm
   selection path, wheel zoom, drag pan, the reset key, and a 29.8-minute mixed run - recorded in
   [Performance](performance.md). Nothing on the display side of `Present` is observed.

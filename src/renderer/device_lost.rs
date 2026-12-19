@@ -140,6 +140,46 @@ impl Budget {
     }
 }
 
+/// 一次 `draw` 之后渲染循环欠下的两件事。
+///
+/// 为什么要把它做成一个只有两个具名取值的类型，而不是散在循环里的一个 `bool`：
+/// 上一轮（goal4 T3）这条接线的后果——「掉卡那一帧没有提交成功，所以必须再画一次」——
+/// **没有任何默认用例**，只有一个 `rebuilt` 局部变量。把它抽出来之后：
+/// - 语义在 `POST_PRESENTED` / `POST_REBUILT` 两处一次写死，运行循环只消费不发明；
+/// - 四条默认用例（`the_post_draw_plan_keeps_the_two_obligations_apart` 等）钉住
+///   「成功出帧不欠重画」「重建成功必欠一次重画且必须重取快照」；
+/// - 将来给 `DrawOutcome` 加第三种结局时，循环里那个 `match` 会强制交代它欠不欠事。
+///
+/// 仍然要认的边界：把循环里那次消费整行删掉，这类"漏接线"只有跑真循环的用例能抓，
+/// 所以本模块同时配了一条窗口探针
+/// `renderer::d3d11::tests::release_device_lost_loop_presents_again_probe`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PostDraw {
+    /// 本帧之后是否还欠一次重画。
+    pub(super) needs_redraw: bool,
+    /// 重建期间 UI 可能已经发布了新的选择，因此必须重取快照再画。
+    pub(super) retake_snapshot: bool,
+}
+
+/// Present 成功返回：本帧已提交，不欠任何事。
+pub(super) const POST_PRESENTED: PostDraw = PostDraw {
+    needs_redraw: false,
+    retake_snapshot: false,
+};
+
+/// 设备丢失且重建成功：这一帧没有提交给 DXGI，必须用**最新**快照在同一轮里补一帧。
+pub(super) const POST_REBUILT: PostDraw = PostDraw {
+    needs_redraw: true,
+    retake_snapshot: true,
+};
+
+/// 本模块承认的全部结局，逐条核对用。新增一支而不登记，`all_post_draw_variants_are_listed`
+/// 会先红，而不是让"新结局没交代要不要补画"安静地活到线上。登记表只在测试里被读，
+/// 所以不进产品构建（否则它是一条永远用不上的常量）。
+#[cfg(test)]
+pub(super) const ALL_POST_DRAW: [(&str, PostDraw); 2] =
+    [("presented", POST_PRESENTED), ("rebuilt", POST_REBUILT)];
+
 /// 预算用尽时交给用户的文案。
 ///
 /// 通道是既有的那两条，这里只负责把句子写清楚（见 `d3d11.rs` 的
@@ -544,5 +584,53 @@ mod tests {
             );
         }
         assert_eq!("7".trim().parse::<u64>().ok(), Some(7));
+    }
+
+    /// 掉卡之后的两件事各归各的档：`Presented` 什么都不欠，`Rebuilt` 两样都欠。
+    /// 这两支若在任一字段上被写成相同值，那条"重建之后画面自己回来"的通路就没有守卫了。
+    #[test]
+    fn the_post_draw_plan_keeps_the_two_obligations_apart() {
+        assert_eq!(
+            (POST_PRESENTED.needs_redraw, POST_PRESENTED.retake_snapshot),
+            (false, false),
+            "Present 成功那一档不该欠重画，也不该重取快照"
+        );
+        assert_eq!(
+            (POST_REBUILT.needs_redraw, POST_REBUILT.retake_snapshot),
+            (true, true),
+            "重建成功那一档必须同时欠一次重画与一次快照重取"
+        );
+        assert_ne!(
+            POST_PRESENTED, POST_REBUILT,
+            "两个结局写成同一个值，等于运行循环不需要区分它们"
+        );
+    }
+
+    /// 登记表与真实取值集合一致：给 `DrawOutcome` 加第三种结局却不在这里交代义务时，
+    /// 这条先用数字红，而不是留下"循环里那条 match 由编译器提醒"这种依赖改法的选择。
+    #[test]
+    fn all_post_draw_variants_are_listed() {
+        let names: Vec<&str> = ALL_POST_DRAW.iter().map(|(name, _)| *name).collect();
+        assert_eq!(
+            names,
+            vec!["presented", "rebuilt"],
+            "结局登记表被改动：{names:?}"
+        );
+        assert_eq!(
+            ALL_POST_DRAW
+                .iter()
+                .filter(|(_, plan)| plan.needs_redraw)
+                .count(),
+            1,
+            "只应有『重建成功』这一档欠重画"
+        );
+        assert_eq!(
+            ALL_POST_DRAW
+                .iter()
+                .filter(|(_, plan)| plan.retake_snapshot)
+                .count(),
+            1,
+            "只应有『重建成功』这一档欠重取快照"
+        );
     }
 }

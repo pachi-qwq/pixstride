@@ -1,6 +1,6 @@
 [English](../en/building.md) | [简体中文](building.md)
 
-<!-- doc-id: building; revision: 2; status: active -->
+<!-- doc-id: building; revision: 3; status: active -->
 
 # 构建与测试
 
@@ -25,7 +25,7 @@ cargo build --release --locked
 cargo test --locked
 ```
 
-默认套件跑单元测试和进程内集成测试。写作时报告 578 passed、0 failed、71 ignored。
+默认套件跑单元测试和进程内集成测试。写作时报告 580 passed、0 failed、72 ignored。
 被忽略的用例是需要真实 D3D11 设备和 `--release` 构建的 GPU 探针。
 
 ## 跑 PR 门禁
