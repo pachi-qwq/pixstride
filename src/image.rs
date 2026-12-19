@@ -111,6 +111,7 @@ impl Default for ImageBudget {
 pub(crate) enum PixelFormat {
     Bgra8Premultiplied,
     Rgba16Srgb,
+    Rgba16Pq2020,
 }
 
 /// 缓存内容的固定语义；GIF poster 不与原始局部帧或未来动画帧共用身份。
@@ -787,7 +788,7 @@ pub(crate) fn decode_wic_reserved(
     };
     let (format, output, bytes) = if high {
         (
-            PixelFormat::Rgba16Srgb,
+            color::png16_format(&identity.path)?,
             wic::GUID_WICPixelFormat64bppPRGBA,
             8,
         )
@@ -831,7 +832,7 @@ pub(crate) fn decode_wic_reserved(
     check_decode_current(&is_current)?;
 
     let conversion_timer = timer(Metric::PixelFormatConversion);
-    let converted = if animation_poster.is_none() {
+    let converted = if animation_poster.is_none() && format != PixelFormat::Rgba16Pq2020 {
         color::to_srgb(&factory, &frame, high)
     } else {
         None

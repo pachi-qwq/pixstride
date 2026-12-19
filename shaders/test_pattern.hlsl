@@ -49,9 +49,40 @@ VertexOutput VSTile(uint vertex_id : SV_VertexID)
     return output;
 }
 
+float3 srgb_to_linear(float3 x)
+{
+    return x <= 0.04045 ? x / 12.92 : pow((x + 0.055) / 1.055, 2.4);
+}
+
+// ST 2084 输出绝对亮度，单位为 nit。先解码，再把 BT.2020 原色转为 BT.709。
+float3 pq_nits(float3 code)
+{
+    float3 v = pow(saturate(code), 32.0 / 2523.0);
+    return 10000.0 * pow(max(v - 3424.0 / 4096.0, 0.0) /
+        (2413.0 / 128.0 - (2392.0 / 128.0) * v), 16384.0 / 2610.0);
+}
+
 float4 PSMain(VertexOutput input) : SV_Target
 {
-    return test_texture.Sample(linear_sampler, input.uv);
+    float4 pixel = test_texture.Sample(linear_sampler, input.uv);
+    // flags.y 表示 PQ 输入，flags.z 表示线性 scRGB 输出。普通 SDR 路径直接返回。
+    if ((flags.y | flags.z) == 0 || pixel.a == 0.0)
+        return pixel;
+    float3 code = saturate(pixel.rgb / pixel.a);
+    if (flags.y == 0)
+        return float4(srgb_to_linear(code) * pixel.a, pixel.a);
+    float3 nits = pq_nits(code);
+    float3 rgb = mul(float3x3(
+        1.660491, -0.587641, -0.072850,
+        -0.124550, 1.132900, -0.008349,
+        -0.018151, -0.100579, 1.118730), nits);
+    // scRGB 允许负分量和超过参考白的高光，不能在此钳位。
+    if (flags.z != 0)
+        return float4(rgb * (pixel.a / 80.0), pixel.a);
+    float luminance = dot(nits, float3(0.2627, 0.6780, 0.0593));
+    float3 sdr = saturate(rgb / (100.0 + luminance));
+    float3 encoded = sdr <= 0.0031308 ? 12.92 * sdr : 1.055 * pow(sdr, 1.0 / 2.4) - 0.055;
+    return float4(encoded * pixel.a, pixel.a);
 }
 
 // ---- Tile 虚拟纹理图集路径 ----

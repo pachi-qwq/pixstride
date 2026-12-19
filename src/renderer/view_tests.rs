@@ -320,7 +320,7 @@ fn release_spread_gpu_pixels() -> Result<()> {
         let actual_bytes: u64 = r
             .image_cache
             .values()
-            .map(|(_, _, w, h)| u64::from(*w) * u64::from(*h) * 4)
+            .map(|(_, _, w, h, _)| u64::from(*w) * u64::from(*h) * 4)
             .sum();
         assert_eq!(r.gpu_cache_bytes, actual_bytes);
         peak = peak.max(actual_bytes);

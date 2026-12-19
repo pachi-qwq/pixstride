@@ -4,6 +4,10 @@
 mod animation;
 
 #[cfg(test)]
+#[path = "color_tests.rs"]
+mod color_tests;
+
+#[cfg(test)]
 #[path = "gif_tests.rs"]
 mod gif_tests;
 
@@ -92,7 +96,7 @@ const CHECKER_PIXEL_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ch
 
 /// 单图路径 `cbuffer TileTransform` 的 Rust 侧镜像：destination + tile_uv + 一个 16 字节标志槽。
 ///
-/// 前两个数组就是 `ViewTransform::quad()` 交出来的那两对角点，第三个只放一个开关：
+/// 前两个数组就是 `ViewTransform::quad()` 交出来的那两对角点，第三个存放方向和色彩标记：
 /// `swap_uv` 非零时 shader 对 uv 改用 `corner.yx`，这是 90°/270° 唯一画不出来的那一步。
 /// 结构必须与 shader 逐字节对应，`renderer::d3d11` 的上传按本结构的字节写进常量缓冲，
 /// 尺寸由下面的编译期断言与 `tiles` 侧的 shader 文本断言双向钉住。
@@ -101,7 +105,7 @@ const CHECKER_PIXEL_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ch
 struct QuadConstants {
     destination: [f32; 4],
     tile_uv: [f32; 4],
-    /// 对应 HLSL `uint4 flags`：只有 flags.x 有含义（uv 是否交换轴）。
+    /// 对应 HLSL `uint4 flags`：依次为交换轴、PQ 输入、scRGB 输出和保留位。
     swap_uv: [u32; 4],
 }
 const _: () = assert!(std::mem::size_of::<QuadConstants>() == 48);
@@ -191,7 +195,7 @@ struct Renderer {
     point_sampler: ID3D11SamplerState,
     blend: ID3D11BlendState,
     rasterizer: ID3D11RasterizerState,
-    image_cache: HashMap<SourceIdentity, (ID3D11ShaderResourceView, u64, u32, u32)>,
+    image_cache: HashMap<SourceIdentity, (ID3D11ShaderResourceView, u64, u32, u32, PixelFormat)>,
     image_lru: VecDeque<SourceIdentity>,
     pending_preloads: VecDeque<Arc<DecodedImage>>,
     current_image: Option<SourceIdentity>,
@@ -1043,7 +1047,7 @@ impl Renderer {
                 let mut probe_hit = false;
                 if let Some(selection) = work.gpu_probe {
                     if shared.is_image_generation_current(selection.generation) {
-                        if let Some((_, _, width, height)) =
+                        if let Some((_, _, width, height, _)) =
                             self.image_cache.get(&selection.identity)
                         {
                             let dimensions = (*width, *height);
@@ -1408,7 +1412,7 @@ impl Renderer {
         if let Some(tiles) = tiles {
             tiles.draw(&self.context, snapshot);
         } else if let Some(key) = self.current_image.as_ref() {
-            let (srv, _, _, _) = self
+            let (srv, _, _, _, format) = self
                 .image_cache
                 .get(key)
                 .context("当前图片纹理不在 GPU 缓存中")?;
@@ -1421,7 +1425,7 @@ impl Renderer {
                 .as_ref()
                 .filter(|key| snapshot.companion_image.as_ref() == Some(*key))
                 .and_then(|key| self.image_cache.get(key));
-            let dimensions = companion.map_or(self.current_dimensions, |(_, _, w, h)| {
+            let dimensions = companion.map_or(self.current_dimensions, |(_, _, w, h, _)| {
                 spread_size(self.current_dimensions, (*w, *h), snapshot.spread_gap_px)
             });
             let Some(view) = ViewTransform::oriented(
@@ -1434,21 +1438,23 @@ impl Renderer {
             ) else {
                 return Ok(());
             };
-            if let Some((second, _, w, h)) = companion {
+            if let Some((second, _, w, h, second_format)) = companion {
                 let first_width = spread_page_width(self.current_dimensions, dimensions.1);
                 let second_width = spread_page_width((*w, *h), dimensions.1);
                 self.draw_page(
                     snapshot,
                     srv,
+                    *format,
                     view.page_quad(first_width, snapshot.spread_rtl),
                 );
                 self.draw_page(
                     snapshot,
                     second.clone(),
+                    *second_format,
                     view.page_quad(second_width, !snapshot.spread_rtl),
                 );
             } else {
-                self.draw_page(snapshot, srv, view.quad());
+                self.draw_page(snapshot, srv, *format, view.quad());
             }
         }
         Ok(())
@@ -1458,6 +1464,7 @@ impl Renderer {
         &self,
         snapshot: &RenderSnapshot,
         srv: ID3D11ShaderResourceView,
+        format: PixelFormat,
         quad: Option<[[f32; 4]; 2]>,
     ) {
         // 平移后任意一页都可能完全在视口外，另一页仍要独立提交。
@@ -1468,7 +1475,7 @@ impl Renderer {
         let constants = QuadConstants {
             destination,
             tile_uv,
-            swap_uv: [u32::from(snapshot.orientation.swaps_axes()), 0, 0, 0],
+            swap_uv: color_flags(snapshot.orientation.swaps_axes(), format, false),
         };
         // SAFETY: Renderer 持有所有绑定的 COM 接口；SRV/Sampler 切片覆盖调用期间。
         // QuadConstants 是 48 字节的 repr(C) 结构，和缓冲大小同源，UpdateSubresource 返回前完成复制。
@@ -1494,6 +1501,8 @@ impl Renderer {
             );
             self.context
                 .VSSetConstantBuffers(0, Some(&[Some(self.quad_constants.clone())]));
+            self.context
+                .PSSetConstantBuffers(0, Some(&[Some(self.quad_constants.clone())]));
             self.context.Draw(6, 0);
         }
     }
@@ -1784,11 +1793,6 @@ impl Renderer {
         } else {
             crate::diagnostics::Counter::GpuPreloadMiss
         });
-        use windows::Win32::Graphics::Dxgi::Common as dxgi;
-        let texture_format = match image.format {
-            PixelFormat::Bgra8Premultiplied => dxgi::DXGI_FORMAT_B8G8R8A8_UNORM,
-            PixelFormat::Rgba16Srgb => dxgi::DXGI_FORMAT_R16G16B16A16_UNORM,
-        };
         let started = Instant::now();
         let byte_cost = u64::from(image.stride) * u64::from(image.height);
         self.animation_gpu.collect(&self.context)?;
@@ -1816,45 +1820,12 @@ impl Renderer {
                 <= self.gpu_cache_budget,
             "GPU 共享缓存额度不足"
         );
-        let desc = D3D11_TEXTURE2D_DESC {
-            Width: image.width,
-            Height: image.height,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: texture_format,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Usage: windows::Win32::Graphics::Direct3D11::D3D11_USAGE_IMMUTABLE,
-            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-            CPUAccessFlags: 0,
-            MiscFlags: 0,
-        };
-        let data = D3D11_SUBRESOURCE_DATA {
-            pSysMem: image.pixels.as_ptr().cast(),
-            SysMemPitch: image.stride,
-            SysMemSlicePitch: 0,
-        };
-        let mut texture = None;
-        // SAFETY: 像素 Vec 在同步上传期间保持存活，布局已在 WIC 解码前检查；D3D11 创建调用返回后才释放 CPU 数据。
-        unsafe {
-            self.device
-                .CreateTexture2D(&desc, Some(&data), Some(&mut texture))
-        }
-        .context("创建图片 GPU Texture 失败")?;
-        let texture = texture.context("D3D11 未返回图片 Texture")?;
-        let mut view = None;
-        // SAFETY: 创建 SRV 时仍持有 Texture，输出槽有效；成功返回的 COM 引用转由 GPU 缓存持有。
-        unsafe {
-            self.device
-                .CreateShaderResourceView(&texture, None, Some(&mut view))
-        }
-        .context("创建图片 Shader Resource View 失败")?;
-        let view = view.context("D3D11 未返回图片 Shader Resource View")?;
+        let view = upload_static_texture(&self.device, &image)?;
         let key = image.source.clone();
-        self.image_cache
-            .insert(key.clone(), (view, byte_cost, image.width, image.height));
+        self.image_cache.insert(
+            key.clone(),
+            (view, byte_cost, image.width, image.height, image.format),
+        );
         // 缓存从此可能命中；UI 依据该单向标记决定是否还要为下一张图付一次探测往返。
         shared.mark_gpu_cache_warm();
         if let Some(poster) = image.animation_poster {
@@ -1918,7 +1889,7 @@ impl Renderer {
                 self.image_lru.push_back(key);
                 continue;
             }
-            if let Some((_, cost, _, _)) = self.image_cache.remove(&key) {
+            if let Some((_, cost, _, _, _)) = self.image_cache.remove(&key) {
                 self.animation_posters.remove(&key);
                 self.gpu_cache_bytes = self.gpu_cache_bytes.saturating_sub(cost);
             }
@@ -2083,6 +2054,56 @@ impl Drop for Renderer {
             self.context.Flush();
         }
     }
+}
+
+fn color_flags(swap: bool, format: PixelFormat, scrgb: bool) -> [u32; 4] {
+    [
+        swap as u32,
+        (format == PixelFormat::Rgba16Pq2020) as u32,
+        scrgb as u32,
+        0,
+    ]
+}
+
+fn upload_static_texture(
+    device: &ID3D11Device,
+    image: &DecodedImage,
+) -> Result<ID3D11ShaderResourceView> {
+    use windows::Win32::Graphics::Dxgi::Common as dxgi;
+    let texture_format = match image.format {
+        PixelFormat::Bgra8Premultiplied => dxgi::DXGI_FORMAT_B8G8R8A8_UNORM,
+        PixelFormat::Rgba16Srgb | PixelFormat::Rgba16Pq2020 => dxgi::DXGI_FORMAT_R16G16B16A16_UNORM,
+    };
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: image.width,
+        Height: image.height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: texture_format,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: windows::Win32::Graphics::Direct3D11::D3D11_USAGE_IMMUTABLE,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let data = D3D11_SUBRESOURCE_DATA {
+        pSysMem: image.pixels.as_ptr().cast(),
+        SysMemPitch: image.stride,
+        SysMemSlicePitch: 0,
+    };
+    let mut texture = None;
+    // SAFETY: 像素 Vec 在同步上传期间保持存活，布局已在 WIC 解码前检查；D3D11 创建调用返回后才释放 CPU 数据。
+    unsafe { device.CreateTexture2D(&desc, Some(&data), Some(&mut texture)) }
+        .context("创建图片 GPU Texture 失败")?;
+    let texture = texture.context("D3D11 未返回图片 Texture")?;
+    let mut view = None;
+    // SAFETY: 创建 SRV 时仍持有 Texture，输出槽有效；成功返回的 COM 引用转由 GPU 缓存持有。
+    unsafe { device.CreateShaderResourceView(&texture, None, Some(&mut view)) }
+        .context("创建图片 Shader Resource View 失败")?;
+    view.context("D3D11 未返回图片 Shader Resource View")
 }
 
 fn create_device() -> Result<(
