@@ -1,6 +1,6 @@
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-<!-- doc-id: readme; revision: 27; status: active -->
+<!-- doc-id: readme; revision: 28; status: active -->
 
 # Pixstride
 
@@ -32,7 +32,8 @@ DXGI Flip Model 交换链。没有 Electron，没有 WebView，没有跨平台�
 - 设备丢失（Device Lost）恢复没有对真实拔卡或驱动重置（TDR）验证过；目前是用注入失败
   加 GPU 回读证明的。
 - 部分 PNG、JPEG、TIFF 编码与 ICC 或 HDR 配置不支持。
-- 冷热启动延迟、Input-to-Photon 延迟、长时间稳定性未测。
+- 冷启动、暖态输入到 Present、30 分钟长时间稳定性已实测（见[性能](docs/zh-CN/performance.md)）；
+  Input-to-Photon 仍未测——那需要 PresentMon/ETW 或外接采集，本机没有这条通路。
 
 ## 状态
 
@@ -48,6 +49,7 @@ DXGI Flip Model 交换链。没有 Electron，没有 WebView，没有跨平台�
 - [查看器界面](docs/zh-CN/viewer.md)
 - [动画](docs/zh-CN/animation.md)
 - [验证](docs/zh-CN/verification.md)
+- [性能](docs/zh-CN/performance.md)
 - [贡献指南](CONTRIBUTING.zh-CN.md)
 - [变更日志](CHANGELOG.zh-CN.md)
 

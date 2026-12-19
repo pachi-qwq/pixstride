@@ -1,6 +1,6 @@
 [English](../en/overview.md) | [简体中文](overview.md)
 
-<!-- doc-id: overview; revision: 6; status: active -->
+<!-- doc-id: overview; revision: 7; status: active -->
 
 # 概述
 
@@ -40,9 +40,8 @@ Direct3D 11、DXGI Flip Model 交换链。没有 Electron，没有 WebView，没
 - 部分 PNG、JPEG、TIFF 编码与 ICC 或 HDR 配置不支持。
 - 动图 WebP 与 APNG 播放未通过人工目检。
 - 跨程序 Ctrl+V 粘贴未通过人工验收。
-- 冷热启动延迟没有对照实测。
-- Input-to-Photon 延迟未测。
-- 长时间稳定性未测。
+- Input-to-Photon 延迟未测。量到的那部分——冷启动、暖态输入到 `Present`、30 分钟长时间稳定性——
+  写在[性能](performance.md)。
 - PresentMon 实抓与 WPA 分析未做。
 - 除开发机 168 DPI 之外的显示器与缩放档位未覆盖。
 

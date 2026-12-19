@@ -1,6 +1,6 @@
 [English](overview.md) | [简体中文](../zh-CN/overview.md)
 
-<!-- doc-id: overview; revision: 6; status: active -->
+<!-- doc-id: overview; revision: 7; status: active -->
 
 # Overview
 
@@ -44,9 +44,8 @@ These gaps are known and unverified. They are not planned in this document set.
 - Some PNG, JPEG, and TIFF encodings and ICC or HDR profiles are unsupported.
 - Animated WebP and APNG playback has not passed a human visual inspection.
 - Cross-program Ctrl+V paste has not passed human acceptance.
-- Cold-start and warm-start latency have no controlled comparison measurement.
-- Input-to-photon latency is unmeasured.
-- Long-duration stability is untested.
+- Input-to-photon latency is unmeasured. The measured side of latency - cold start, warm-path
+  input to `Present`, and a 30-minute stability run - is in [Performance](performance.md).
 - PresentMon capture and WPA analysis are not done.
 - Monitors and scaling factors other than the development machine at 168 DPI are not covered.
 

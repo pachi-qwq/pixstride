@@ -1,6 +1,6 @@
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-<!-- doc-id: readme; revision: 27; status: active -->
+<!-- doc-id: readme; revision: 28; status: active -->
 
 # Pixstride
 
@@ -34,7 +34,9 @@ DXGI Flip Model swap chain. No Electron, no web view, no cross-platform layer.
 - Device Lost recovery has not been exercised against a real adapter removal or a driver reset
   (TDR); it is verified through an injected failure with GPU readback.
 - Some PNG, JPEG, and TIFF encodings and ICC or HDR profiles are unsupported.
-- Cold-start latency, input-to-photon latency, and long-duration stability are unmeasured.
+- Cold start, warm-path input-to-Present and a 30-minute stability run are measured
+  ([Performance](docs/en/performance.md)); input-to-photon is not — that needs PresentMon/ETW or
+  external capture, which this machine does not have.
 
 ## Status
 
@@ -51,6 +53,7 @@ License: MIT OR Apache-2.0.
 - [Viewer UI](docs/en/viewer.md)
 - [Animation](docs/en/animation.md)
 - [Verification](docs/en/verification.md)
+- [Performance](docs/en/performance.md)
 - [Contributing](CONTRIBUTING.md)
 - [Changelog](CHANGELOG.md)
 
