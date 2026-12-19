@@ -1,6 +1,6 @@
 [English](overview.md) | [简体中文](../zh-CN/overview.md)
 
-<!-- doc-id: overview; revision: 10; status: active -->
+<!-- doc-id: overview; revision: 11; status: active -->
 
 # Overview
 
@@ -28,7 +28,8 @@ This list describes the source tree. The new format support is not in the v0.4.1
 - Camera RAW previews and development where the installed decoder supports the camera.
 - Regular-size still PNG with 16-bit samples, Display P3 and tagged PQ or HLG. HDR output requires Windows HDR.
 - Static WebP, ICO, and TIFF through the bounded WIC path. AVIF, HEIC and HEIF decode through
-  WIC as well, provided the system has an image codec for them.
+  WIC as well, provided the system has an image codec for them; on tested builds some 12-bit
+  PQ HEIC images fall back to a bounded built-in decoder when the WIC HDR10 copy fails.
 - EXIF orientation correction for tiled images.
 - Cursor-anchored wheel zoom, left-drag pan, and Fit / 100% view modes shared across ordinary
   images, GIF frames, and tiles.

@@ -1,6 +1,6 @@
 [English](../en/overview.md) | [简体中文](overview.md)
 
-<!-- doc-id: overview; revision: 10; status: active -->
+<!-- doc-id: overview; revision: 11; status: active -->
 
 # 概述
 
@@ -25,7 +25,8 @@ Direct3D 11、DXGI Flip Model 交换链。没有 Electron，没有 WebView，没
 - 相机 RAW 可先看内嵌预览。显影需要系统解码器支持对应机型。
 - 常规尺寸静态 PNG 支持 16 位采样、Display P3 和带标记的 PQ、HLG。HDR 输出需要 Windows 开启 HDR。
 - 静态 WebP、ICO、TIFF 走有上限的 WIC 路径。AVIF、HEIC、HEIF 也走 WIC，
-  前提是系统装了能解这类图像的编解码组件。
+  前提是系统装了能解这类图像的编解码组件；在已验证的构建上，部分 12 位 PQ HEIC
+  在 WIC 的 HDR10 拷贝失败时可回退到内置的有界解码。
 - 瓦片路径的 EXIF 方向校正。
 - 鼠标指针锚点的滚轮缩放、左键拖拽平移、Fit / 100% 视图模式，普通图片、GIF 帧、瓦片共用。
 - F11 进入无边框全屏，Esc 退出。

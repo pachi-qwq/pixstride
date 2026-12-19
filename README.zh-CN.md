@@ -1,6 +1,6 @@
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-<!-- doc-id: readme; revision: 31; status: active -->
+<!-- doc-id: readme; revision: 32; status: active -->
 
 # Pixstride
 
@@ -22,7 +22,8 @@ DXGI Flip Model 交换链。没有 Electron，没有 WebView，没有跨平台�
 - 相机 RAW 可先看内嵌预览。显影需要系统解码器支持对应机型。
 - 常规尺寸静态 PNG 支持 16 位采样、Display P3 和带标记的 PQ、HLG。HDR 输出需要 Windows 开启 HDR。
 - 静态 WebP、ICO、TIFF 走有上限的 WIC 路径。AVIF、HEIC、HEIF 同样由 WIC 解码，
-  用的是系统里装的图像编解码组件。
+  用的是系统里装的图像编解码组件；在已验证的构建上，部分 12 位 PQ HEIC 在 WIC 的
+  HDR10 拷贝失败时可回退到内置的有界解码。
 - 瓦片路径的 EXIF 方向校正。
 - 设备丢失后自动恢复：`Present` 报告显卡被收回或重置时，渲染线程释放全部 D3D11 对象，
   在同一个窗口上重建设备与交换链，并把当前图片接回来；大图还会重发瓦片构建任务。

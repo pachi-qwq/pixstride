@@ -1,6 +1,6 @@
 [English](formats.md) | [简体中文](../zh-CN/formats.md)
 
-<!-- doc-id: formats; revision: 9; status: active -->
+<!-- doc-id: formats; revision: 10; status: active -->
 
 # Supported formats
 
@@ -41,7 +41,7 @@ them into the tile pyramid without materialising the full frame in memory.
 | SVG | `.svg` | `resvg` | Static subset rasterised at document size |
 | Camera RAW | See below | WIC | Development depends on camera and system codec |
 | AVIF | `.avif` | WIC | Needs a system WIC codec; not part of the large-image path |
-| HEIC / HEIF | `.heic`, `.heif` | WIC | Needs a system WIC codec; not part of the large-image path |
+| HEIC / HEIF | `.heic`, `.heif` | WIC | Needs a system WIC codec; some 12-bit PQ HEIC images can use a bounded built-in fallback (see below); not part of the large-image path |
 
 ## Super-large JPEG directions
 
@@ -140,6 +140,16 @@ SDR base image visible.
 When the installed HEIF decoder offers native HDR10, Pixstride checks the encoding depth and
 colour tags of the primary AVIF or HEIC image. Supported BT.2020 PQ inputs have 10 or 12 bits.
 The decoder delivers 10-bit RGB. Codec capabilities vary by system.
+
+On the measurement machine (`Microsoft.HEIFImageExtension 1.2.70.0`), the 12-bit PQ sample
+`tests/fixtures/pq12.heic` opens and is recognised by WIC, yet the HDR10 `CopyPixels` call
+returns `0xC00D3E8C`. There Pixstride then attempts a bounded built-in fallback covering only
+single-image `heix`/`hvc1` streams with a direct image item, one IDR picture, 12-bit 4:2:0
+full-range samples and nclx 9/16/9, writing into the same 16-bit PQ buffer. AVIF, 10-bit and
+SDR inputs stay outside this fallback. The fallback still requires the system codec to open and
+recognise the container; on systems where the WIC HDR10 copy succeeds, WIC keeps priority. When
+the fallback judges a stream inapplicable or invalid, the original WIC error and HRESULT remain
+the reported failure.
 
 When Windows HDR is enabled and the swap chain supports scRGB, Pixstride uses floating-point
 output with the current display’s peak brightness and SDR white level. SDR displays use tone mapping.

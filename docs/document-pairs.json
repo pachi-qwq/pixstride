@@ -5,7 +5,7 @@
       "id": "readme",
       "en": "README.md",
       "zh-CN": "README.zh-CN.md",
-      "revision": 31,
+      "revision": 32,
       "shared_literals": [
         "MIT OR Apache-2.0",
         "0.2.0",
@@ -47,7 +47,7 @@
       "id": "overview",
       "en": "docs/en/overview.md",
       "zh-CN": "docs/zh-CN/overview.md",
-      "revision": 10,
+      "revision": 11,
       "shared_literals": [
         "MIT OR Apache-2.0",
         "0.2.0",
@@ -95,7 +95,7 @@
       "id": "formats",
       "en": "docs/en/formats.md",
       "zh-CN": "docs/zh-CN/formats.md",
-      "revision": 9,
+      "revision": 10,
       "shared_literals": [
         "This product includes Gain Map technology under license by Adobe.",
         "GUID_WICPixelFormat32bppPBGRA",

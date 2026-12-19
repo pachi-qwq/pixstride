@@ -1,6 +1,6 @@
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-<!-- doc-id: readme; revision: 31; status: active -->
+<!-- doc-id: readme; revision: 32; status: active -->
 
 # Pixstride
 
@@ -23,7 +23,8 @@ This list describes the source tree. The new format support is not in the v0.4.1
 - Camera RAW previews and development where the installed decoder supports the camera.
 - Regular-size still PNG with 16-bit samples, Display P3 and tagged PQ or HLG. HDR output requires Windows HDR.
 - Static WebP, ICO, and TIFF through the bounded WIC path. AVIF, HEIC and HEIF also decode
-  through WIC, using the image codec installed on the system.
+  through WIC, using the image codec installed on the system; on tested builds some 12-bit
+  PQ HEIC images fall back to a bounded built-in decoder when the WIC HDR10 copy fails.
 - EXIF orientation correction for tiled images.
 - Recovery from a lost device: when `Present` reports the adapter was removed or reset, the render
   thread releases its D3D11 objects, rebuilds device and swap chain on the same window, and brings

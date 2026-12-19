@@ -1,6 +1,6 @@
 [English](../en/formats.md) | [简体中文](formats.md)
 
-<!-- doc-id: formats; revision: 9; status: active -->
+<!-- doc-id: formats; revision: 10; status: active -->
 
 # 支持的格式
 
@@ -39,7 +39,7 @@ Pixstride 使用三条解码路径，按文件大小和格式选择。
 | SVG | `.svg` | `resvg` | 静态子集，按文档尺寸绘制 |
 | 相机 RAW | 见下文 | WIC | 能否显影取决于相机和系统组件 |
 | AVIF | `.avif` | WIC | 需要系统 WIC 组件；不进大图流式路径 |
-| HEIC / HEIF | `.heic`、`.heif` | WIC | 需要系统 WIC 组件；不进大图流式路径 |
+| HEIC / HEIF | `.heic`、`.heif` | WIC | 需要系统 WIC 组件；部分 12 位 PQ HEIC 可用内置的有界回退（见下文）；不进大图流式路径 |
 
 ## 超大 JPEG 的方向
 
@@ -118,6 +118,13 @@ cargo test --locked -- --ignored --exact image::formats_tests::release_avif_heic
 
 系统 HEIF 解码器能直接输出 HDR10 时，查看器会检查 AVIF 或 HEIC 主图的编码位深和色彩标记。
 支持的 BT.2020 PQ 输入为 10 或 12 位，解码器交付的 RGB 精度为 10 位。不同系统组件的能力可能不同。
+
+测量机（`Microsoft.HEIFImageExtension 1.2.70.0`）上，12 位 PQ 样本 `tests/fixtures/pq12.heic`
+能被 WIC 打开并识别，但请求 HDR10 的 `CopyPixels` 返回 `0xC00D3E8C`。此时查看器尝试一个
+内置的有界回退：仅覆盖带直接图像项的单幅 `heix`/`hvc1`、单 IDR、12 位 4:2:0 全范围、
+nclx 9/16/9 的码流，结果写入同一块 16 位 PQ 缓冲。AVIF、10 位与 SDR 输入不在回退范围内。
+回退仍要求系统组件能打开并识别容器；在 WIC HDR10 拷贝成功的机器上，WIC 保持优先。回退
+判定码流不适用或无效时，仍按原始 WIC 错误与 HRESULT 报告失败。
 
 Windows 开启 HDR 且交换链支持 scRGB 时使用浮点输出，按当前显示器的峰值亮度和 SDR 白点调整。
 SDR 显示器使用色调映射。动图和大图瓦片仍使用 8 位像素。
