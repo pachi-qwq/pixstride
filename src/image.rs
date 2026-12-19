@@ -11,6 +11,7 @@ pub(crate) mod dib_tests;
 pub(crate) mod exif;
 #[cfg(test)]
 pub(crate) mod formats_tests;
+mod gainmap;
 mod gif;
 #[cfg(test)]
 pub(crate) mod gif_tests;
@@ -859,8 +860,11 @@ pub(crate) fn decode_wic_reserved(
     };
     drop(source_budget_timer);
     let exif_timer = timer(Metric::WicExif);
+    let mut gain_map = None;
     let orientation = if container == windows::Win32::Graphics::Imaging::GUID_ContainerFormatJpeg {
-        parse_jpeg_exif_orientation(&identity.path)
+        jpeg_header(&identity.path, |header| {
+            gain_map = gainmap::locate(header, identity.length);
+        })
     } else if camera_raw {
         raw::orientation(&frame)
     } else if container == windows::Win32::Graphics::Imaging::GUID_ContainerFormatTiff {
@@ -968,14 +972,7 @@ pub(crate) fn decode_wic_reserved(
     drop(copy_timer);
     check_decode_current(&is_current)?;
 
-    let verification_timer = timer(Metric::SourceIdentityVerify);
-    let after = SourceIdentity::read(&identity.path)?;
-    drop(verification_timer);
-    check_decode_current(&is_current)?;
-    if !identity.same_revision(&after) || (identity.tiff_page().is_none() && identity != after) {
-        bail!("图片在解码期间发生变化，已丢弃本次结果");
-    }
-    Ok(DecodedImage {
+    let mut image = DecodedImage {
         source: identity,
         width,
         height,
@@ -984,7 +981,28 @@ pub(crate) fn decode_wic_reserved(
         pixels,
         animation_poster,
         _charge: Some(charge),
-    })
+    };
+    if let Some(region) = gain_map {
+        // 附图损坏或超过预算时仍可看 SDR 主图。取消请求与源文件变化仍需向上报告。
+        let _ = gainmap::reconstruct(
+            &mut image,
+            region,
+            orientation,
+            budget,
+            &is_current,
+            allocate,
+        );
+        check_decode_current(&is_current)?;
+    }
+    let identity = &image.source;
+    let verification_timer = timer(Metric::SourceIdentityVerify);
+    let after = SourceIdentity::read(&identity.path)?;
+    drop(verification_timer);
+    check_decode_current(&is_current)?;
+    if !identity.same_revision(&after) || (identity.tiff_page().is_none() && *identity != after) {
+        bail!("图片在解码期间发生变化，已丢弃本次结果");
+    }
+    Ok(image)
 }
 
 pub(crate) fn wide_nul(path: &Path) -> Vec<u16> {
@@ -993,6 +1011,11 @@ pub(crate) fn wide_nul(path: &Path) -> Vec<u16> {
 
 /// 纯 Rust 有界解析 JPEG APP1 EXIF 方向（Tag 274），避免 WIC COM 元数据查询长尾。
 pub(crate) fn parse_jpeg_exif_orientation(path: &Path) -> u16 {
+    jpeg_header(path, |_| {})
+}
+
+// 增益图目录与 EXIF 共用一次有界读取，普通 JPEG 不额外打开文件。
+fn jpeg_header(path: &Path, inspect: impl FnOnce(&[u8])) -> u16 {
     let Ok(mut file) = OpenOptions::new()
         .read(true)
         .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
@@ -1009,6 +1032,7 @@ pub(crate) fn parse_jpeg_exif_orientation(path: &Path) -> u16 {
             Err(_) => return 1,
         }
     }
+    inspect(&header[..len]);
     parse_jpeg_exif_orientation_bytes(&header[..len])
 }
 

@@ -6,7 +6,7 @@ use std::fs::File;
 
 // 生成 ICC v2 矩阵配置。原色取适配到 D50 的 sRGB，曲线为线性，
 // 因此参考值只需按 sRGB 编码公式计算，不依赖另一套色彩引擎。
-fn linear_profile() -> Vec<u8> {
+pub(super) fn linear_profile() -> Vec<u8> {
     let mut p = vec![0u8; 132 + 9 * 12];
     p[8..12].copy_from_slice(&[2, 0x10, 0, 0]);
     p[12..24].copy_from_slice(b"mntrRGB XYZ ");
