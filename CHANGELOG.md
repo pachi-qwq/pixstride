@@ -1,6 +1,6 @@
 [English](CHANGELOG.md) | [简体中文](CHANGELOG.zh-CN.md)
 
-<!-- doc-id: changelog; revision: 5; status: active -->
+<!-- doc-id: changelog; revision: 6; status: active -->
 
 # Changelog
 
@@ -132,8 +132,6 @@ probes, and each of those must report `running 1 test` so a mistyped test name c
   resources.
 - AVIF, HEIC and HEIF decode only when the system has a matching WIC codec installed, and only on the
   single-frame path. Some PNG, JPEG and TIFF encodings, and ICC or HDR profiles, are not covered.
-- A tiled super-large JPEG with EXIF orientation 2 to 8 is refused before allocation, with a message naming a
-  workaround.
 - Only `.apng` animates. An `acTL` chunk inside a `.png` shows the static default image, which the format
   allows, and the large-image path rejects animated PNG outright.
 - Measured on one machine only: 4K panel at 168 DPI (175% scaling), RTX 4080 SUPER, Windows 11 build 26300.
