@@ -1,5 +1,8 @@
 //! 仅在获准的测试桌面显式执行。严格版显示窗口但不激活，离屏版保持隐藏。两者均在 Present 前读回后缓冲。
 
+#[path = "heif_hwnd_tests.rs"]
+mod heif;
+
 use super::*;
 use crate::image::{
     gif_tests::Directory,
@@ -72,8 +75,8 @@ fn upload(
     path: &Path,
     generation: u64,
     restore: bool,
-    expected_format: PixelFormat,
-) -> Result<()> {
+    (expected_format, size): (PixelFormat, (u32, u32)),
+) -> Result<Arc<DecodedImage>> {
     if restore {
         let Some(GpuProbeReply::Miss(selection)) = shared.take_gpu_probe_reply() else {
             bail!("重建没有请求重新上传当前图片")
@@ -119,7 +122,7 @@ fn upload(
                     assert!(hit, "重建后没有命中当前图的 CPU 缓存");
                 }
                 assert_eq!(image.format, expected_format);
-                assert_eq!((image.width, image.height), (WIDTH, HEIGHT));
+                assert_eq!((image.width, image.height), size);
                 println!(
                     "HDR_HWND decoded={:?} generation={generation} cpu_hit={hit}",
                     image.format
@@ -129,12 +132,12 @@ fn upload(
                     shared.take_pending().image.context("未收到待上传图片")?;
                 assert_eq!(accepted, generation);
                 assert!(shared.can_present_image_generation(generation));
-                r.upload_image(image, true, shared)?;
+                r.upload_image(Arc::clone(&image), true, shared)?;
                 r.selection_generation = Some(generation);
                 shared
-                    .activate_view(generation, (WIDTH, HEIGHT), ViewOrientation::IDENTITY)
+                    .activate_view(generation, size, ViewOrientation::IDENTITY)
                     .context("激活图片失败")?;
-                return Ok(());
+                return Ok(image);
             }
             Some(LoaderMessage::Large { .. }) => bail!("测试小图误入大图路径"),
             Some(LoaderMessage::Fatal(error)) => bail!("{error}"),
@@ -442,7 +445,15 @@ fn run_recovery(check: Check) -> Result<()> {
     let mut r = Renderer::new(window.0, &shared, Instant::now())?;
     r.resize_resources(WIDTH, HEIGHT, false, &shared)?;
     r.hdr_probe = Some(Probe::default());
-    upload(&mut r, &shared, &loader, &hdr, 1, false, check.source())?;
+    upload(
+        &mut r,
+        &shared,
+        &loader,
+        &hdr,
+        1,
+        false,
+        (check.source(), (WIDTH, HEIGHT)),
+    )?;
     // SAFETY: 只对当前测试线程持有的交换链读取输出描述，COM 引用在重建前释放。
     let desc = unsafe {
         r.swap_chain
@@ -513,7 +524,15 @@ fn run_recovery(check: Check) -> Result<()> {
     }
     assert!(r.image_cache.is_empty());
     assert_eq!(r.output.levels(), Default::default());
-    upload(&mut r, &shared, &loader, &hdr, 1, true, check.source())?;
+    upload(
+        &mut r,
+        &shared,
+        &loader,
+        &hdr,
+        1,
+        true,
+        (check.source(), (WIDTH, HEIGHT)),
+    )?;
     verify_present(check, &mut r, &shared, "device-restored", real)?;
     assert_eq!(r.hdr_probe.as_ref().unwrap().queries, 4);
     if check.is_offscreen() {
@@ -526,7 +545,7 @@ fn run_recovery(check: Check) -> Result<()> {
         &ordinary,
         2,
         false,
-        PixelFormat::Bgra8Premultiplied,
+        (PixelFormat::Bgra8Premultiplied, (WIDTH, HEIGHT)),
     )?;
     verify_present(check, &mut r, &shared, "ordinary", Default::default())?;
     assert_eq!(r.hdr_probe.as_ref().unwrap().queries, 4);
