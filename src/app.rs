@@ -6709,6 +6709,495 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// 把一条延迟样本归到对应档位。写成独立函数而不是闭包：闭包会在整轮循环里持续可变借用
+    /// `buckets`，与同一轮里按档读取的不可变借用直接冲突。
+    fn push_bucket(buckets: &mut Vec<(&'static str, Vec<u64>)>, bucket: &'static str, value: u64) {
+        if let Some(entry) = buckets.iter_mut().find(|(name, _)| *name == bucket) {
+            entry.1.push(value);
+        } else {
+            buckets.push((bucket, vec![value]));
+        }
+    }
+
+    /// 视口输入观察循环：忙等推进窗口消息、Loader 回信与 GPU 探测答复，直到 `Metric::Present`
+    /// 的样本数超过基线，返回投递到观察到的 Present 之间的微秒数。
+    ///
+    /// 忙等优先的理由与 `pump_flip` 相同：`WaitForSingleObject` 的超时粒度约 15.6 ms，用它等
+    /// 会把几百微秒的读数整体抬高一个量级。窗口消息在本循环里一并抽干并走正式
+    /// `process_window_action`——键与菜单动作只投递不抽取等于自造一条不成立的通路。
+    /// 超时报错自带现场：光说"没等到"分不出"渲染线程卡住""窗口被外部最小化"和"这条动作根本没
+    /// 发布视口变更"，三者的处置完全不同。
+    fn pump_input_present(
+        context: &mut super::WindowContext,
+        loader: &crate::image::worker::ImageLoader,
+        hwnd: windows::Win32::Foundation::HWND,
+        baseline: usize,
+        started: Instant,
+        limit: Duration,
+        label: &str,
+    ) -> Result<u64> {
+        use crate::diagnostics::Metric;
+        use windows::Win32::{
+            System::Threading::WaitForSingleObject,
+            UI::WindowsAndMessaging::{
+                DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+            },
+        };
+        // 借一份 Arc 出来，之后 `present_count` 与 `&mut context` 才能同时存在。
+        let shared = Arc::clone(&context.shared);
+        const SPIN_BUDGET: Duration = Duration::from_millis(200);
+        const VISIBILITY_POLL: Duration = Duration::from_millis(20);
+        let spin_until = started + SPIN_BUDGET;
+        let deadline = Instant::now() + limit;
+        let mut next_visibility_check = Instant::now();
+        let present_count = || {
+            shared
+                .metrics
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .sample_count(Metric::Present)
+        };
+        loop {
+            if Instant::now() < spin_until {
+                std::hint::spin_loop();
+            } else {
+                // SAFETY: 测试线程持有 ImageLoader，ready 事件在 loader join 之后才关闭；1 ms 超时只用于观察节奏。
+                unsafe {
+                    let _ = WaitForSingleObject(loader.ready_handle(), 1);
+                }
+            }
+            if Instant::now() >= next_visibility_check {
+                next_visibility_check = Instant::now() + VISIBILITY_POLL;
+                restore_minimized_probe_window(hwnd);
+            }
+            let mut message = MSG::default();
+            // SAFETY: 测试线程拥有 HWND 并独占其消息队列，只分发本线程取出的有效消息。
+            unsafe {
+                while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                    super::process_window_action(context, loader, hwnd);
+                }
+            }
+            super::process_loader_messages(context, loader, hwnd);
+            super::process_gpu_probe_reply(context, loader, hwnd);
+            if present_count() > baseline {
+                // 记的是观察时刻，比渲染线程 Present 返回晚几微秒，与 `pump_flip` 同口径。
+                return Ok(started.elapsed().as_micros() as u64);
+            }
+            if Instant::now() >= deadline {
+                let metrics = shared
+                    .metrics
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let shown = metrics.counter(crate::diagnostics::Counter::ImageSelectionPresented);
+                let hit_to_present =
+                    metrics.sample_count(crate::diagnostics::Metric::CurrentGpuHitToPresent);
+                drop(metrics);
+                anyhow::bail!(
+                    "{label} 档在 {} ms 内没有等到新的 Present：基线={baseline}、当前={}，\
+                     已上图次数={shown}，GPU 命中上图样本={hit_to_present}，UI 侧当前代际={}，视口={:?}",
+                    limit.as_millis(),
+                    present_count(),
+                    context.navigation.generation,
+                    (
+                        shared.current_snapshot().zoom,
+                        shared.current_snapshot().pan
+                    )
+                );
+            }
+        }
+    }
+
+    /// 固定时长的静默观察窗：推进消息与回信但不看 `Present`，用于给下一档样本清出一个空闲基线。
+    fn pump_input_quiet(
+        context: &mut super::WindowContext,
+        loader: &crate::image::worker::ImageLoader,
+        hwnd: windows::Win32::Foundation::HWND,
+        span: Duration,
+    ) {
+        use windows::Win32::{
+            System::Threading::WaitForSingleObject,
+            UI::WindowsAndMessaging::{
+                DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+            },
+        };
+        let until = Instant::now() + span;
+        while Instant::now() < until {
+            // SAFETY: 同 `pump_input_present`；这里的 5 ms 等待只用于静默窗口，不参与延迟读数。
+            unsafe {
+                let _ = WaitForSingleObject(loader.ready_handle(), 5);
+            }
+            let mut message = MSG::default();
+            // SAFETY: 测试线程拥有 HWND 并独占其消息队列，只分发本线程取出的有效消息。
+            unsafe {
+                while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                    super::process_window_action(context, loader, hwnd);
+                }
+            }
+            super::process_loader_messages(context, loader, hwnd);
+            super::process_gpu_probe_reply(context, loader, hwnd);
+        }
+    }
+
+    /// 滚轮缩放、拖拽平移与复位键的分档输入延迟探针（goal5 W1）。
+    ///
+    /// 上一轮（goal4 T4）为同一件事写过两版都没入库，死因见 `t4-performance/TICKET-*.md` 第四节：
+    /// 起跑判据等 `Metric::Present` 的样本数，于是图还没解出来就在空画布上量重绘（那份 metrics
+    /// 里 `图片目录扫描 n=0`、`last successful image Present generation=0`），收尾又卡在
+    /// `loader.join()`。本版按 ticket 写明的修法做，三处硬差别：
+    /// ① 起跑等 `presented_generation(shared)` 追上刚发起的代际，并把"解码确实发生过"
+    ///    （目录扫描、整图解码样本非零，`ImageSelectionPresented >= 1`）作为**前置断言**；
+    /// ② 收尾照 `release_flip_throughput_profile` 的 `request_shutdown → render join → loader.join`
+    ///    顺序，那时图片确实上过屏；
+    /// ③ 每个样本必须自己把视口改掉（缩放比、pan 或视图模式），否则当场报错——"等到一个
+    ///    Present"不等于"量到了这条输入的效果"。
+    ///
+    /// 另配 `control_idle` 对照档：未按下时发的 `WM_MOUSEMOVE` 不改视口，断言它在静默窗口内
+    /// **没有**换来任何新 Present。这一档否证的是"环境本来就在持续出帧，所以等待形同虚设"——
+    /// 若真在持续出帧，四档延迟数字全都失去意义，必须先看见它。
+    ///
+    /// 口径：本探针量的是**应用侧墙钟**（投递 → UI 线程观察到 `Present` 样本增加），
+    /// 不是 input-to-photon，也不能与 `upload_present_us` 那类跨线程重叠区段相加。
+    /// 只用自行生成的合成 PNG 与真实 D3D11，不读取任何用户文件。
+    #[test]
+    #[ignore = "Release 滚轮/拖拽/复位键到 Present 的分档延迟诊断，需要 HWND、D3D11 与仓库外 PIXSTRIDE_TEST_ROOT"]
+    fn release_input_to_present_profile() -> Result<()> {
+        use crate::{
+            diagnostics::{Counter, Metric},
+            image::{ImageBudget, worker::ImageLoader},
+            window,
+        };
+        use windows::Win32::{
+            Foundation::{LPARAM, POINT, WPARAM},
+            Graphics::Gdi::ClientToScreen,
+            UI::{
+                Input::KeyboardAndMouse::VK_0,
+                WindowsAndMessaging::{
+                    DestroyWindow, SendMessageW, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+                    WM_MOUSEMOVE, WM_MOUSEWHEEL,
+                },
+            },
+        };
+
+        const ROUNDS: usize = 5;
+        const SAMPLES: usize = 20;
+        const CONTROL_SAMPLES: usize = 10;
+        const FRAME_LIMIT: Duration = Duration::from_millis(2_000);
+        const SETTLE: Duration = Duration::from_millis(60);
+        const CONTROL_WINDOW: Duration = Duration::from_millis(120);
+        const WHEEL_NOTCH: i16 = 120;
+        const PAN_STEP: i32 = 18;
+
+        let root = crate::large::stream::tests::root("input-latency");
+        let path = root.join("frame.png");
+        crate::large::stream::tests::generate(&path, 1920, 1080)?;
+
+        let (shared, _event) = test_shared()?;
+        let mut loader = ImageLoader::start(ImageBudget::default(), Arc::clone(&shared))?;
+        shared.set_ui_ready_event(loader.ready_handle());
+        let mut context = window_context(Arc::clone(&shared));
+        let hwnd = window::create_main_window(&mut context)?;
+        window::show_main_window(hwnd);
+        let render_shared = Arc::clone(&shared);
+        let raw_hwnd = hwnd.0 as isize;
+        let render_thread =
+            std::thread::spawn(move || crate::renderer::render_thread(raw_hwnd, render_shared));
+
+        let count = |counter| {
+            shared
+                .metrics
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .counter(counter)
+        };
+        let presents = || {
+            shared
+                .metrics
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .sample_count(Metric::Present)
+        };
+        let scans = || {
+            shared
+                .metrics
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .sample_count(Metric::DirectoryScan)
+        };
+        let decodes = || {
+            shared
+                .metrics
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .sample_count(Metric::ImageDecodeTotal)
+        };
+        fn packed(x: i32, y: i32) -> LPARAM {
+            LPARAM((u32::from(x as i16 as u16) | (u32::from(y as i16 as u16) << 16)) as isize)
+        }
+        fn send(hwnd: windows::Win32::Foundation::HWND, msg: u32, w: usize, l: LPARAM) {
+            // SAFETY: 测试只向本线程创建且仍存活的 HWND 同步发送值类型消息，不传递外部指针。
+            unsafe { SendMessageW(hwnd, msg, Some(WPARAM(w)), Some(l)) };
+        }
+
+        let mut buckets: Vec<(&'static str, Vec<u64>)> = Vec::new();
+        let mut extra_frames = 0usize;
+        let mut control_frames = 0usize;
+        let result = (|| -> Result<()> {
+            // === 起跑判据：这张图必须真的解出来并上过屏 ===
+            super::request_open(&mut context, &loader, hwnd, path.clone())?;
+            let opened = context.navigation.generation;
+            let watch = Arc::clone(&shared);
+            pump(&mut context, &loader, hwnd, || {
+                presented_generation(&watch) == opened
+            })?;
+            assert!(
+                count(Counter::ImageSelectionPresented) >= 1,
+                "起跑判据不成立：这张图一次都没上过屏，后面量到的只会是空画布重绘"
+            );
+            assert!(
+                scans() >= 1 && decodes() >= 1,
+                "解码段计数为零（目录扫描 {}、整图解码 {}），说明样本图没走过解码，档位读数与真实翻图无关",
+                scans(),
+                decodes()
+            );
+            assert_eq!(count(Counter::ImageDecodeFailed), 0, "合成夹具不得解码失败");
+            assert_eq!(count(Counter::ImageLoadFailed), 0, "合成夹具不得读取失败");
+
+            // 滚轮消息的 lParam 是屏幕坐标（窗口过程自己 ScreenToClient），这里取客户区中心。
+            let mut cursor = POINT { x: 350, y: 250 };
+            // SAFETY: 有效 HWND 与栈上 POINT，转换不会移动真实鼠标。
+            assert!(unsafe { ClientToScreen(hwnd, &mut cursor) }.as_bool());
+            let wheel_wparam = |delta: i16| ((delta as u16) as usize) << 16;
+            let snapshot = || shared.current_snapshot();
+
+            for round in 1..=ROUNDS {
+                let round_start = snapshot();
+                // --- 档 1/2：滚轮缩进与缩出成对出现，缩放比因此贴在 1.0 附近，不会顶到上下限 ---
+                let mut pair = Vec::with_capacity(SAMPLES * 2);
+                for _ in 0..SAMPLES {
+                    for (bucket, delta) in [("wheel_in", WHEEL_NOTCH), ("wheel_out", -WHEEL_NOTCH)]
+                    {
+                        let before = snapshot();
+                        let baseline = presents();
+                        let started = Instant::now();
+                        send(
+                            hwnd,
+                            WM_MOUSEWHEEL,
+                            wheel_wparam(delta),
+                            packed(cursor.x, cursor.y),
+                        );
+                        let elapsed = pump_input_present(
+                            &mut context,
+                            &loader,
+                            hwnd,
+                            baseline,
+                            started,
+                            FRAME_LIMIT,
+                            bucket,
+                        )?;
+                        let after = snapshot();
+                        // 判据按**档位名**而不是 delta：两处标签与增量若被调换，按 delta 判
+                        // 永远自洽，样本只会安静地挂到错误的档位上。
+                        let grew = after.zoom > before.zoom;
+                        assert_eq!(
+                            grew,
+                            bucket == "wheel_in",
+                            "{bucket} 档这一步的缩放比方向不对（{} → {}），标签与真实动作不一致",
+                            before.zoom,
+                            after.zoom
+                        );
+                        // 静默窗口里再来的帧都属于同一次输入的余波，计成额外帧而不是样本。
+                        let seen = presents();
+                        pump_input_quiet(&mut context, &loader, hwnd, SETTLE);
+                        extra_frames += presents().saturating_sub(seen);
+                        pair.push((bucket, elapsed));
+                    }
+                }
+                for (bucket, value) in pair {
+                    push_bucket(&mut buckets, bucket, value);
+                }
+
+                // --- 档 3：拖拽平移。按下 → 左右交替移动 → 松键，位移必须真的落到 pan 上 ---
+                send(hwnd, WM_LBUTTONDOWN, 1, packed(350, 250));
+                pump_input_quiet(&mut context, &loader, hwnd, SETTLE);
+                for step in 0..SAMPLES {
+                    // 左右交替：位移成对抵消，pan 不会一路漂到上限，样本因此可比。
+                    let x = if step % 2 == 0 { 350 + PAN_STEP } else { 350 };
+                    let before = snapshot();
+                    let baseline = presents();
+                    let started = Instant::now();
+                    send(hwnd, WM_MOUSEMOVE, 1, packed(x, 250));
+                    let elapsed = pump_input_present(
+                        &mut context,
+                        &loader,
+                        hwnd,
+                        baseline,
+                        started,
+                        FRAME_LIMIT,
+                        "pan_drag",
+                    )?;
+                    let after = snapshot();
+                    assert!(
+                        after.pan != before.pan,
+                        "pan_drag 档这一步没有改变平移量（{:?} → {:?}），说明拖拽通路没接上",
+                        before.pan,
+                        after.pan
+                    );
+                    let seen = presents();
+                    pump_input_quiet(&mut context, &loader, hwnd, SETTLE);
+                    extra_frames += presents().saturating_sub(seen);
+                    push_bucket(&mut buckets, "pan_drag", elapsed);
+                }
+                send(hwnd, WM_LBUTTONUP, 0, packed(350, 250));
+                pump_input_quiet(&mut context, &loader, hwnd, SETTLE);
+
+                // --- 档 4：复位键 0（键盘路径：窗口过程 → WindowAction → process_window_action）---
+                for _ in 0..SAMPLES {
+                    // 先滚轮放大一档（不计读数）把视口推离恒等，否则按 0 是无操作、读数没有对象。
+                    send(
+                        hwnd,
+                        WM_MOUSEWHEEL,
+                        wheel_wparam(WHEEL_NOTCH),
+                        packed(cursor.x, cursor.y),
+                    );
+                    pump_input_quiet(&mut context, &loader, hwnd, SETTLE);
+                    let before = snapshot();
+                    assert!(
+                        before.zoom > 1.0 || before.pan != (0.0, 0.0),
+                        "复位档的前置不成立：按 0 之前视口已经恒等，复位与否都看不出区别"
+                    );
+                    let baseline = presents();
+                    let started = Instant::now();
+                    // SAFETY: 只向自有 HWND 同步发送键盘消息，wParam 是真实虚拟键码，
+                    // lParam 仅被窗口过程按位读取，不会被当成指针解引用。
+                    unsafe {
+                        SendMessageW(
+                            hwnd,
+                            WM_KEYDOWN,
+                            Some(WPARAM(usize::from(VK_0.0))),
+                            Some(LPARAM(1)),
+                        );
+                    }
+                    super::process_window_action(&mut context, &loader, hwnd);
+                    let elapsed = pump_input_present(
+                        &mut context,
+                        &loader,
+                        hwnd,
+                        baseline,
+                        started,
+                        FRAME_LIMIT,
+                        "key_reset",
+                    )?;
+                    let after = snapshot();
+                    assert!(
+                        (after.zoom - 1.0).abs() < f64::EPSILON && after.pan == (0.0, 0.0),
+                        "key_reset 档之后视口没有回到恒等（zoom={} pan={:?}），说明这条读数量的是别的键",
+                        after.zoom,
+                        after.pan
+                    );
+                    let seen = presents();
+                    pump_input_quiet(&mut context, &loader, hwnd, SETTLE);
+                    extra_frames += presents().saturating_sub(seen);
+                    push_bucket(&mut buckets, "key_reset", elapsed);
+                }
+
+                // --- 对照档：不改视口的消息必须在静默窗口里换不到任何新 Present ---
+                for _ in 0..CONTROL_SAMPLES {
+                    let baseline = presents();
+                    send(hwnd, WM_MOUSEMOVE, 0, packed(300, 200));
+                    pump_input_quiet(&mut context, &loader, hwnd, CONTROL_WINDOW);
+                    control_frames += presents().saturating_sub(baseline);
+                }
+
+                for (bucket, values) in &buckets {
+                    let round_values: Vec<u64> =
+                        values.iter().rev().take(SAMPLES).copied().collect();
+                    let mut sorted = round_values;
+                    sorted.sort_unstable();
+                    println!(
+                        "INPUT_ROUND round={round} bucket={bucket} n={} p50_us={} max_us={}",
+                        sorted.len(),
+                        flip_percentile_us(&sorted, 50),
+                        sorted.last().copied().unwrap_or(0),
+                    );
+                }
+                let back = snapshot();
+                assert!(
+                    (back.zoom - round_start.zoom).abs() < 0.05 && back.pan == round_start.pan,
+                    "第 {round} 轮结束时视口没有回到轮初状态（zoom {} → {}，pan {:?} → {:?}），\
+                     说明某一档的输入没有真正生效",
+                    round_start.zoom,
+                    back.zoom,
+                    round_start.pan,
+                    back.pan
+                );
+            }
+
+            // === 汇总与有牙的收尾断言 ===
+            assert_eq!(
+                control_frames, 0,
+                "对照档在静默窗口里收到 {control_frames} 次额外 Present，说明空闲时也在持续出帧，\
+                 那么每个样本等到的第一个 Present 就可能不属于自己，四档读数全部不成立"
+            );
+            // `extra_frames` 是"一次输入换来多于一个 Present"的次数。实测 release 为 0、debug 为 1
+            // （debug 下有一轮在静默窗口里多出一帧），所以给有界判据而不是恒等于零：
+            // 要否证的是"持续出帧"，那会迅速突破上界；同一件事由对照档管得更死。
+            assert!(
+                extra_frames <= ROUNDS * SAMPLES / 4,
+                "静默窗口里累计到 {extra_frames} 次余波帧，超过每档四分之一的容忍，\
+                 说明一次输入普遍换来多帧，样本归属不再可信"
+            );
+            let expected = (ROUNDS * SAMPLES) as u64;
+            for (bucket, values) in &buckets {
+                assert_eq!(
+                    values.len() as u64,
+                    expected,
+                    "{bucket} 档样本数与 ROUNDS*SAMPLES 不符，量具有静默丢弃"
+                );
+                assert!(
+                    values.iter().all(|value| *value > 0),
+                    "{bucket} 档出现 0 µs 样本，说明基线取晚了"
+                );
+            }
+            Ok(())
+        })();
+
+        shared.request_shutdown();
+        loader.request_stop();
+        let render_result = render_thread
+            .join()
+            .map_err(|_| anyhow::anyhow!("输入延迟探针渲染线程 panic"))?;
+        loader.join()?;
+        // SAFETY: 渲染线程与 Loader 已 join，HWND 仍由当前测试线程持有，WindowContext 尚未释放。
+        unsafe { DestroyWindow(hwnd)? };
+
+        for (bucket, values) in &buckets {
+            let mut sorted = values.clone();
+            sorted.sort_unstable();
+            println!(
+                "PERF_METRIC name=input_{bucket} n={} min_us={} p50_us={} p95_us={} max_us={} rounds={ROUNDS} per_round={SAMPLES} settle_ms={} extra_frames={extra_frames}",
+                sorted.len(),
+                sorted.first().copied().unwrap_or(0),
+                flip_percentile_us(&sorted, 50),
+                flip_percentile_us(&sorted, 95),
+                sorted.last().copied().unwrap_or(0),
+                SETTLE.as_millis(),
+            );
+        }
+        println!(
+            "INPUT_CONTROL idle_present_frames={control_frames} window_ms={}",
+            CONTROL_WINDOW.as_millis()
+        );
+        println!("{}", shared.metrics_report());
+        result?;
+        render_result?;
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
     /// C4 已发布缓存的真实 Viewer 路径；路径由本地环境传入，不触碰源图片内容。
     #[test]
     #[ignore = "C4 真实缓存 Viewer 验证，需要明确批准"]

@@ -1,6 +1,6 @@
 [English](../en/performance.md) | [简体中文](performance.md)
 
-<!-- doc-id: performance; revision: 1; status: active -->
+<!-- doc-id: performance; revision: 2; status: active -->
 
 # 性能实测
 
@@ -16,7 +16,7 @@ HDD 卷的轮间散布能到 ±25%。
 | 机器 | RTX 4080 SUPER，4K 面板 168 DPI（175% 缩放），Windows 11 build 26300 |
 | 构建 | `cargo build --release --locked`，分支 `main` = `b67c528` |
 | 样本卷 | 系统盘 C:（NVMe）；缓存目录由 `PIXSTRIDE_TEST_ROOT` 指到证据目录 |
-| 工具 | `scripts/bench_cold_start.ps1`、探针 `app::tests::release_flip_throughput_profile` |
+| 工具 | `scripts/bench_cold_start.ps1`、探针 `app::tests::release_flip_throughput_profile`、探针 `app::tests::release_input_to_present_profile` |
 | 前台 | 全程 `LSFW_LOCK` 持有（本机该锁返回失败，属已知环境事实），输入只走消息投递 |
 
 ## 冷启动：进程创建 → 首个 Present
@@ -82,9 +82,38 @@ p95 那一列被首轮撑到十几毫秒，是**冷解码**造成的，不是渲
 （第 2、3 轮 p95 分别 235 µs 与 210 µs）。缓存命中情况：GPU 命中 146 / 未命中 29，
 CPU 缓存命中 100，预加载完成 101 张——29 次未命中正好等于 30 张图各冷一次。
 
-滚轮缩放与拖拽平移的分档读数本轮**没有可信数据**：为它们写的探针在收尾阶段挂住
-（详见本轮 ticket 的"未纳入"节），撤下未入库。平移/缩放的历史读数见台账
-（12-06 那轮 142/148 µs 属旧测量，按本页口径不作引用）。
+## 视口输入：滚轮缩放 / 拖拽平移 / 复位键
+
+探针 `app::tests::release_input_to_present_profile`（保持 `#[ignore]`，显式取证，不在门禁内）。
+本节构建 = `main` 的 `96d2352` 加上这条新探针本身：只新增测试代码，产品代码一字未改。
+样本是一张 1920×1080 的合成 PNG：先把图打开并等它确实上过屏，之后每次输入后留 60 ms 静默窗，
+让一个样本严格对应一次输入。下表是 **4 次独立运行**、每档每轮 20 个样本（每档共 400 个）：
+
+| 档 | 每轮 p50（4 轮） | p50 中位 | p95 区间 | max 区间 |
+|---|---|---|---|---|
+| `wheel_in` 滚轮放大 | 178 / 175 / 181 / 151 µs | **176 µs** | 312–338 µs | 784–4,640 µs |
+| `wheel_out` 滚轮缩小 | 166 / 204 / 189 / 176 µs | 182 µs | 321–337 µs | 366–5,074 µs |
+| `pan_drag` 拖拽平移 | 76 / 125 / 123 / 78 µs | 100 µs | 97–166 µs | 133–318 µs |
+| `key_reset` 按 0 复位 | 185 / 188 / 196 / 172 µs | 186 µs | 304–401 µs | 368–1,972 µs |
+
+口径与读法，逐条都可被否证：
+
+- 起点 = 把输入消息投给自有窗口的那一刻；终点 = UI 侧观察到 `Present` 样本数增加。
+  这是应用侧墙钟，与上面翻图那节同口径，**不能与 `upload_present_us` 那种跨线程重叠区段相加**。
+- 四轮的 metrics 里三项前置计数都非零：图片目录扫描 `n=1`、WIC 打开与解码耗时（含失败路径）
+  `n=1`、首张图片 Present 调用返回 `n=1`。探针在这三项为零时直接报错——上一轮那两版失效量具
+  就是把空画布上的重绘当成了输入延迟。
+- 每个样本单独校验视口确实变了：滚轮按档位方向核对缩放比升降，拖拽核对 `pan` 数值变化，
+  复位核对回到 `zoom=1.0, pan=(0,0)`。四轮里"一次输入换来多于一个 Present"的次数为 **0**。
+- `control_idle` 对照档：在没有按下鼠标时发 `WM_MOUSEMOVE`（它不改视口），四轮共 200 个
+  120 ms 静默窗里换到的新 `Present` 为 **0** 次。所以上面的延迟不是"反正总会等到一帧"。
+- 滚轮两档与复位档的轮间散布为 14–23%，与方向键翻图的缓存命中档（180 µs）同一量级；
+  拖拽平移明显更快（中位 100 µs）。4 轮的 p50 分成两簇（76–78 与 123–125 µs），
+  而同一轮内 p95 与 p50 只差 20–40 µs，说明不是离群点造成的——**这条差异本轮未归因**。
+- 极值：个别轮出现 1.4–5 ms 的单次读数（4 轮各至少一次）。未归因，也不作为结论；
+  p95 一列都在 0.1–0.4 ms。
+
+本轮之前的旧读数（12-06 那轮 142/148 µs）按本页口径不作引用。
 
 ## 连续翻图吞吐
 
@@ -127,8 +156,8 @@ GPU 纹理、WIC/DXGI 的驱动侧分配与进程自身堆；本页不把它拆�
   Windows Performance Toolkit 未装（`wpa.exe` 缺失，只有 `wpr.exe`）⇒ 本轮没有做，
   也没法在本机补上分析器。
 - 重启后的首启、驱动冷态首启。
-- 视口尾延迟的归因（哪一段在长尾上）与显示器侧的呈现时序。
-- 滚轮与拖拽的分档延迟（探针未纳入）。
+- 视口尾延迟的归因（哪一段在长尾上）与显示器侧的呈现时序。滚轮/拖拽/复位的分档延迟已入库，
+  见上一节；它们的极值（1.4–5 ms）与拖拽档 p50 的轮间双簇都还没归因。
 
 ## 复跑
 
@@ -138,4 +167,10 @@ pwsh -NoProfile -File scripts\bench_cold_start.ps1 -Runs 9 -Sensitivity
 
 # 连续翻图吞吐与分段
 cargo test --release --locked -- --exact --ignored app::tests::release_flip_throughput_profile --nocapture
+
+# 滚轮/拖拽/复位的分档输入延迟（每档每轮 20 样本；要复现上表的轮间散布请连跑 4 次）
+cargo test --release --locked -- --exact --ignored app::tests::release_input_to_present_profile --nocapture
 ```
+
+探针自己会打印 `PERF_METRIC name=input_<档> ...` 与 `INPUT_ROUND` / `INPUT_CONTROL` 行，
+逐轮的 p50、max、空闲对照帧数都在里面。
