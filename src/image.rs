@@ -18,6 +18,7 @@ pub(crate) mod memory;
 pub(crate) mod navigation;
 #[cfg(test)]
 pub(crate) mod orientation_tests;
+pub(crate) mod raw;
 #[cfg(test)]
 mod recycle_share_tests;
 mod static_formats;
@@ -543,6 +544,7 @@ pub(crate) fn browsable_extensions() -> impl Iterator<Item = &'static str> {
     ASSOCIATION_EXTENSIONS
         .iter()
         .chain(["avif", "heic", "heif", "qoi", "tga"].iter())
+        .chain(raw::EXTENSIONS.iter())
         .copied()
 }
 
@@ -688,6 +690,7 @@ pub(crate) fn decode_wic_reserved(
             WICDecodeMetadataCacheOnDemand,
         )
     };
+    let camera_raw = raw::is_camera_path(path);
     let decoder = match opened {
         Ok(decoder) => decoder,
         Err(error) => {
@@ -699,7 +702,11 @@ pub(crate) fn decode_wic_reserved(
             let code = error.code();
             return Err(anyhow::Error::new(error).context(format!(
                 "{}：{}（HRESULT 0x{:08X}）",
-                wic_open_hint(code),
+                if camera_raw {
+                    raw::open_hint(code)
+                } else {
+                    wic_open_hint(code)
+                },
                 identity.path.display(),
                 code.0 as u32
             )));
@@ -709,6 +716,9 @@ pub(crate) fn decode_wic_reserved(
     check_decode_current(&is_current)?;
     // SAFETY: 当前线程拥有 decoder，返回 GUID 不借用 COM 内存。
     let container = unsafe { decoder.GetContainerFormat() }?;
+    if camera_raw {
+        raw::require_sensor_decoder(container)?;
+    }
     if let Some(gif) = gif {
         anyhow::ensure!(
             container == windows::Win32::Graphics::Imaging::GUID_ContainerFormatGif,
@@ -767,6 +777,8 @@ pub(crate) fn decode_wic_reserved(
     let exif_timer = timer(Metric::WicExif);
     let orientation = if container == windows::Win32::Graphics::Imaging::GUID_ContainerFormatJpeg {
         parse_jpeg_exif_orientation(&identity.path)
+    } else if camera_raw {
+        raw::orientation(&frame)
     } else if container == windows::Win32::Graphics::Imaging::GUID_ContainerFormatTiff {
         // WIC 已经读到帧，附加方向信息读取失败时仍可显示原始像素。
         fs::File::open(&identity.path)
