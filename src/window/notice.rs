@@ -2688,6 +2688,69 @@ mod tests {
         }
     }
 
+    #[test]
+    fn fullscreen_dpi_change_refreshes_notices_checker_and_output_without_resize() -> Result<()> {
+        use crate::window::{create_main_window, fullscreen, monitor_physical_size, window_dpi};
+        use windows::Win32::UI::{
+            Input::KeyboardAndMouse::VK_F11,
+            WindowsAndMessaging::{IsWindowVisible, WM_DPICHANGED},
+        };
+
+        let _dpi = fullscreen::tests::Dpi::new();
+        let (shared, _wake) = crate::app::tests::test_shared()?;
+        let mut context = crate::app::tests::window_context(shared.clone());
+        // 隐藏主窗口先于 context 析构，窗口过程始终能访问原来的 Box。
+        let owner = HiddenOwner(create_main_window(&mut context)?);
+        let hwnd = owner.0;
+        // SAFETY: 本线程只向自有的隐藏窗口同步发送 F11，不调用显示窗口的入口。
+        unsafe { SendMessageW(hwnd, WM_KEYDOWN, Some(WPARAM(VK_F11.0 as usize)), None) };
+        assert!(context.fullscreen.is_fullscreen());
+        let bounds = fullscreen::window_rect(hwnd)?;
+        let dpi = window_dpi(hwnd);
+        let (width, height) = monitor_physical_size(hwnd, &shared).unwrap();
+        assert_eq!(
+            (bounds.right - bounds.left, bounds.bottom - bounds.top),
+            (width as i32, height as i32)
+        );
+        let cell = crate::checker::cell_px_for_screen(width, height, dpi);
+        let notice = progress("a.png", PageKey::StatusScanning);
+        context.notices.sync(hwnd, Some(&notice))?;
+        assert!(!context.notices.card_hwnd().is_invalid());
+
+        // 注入上一屏留下的字体、格宽和显示器标识。合成消息不会改变系统 DPI。
+        context.notices.fonts.dpi = dpi + 48;
+        shared.set_checker_cell_px(if cell == 32 { 48 } else { 32 });
+        shared.update_monitor(0);
+        assert!(shared.take_output_change());
+        let mut suggested = RECT {
+            right: 500,
+            bottom: 300,
+            ..Default::default()
+        };
+        // SAFETY: 同线程同步调用，栈上的 RECT 在消息处理结束前有效。
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_DPICHANGED,
+                Some(WPARAM((dpi | dpi << 16) as usize)),
+                Some(LPARAM((&raw mut suggested) as isize)),
+            )
+        };
+        // SAFETY: owner 仍持有本线程的隐藏主窗口。
+        assert!(!unsafe { IsWindowVisible(hwnd) }.as_bool());
+        assert_eq!(fullscreen::window_rect(hwnd)?, bounds);
+        assert!(!context.notices.card_hwnd().is_invalid());
+        assert_eq!(
+            (
+                context.notices.fonts.dpi,
+                shared.current_snapshot().checker_cell_px,
+                shared.take_output_change()
+            ),
+            (dpi, cell, true),
+        );
+        Ok(())
+    }
+
     /// B6 与 B10：进度提示从短名不定进度切到长名确定进度时，原地复用 `card` HWND 不闪烁重建；
     /// 字体失配（DPI 或语言变更）时先拆除引用旧字体的子控件再替换 `FontSet`。
     #[test]
