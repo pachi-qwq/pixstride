@@ -2992,8 +2992,6 @@ mod tests {
         Ok(())
     }
 
-    /// 原生 EXIF 方向随金字塔一起落盘、一起读回：冷构建 → 校验头字段 → 暖命中仍带同一方向 →
-    /// 瓦片像素仍等于按定义式映射后的静态整帧。
     #[test]
     fn tiff_rebuilds_legacy_upright_index_and_reopens_corrected_tiles() -> Result<()> {
         let root = root("tiff-index");
@@ -3013,6 +3011,8 @@ mod tests {
         Ok(())
     }
 
+    /// 原生 EXIF 方向随金字塔一起落盘、一起读回：冷构建 → 校验头字段 → 暖命中仍带同一方向 →
+    /// 瓦片像素仍等于按定义式映射后的静态整帧。
     #[test]
     fn pyramid_index_round_trips_the_native_orientation() -> Result<()> {
         let root = root("oriented-index");

@@ -745,7 +745,11 @@ pub(crate) fn decode_wic_reserved(
     let orientation = if container == windows::Win32::Graphics::Imaging::GUID_ContainerFormatJpeg {
         parse_jpeg_exif_orientation(&identity.path)
     } else if container == windows::Win32::Graphics::Imaging::GUID_ContainerFormatTiff {
-        tiff::Directory::read(&mut fs::File::open(&identity.path)?)?.orientation()
+        // WIC 已经读到帧，附加方向信息读取失败时仍可显示原始像素。
+        fs::File::open(&identity.path)
+            .ok()
+            .and_then(|mut file| tiff::Directory::read(&mut file).ok())
+            .map_or(1, |dir| dir.orientation())
     } else {
         1
     };

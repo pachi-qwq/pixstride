@@ -1053,3 +1053,30 @@ fn avif_heic_failure_codes_map_to_recorded_shapes() {
     assert_eq!(wic_open_failure_shape(0x8898_2F61), None);
     assert_eq!(wic_open_failure_shape(0x887A_0005), None);
 }
+
+#[test]
+fn tiff_large_directory_keeps_decodable_wic_pixels() -> Result<()> {
+    let _com = ComMta::initialize()?;
+    let scratch = Scratch::new("tiff-many-tags")?;
+    let path = scratch.path("many.tif");
+    write_tiff(&path, &[(5, 4)], true)?;
+    let mut bytes = fs::read(&path)?;
+    // 将目录复制到像素之后并补齐私有标签，原有外部数据偏移仍然有效。
+    let offset = u32::try_from(bytes.len())?;
+    bytes[4..8].copy_from_slice(&offset.to_le_bytes());
+    bytes.extend(513u16.to_le_bytes());
+    bytes.extend_from_within(10..10 + 11 * 12);
+    for tag in 40000u16..40502 {
+        bytes.extend(tag.to_le_bytes());
+        bytes.extend(3u16.to_le_bytes());
+        bytes.extend(1u32.to_le_bytes());
+        bytes.extend(0u32.to_le_bytes());
+    }
+    bytes.extend(0u32.to_le_bytes());
+    fs::write(&path, bytes)?;
+    assert!(crate::large::stream::inspect(&path).is_err());
+    let image = decode(&path)?;
+    assert_eq!((image.width, image.height), (5, 4));
+    assert_eq!(&image.pixels[4..8], &[17, 21, 31, 255]);
+    Ok(())
+}
