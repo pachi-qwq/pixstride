@@ -130,7 +130,40 @@ fn upload(
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Check {
+    Strict,
+    Offscreen,
+}
+
+impl Check {
+    fn verify_status(self, r: &Renderer, label: &str) -> Result<()> {
+        use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, S_OK};
+        use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+        let probe = r.hdr_probe.as_ref().unwrap();
+        if self == Self::Strict {
+            assert_eq!(probe.raw, Some(HRESULT(0)), "{label} Present 没有返回 S_OK");
+            return Ok(());
+        }
+        // SAFETY: ProbeWindow 由本线程持有，析构晚于 Renderer。这里只查询 HWND 可见性。
+        let visible = unsafe { IsWindowVisible(r.hwnd) }.as_bool();
+        let raw = probe.raw.context("未记录本帧的 Present 返回码")?;
+        let status = match raw {
+            S_OK => "S_OK",
+            DXGI_STATUS_OCCLUDED => "DXGI_STATUS_OCCLUDED",
+            _ => bail!("{label} 离屏 Present 返回意外状态 {raw:?}"),
+        };
+        println!(
+            "HDR_HWND_OFFSCREEN {label} visible={visible} raw={} {status} scanout=unverified",
+            device_lost::hex(raw)
+        );
+        assert!(!visible, "离屏探针的 HWND 应保持隐藏");
+        Ok(())
+    }
+}
+
 fn verify_present(
+    check: Check,
     r: &mut Renderer,
     shared: &Shared,
     label: &str,
@@ -146,7 +179,7 @@ fn verify_present(
         DrawOutcome::Presented
     ));
     let probe = r.hdr_probe.as_ref().unwrap();
-    assert_eq!(probe.raw, Some(HRESULT(0)), "{label} Present 没有返回 S_OK");
+    check.verify_status(r, label)?;
     assert_eq!(shared.metric_samples(Metric::Present), before + 1);
     assert_eq!(shared.presented_generation(), generation);
     assert_eq!(r.output.levels(), expected);
@@ -203,8 +236,13 @@ fn verify_present(
             samples.push(f32::from(pixel[0]));
         }
     }
+    let tag = if check == Check::Offscreen {
+        "HDR_HWND_OFFSCREEN"
+    } else {
+        "HDR_HWND"
+    };
     println!(
-        "HDR_HWND {label} format={:?} levels={expected:?} queries={} present={} samples={samples:?}",
+        "{tag} {label} format={:?} levels={expected:?} queries={} present={} samples={samples:?}",
         desc.Format, probe.queries, r.present_calls
     );
     Ok(())
@@ -213,6 +251,26 @@ fn verify_present(
 #[test]
 #[ignore = "仅隔离桌面，真实隐藏 HWND 交换链、颜色读回与设备重建"]
 fn release_hdr_hwnd_recovery() -> Result<()> {
+    run_recovery(Check::Strict)
+}
+
+/// 隐藏窗口可能返回遮挡状态。这里只证明 Present 前的像素和设备重建，不能证明上屏。
+#[test]
+#[ignore = "仅隔离桌面，隐藏 HWND 离屏读回，允许遮挡，不能证明上屏"]
+fn release_hdr_hwnd_offscreen_recovery() -> Result<()> {
+    run_recovery(Check::Offscreen)
+}
+
+// 仅给当前交换链提供模拟的显示参数。即使桌面处于 SDR，也要实际切换 FP16
+// 与 RGBA8，并检查两种后缓冲。下次显示失效或重建设备后须重新查询真实输出。
+fn offscreen_hdr(r: &mut Renderer, shared: &Shared, label: &str) -> Result<()> {
+    let levels = color_output::Levels::hdr(600., Some(2500));
+    assert!(r.output.needs_resize(true, true, || levels));
+    r.resize_resources(WIDTH, HEIGHT, false, shared)?;
+    verify_present(Check::Offscreen, r, shared, label, levels)
+}
+
+fn run_recovery(check: Check) -> Result<()> {
     let dir = Directory::new()?;
     let hdr = dir.0.join("hdr.png");
     let ordinary = dir.0.join("ordinary.png");
@@ -249,20 +307,32 @@ fn release_hdr_hwnd_recovery() -> Result<()> {
         "HDR_HWND system={:?} bpc={} peak={} selected={real:?}",
         desc.ColorSpace, desc.BitsPerColor, desc.MaxLuminance
     );
-    verify_present(&mut r, &shared, "open", real)?;
+    verify_present(check, &mut r, &shared, "open", real)?;
+    if check == Check::Offscreen {
+        offscreen_hdr(&mut r, &shared, "forced-hdr")?;
+    }
 
     // 与 WM_DISPLAYCHANGE 走同一个失效入口。模拟值只作用于本 Renderer。
     r.hdr_probe.as_mut().unwrap().simulate_sdr = true;
     shared.invalidate_output();
-    verify_present(&mut r, &shared, "simulated-sdr", Default::default())?;
+    verify_present(check, &mut r, &shared, "simulated-sdr", Default::default())?;
     r.hdr_probe.as_mut().unwrap().simulate_sdr = false;
     shared.invalidate_output();
-    verify_present(&mut r, &shared, "display-restored", real)?;
+    verify_present(check, &mut r, &shared, "display-restored", real)?;
     assert_eq!(r.hdr_probe.as_ref().unwrap().queries, 3);
 
+    // 保留旧设备的引用以比较 COM 身份，不保留交换链或后缓冲引用。
+    let old_device = if check == Check::Offscreen {
+        offscreen_hdr(&mut r, &shared, "before-reset-hdr")?;
+        Some(r.device.clone())
+    } else {
+        None
+    };
     let snapshot = shared.current_snapshot();
     let before = shared.metric_samples(Metric::Present);
-    r.hdr_probe.as_mut().unwrap().inject_at = Some(r.present_calls + 1);
+    let probe = r.hdr_probe.as_mut().unwrap();
+    probe.raw = None;
+    probe.inject_at = Some(r.present_calls + 1);
     let DrawOutcome::DeviceLost {
         present,
         device_reason,
@@ -270,19 +340,29 @@ fn release_hdr_hwnd_recovery() -> Result<()> {
     else {
         bail!("未触发设备重建")
     };
-    assert_eq!(r.hdr_probe.as_ref().unwrap().raw, Some(HRESULT(0)));
+    check.verify_status(&r, "before-injection")?;
     assert_eq!(present, DXGI_ERROR_DEVICE_REMOVED);
     assert_eq!(r.present_seam_fired, 1);
     assert_eq!(shared.metric_samples(Metric::Present), before);
     r.recover_from_device_loss(&shared, &snapshot, present, device_reason)?;
+    if let Some(old) = old_device {
+        assert_ne!(old, r.device, "恢复后仍在使用旧 D3D11 设备");
+        println!("HDR_HWND_OFFSCREEN injected=DXGI_ERROR_DEVICE_REMOVED device_replaced=true");
+    }
     assert!(r.image_cache.is_empty());
     assert_eq!(r.output.levels(), Default::default());
     upload(&mut r, &shared, &loader, &hdr, 1, true)?;
-    verify_present(&mut r, &shared, "device-restored", real)?;
+    verify_present(check, &mut r, &shared, "device-restored", real)?;
     assert_eq!(r.hdr_probe.as_ref().unwrap().queries, 4);
+    if check == Check::Offscreen {
+        offscreen_hdr(&mut r, &shared, "after-reset-hdr")?;
+    }
     upload(&mut r, &shared, &loader, &ordinary, 2, false)?;
-    verify_present(&mut r, &shared, "ordinary", Default::default())?;
+    verify_present(check, &mut r, &shared, "ordinary", Default::default())?;
     assert_eq!(r.hdr_probe.as_ref().unwrap().queries, 4);
-    assert_eq!(r.present_calls, 6);
+    assert_eq!(
+        r.present_calls,
+        if check == Check::Offscreen { 9 } else { 6 }
+    );
     Ok(())
 }
