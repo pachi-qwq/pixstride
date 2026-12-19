@@ -1,6 +1,6 @@
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-<!-- doc-id: readme; revision: 26; status: active -->
+<!-- doc-id: readme; revision: 27; status: active -->
 
 # Pixstride
 
@@ -19,6 +19,8 @@ DXGI Flip Model 交换链。没有 Electron，没有 WebView，没有跨平台�
 - 静态 WebP、ICO、TIFF 走有上限的 WIC 路径。AVIF、HEIC、HEIF 同样由 WIC 解码，
   用的是系统里装的图像编解码组件。
 - 瓦片路径的 EXIF 方向校正。
+- 设备丢失后自动恢复：`Present` 报告显卡被收回或重置时，渲染线程释放全部 D3D11 对象，
+  在同一个窗口上重建设备与交换链，并把当前图片接回来；大图还会重发瓦片构建任务。
 - 鼠标指针锚点的滚轮缩放、左键拖拽平移、Fit 和 100% 视图模式。
 - 无边框全屏（F11 和 Esc）。
 - 双页漫画阅读与边缘翻页。
@@ -27,7 +29,8 @@ DXGI Flip Model 交换链。没有 Electron，没有 WebView，没有跨平台�
 
 ## 还没做到的事
 
-- 设备丢失（Device Lost）后没有重建通路。
+- 设备丢失（Device Lost）恢复没有对真实拔卡或驱动重置（TDR）验证过；目前是用注入失败
+  加 GPU 回读证明的。
 - 部分 PNG、JPEG、TIFF 编码与 ICC 或 HDR 配置不支持。
 - 冷热启动延迟、Input-to-Photon 延迟、长时间稳定性未测。
 

@@ -1,6 +1,6 @@
 [English](../en/verification.md) | [简体中文](verification.md)
 
-<!-- doc-id: verification; revision: 1; status: active -->
+<!-- doc-id: verification; revision: 2; status: active -->
 
 # 验证
 
@@ -109,7 +109,14 @@ python -B -m unittest discover -s scripts/tests
 
 以下领域目前没有自动化或人工验证：
 
-- 设备丢失（Device Lost）恢复。
+- 真实拔卡或驱动重置下的设备丢失（Device Lost）恢复。重建通路本身是有证据的：9 条默认用例
+  （`renderer::device_lost::tests::*` 与
+  `renderer::d3d11::tests::present_failure_mapping_hands_rebuild_to_the_loop_and_reports_the_rest`）
+  钉住错误码归类、有界重试预算和超限文案；`#[ignore]` 探针
+  `renderer::d3d11::tests::release_device_lost_rebuild_gpu_readback` 断言注入一次
+  `DXGI_ERROR_DEVICE_REMOVED` 之后，重建出的渲染线程交回的那一帧与"同内容新建的渲染器"**逐字节相等**。
+  没有任何测试能在这里替代"驱动真的没了"：测试缝改的是 `Present` 的返回码，而本机的调试层
+  `D3D11RemoveDevice` 用不了（`d3d11SDKLayers.dll` 不存在）。
 - 冷热启动延迟对照。
 - Input-to-Photon 延迟。
 - PresentMon 实抓与 WPA 分析。

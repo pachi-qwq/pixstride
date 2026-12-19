@@ -1,6 +1,6 @@
 [English](overview.md) | [简体中文](../zh-CN/overview.md)
 
-<!-- doc-id: overview; revision: 5; status: active -->
+<!-- doc-id: overview; revision: 6; status: active -->
 
 # Overview
 
@@ -33,12 +33,14 @@ The merged code on `main` provides:
 - Two-page comic reading with edge turns.
 - A Jump to Image dialog with optional Everything search integration.
 - Per-monitor DPI awareness (Per Monitor V2).
+- Device Lost recovery: on `DXGI_ERROR_DEVICE_REMOVED` or `DXGI_ERROR_DEVICE_RESET` the render
+  thread releases every device-bound object, rebuilds device and swap chain on the same window,
+  and re-attaches the visible content (see [Verification](verification.md) for what is proven).
 
 ## What the current build does not do
 
 These gaps are known and unverified. They are not planned in this document set.
 
-- Device Lost recovery has no rebuild path.
 - Some PNG, JPEG, and TIFF encodings and ICC or HDR profiles are unsupported.
 - Animated WebP and APNG playback has not passed a human visual inspection.
 - Cross-program Ctrl+V paste has not passed human acceptance.

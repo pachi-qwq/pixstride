@@ -2,6 +2,7 @@
 
 mod animation_timer;
 mod d3d11;
+mod device_lost;
 mod playback_clock;
 mod tiles;
 
