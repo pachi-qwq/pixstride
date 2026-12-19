@@ -776,16 +776,20 @@ pub(crate) fn decode_wic_reserved(
     unsafe { frame.GetSize(&mut source_width, &mut source_height) }
         .context("读取图片原始尺寸失败")?;
     use windows::Win32::Graphics::Imaging as wic;
-    let high = container == wic::GUID_ContainerFormatPng && animation_poster.is_none() && {
+    let native_png = if container == wic::GUID_ContainerFormatPng && animation_poster.is_none() {
         // SAFETY: 当前线程持有解码帧，返回的格式 GUID 按值复制。
-        let native = unsafe { frame.GetPixelFormat() }?;
+        Some(unsafe { frame.GetPixelFormat() }?)
+    } else {
+        None
+    };
+    let high = native_png.is_some_and(|native| {
         [
             wic::GUID_WICPixelFormat48bppRGB,
             wic::GUID_WICPixelFormat64bppRGBA,
             wic::GUID_WICPixelFormat16bppGray,
         ]
         .contains(&native)
-    };
+    });
     let (format, output, bytes) = if high {
         (
             color::png16_format(&identity.path)?,
@@ -842,22 +846,29 @@ pub(crate) fn decode_wic_reserved(
         Some(transform) => transform,
         None => &frame,
     };
-    // SAFETY: Factory 与 source 属于当前 MTA 线程；始终按原始方向顺序解码，
-    // 避开 IWICBitmapFlipRotator 对流式 JPEG 90/270° 旋转触发的 O(W*H*W) 重复解码。
-    let converter = unsafe { factory.CreateFormatConverter() }
-        .context("创建 WIC Pixel Format Converter 失败")?;
-    // SAFETY: source 在转换器初始化期间有效；输出 GUID 指向静态常量，palette=None 表示真彩色转换。
-    unsafe {
-        converter.Initialize(
-            source,
-            &output,
-            WICBitmapDitherTypeNone,
-            None,
-            0.0,
-            WICBitmapPaletteTypeCustom,
-        )
-    }
-    .context("转换为预乘 Alpha 像素失败")?;
+    let gray = native_png == Some(wic::GUID_WICPixelFormat16bppGray) && converted.is_none();
+    let converter;
+    let pixels_source: &wic::IWICBitmapSource = if gray {
+        source
+    } else {
+        // SAFETY: Factory 与 source 属于当前 MTA 线程；始终按原始方向顺序解码，
+        // 避开 IWICBitmapFlipRotator 对流式 JPEG 90/270° 旋转触发的 O(W*H*W) 重复解码。
+        converter = unsafe { factory.CreateFormatConverter() }
+            .context("创建 WIC Pixel Format Converter 失败")?;
+        // SAFETY: source 在转换器初始化期间有效；输出 GUID 指向静态常量，palette=None 表示真彩色转换。
+        unsafe {
+            converter.Initialize(
+                source,
+                &output,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+        }
+        .context("转换为预乘 Alpha 像素失败")?;
+        &converter
+    };
     drop(conversion_timer);
     check_decode_current(&is_current)?;
 
@@ -866,9 +877,24 @@ pub(crate) fn decode_wic_reserved(
     drop(allocation_timer);
     check_decode_current(&is_current)?;
     let copy_timer = timer(Metric::WicCopyPixels);
-    // SAFETY: source_stride 与原始宽度及输出位深匹配，已分配长度等于 source_stride × source_height。
-    unsafe { converter.CopyPixels(std::ptr::null(), source_stride, &mut pixels) }
-        .context("WIC 解码图片像素失败")?;
+    // WIC 将 Gray16 转为预乘 RGBA16 时会改变最低位。原生灰度先写入缓冲前四分之一，
+    // 再从末尾向前扩展，不会覆盖尚未读取的样本，也无需额外的整图分配。
+    let divisor = if gray { 4 } else { 1 };
+    // SAFETY: Gray16 每像素两字节，其余格式按目标跨度写入。切片长度等于传入跨度乘以原始高度。
+    unsafe {
+        pixels_source.CopyPixels(
+            std::ptr::null(),
+            source_stride / divisor,
+            &mut pixels[..buffer_len / divisor as usize],
+        )
+    }
+    .context("WIC 解码图片像素失败")?;
+    if gray {
+        for i in (0..buffer_len / 8).rev() {
+            let (lo, hi) = (pixels[2 * i], pixels[2 * i + 1]);
+            pixels[i * 8..i * 8 + 8].copy_from_slice(&[lo, hi, lo, hi, lo, hi, 255, 255]);
+        }
+    }
     if orientation != 1 {
         let (rotated, new_charge) = apply_orientation_bgra(
             pixels,

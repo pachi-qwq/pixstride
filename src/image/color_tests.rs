@@ -165,3 +165,68 @@ fn png16_rejects_before_allocation_when_only_bgra_fits() -> Result<()> {
     ));
     Ok(())
 }
+
+#[test]
+fn jpeg_icc_with_exif_rotation_maps_the_same_patch_to_srgb() -> Result<()> {
+    let _com = ComMta::initialize()?;
+    let fixture = super::orientation_tests::Fixture::new()?;
+    let plain = fixture.write("plain.jpg", Some((3, 6)))?;
+    let reference = decode(&plain)?;
+    let jpeg = std::fs::read(&plain)?;
+    let mut tagged = jpeg[..2].to_vec();
+    let profile = linear_profile();
+    tagged.extend_from_slice(&[0xff, 0xe2]);
+    tagged.extend_from_slice(&u16::try_from(profile.len() + 16)?.to_be_bytes());
+    tagged.extend_from_slice(b"ICC_PROFILE\0\x01\x01");
+    tagged.extend_from_slice(&profile);
+    tagged.extend_from_slice(&jpeg[2..]);
+    let path = plain.with_file_name("tagged.jpg");
+    std::fs::write(&path, tagged)?;
+    let image = decode(&path)?;
+    assert_eq!((image.width, image.height), (64, 96));
+    for (x, y) in [(8, 8), (8, 80), (52, 8), (52, 80)] {
+        let i = (y * 64 + x) * 4;
+        for c in i..i + 3 {
+            let original = f64::from(reference.pixels[c]) / 255.;
+            let expected = (255. * (1.055 * original.powf(1. / 2.4) - 0.055)).round() as u8;
+            assert!(
+                image.pixels[c].abs_diff(expected) <= 3,
+                "{} -> {} (预期 {expected})",
+                reference.pixels[c],
+                image.pixels[c]
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn png16_without_alpha_keeps_low_bits() -> Result<()> {
+    let _com = ComMta::initialize()?;
+    let dir = Directory::new()?;
+    for (color, count) in [(png::ColorType::Rgb, 3), (png::ColorType::Grayscale, 1)] {
+        let path = dir.0.join(format!("{count}.png"));
+        let mut enc = png::Encoder::new(File::create(&path)?, 2, 1);
+        enc.set_color(color);
+        enc.set_depth(png::BitDepth::Sixteen);
+        let mut writer = enc.write_header()?;
+        let bytes: Vec<u8> = [32768u16, 32769]
+            .into_iter()
+            .flat_map(|v| std::iter::repeat_n(v, count))
+            .flat_map(u16::to_be_bytes)
+            .collect();
+        writer.write_image_data(&bytes)?;
+        writer.finish()?;
+        let image = decode(&path)?;
+        assert_eq!(image.stride, 16, "{color:?}");
+        for (i, pixel) in image.pixels.chunks_exact(8).enumerate() {
+            let value = 32768 + i as u16;
+            let rgba: Vec<_> = pixel
+                .chunks_exact(2)
+                .map(|p| u16::from_le_bytes([p[0], p[1]]))
+                .collect();
+            assert_eq!(rgba, [value, value, value, 65535], "{color:?}");
+        }
+    }
+    Ok(())
+}
