@@ -1101,7 +1101,7 @@ impl Renderer {
                         shared.record(Metric::RequestToRender, delay);
                         shared.record(Metric::ImageRequestToRender, delay);
                         self.selection_generation = Some(selection.generation);
-                        // GPU 命中复用的是同一份已烘焙像素，base 与解码路径同为恒等。
+                        // GPU 缓存中的像素已按方向旋转，命中时无需再转。
                         if let Some(view) = shared.activate_view(
                             selection.generation,
                             dimensions,

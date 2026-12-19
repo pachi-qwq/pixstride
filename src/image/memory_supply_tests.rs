@@ -39,7 +39,7 @@ fn a_small_pool_clamps_the_animation_subquota_instead_of_inventing_budget() -> R
 
 #[test]
 fn absurd_and_empty_requests_leave_the_ledger_untouched() -> Result<()> {
-    // u64 上溢、零字节请求这两档都不许改动账本，也不许 panic。
+    // 超大请求失败和零字节请求成功都不应改变用量或峰值。
     let pool = CpuMemory::new(1024);
     assert!(pool.reserve(u64::MAX, false).is_err());
     assert!(pool.reserve(u64::MAX, true).is_err());
@@ -60,8 +60,8 @@ fn absurd_and_empty_requests_leave_the_ledger_untouched() -> Result<()> {
 
 #[test]
 fn an_allocation_that_fails_after_the_charge_returns_the_reservation() -> Result<()> {
-    // 真实低内存路径：账本先记上，`Vec` 的 `try_reserve_exact` 才失败。
-    // 票据必须随 `Err` 一起回滚，否则每次分配失败都永久扣掉一块额度。
+    // 先预留额度，再用 32 PiB 的请求触发分配失败。
+    // 返回错误时必须归还额度，否则下一次请求可用的内存会减少。
     let pool = CpuMemory::new(usize::MAX as u64);
     let requested = 1usize << 55; // 32 PiB：任何真实机器都拿不到，只用来触发分配失败。
     let charge = pool.reserve(requested as u64, false)?;
@@ -82,7 +82,7 @@ fn an_allocation_that_fails_after_the_charge_returns_the_reservation() -> Result
 
 #[test]
 fn mismatched_charge_is_refused_before_any_pixels_are_handed_out() -> Result<()> {
-    // `allocate` 只接受与票据同数的请求：错配会让账本与真实存活量分叉。
+    // 分配大小必须等于预留字节数，否则用量会失真。
     let pool = CpuMemory::new(4096);
     let charge = pool.reserve(1024, false)?;
     let error = allocate(2048, charge).expect_err("票据与请求字节数不符必须被拒");
@@ -93,8 +93,8 @@ fn mismatched_charge_is_refused_before_any_pixels_are_handed_out() -> Result<()>
 
 #[test]
 fn concurrent_workers_cannot_oversubscribe_the_last_of_the_pool() -> Result<()> {
-    // 动画 MTA、WIC Worker、Tile Worker 共用同一个池子。8 条线程同刻抢 5 份 1 MiB 额度：
-    // 成功数必须正好等于容量，账本必须一分不差，也不许 panic 或死锁。
+    // 动画、WIC 和瓦片解码线程共享内存额度。
+    // 8 条线程同时请求 1 MiB，释放前只能有 5 条成功。
     const MIB: u64 = 1024 * 1024;
     let pool = CpuMemory::new(5 * MIB);
     let threads = 8usize;
@@ -142,11 +142,11 @@ fn concurrent_workers_cannot_oversubscribe_the_last_of_the_pool() -> Result<()> 
     assert_eq!(
         pool.usage().total,
         5 * MIB,
-        "账本必须与真实持有的票据一一对应"
+        "当前用量必须等于仍在使用的额度"
     );
     assert_eq!(pool.usage().peak, 5 * MIB, "峰值水位要记到真实发生过的高点");
     held.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    assert_eq!(pool.usage().total, 0, "全部票据释放后账本归零");
+    assert_eq!(pool.usage().total, 0, "全部释放后用量应为零");
     Ok(())
 }
 

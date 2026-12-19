@@ -697,11 +697,7 @@ impl Preferences {
 
     fn decode(text: &str) -> Self {
         let mut preferences = Self::default();
-        // 只剥掉文本开头的**一个** U+FEFF。记事本另存 UTF-8、Windows PowerShell 5.1 的
-        // `Set-Content -Encoding UTF8` 都会在文件首写入 BOM，而 `str::trim` 不把 U+FEFF 算作
-        // 空白（Unicode 已把它从 White_Space 里移除），于是第一行的键名会变成 `"\u{FEFF}sort"`，
-        // 匹配不上任何已知键——用户的配置看起来「莫名少了一行」。
-        // 第二个及之后的 FEFF 一律不动：那是用户数据（例如路径值里出现的字符），不是编码标记。
+        // trim 不移除 UTF-8 BOM。只处理文件开头的一个标记，保留路径中的同名字符。
         let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
         for line in text.lines() {
             let Some((key, value)) = line.split_once('=') else {

@@ -160,10 +160,7 @@ fn image_cache_rebuilds_after_a_purge_and_hits_on_the_next_open() -> Result<()> 
 
     let (third, third_report) =
         build_or_open(&image, &cache_root, CacheBudget::default(), || true)?;
-    assert!(
-        third_report.cache_hit,
-        "重建出来的缓存必须能被下一次打开复用"
-    );
+    assert!(third_report.cache_hit, "再次打开时应命中重建后的缓存");
     assert_eq!(third.directory, second_directory);
     drop(third);
 

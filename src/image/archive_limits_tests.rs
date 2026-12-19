@@ -238,7 +238,7 @@ fn staged_page_cap_bounds_a_fast_flip_and_recovers_after_a_release() -> Result<(
     assert!(
         archive
             .stage(MAX_STAGED_PAGES + 1, || true)
-            .expect_err("补位后仍不许越过上限")
+            .expect_err("再次达到上限后应拒绝暂存下一页")
             .to_string()
             .contains("稍后重试")
     );

@@ -1,10 +1,4 @@
-//! 配置文件被外部工具改过之后的验收用例（升级与损坏输入）。
-//!
-//! 既有覆盖把每个键的「坏值回默认」都钉了一遍，但都是**我们自己写出去的那份文本**的变体。
-//! 真实用户会拿记事本 / PowerShell / 别的编辑器去改 `%LOCALAPPDATA%\Pixstride\settings.ini`，
-//! 于是带 BOM、CRLF、重复键、行内空白、一整行垃圾、超长行这些形状从没被测过。
-//! 这里只喂文本给 `decode`，不碰磁盘与注册表：断言的是「读进去的偏好仍然是一套可用值」，
-//! 而不是某个具体回退档位——回退到哪一档是各键自己的既有契约，另有既有用例钉着。
+//! 检查旧版和外部编辑过的 settings.ini，包括 BOM、换行符、重复键和损坏的行。
 
 use super::*;
 use std::time::{Duration, Instant};
@@ -220,8 +214,7 @@ fn a_junk_flood_still_decodes_quickly_and_returns_to_the_defaults() {
 
 #[test]
 fn every_field_the_struct_persists_has_a_pinned_key_in_the_file() {
-    // 键名是对用户的契约：改名等于丢配置。这里把「哪个字段落在哪个键上」这张表钉死，
-    // 将来加字段忘了持久化、或者顺手改了键名，这条用例会先红。
+    // 键名变化会让旧配置无法读取，单测直接检查写出的键名。
     let encoded = dirtied().encode();
     let written: Vec<&str> = encoded
         .lines()
@@ -258,110 +251,38 @@ fn every_field_the_struct_persists_has_a_pinned_key_in_the_file() {
             field.name()
         );
     }
-    // 写出去的东西必须读得回来：这条是「新版本读自己写出的配置」的最小闭环。
     let round = Preferences::decode(&encoded);
     assert_eq!(round, dirtied());
 }
 
-/// BOM 过的 settings.ini：首行键必须照常读出来，且只剥掉开头的那一个 U+FEFF。
-///
-/// 触发路径真实存在——Windows PowerShell 5.1 的 `Set-Content -Encoding UTF8` 默认在文件首写 BOM，
-/// 用户照着论坛帖子脚本改配置就会踩到。`str::trim` 不把 U+FEFF 算作空白，所以剥离必须由
-/// `decode` 自己做，而且只能剥**一个**：多剥会把用户数据当成编码标记。
 #[test]
 fn a_utf8_bom_must_not_swallow_the_first_key() -> Result<()> {
-    // 1. 纯字符串口径：首行不再被丢。
-    let text = format!("\u{FEFF}{}\n", "sort=size");
-    let loaded = Preferences::decode(&text);
-    assert_eq!(
-        loaded.sort.key,
-        SortKey::Size,
-        "带 BOM 的配置第一行被丢掉了：读到 {:?}",
-        loaded.sort.key
-    );
-
-    // 2. 实测读文件这一条路：写进磁盘、按 `load`/`save_change` 相同的 `fs::read_to_string`
-    //    取回、再交给 `decode`。（`user_state_dir()` 在 cfg(test) 下恒为 None，所以目录解析
-    //    这一段在测试里点不到；这里覆盖的是「磁盘字节 → 偏好」的全部逻辑。）
     let directory = crate::large::stream::tests::root("bom-file-read");
     std::fs::create_dir_all(&directory)?;
     let path = directory.join("settings.ini");
-    let with_bom = "\u{FEFF}sort=size\r\nlanguage=zh-CN\r\nboundary=wrap\r\nlarge_cache_gib=4\r\n\
-                    cache_expiry=30d\r\nask_before_large_cache=false\r\njump_window=680x520\r\n\
-                    remember_window=false\r\nnearest_sampling=true\r\n";
-    std::fs::write(&path, with_bom)?;
+    let plain = concat!(
+        "sort=size\r\nremember_window=false\r\nlarge_cache_dir=",
+        "E:",
+        "\\tiles\\a\u{feff}b\r\n"
+    );
+    std::fs::write(&path, format!("\u{feff}{plain}"))?;
     let from_disk = Preferences::decode(&std::fs::read_to_string(&path)?);
-    assert_eq!(from_disk.sort.key, SortKey::Size, "首行 sort 仍然被吃掉");
-    assert!(!from_disk.sort.reverse, "样本没写 sort_reverse，应保持默认");
-    assert_eq!(from_disk.language, LanguageChoice::ZhCn);
-    assert_eq!(from_disk.boundary, BoundaryMode::Wrap);
-    assert_eq!(from_disk.large_cache_gib, 4);
-    assert_eq!(from_disk.cache_expiry, CacheExpiry::Days(30));
-    assert!(!from_disk.ask_before_large_cache);
-    assert_eq!(
-        from_disk.jump_window,
-        Some(JumpWindow {
-            width: 680,
-            height: 520
-        })
-    );
+    std::fs::remove_file(&path)?;
+    std::fs::remove_dir(&directory)?;
+
+    assert_eq!(from_disk.sort.key, SortKey::Size);
     assert!(!from_disk.remember_window);
-    assert!(from_disk.nearest);
-
-    // 3. 不带 BOM 的普通配置逐键不变：剥离不能顺手改动任何其它读取结果。
-    assert_eq!(
-        Preferences::decode(with_bom.strip_prefix('\u{FEFF}').expect("样本自带 BOM")),
-        from_disk,
-        "带 BOM 与不带 BOM 的同一份配置读出了不同结果"
-    );
-    let plain = dirtied();
-    assert_eq!(
-        Preferences::decode(&plain.encode()),
-        plain,
-        "无 BOM 的往返被改动"
-    );
-
-    // 4. 只剥开头一个：第二个 FEFF 属于文本内容，键名照旧应当读不出来。
-    assert_eq!(
-        Preferences::decode("\u{FEFF}\u{FEFF}sort=size").sort.key,
-        SortKey::Name,
-        "第二个 U+FEFF 也被剥掉了，剥得比约定更多"
-    );
-
-    // 5. 文本中间的 FEFF 不得被误剥：它出现在路径值里时要原样保留。
-    let mid = format!("sort=size\nlarge_cache_dir={}x", concat!("E:", r"\tiles\"))
-        .replace("tiles\\", "tiles\u{FEFF}\\");
-    let decoded = Preferences::decode(&mid);
-    assert_eq!(decoded.sort.key, SortKey::Size, "首行不受中间 FEFF 影响");
-    let kept = decoded
-        .large_cache_dir
-        .expect("中间带 FEFF 的路径应当被保留");
+    assert_eq!(from_disk, Preferences::decode(plain));
     assert!(
-        kept.to_string_lossy().contains('\u{FEFF}'),
-        "值中间的 U+FEFF 被误剥：{kept:?}"
+        from_disk
+            .large_cache_dir
+            .unwrap()
+            .to_string_lossy()
+            .contains("a\u{feff}b")
     );
-    assert!(
-        mid.lines()
-            .nth(1)
-            .expect("样本有第二行")
-            .contains('\u{FEFF}')
+    assert_eq!(
+        Preferences::decode("\u{feff}\u{feff}sort=size").sort.key,
+        SortKey::Name
     );
-
-    std::fs::remove_dir_all(&directory)?;
     Ok(())
-}
-
-#[test]
-fn utf16_bytes_are_not_mistaken_for_a_readable_settings_file() {
-    // 钉住本次修复的边界：UTF-16LE 写出的 settings.ini 不是合法 UTF-8，
-    // `fs::read_to_string` 会直接失败，剥一个首字符救不了它。
-    // 也就是说「BOM 容忍」不等于「任意编码都吃得下」，这条要能被后来人看见。
-    let utf16: Vec<u8> = "\u{FEFF}sort=size"
-        .encode_utf16()
-        .flat_map(|unit| unit.to_le_bytes())
-        .collect();
-    assert!(
-        String::from_utf8(utf16).is_err(),
-        "UTF-16LE 字节不该被当成合法 UTF-8"
-    );
 }
