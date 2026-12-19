@@ -464,6 +464,7 @@ fn inspect_container(path: &Path, page: Option<Page>) -> Result<(Container, Stre
 }
 
 /// 只读容器头部拿几何，不解码像素。调用前仍须检查云文件驻留属性。
+#[cfg(test)]
 pub(crate) fn inspect(path: &Path) -> Result<StreamSize> {
     inspect_page(path, None)
 }
