@@ -935,8 +935,13 @@ pub(crate) fn decode_wic_reserved(
     drop(allocation_timer);
     check_decode_current(&is_current)?;
     let copy_timer = timer(Metric::WicCopyPixels);
-    if let Some(transform) = heif_hdr {
-        heif::copy_hdr10(&transform, source_width, source_height, &mut pixels)?;
+    if let Some(hdr) = heif_hdr {
+        match hdr {
+            heif::HdrSource::Hdr10 { transform, hevc12 } => {
+                heif::copy_hdr10(&transform, source_width, source_height, &mut pixels, hevc12)?;
+            }
+            heif::HdrSource::P3PqScRgb => heif::copy_p3_pq(&frame, source_stride, &mut pixels)?,
+        }
     } else {
         // WIC 将 Gray16 转为预乘 RGBA16 时会改变最低位。原生灰度先写入缓冲前四分之一，
         // 再从末尾向前扩展，不会覆盖尚未读取的样本，也无需额外的整图分配。

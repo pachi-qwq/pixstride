@@ -1,4 +1,4 @@
-//! 从 WIC 的 HEIF 解码帧直接取 HDR10，保留 BT.2020 原色和 PQ 码值。
+//! 从 WIC 的 HEIF 解码帧读取 PQ 高精度像素。
 
 use anyhow::{Context, Result, bail, ensure};
 use std::io::{Read, Seek, SeekFrom};
@@ -9,12 +9,20 @@ use windows::Win32::Graphics::Imaging::{
 };
 use windows::core::Interface;
 
+pub(super) enum HdrSource {
+    Hdr10 {
+        transform: IWICBitmapSourceTransform,
+        hevc12: bool,
+    },
+    P3PqScRgb,
+}
+
 /// 普通 HEIF 帧沿用原转换器。WIC 也能为 8 位 PQ 协商出 HDR10，
 /// 因此还要核实主图的编码配置，不能仅根据目标 GUID 推断源位深。
 pub(super) fn hdr_transform(
     frame: &IWICBitmapFrameDecode,
     path: &Path,
-) -> Result<Option<IWICBitmapSourceTransform>> {
+) -> Result<Option<HdrSource>> {
     // SAFETY: 解码线程持有 frame，返回的 GUID 按值复制。
     let native = unsafe { frame.GetPixelFormat() }?;
     if native != GUID_WICPixelFormat64bppRGBAHalf && native != HDR10 {
@@ -28,11 +36,31 @@ pub(super) fn hdr_transform(
     unsafe { transform.GetClosestPixelFormat(&mut format) }
         .context("系统 HEIF 解码组件无法查询 HDR10 格式")?;
     if format != HDR10 {
+        if native == GUID_WICPixelFormat64bppRGBAHalf
+            && let Ok(meta) = read_meta(path)
+            && let Ok(encoding) = primary_encoding(&meta)
+            && matches!(encoding.depth, 10 | 12)
+            && encoding.nclx == Some([0, 12, 0, 16, 0, 9, 128])
+        {
+            return Ok(Some(HdrSource::P3PqScRgb));
+        }
         return Ok(None);
     }
     let meta = read_meta(path).context("读取 HDR HEIF 主图属性失败")?;
-    validate_depth(&meta)?;
-    Ok(Some(transform))
+    let encoding = primary_encoding(&meta)?;
+    ensure!(
+        matches!(encoding.depth, 10 | 12),
+        "HDR HEIF 需要 10 或 12 位编码，实际为 {} 位",
+        encoding.depth
+    );
+    ensure!(
+        encoding.nclx.is_none_or(|nclx| nclx[..4] == [0, 9, 0, 16]),
+        "HDR HEIF 主图未标记为 BT.2020 PQ"
+    );
+    Ok(Some(HdrSource::Hdr10 {
+        transform,
+        hevc12: encoding.hevc && encoding.depth == 12,
+    }))
 }
 
 /// 先将每像素 4 字节的 HDR10 写入已计费缓冲的前半段，再从尾部展开。
@@ -42,6 +70,7 @@ pub(super) fn copy_hdr10(
     width: u32,
     height: u32,
     pixels: &mut [u8],
+    hevc12: bool,
 ) -> Result<()> {
     let packed_len = pixels.len() / 2;
     // SAFETY: 调用方按原始宽高检查并分配了每像素 8 字节。前半段恰好容纳
@@ -57,12 +86,7 @@ pub(super) fn copy_hdr10(
             &mut pixels[..packed_len],
         )
     }
-    .map_err(|error| {
-        let code = error.code().0 as u32;
-        anyhow::Error::new(error).context(format!(
-            "WIC 无法解码 HDR HEIF 像素，数据损坏或系统组件不支持该编码（HRESULT 0x{code:08X}）"
-        ))
-    })?;
+    .map_err(|error| pixel_error(error, hevc12))?;
     for i in (0..packed_len / 4).rev() {
         let word = u32::from_le_bytes(pixels[i * 4..i * 4 + 4].try_into().unwrap());
         let alpha = (word >> 30) * 21845;
@@ -75,6 +99,72 @@ pub(super) fn copy_hdr10(
         dst[6..].copy_from_slice(&(alpha as u16).to_le_bytes());
     }
     Ok(())
+}
+
+fn pixel_error(error: windows::core::Error, hevc12: bool) -> anyhow::Error {
+    let code = error.code().0 as u32;
+    let hint = match (code, hevc12) {
+        (0xC00D_3E8C, true) => "Windows 解码器拒绝了 12 位 HEIC 图像数据",
+        (0xC00D_36BE | 0x8898_2F60 | 0x8898_2F61, _) => "HDR HEIF 文件头或图像数据损坏",
+        _ => "WIC 无法解码 HDR HEIF 像素",
+    };
+    anyhow::Error::new(error).context(format!("{hint}（HRESULT 0x{code:08X}）"))
+}
+
+// WIC 为实测的 P3 PQ 配置交付线性 scRGB。使用 80 nit 白点将其转成
+// 绝对亮度，再转入 BT.2020 和 PQ，供现有 HDR 输出使用。
+pub(super) fn copy_p3_pq(
+    frame: &IWICBitmapFrameDecode,
+    stride: u32,
+    pixels: &mut [u8],
+) -> Result<()> {
+    // SAFETY: frame 由当前 MTA 持有。调用方按 RGBAHalf 的 8 字节像素检查
+    // 行跨度和缓冲长度。空矩形指针要求复制整帧。
+    unsafe { frame.CopyPixels(std::ptr::null(), stride, pixels) }
+        .map_err(|error| pixel_error(error, false))?;
+    for pixel in pixels.as_chunks_mut::<8>().0 {
+        let [r, g, b, alpha] =
+            [0, 2, 4, 6].map(|i| half_to_float(u16::from_le_bytes([pixel[i], pixel[i + 1]])));
+        ensure!(
+            [r, g, b, alpha].into_iter().all(f32::is_finite) && (0. ..=1.).contains(&alpha),
+            "WIC 返回无效的 HEIF 半浮点像素"
+        );
+        let bt2020 = [
+            0.627404 * r + 0.329283 * g + 0.043313 * b,
+            0.069097 * r + 0.91954 * g + 0.011362 * b,
+            0.016391 * r + 0.088013 * g + 0.895595 * b,
+        ];
+        let pq = bt2020.map(|x| {
+            let y = (x * (80. / 10000.)).clamp(0., 1.).powf(2610. / 16384.);
+            ((3424. / 4096. + 2413. / 128. * y) / (1. + 2392. / 128. * y)).powf(2523. / 32.)
+        });
+        for (channel, value) in pixel.as_chunks_mut::<2>().0.iter_mut().zip([
+            pq[0] * alpha,
+            pq[1] * alpha,
+            pq[2] * alpha,
+            alpha,
+        ]) {
+            *channel = ((value * 65535.).round() as u16).to_le_bytes();
+        }
+    }
+    Ok(())
+}
+
+fn half_to_float(bits: u16) -> f32 {
+    let sign = u32::from(bits & 0x8000) << 16;
+    let fraction = u32::from(bits & 0x03ff);
+    match (bits >> 10) & 31 {
+        0 => {
+            f32::from(bits & 0x03ff)
+                * if sign == 0 {
+                    1. / 16777216.
+                } else {
+                    -1. / 16777216.
+                }
+        }
+        31 => f32::from_bits(sign | 0x7f80_0000 | fraction << 13),
+        exponent => f32::from_bits(sign | ((u32::from(exponent) + 112) << 23) | fraction << 13),
+    }
 }
 
 // 只读取 meta。mdat 可能很大且排在 meta 前面，按盒长跳过它。
@@ -141,7 +231,13 @@ fn child<'a>(mut bytes: &'a [u8], name: &[u8]) -> Result<&'a [u8]> {
 }
 
 // pitm 指定主图，ipma 将图像 ID 关联到 ipco 的属性序号。缩略图的位深不能替代主图。
-fn validate_depth(mut meta: &[u8]) -> Result<()> {
+struct PrimaryEncoding {
+    depth: u8,
+    hevc: bool,
+    nclx: Option<[u8; 7]>,
+}
+
+fn primary_encoding(mut meta: &[u8]) -> Result<PrimaryEncoding> {
     take(&mut meta, 4)?;
     let mut pitm = child(meta, b"pitm")?;
     let version = number(&mut pitm, 4)? >> 24;
@@ -170,6 +266,7 @@ fn validate_depth(mut meta: &[u8]) -> Result<()> {
     }
     let mut coded = None;
     let mut pixi = None;
+    let mut nclx = None;
     // 属性序号从 1 开始，最高位为 essential 标志。序号 0 表示没有关联属性。
     indices.retain(|&id| id != 0);
     indices.sort_unstable();
@@ -184,10 +281,8 @@ fn validate_depth(mut meta: &[u8]) -> Result<()> {
         selected.next();
         match kind {
             b"colr" if data.starts_with(b"nclx") => {
-                ensure!(
-                    data.len() >= 11 && data[4..8] == [0, 9, 0, 16],
-                    "HDR HEIF 主图未标记为 BT.2020 PQ"
-                );
+                ensure!(nclx.is_none() && data.len() == 11, "HEIF nclx 属性非法");
+                nclx = Some(data[4..].try_into()?);
             }
             b"pixi" => {
                 ensure!(
@@ -201,11 +296,14 @@ fn validate_depth(mut meta: &[u8]) -> Result<()> {
                     coded.is_none() && data.len() >= 4 && data[0] == 0x81,
                     "AV1 配置非法"
                 );
-                coded = Some(match data[2] & 0x60 {
-                    0x40 => 10,
-                    0x60 => 12,
-                    _ => 8,
-                });
+                coded = Some((
+                    match data[2] & 0x60 {
+                        0x40 => 10,
+                        0x60 => 12,
+                        _ => 8,
+                    },
+                    false,
+                ));
             }
             b"hvcC" => {
                 ensure!(
@@ -213,22 +311,18 @@ fn validate_depth(mut meta: &[u8]) -> Result<()> {
                     "HEVC 配置非法"
                 );
                 ensure!(data[17] & 7 == data[18] & 7, "HEVC 亮度与色度位深不一致");
-                coded = Some(8 + (data[17] & 7));
+                coded = Some((8 + (data[17] & 7), true));
             }
             _ => {}
         }
     }
     ensure!(selected.next().is_none(), "HEIF 主图的属性序号越界或重复");
-    let depth = coded.context("无法确定 HEIF 主图的 AV1 或 HEVC 位深")?;
-    ensure!(
-        matches!(depth, 10 | 12),
-        "HDR HEIF 需要 10 或 12 位编码，实际为 {depth} 位"
-    );
+    let (depth, hevc) = coded.context("无法确定 HEIF 主图的 AV1 或 HEVC 位深")?;
     ensure!(
         pixi.is_none_or(|bits| bits == depth),
         "HEIF pixi 与编码位深不一致"
     );
-    Ok(())
+    Ok(PrimaryEncoding { depth, hevc, nclx })
 }
 
 #[cfg(test)]
@@ -239,27 +333,22 @@ mod tests {
     fn hdr_heif_only_trusts_the_primary_images_own_depth() -> Result<()> {
         for name in ["pq10.avif", "pq10.heic"] {
             let meta = read_meta(&Path::new("tests/fixtures").join(name))?;
-            validate_depth(&meta)?;
+            assert_eq!(primary_encoding(&meta)?.depth, 10);
             let mut wrong_depth = meta.clone();
             let pixi = meta.windows(4).position(|bytes| bytes == b"pixi").unwrap();
             wrong_depth[pixi + 9..pixi + 12].fill(8);
-            assert!(validate_depth(&wrong_depth).is_err());
+            assert!(primary_encoding(&wrong_depth).is_err());
 
             let mut wrong_id = meta.clone();
             let ipma = meta.windows(4).position(|bytes| bytes == b"ipma").unwrap();
             wrong_id[ipma + 13] = 2;
-            assert!(validate_depth(&wrong_id).is_err());
+            assert!(primary_encoding(&wrong_id).is_err());
             for end in 0..meta.len() {
-                assert!(validate_depth(&meta[..end]).is_err());
+                assert!(primary_encoding(&meta[..end]).is_err());
             }
         }
         let low = read_meta(Path::new("tests/fixtures/pq8.heic"))?;
-        assert!(
-            validate_depth(&low)
-                .unwrap_err()
-                .to_string()
-                .contains("8 位")
-        );
+        assert_eq!(primary_encoding(&low)?.depth, 8);
         Ok(())
     }
 }

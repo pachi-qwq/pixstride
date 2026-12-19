@@ -1689,3 +1689,89 @@ fn hdr_heif_rejects_truncation_and_eight_bit_pq() -> Result<()> {
     }
     Ok(())
 }
+
+fn pq16_to_reference_nits(code: u16) -> f64 {
+    let pq = f64::from(code) / 65535.;
+    let power = pq.powf(1. / 78.84375);
+    10000.
+        * ((power - 0.8359375).max(0.) / (18.8515625 - 18.6875 * power)).powf(1. / 0.1593017578125)
+}
+
+#[test]
+fn hdr_heif_p3_pq_preserves_highlights_and_primary_colors() -> Result<()> {
+    let _com = ComMta::initialize()?;
+    for file in [
+        "tests/fixtures/heif-p3-pq.avif",
+        "tests/fixtures/heif-p3-pq.heic",
+    ] {
+        let path = Path::new(file);
+        let image = match decode(path) {
+            Ok(image) => image,
+            Err(error) if unavailable_codec(&error) => {
+                println!("{file} 系统组件不可用");
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        assert_eq!(image.format, super::PixelFormat::Rgba16Pq2020);
+        assert_eq!((image.width, image.height, image.stride), (512, 64, 4096));
+        assert_eq!(image.byte_cost(), 262144);
+        let pixel = |x: usize, y: usize| {
+            let i = y * 4096 + x * 8;
+            let codes = [0, 2, 4, 6].map(|offset| {
+                u16::from_le_bytes([image.pixels[i + offset], image.pixels[i + offset + 1]])
+            });
+            assert_eq!(codes[3], 65535);
+            [codes[0], codes[1], codes[2]].map(pq16_to_reference_nits)
+        };
+        // 编码源的三原色和白色均为 PQ 767/1023。参考值来自 P3-D65
+        // 原色经 XYZ 变换到 BT.2020，裁掉 BT.2020 里约 -1 nit 的红色蓝分量。
+        let reference = [
+            [739.64, 44.88, 0.],
+            [194.86, 924.05, 17.27],
+            [46.68, 12.24, 965.09],
+            [981.18; 3],
+        ];
+        for (i, expected) in reference.into_iter().enumerate() {
+            let actual = pixel(i * 128 + 64, 48);
+            println!("{file} 色块 {i} 的 BT.2020 亮度 {actual:.2?} nit");
+            for (measured, expected) in actual.into_iter().zip(expected) {
+                assert!((measured - expected).abs() <= 4. + 0.025 * expected);
+            }
+        }
+        let budget = super::ImageBudget {
+            max_decoded_bytes: 512 * 64 * 4,
+            ..Default::default()
+        };
+        let error = super::decode_wic_reserved(
+            path,
+            &super::SourceIdentity::read(path)?,
+            budget,
+            |_, _| {},
+            || true,
+            &mut |_| panic!("P3 PQ 超出 RGBA16 预算时不应分配像素"),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<super::BudgetRejection>(),
+            Some(super::BudgetRejection::DecodedBytes { bytes: 262144, .. })
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn heif_hlg_keeps_the_existing_sdr_output() -> Result<()> {
+    let _com = ComMta::initialize()?;
+    let file = Path::new("tests/fixtures/heif-hlg.heic");
+    let image = match decode(file) {
+        Ok(image) => image,
+        Err(error) if unavailable_codec(&error) => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    assert_eq!(image.format, super::PixelFormat::Bgra8Premultiplied);
+    assert_eq!((image.width, image.height, image.stride), (512, 64, 2048));
+    let red = |x: usize| image.pixels[8 * 2048 + x * 4 + 2];
+    assert!(red(256) > red(0) && red(511) > red(256));
+    Ok(())
+}
