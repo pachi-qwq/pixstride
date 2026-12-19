@@ -1805,7 +1805,7 @@ fn build_reporting(
     ensure!(valid(), "大图任务已取消");
     progress.report(Stage::Checking);
     let stamp = Stamp::read(source)?;
-    let size = stream::inspect(source)?;
+    let (size, staging_bytes) = stream::inspect_for_cache(source)?;
     let mut plan = Plan::new(size, budget.tile_edge)?;
     fs::create_dir_all(root)?;
     let root = fs::canonicalize(root)?;
@@ -1865,6 +1865,7 @@ fn build_reporting(
     let needed = plan
         .bytes
         .checked_add(index_bytes)
+        .and_then(|bytes| bytes.checked_add(staging_bytes))
         .context("缓存大小溢出")?;
     if needed > budget.disk_bytes {
         // 这条报错必须一次把「要多少、上限多少、落在哪个盘、盘还剩多少、该去哪儿改」说全。
@@ -1932,18 +1933,37 @@ fn build_reporting(
             }),
         None => None,
     };
-    let report = stream::scan(source, StreamBudget::default(), &valid, |y, row, _| {
-        push_row(&plan, &mut writer, 0, y, row, &valid)?;
-        // 挂在 push_row 旁：row 已是 convert 后的预乘 BGRA，逐行最近邻采样不引入额外行缓冲。
-        if let Some(collector) = overview.as_mut() {
-            collector.on_row(y, row);
-        }
-        progress.report(Stage::Scanning {
-            rows: y + 1,
-            total: size.height,
-        });
-        Ok(())
-    })?;
+    let staging_path = temporary.join("adam7.tmp");
+    let staging = (staging_bytes != 0).then_some(stream::Adam7Staging {
+        path: &staging_path,
+        bytes: staging_bytes,
+    });
+    let report = stream::scan_with_staging(
+        source,
+        StreamBudget::default(),
+        staging,
+        &valid,
+        |row, _| {
+            match row {
+                stream::ScanRow::Complete(y, row) => {
+                    push_row(&plan, &mut writer, 0, y, row, &valid)?;
+                    if let Some(collector) = overview.as_mut() {
+                        collector.on_row(y, row);
+                    }
+                    progress.report(Stage::Scanning {
+                        rows: y + 1,
+                        total: size.height,
+                    });
+                }
+                stream::ScanRow::Adam7Preview(y, row) => {
+                    if let Some(collector) = overview.as_mut() {
+                        collector.on_adam7_row(y, row);
+                    }
+                }
+            }
+            Ok(())
+        },
+    )?;
     let at = Instant::now();
     let total = plan.tiles.len();
     progress.report(Stage::Checksumming { tiles: 0, total });

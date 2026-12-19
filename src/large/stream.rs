@@ -1,14 +1,17 @@
-//! 逐行读取超大静态图片（非隔行 PNG、JPEG、TIFF 首页），输出借用的 BGRA8 预乘像素；
+//! 逐行读取超大静态图片（PNG、JPEG、TIFF 首页），输出借用的 BGRA8 预乘像素；
 //! 调用方不得将它当作完整图片缓冲区。
 //!
-//! PNG 走 `png` crate 的行解码 + 行批流水线；BigTIFF 按条带或瓦片读取，JPEG 和经典 TIFF 走 WIC 的条带（band）`CopyPixels`。
-//! 两条行来源共用同一个输出契约：按行号升序、每行 `width * 4` 字节的预乘 BGRA，恰好交付
+//! PNG 由 `png` crate 按行解码，非隔行走行批流水线，Adam7 借助磁盘暂存重组完整行。
+//! BigTIFF 按条带或瓦片读取，JPEG 和经典 TIFF 由 WIC 分批读取。
+//! 各种行来源共用同一个输出契约：按行号升序、每行 `width * 4` 字节的预乘 BGRA，恰好交付
 //! `height` 行。容器一律由魔术字节判定，不看扩展名。
 //!
 //! EXIF 方向属于几何而不属于像素：`StreamSize` 携带源图原生方向（JPEG 读 APP1 标签 274，
 //! TIFF 读目录标签 274，PNG 取 1），而行来源永远按解码序交付。把方向烘焙进像素需要同时持有整幅帧
 //! （镜像/180° 要倒带序，5..8 还要换轴），那正是这条路径要避免的事；方向由视图层的
 //! `destination` 与 `swap_uv` 复合，静态路径才走 `apply_orientation_bgra` 那一步。
+
+mod adam7;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::{
@@ -123,8 +126,8 @@ impl Default for StreamBudget {
 ///
 /// 两条行来源对三个耗时字段的口径不同，按容器读，不要跨容器相加比较：
 ///
-/// * PNG（`scan_png`）：`decode_rows` 是工作线程 `read_row`（inflate + 反滤波）累计，
-///   `convert_rows` 是调用线程 RGBA→预乘 BGRA 累计，`visitor` 是回调累计。
+/// * PNG：`decode_rows` 是 `read_row` 与收尾累计，`convert_rows` 是样本转预乘 BGRA 累计，
+///   `visitor` 是回调累计。Adam7 暂存文件的读写和偶数行重组只计入总耗时。
 /// * JPEG/TIFF（`scan_wic_bands`）：WIC 把解码和逐像素格式转换合成在同一个 `CopyPixels` 调用里，
 ///   无法按行拆开，所以 `decode_rows` 是条带 `CopyPixels` 累计，`convert_rows` 只含一次性的
 ///   格式转换器初始化（本路径没有"每行另做一次转换"的阶段），`visitor` 仍是回调累计。
@@ -133,7 +136,7 @@ pub(crate) struct StreamReport {
     pub(crate) container: Container,
     pub(crate) size: StreamSize,
     pub(crate) rows: u32,
-    /// 本次扫描自己持有的行缓冲字节数：PNG 是行批池 + 一份预乘缓冲，WIC 路径只有一份条带缓冲。
+    /// 扫描自己持有的行缓冲字节数。Adam7 使用三行缓冲，WIC 使用一份条带缓冲。
     pub(crate) owned_row_bytes: usize,
     pub(crate) elapsed: Duration,
     pub(crate) decode_rows: Duration,
@@ -247,7 +250,7 @@ fn container_of(magic: &[u8]) -> Result<Container> {
 }
 
 /// 校验 PNG 固定 33 字节头；不解码 IDAT。`file` 的当前位置不保证，函数自己定位。
-fn inspect_png(file: &mut File) -> Result<StreamSize> {
+fn inspect_png(file: &mut File) -> Result<(StreamSize, bool)> {
     let mut h = [0u8; 33];
     read_exact_at(file, 0, &mut h)?;
     ensure!(
@@ -260,13 +263,23 @@ fn inspect_png(file: &mut File) -> Result<StreamSize> {
         crc32fast::hash(&h[12..29]) == u32::from_be_bytes(h[29..33].try_into()?),
         "PNG IHDR CRC 错误"
     );
+    let depth = h[24];
+    let valid_depth = match h[25] {
+        0 => matches!(depth, 1 | 2 | 4 | 8 | 16),
+        3 => matches!(depth, 1 | 2 | 4 | 8),
+        2 | 4 | 6 => matches!(depth, 8 | 16),
+        _ => false,
+    };
     ensure!(
-        h[24] <= 8 && h[28] == 0,
-        "超大 PNG 路径暂不支持 16-bit 或 Adam7 隔行"
+        valid_depth && h[26] == 0 && h[27] == 0 && h[28] <= 1,
+        "PNG IHDR 编码参数非法"
     );
-    Ok(StreamSize::new(
-        u32::from_be_bytes(h[16..20].try_into()?),
-        u32::from_be_bytes(h[20..24].try_into()?),
+    Ok((
+        StreamSize::new(
+            u32::from_be_bytes(h[16..20].try_into()?),
+            u32::from_be_bytes(h[20..24].try_into()?),
+        ),
+        h[28] == 1,
     ))
 }
 
@@ -385,22 +398,33 @@ fn inspect_tiff(file: &mut File) -> Result<StreamSize> {
 }
 
 /// 容器 + 几何一次读齐；`inspect` 与 `scan` 共用，避免为同一文件重复开两次头。
-fn inspect_container(path: &Path) -> Result<(Container, StreamSize)> {
+fn inspect_container(path: &Path) -> Result<(Container, StreamSize, bool)> {
     let mut file = open_source(path)?;
     let length = file.metadata()?.len();
     let container = detect(&mut file)?;
-    let size = match container {
+    let (size, interlaced) = match container {
         Container::Png => inspect_png(&mut file)?,
-        Container::Jpeg => inspect_jpeg(path, &mut file, length)?,
-        Container::Tiff | Container::BigTiff => inspect_tiff(&mut file)?,
+        Container::Jpeg => (inspect_jpeg(path, &mut file, length)?, false),
+        Container::Tiff | Container::BigTiff => (inspect_tiff(&mut file)?, false),
     };
     layout(size, StreamBudget::default(), container.label())?;
-    Ok((container, size))
+    Ok((container, size, interlaced))
 }
 
 /// 只读容器头部拿几何，不解码像素。调用前仍须检查云文件驻留属性。
 pub(crate) fn inspect(path: &Path) -> Result<StreamSize> {
     Ok(inspect_container(path)?.1)
+}
+
+/// 缓存准入同时预留 Adam7 前六遍需要的临时磁盘空间。
+pub(crate) fn inspect_for_cache(path: &Path) -> Result<(StreamSize, u64)> {
+    let (_, size, interlaced) = inspect_container(path)?;
+    let staging = if interlaced {
+        adam7::staging_bytes(size)
+    } else {
+        0
+    };
+    Ok((size, staging))
 }
 
 /// 为可选元数据设较保守的压缩前上限，避免忽略文本/ICC 仍无法约束其他附加块。
@@ -655,26 +679,54 @@ const DECODE_BATCH_POOL: usize = 3;
 /// 时 17.0-18.9ms，等满 87 行则要 48-56ms。
 const FIRST_BATCH_ROWS: u32 = 4;
 
-/// 依次借出一行 PBGRA8；容器由魔术字节决定，PNG 走行批流水线，BigTIFF 按条带或瓦片读取，JPEG 和经典 TIFF 走 WIC 条带。
-///
-/// 两条行来源对外契约完全一致：`visit(y, row, size)` 按 `y` 升序恰好调用 `height` 次，每次给出
-/// 一行 `width * 4` 字节、预乘 BGRA8、只在回调期间有效的切片。取消一律 cooperative：
-/// 只能在两次交付之间退出，不能打断正在阻塞的 `read_row` / `CopyPixels`。
+/// 完整行用于瓦片构建。Adam7 第一遍的行每隔八列取一个像素，只用于提前发布粗览。
+pub(crate) enum ScanRow<'a> {
+    Complete(u32, &'a [u8]),
+    Adam7Preview(u32, &'a [u8]),
+}
+
+/// Adam7 暂存文件由缓存构建目录持有，空间在解码前已计入缓存磁盘预算。
+pub(crate) struct Adam7Staging<'a> {
+    pub(crate) path: &'a Path,
+    pub(crate) bytes: u64,
+}
+
+/// 按 y 升序借出完整的预乘 BGRA8 行。Adam7 粗览行可先到达，不参与完成行数。
+pub(crate) fn scan_with_staging(
+    path: &Path,
+    budget: StreamBudget,
+    staging: Option<Adam7Staging<'_>>,
+    valid: impl Fn() -> bool,
+    mut visit: impl FnMut(ScanRow<'_>, StreamSize) -> Result<()>,
+) -> Result<StreamReport> {
+    let (container, size, _) = inspect_container(path)?;
+    match container {
+        Container::Png => scan_png(path, size, budget, staging, valid, visit),
+        Container::BigTiff => {
+            crate::image::tiff::scan_big(path, size, budget, valid, |y, row, size| {
+                visit(ScanRow::Complete(y, row), size)
+            })
+        }
+        container => scan_wic_bands(path, container, size, budget, valid, |y, row, size| {
+            visit(ScanRow::Complete(y, row), size)
+        }),
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn scan(
     path: &Path,
     budget: StreamBudget,
     valid: impl Fn() -> bool,
-    visit: impl FnMut(u32, &[u8], StreamSize) -> Result<()>,
+    mut visit: impl FnMut(u32, &[u8], StreamSize) -> Result<()>,
 ) -> Result<StreamReport> {
-    let (container, size) = inspect_container(path)?;
-    match container {
-        Container::Png => scan_png(path, budget, valid, visit),
-        Container::BigTiff => crate::image::tiff::scan_big(path, size, budget, valid, visit),
-        container => scan_wic_bands(path, container, size, budget, valid, visit),
-    }
+    scan_with_staging(path, budget, None, valid, |row, size| match row {
+        ScanRow::Complete(y, row) => visit(y, row, size),
+        ScanRow::Adam7Preview(..) => Ok(()),
+    })
 }
 
-/// PNG 行来源：inflate + 反滤波搬到工作线程，预乘和写盘留在调用线程，两边用有界行批队列对接。
+/// 非隔行 PNG 将解码放在工作线程，Adam7 在调用线程解码和重组。
 ///
 /// inflate + 反滤波在 `png` 的 `read_row` 里是同一段串行工作，预乘和写盘又必须留在持有
 /// `RowWriter` 的调用线程上，所以这里把前者搬到工作线程、两边用有界行批队列对接。
@@ -686,13 +738,14 @@ pub(crate) fn scan(
 /// 66.7 MiB → 113.9 MiB。
 fn scan_png(
     path: &Path,
+    size: StreamSize,
     budget: StreamBudget,
+    staging: Option<Adam7Staging<'_>>,
     valid: impl Fn() -> bool,
-    mut visit: impl FnMut(u32, &[u8], StreamSize) -> Result<()>,
+    mut visit: impl FnMut(ScanRow<'_>, StreamSize) -> Result<()>,
 ) -> Result<StreamReport> {
     let started = Instant::now();
     ensure!(valid(), "PNG 扫描已取消");
-    let size = inspect(path)?;
     let rgba_len = row_layout(size, budget)?;
     // 与 open_source 同一共享位（含 DELETE）：这个句柄会随 BufReader 活到整场扫描结束。
     let mut file = OpenOptions::new()
@@ -713,11 +766,11 @@ fn scan_png(
     decoder.set_limits(png::Limits {
         bytes: budget.decoder_bytes,
     });
-    decoder.set_transformations(png::Transformations::EXPAND);
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
     let reader = decoder.read_info()?;
     ensure!(
-        !reader.info().interlaced && reader.info().animation_control.is_none(),
-        "不支持隔行/动画 PNG"
+        reader.info().animation_control.is_none(),
+        "超大图片路径暂不支持 APNG"
     );
     ensure!(
         reader.info().width == size.width && reader.info().height == size.height,
@@ -729,6 +782,15 @@ fn scan_png(
         .output_line_size(size.width)
         .context("PNG 输出行长度溢出")?;
     ensure!(raw_len <= budget.row_bytes, "PNG 输出行超过预算");
+    let shape = RowShape {
+        raw_len,
+        color,
+        size,
+    };
+    if reader.info().interlaced {
+        let staging = staging.context("Adam7 PNG 缺少缓存暂存空间")?;
+        return adam7::scan(reader, shape, staging, valid, visit, started);
+    }
     // 批行数上界：16 MiB 目标、128 行上限，再叠加"池内总行数不超过半帧"的行数收缩（高度 ≥ 6 时
     // 才收缩得到）。因此 `owned_row_bytes` 的绝对上界恒为 3 × 16 MiB + 一行预乘缓冲 ≤ 52 MiB；
     // 行数 ≤ 3 的极矮图会让池子达到甚至超过整幅位图，但绝对量只有十几 MiB（行宽上限 4 MiB）。
@@ -749,16 +811,18 @@ fn scan_png(
     }
     let stop = Arc::new(AtomicBool::new(false));
     let worker_stop = Arc::clone(&stop);
-    let shape = RowShape {
-        raw_len,
-        color,
-        size,
-    };
     let (consumed, worker) = thread::scope(|scope| {
         let decoder_thread = scope
             .spawn(move || decode_rows_worker(reader, shape, batch_rows, free_rx, tx, worker_stop));
         // consume_rows 拿走两个通道端点，返回即丢弃；解码线程因此只可能被唤醒，不会被 join 卡住。
-        let out = consume_rows(rx, free_tx, &mut bgra, shape, &valid, &mut visit);
+        let out = consume_rows(
+            rx,
+            free_tx,
+            &mut bgra,
+            shape,
+            &valid,
+            &mut |y, row, size| visit(ScanRow::Complete(y, row), size),
+        );
         stop.store(true, Ordering::Relaxed);
         (out, decoder_thread.join())
     });
@@ -2276,7 +2340,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn expands_rgb_gray_palette_and_rejects_unsupported_headers() -> Result<()> {
+    fn expands_rgb_gray_palette_and_rejects_invalid_headers() -> Result<()> {
         let root = root("colors");
         for (name, color, raw, expected) in [
             (
@@ -2328,7 +2392,7 @@ pub(crate) mod tests {
         let path = root.join("header.png");
         generate(&path, 8, 8)?;
         let original = std::fs::read(&path)?;
-        for (byte, value) in [(24, 16), (28, 1)] {
+        for (byte, value) in [(24, 12), (28, 2)] {
             let mut b = original.clone();
             b[byte] = value;
             let crc = crc32fast::hash(&b[12..29]);
