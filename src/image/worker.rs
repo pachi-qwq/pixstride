@@ -1595,11 +1595,14 @@ mod tests {
                 (index != 0).then_some(0)
             );
             if index == 0 {
-                assert!(page.target(None, page.step(None, -1)).is_none());
-                let next = page.target(None, page.step(None, 1)).unwrap();
-                let last = page.target(Some(next), page.step(Some(next), 10)).unwrap();
+                assert_eq!(page.step(None, -1), None);
+                let next = page.target(None, page.step(None, 1).unwrap()).unwrap();
+                let last = page
+                    .target(Some(next), page.step(Some(next), 10).unwrap())
+                    .unwrap();
                 assert_eq!((next.index, last.index, last.previous), (1, 2, page));
-                assert_eq!(page.step(Some(last), -10), 1);
+                assert_eq!(page.step(Some(last), -10), Some(1));
+                assert_eq!(page.step(Some(last), 1), None);
             }
             loader.request_decode(super::ResolvedSelection {
                 generation,

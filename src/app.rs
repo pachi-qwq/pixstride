@@ -3571,14 +3571,16 @@ fn delete_current_image_with(
 }
 
 fn navigate(context: &mut WindowContext, loader: &ImageLoader, delta: isize) {
-    if let Some(page) = context.navigation.tiff {
-        navigate_to(
-            context,
-            loader,
-            page.step(context.navigation.tiff_target, delta),
-        );
-        return;
-    }
+    let delta = if let Some(page) = context.navigation.tiff {
+        if let Some(index) = page.step(context.navigation.tiff_target, delta) {
+            navigate_to(context, loader, index);
+            return;
+        }
+        // 翻页键在目录中默认跳十张，从 TIFF 首尾离开时只进相邻文件。
+        delta.signum()
+    } else {
+        delta
+    };
     if let Some(index) = spreads::target(context, delta) {
         navigate_to(context, loader, index);
         return;

@@ -474,9 +474,12 @@ impl Page {
         })
     }
 
-    /// 方向键和翻页键每次移动一页，连按从尚未完成的请求继续计算。
-    pub(crate) fn step(self, pending: Option<Turn>, delta: isize) -> usize {
-        (pending.map_or(self.index, |p| p.index) as usize).saturating_add_signed(delta.signum())
+    /// 连按从待显示页继续计算。越过首尾时返回 None，由目录导航选择相邻文件。
+    pub(crate) fn step(self, pending: Option<Turn>, delta: isize) -> Option<usize> {
+        let index = pending.map_or(self.index, |p| p.index) as usize;
+        index
+            .checked_add_signed(delta.signum())
+            .filter(|&next| next < self.total as usize)
     }
 
     pub(crate) fn position(self) -> (usize, usize) {
