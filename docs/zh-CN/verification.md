@@ -1,6 +1,6 @@
 [English](../en/verification.md) | [简体中文](verification.md)
 
-<!-- doc-id: verification; revision: 3; status: active -->
+<!-- doc-id: verification; revision: 4; status: active -->
 
 # 验证
 
@@ -13,16 +13,16 @@ Pixstride 用分层验证策略。单元测试在进程内跑。GPU 探针需要
 cargo test --locked
 ```
 
-默认套件写作时报告 492 passed、0 failed、67 ignored。被忽略的用例是标了 `#[ignore]`
+默认套件写作时报告 578 passed、0 failed、71 ignored。被忽略的用例是标了 `#[ignore]`
 的 GPU 探针，需要 `cargo test --release` 和真实 GPU。
 
 ## PR 门禁
 
-门禁脚本 `scripts/verify_pr.ps1` 按顺序跑 23 步。每步必须在输出中看到
+门禁脚本 `scripts/verify_pr.ps1` 按顺序跑 25 步。每步必须在输出中看到
 `running 1 test`。`cargo test` 在名字过滤器匹配零用例时仍退出 0，所以门禁脚本强制
 真正执行。这是对本仓库踩过的假绿形状的防护。
 
-23 步：
+25 步：
 
 | 步骤 | 类型 |
 |---|---|
@@ -49,6 +49,23 @@ cargo test --locked
 | `probe-streaming-memory` | GPU 探针 |
 | `probe-wic-band-memory` | GPU 探针 |
 | `probe-jump-resize` | GPU 探针 |
+| `probe-avif-heic-wic-codec` | 解码组件探针 |
+| `probe-device-lost-rebuild` | GPU 探针 |
+
+`probe-device-lost-rebuild` 是唯一自带环境变量的步骤：它设
+`PIXSTRIDE_TEST_DEVICE_LOST_AT_FRAME=1`。没有这条缝就没有可观察的掉卡通路，探针在缺该变量时
+拒绝运行，而不是静默通过。
+
+`probe-avif-heic-wic-codec` 必须在两种机器上都成立。装了 HEIF 商店包的开发机走「解得开」分支，
+探针在那里要求解码器身份（CLSID 与非空友好名）以及可见首帧几何 `64x48`——夹具的编码面是
+64x64，可见区由 ISOBMFF 的 `clap` 裁出。GitHub 的 `windows-latest` 没有该商店包，走「缺组件」
+分支，此时失败码必须落在探针认账的三种之内（`WINCODEC_ERR_COMPONENTNOTFOUND`、
+`REGDB_E_CLASSNOTREG`、`WINCODEC_ERR_COMPONENTINITIALIZEFAILURE`）；出现第四种码算回归，
+不能当成「这台机器没装组件」。反过来说，认账的也只是 WIC 交出哪个码：本机把一段垃圾字节命名成
+`bogus.avif` 丢给同一个 `CreateDecoderFromFilename`，回的同样是 `0x88982F50`——容器认不出来时
+WIC 给的就是这个码，所以不能用它断言安装状态。这张码表另有默认用例
+`image::formats_tests::avif_heic_failure_codes_map_to_recorded_shapes` 守着，CI 每轮都会跑到，
+所以即使在永不解码的 runner 上，这一步也不会烂成空转。
 
 ## 探针模式
 
@@ -117,8 +134,8 @@ python -B -m unittest discover -s scripts/tests
   `DXGI_ERROR_DEVICE_REMOVED` 之后，重建出的渲染线程交回的那一帧与"同内容新建的渲染器"**逐字节相等**。
   没有任何测试能在这里替代"驱动真的没了"：测试缝改的是 `Present` 的返回码，而本机的调试层
   `D3D11RemoveDevice` 用不了（`d3d11SDKLayers.dll` 不存在）。
-- Input-to-Photon 延迟（已经量到的那部分——冷启动与暖态选择路径的对照、以及 29.8 分钟混跑——
-  记在[性能](performance.md)）。
+- Input-to-Photon 延迟。量到的是应用侧墙钟：冷启动与暖态选择路径的对照、滚轮缩放、拖拽平移、
+  复位键，以及 29.8 分钟混跑——都记在[性能](performance.md)。`Present` 之后显示器那一侧没有任何观测。
 - PresentMon 实抓与 WPA 分析。
 - 除 168 DPI 之外的显示器与缩放档位。
 - 动图 WebP 与 APNG 播放的人工目检。

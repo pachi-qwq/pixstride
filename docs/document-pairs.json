@@ -80,11 +80,11 @@
       "id": "building",
       "en": "docs/en/building.md",
       "zh-CN": "docs/zh-CN/building.md",
-      "revision": 1,
+      "revision": 2,
       "shared_literals": [
-        "492",
-        "23",
-        "17",
+        "578",
+        "25",
+        "19",
         "running 1 test",
         "cargo test --locked",
         "PIXSTRIDE_TEST_ROOT"
@@ -94,7 +94,7 @@
       "id": "formats",
       "en": "docs/en/formats.md",
       "zh-CN": "docs/zh-CN/formats.md",
-      "revision": 4,
+      "revision": 5,
       "shared_literals": [
         "GUID_WICPixelFormat32bppPBGRA",
         "image-webp",
@@ -160,10 +160,12 @@
       "id": "verification",
       "en": "docs/en/verification.md",
       "zh-CN": "docs/zh-CN/verification.md",
-      "revision": 3,
+      "revision": 4,
       "shared_literals": [
-        "492",
-        "23",
+        "578",
+        "25",
+        "probe-avif-heic-wic-codec",
+        "probe-device-lost-rebuild",
         "running 1 test",
         "owned_row_bytes",
         "PeakWorkingSet64"

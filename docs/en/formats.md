@@ -1,6 +1,6 @@
 [English](formats.md) | [简体中文](../zh-CN/formats.md)
 
-<!-- doc-id: formats; revision: 4; status: active -->
+<!-- doc-id: formats; revision: 5; status: active -->
 
 # Supported formats
 
@@ -91,8 +91,9 @@ register per user), so neither a registry scan nor a `System32` file-name listin
 "is AVIF supported here" - `avifil32.dll` is the legacy Audio Video Interleave decoder and has
 nothing to do with AVIF.
 
-Re-running the measurement (it is not one of the 23 gate steps; no 24th step was added on
-2026-12-19 without the owner's say-so):
+Re-running the measurement (as of 2026-12-19 this is gate step 24 of 25, `probe-avif-heic-wic-codec`;
+it pins both shapes - with the codec installed it must report the decoder identity and the visible
+`64x48` geometry, and without it the failure code must be one of the three recorded shapes):
 
 ```sh
 cargo test --locked -- --ignored --exact image::formats_tests::release_avif_heic_wic_codec_probe --nocapture

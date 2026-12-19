@@ -1,6 +1,6 @@
 [English](building.md) | [简体中文](../zh-CN/building.md)
 
-<!-- doc-id: building; revision: 1; status: active -->
+<!-- doc-id: building; revision: 2; status: active -->
 
 # Building and testing
 
@@ -26,15 +26,15 @@ cargo test --locked
 ```
 
 The default suite runs unit tests and in-process integration tests. At the time of writing it
-reports 492 passed, 0 failed, 67 ignored. The ignored tests are GPU probes that need a real
+reports 578 passed, 0 failed, 71 ignored. The ignored tests are GPU probes that need a real
 D3D11 device and a `--release` build.
 
 ## Run the PR verification gate
 
-The gate script `scripts/verify_pr.ps1` runs 23 steps: static checks, unit tests, documentation
-checks, release build, and 17 named GPU probes. Each probe step requires at least one test to
-execute. `cargo test` exits 0 even when a name filter matches zero tests, so the gate script
-checks the `running 1 test` line itself.
+The gate script `scripts/verify_pr.ps1` runs 25 steps: static checks, unit tests, documentation
+checks, release build, and 19 named probes (18 GPU probes plus one WIC codec probe). Each probe
+step requires at least one test to execute. `cargo test` exits 0 even when a name filter matches
+zero tests, so the gate script checks the `running 1 test` line itself.
 
 ```powershell
 pwsh -File scripts/verify_pr.ps1
@@ -43,7 +43,7 @@ pwsh -File scripts/verify_pr.ps1
 The probe steps need a test fixture directory outside the repository. Set `PIXSTRIDE_TEST_ROOT`
 or let the script create one under `..\..\logs\pixstride-verify` relative to the repo.
 
-The 17 named probes are:
+The 19 named probes are:
 
 | Step name | What it proves |
 |---|---|
@@ -64,6 +64,8 @@ The 17 named probes are:
 | `probe-streaming-memory` | Row-streaming memory uses `owned_row_bytes`, not process working set |
 | `probe-wic-band-memory` | WIC band path stays below half the full frame size |
 | `probe-jump-resize` | Jump dialog controls stay inside the client area across four resize steps |
+| `probe-avif-heic-wic-codec` | Which WIC component decodes AVIF/HEIC and whether it reports the visible geometry; with no codec installed only the three recorded failure codes are accepted |
+| `probe-device-lost-rebuild` | After one injected device loss the rebuilt frame is byte-identical to a freshly created renderer on the same content |
 
 ## Documentation checks
 

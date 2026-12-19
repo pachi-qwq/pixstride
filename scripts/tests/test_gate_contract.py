@@ -49,6 +49,8 @@ STEPS = [
     "probe-streaming-memory",
     "probe-wic-band-memory",
     "probe-jump-resize",
+    "probe-avif-heic-wic-codec",
+    "probe-device-lost-rebuild",
 ]
 
 STEP_RE = re.compile(r"Invoke-GateStep\s+'([^']+)'")
@@ -92,6 +94,20 @@ EVIDENCE = {
     ],
     # 只钉与 DPI/系统字体无关的两件事实：四档都量到全部 10 个控件，且列表高度逐档递增。
     "probe-jump-resize": ["控件数=10", "列表=", "计数行 y="],
+    # AVIF/HEIC 这条在 CI 上走「缺组件」分支，所以只钉与组件是否在场无关的读数：
+    # 两份夹具各出现一次 SAMPLE 行、汇总行声明它确实处理了 2 个样本。
+    "probe-avif-heic-wic-codec": [
+        "'SAMPLE formats-avif-64x48\\.avif open='",
+        "'SAMPLE formats-heic-64x48\\.heic open='",
+        "'WIC-CODEC-PROBE samples=2 decoded=(\\d+) missing_codec=(\\d+)'",
+    ],
+    # 设备丢失这条钉的是「像素级等价」而不是「重建没报错」：能出帧不代表新设备装对了东西。
+    # seam_fired=1 证明缝只打中一次，present=0x887A0005 证明打中的码正是分类表认账的那个。
+    "probe-device-lost-rebuild": [
+        "'pixels_compared=1024 equal_against_fresh_renderer=true'",
+        "'seam_fired=1 present=0x887A0005'",
+        "'Device lost recovery: rebuilt device and swap chain on the same HWND after 1 attempt'",
+    ],
 }
 
 
