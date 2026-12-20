@@ -1,6 +1,6 @@
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-<!-- doc-id: readme; revision: 37; status: active -->
+<!-- doc-id: readme; revision: 38; status: active -->
 
 # Pixstride
 
@@ -80,7 +80,7 @@ unmeasured. See the [performance report](docs/en/performance.md).
 
 ## Status
 
-This source tree is version 1.0.0. The first public release was v0.2.0.
+This source tree is version 1.0.1. The first public release was v0.2.0.
 Pixstride is licensed under `MIT OR Apache-2.0`.
 
 Pixstride requires Rust Stable 1.88 or later (edition 2024) to build. The native Win32 interface

@@ -1,5 +1,7 @@
-//! Pixstride Stage A 的 Windows 原生程序入口。
+//! Windows 查看器入口。直接从资源管理器打开图片时，GUI 子系统可避免弹出控制台窗口。
 
+// 测试程序保留控制台，供 libtest 和门禁探针输出结果。
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 #![cfg_attr(not(windows), allow(dead_code))]
 
 mod app;

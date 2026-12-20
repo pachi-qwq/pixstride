@@ -1,6 +1,6 @@
 [English](building.md) | [简体中文](../zh-CN/building.md)
 
-<!-- doc-id: building; revision: 8; status: active -->
+<!-- doc-id: building; revision: 9; status: active -->
 
 # Building and testing
 
@@ -28,6 +28,10 @@ With the default target directory and no explicit target triple, the executable 
 from `assets/icons/`, and a Windows version resource (`RT_VERSION`). The PR gate reads
 `FileVersion` and `ProductVersion` from the executable and checks both against the package
 version in `Cargo.toml`.
+
+The PR gate and ZIP checks require the Windows GUI subsystem (`Subsystem = 2`) so opening an
+image from File Explorer does not start a console. Redirect the viewer's stdout and stderr to
+files to capture diagnostics. Test executables keep the console so probes can use `--nocapture`.
 
 The first icon group (101) is the application icon. Groups 102 through
 109 are the generic image, JPEG, PNG, GIF, WebP, BMP, TIFF, and APNG icons, respectively.

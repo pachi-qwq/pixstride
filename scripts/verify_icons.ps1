@@ -150,6 +150,17 @@ public static class PixstrideIconResources
 '@
 
 $binary = (Resolve-Path -LiteralPath $Executable).Path
+$reader = [System.Reflection.PortableExecutable.PEReader]::new([IO.File]::OpenRead($binary))
+try {
+    $subsystem = $reader.PEHeaders.PEHeader.Subsystem
+    if ($subsystem -ne [System.Reflection.PortableExecutable.Subsystem]::WindowsGui) {
+        throw "Expected WindowsGui (2), found $subsystem ($([int]$subsystem))."
+    }
+    Write-Output "PE Subsystem: $subsystem ($([int]$subsystem))"
+} finally {
+    $reader.Dispose()
+}
+
 $icons = Join-Path $repo 'assets/icons'
 [PixstrideIconResources]::Verify($binary, $icons, @(
     'pixstride.ico', 'image.ico', 'jpeg.ico', 'png.ico', 'gif.ico',
