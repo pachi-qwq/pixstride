@@ -1,11 +1,12 @@
 [English](CHANGELOG.md) | [简体中文](CHANGELOG.zh-CN.md)
 
-<!-- doc-id: changelog; revision: 10; status: active -->
+<!-- doc-id: changelog; revision: 11; status: active -->
 
 # 变更日志
 
-## 1.0.0
+## 1.0.0 - 2026-12-20
 
+- 在 Windows 中查看 `pixstride.exe` 的文件属性，可以看到文件版本和产品版本。
 - Pixstride 现在可以播放扩展名为 `.png` 或 `.apng` 的受支持 APNG 动画。0.4.1 仅播放
   `.apng` 文件，遇到 `.png` 文件只显示默认图像。此前只能显示首页的多页 TIFF 和 BigTIFF
   文件，现在也可以逐页浏览。

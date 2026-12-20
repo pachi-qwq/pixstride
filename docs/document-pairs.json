@@ -31,7 +31,7 @@
       "id": "changelog",
       "en": "CHANGELOG.md",
       "zh-CN": "CHANGELOG.zh-CN.md",
-      "revision": 10,
+      "revision": 11,
       "shared_literals": [
         "0.1.0",
         "0.2.0",

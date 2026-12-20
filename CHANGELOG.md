@@ -1,11 +1,12 @@
 [English](CHANGELOG.md) | [简体中文](CHANGELOG.zh-CN.md)
 
-<!-- doc-id: changelog; revision: 10; status: active -->
+<!-- doc-id: changelog; revision: 11; status: active -->
 
 # Changelog
 
-## 1.0.0
+## 1.0.0 - 2026-12-20
 
+- Windows file properties now show the file and product versions for `pixstride.exe`.
 - Pixstride now plays supported APNG animations with either the `.png` or `.apng` extension.
   Version 0.4.1 played `.apng` files but showed only the default image for `.png` files.
   You can now browse pages in TIFF and BigTIFF files that previously opened on the first page only.
