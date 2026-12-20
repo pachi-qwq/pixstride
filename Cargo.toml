@@ -1,6 +1,6 @@
 [package]
 name = "pixstride"
-version = "0.4.1"
+version = "1.0.0"
 edition = "2024"
 # jxl-bitstream 1.1.0 使用 let 链，编译需要 Rust 1.88 或更高版本。
 rust-version = "1.88"

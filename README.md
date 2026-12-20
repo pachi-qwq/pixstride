@@ -1,6 +1,6 @@
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-<!-- doc-id: readme; revision: 34; status: active -->
+<!-- doc-id: readme; revision: 35; status: active -->
 
 # Pixstride
 
@@ -12,8 +12,6 @@ Rust Stable (edition 2024, minimum 1.88), Win32 through `windows-rs` 0.62, Direc
 DXGI Flip Model swap chain. No Electron, no web view, no cross-platform layer.
 
 ## What it does
-
-This list describes the source tree. The new format support is not in the v0.4.1 download.
 
 - Native Win32 UI with D3D11 hardware rendering.
 - JPEG, PNG, BMP browsing through background WIC decoding, directory navigation, CPU and GPU
@@ -50,7 +48,7 @@ This list describes the source tree. The new format support is not in the v0.4.1
 
 ## Status
 
-First public release: v0.2.0, a portable Windows x64 ZIP with a `SHA256SUMS.txt` checksum. Version 0.4.1.
+First public release: v0.2.0, a portable Windows x64 ZIP with a `SHA256SUMS.txt` checksum. Version 1.0.0.
 License: MIT OR Apache-2.0.
 
 ## Documentation

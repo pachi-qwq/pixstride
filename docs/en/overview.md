@@ -1,6 +1,6 @@
 [English](overview.md) | [简体中文](../zh-CN/overview.md)
 
-<!-- doc-id: overview; revision: 13; status: active -->
+<!-- doc-id: overview; revision: 14; status: active -->
 
 # Overview
 
@@ -17,8 +17,6 @@ Direct3D 11, and a DXGI Flip Model swap chain. There is no Electron, no web view
 abstraction layer.
 
 ## What the current build can do
-
-This list describes the source tree. The new format support is not in the v0.4.1 download.
 
 - A native Win32 UI with D3D11 hardware rendering.
 - JPEG, PNG, and BMP browsing through background WIC decoding, directory navigation, CPU and GPU
@@ -61,4 +59,4 @@ These gaps are known and unverified. They are not planned in this document set.
 ## Project status
 
 The first public release is v0.2.0, published as a portable Windows x64 ZIP with a `SHA256SUMS.txt` checksum
-file built by CI from the tag. The license is MIT OR Apache-2.0. The version is 0.4.1.
+file built by CI from the tag. The license is MIT OR Apache-2.0. The version is 1.0.0.

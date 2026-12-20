@@ -1,6 +1,6 @@
 [English](../en/overview.md) | [简体中文](overview.md)
 
-<!-- doc-id: overview; revision: 13; status: active -->
+<!-- doc-id: overview; revision: 14; status: active -->
 
 # 概述
 
@@ -14,8 +14,6 @@ Windows 10 1703 版，因此加载期 API 下限为 1703。Windows 10 实机仍�
 Direct3D 11、DXGI Flip Model 交换链。没有 Electron，没有 WebView，没有跨平台抽象层。
 
 ## 当前版本能做什么
-
-以下功能以本分支源码为准。v0.4.1 下载包不含新增格式。
 
 - Win32 原生 UI，D3D11 硬件渲染。
 - JPEG、PNG、BMP 浏览：后台 WIC 解码、目录导航、CPU 与 GPU 缓存、相邻文件预载。
@@ -55,4 +53,4 @@ Direct3D 11、DXGI Flip Model 交换链。没有 Electron，没有 WebView，没
 ## 项目状态
 
 首个公开发布是 v0.2.0，以 Windows x64 便携 ZIP 提供，附 `SHA256SUMS.txt` 校验文件，由 CI 从这个 tag 构建。
-许可证为 MIT OR Apache-2.0。版本 0.4.1。
+许可证为 MIT OR Apache-2.0。版本 1.0.0。
