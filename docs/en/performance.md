@@ -10,9 +10,6 @@ clock. A single reading with no round count does not belong here. Numbers from e
 context, and this page does not cite them across rounds. The same machine showed a round-to-round
 spread of ±25% on the hard-disk volume.
 
-None of these readings is a promise about your hardware. They describe one machine, one build, and
-the workloads named in each section.
-
 ## Conditions
 
 | Item | Value |
@@ -26,9 +23,9 @@ the workloads named in each section.
 
 ## Cold start, from process creation to the first Present
 
-A cold start lands around 209 ms on this machine, and device creation is almost all of it. The
-benchmark launches real processes, one new process per round, and writes the timeline through
-`PIXSTRIDE_COLD_START_PROBE`. The inline renderer inside tests is not used here.
+A cold start took a median of 208.5 ms on this machine, and `D3D11CreateDevice` accounts for
+91.3% of it. The benchmark launches real processes, one new process per round, and writes the
+timeline through `PIXSTRIDE_COLD_START_PROBE`. The inline renderer inside tests is not used here.
 
 | Case | n | p50 | min | max |
 |---|---|---|---|---|
@@ -82,10 +79,11 @@ state, and the boot-time scan, and they need a reboot, which is outside this rou
 
 ## Warm path, from input to Present (application side)
 
-A cached flip costs about 184 µs of application-side wall clock from the moment the input message
-is handled to the moment `Present` returns. Every number in this section is application-side wall
-clock, not input-to-photon. The moment the display scans out the frame needs PresentMon, ETW, or an
-external capture, which this machine cannot provide. See [Not measured](#not-measured).
+Across the 174 flips, the median time from handling the input message to the return of `Present`
+was 184 µs. On the 147 GPU cache hits it was 180 µs. The measurements stop before the display
+shows the frame. Timing that moment needs PresentMon, ETW, or an external capture, which this
+machine cannot provide. See [Not measured](#not-measured). Every number in this section is
+application-side wall clock.
 
 Sample: 30 synthetic 1920×1080 images alternating JPEG and PNG, direction keys delivered on a
 16 ms cadence, 3 round trips, 174 flips in total, all through the real window procedure and render
@@ -117,7 +115,7 @@ image.
 
 ## Viewport inputs: wheel zoom, drag pan, reset key
 
-Wheel, drag, and reset inputs answer between 100 µs and 186 µs per bucket median, on the same
+Per-bucket medians run from 100 µs for drag pan to 186 µs for the reset key, on the same
 application-side basis as the flip section. The probe
 `app::tests::release_input_to_present_profile` stays `#[ignore]` and runs explicitly for evidence,
 outside the gate. The build for this section is `main` at `96d2352` plus the probe itself. The
@@ -149,7 +147,7 @@ How to read it. Every point below can be falsified.
   `Present` was 0.
 - The `control_idle` bucket sends `WM_MOUSEMOVE` while no button is held, so it cannot change the
   view. Across the four runs its 200 quiet 120 ms windows produced 0 new `Present` calls. The
-  latencies above are therefore not a case of some frame arriving eventually.
+  latencies above therefore do not come from frames that would arrive anyway.
 - Round-to-round spread is 14–23% for the wheel and reset buckets, the same band as the cached
   direction-key flip (180 µs). Drag pan is clearly cheaper at a 100 µs median. Its four p50 values
   fall into two clusters, 76–78 and 123–125 µs, while p95 within a single round stays 20–40 µs
