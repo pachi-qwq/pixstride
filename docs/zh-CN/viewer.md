@@ -1,6 +1,6 @@
 [English](../en/viewer.md) | [简体中文](viewer.md)
 
-<!-- doc-id: viewer; revision: 6; status: active -->
+<!-- doc-id: viewer; revision: 7; status: active -->
 
 # 查看器界面
 
@@ -20,6 +20,15 @@ Windows 设置。请按扩展名逐项选择 Pixstride。登记本身不会更�
 JPEG、PNG、GIF、WebP、BMP、TIFF 和 APNG 各有专用图标。`.jpg` 和 `.jpeg` 共用一个图标，
 `.tif` 和 `.tiff` 也共用一个。旧关联 `Pixstride.Image` 仍可打开文件，重新登记后使用通用图片图标。
 ICO 和 CUR 的格式关联用 `%1` 让 Windows 显示文件自身的图标。
+
+Pixstride 在「打开方式」和「默认应用」中为同一扩展名登记相同的候选。
+若 Windows 仍显示旧的通用图标，请在「默认应用」里为该扩展名重新选择 Pixstride。
+重新登记时，只有当格式专用候选替代通用候选，程序才会移除 `OpenWithProgids` 下
+旧版写入的零字节 `REG_NONE` 值。旧别名仍供已有默认关联使用。Pixstride 从不写入 `UserChoice`。
+
+通用别名和格式专用项都设置 `AllowSilentDefaultTakeOver`。Windows 自动确定公共文件类型的
+默认程序时会忽略这些项，用户仍能在「打开方式」中选择。详见
+[Microsoft 的 ProgID 文档](https://learn.microsoft.com/en-us/windows/win32/shell/fa-progids)。
 
 ## 窗口尺寸
 

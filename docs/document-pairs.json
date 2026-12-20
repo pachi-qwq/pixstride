@@ -142,8 +142,11 @@
       "id": "viewer",
       "en": "docs/en/viewer.md",
       "zh-CN": "docs/zh-CN/viewer.md",
-      "revision": 6,
+      "revision": 7,
       "shared_literals": [
+        "AllowSilentDefaultTakeOver",
+        "OpenWithProgids",
+        "UserChoice",
         "Pixstride.Image",
         "%1",
         "175%",

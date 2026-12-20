@@ -1,6 +1,6 @@
 [English](viewer.md) | [简体中文](../zh-CN/viewer.md)
 
-<!-- doc-id: viewer; revision: 6; status: active -->
+<!-- doc-id: viewer; revision: 7; status: active -->
 
 # Viewer UI
 
@@ -22,6 +22,16 @@ JPEG, PNG, GIF, WebP, BMP, TIFF and APNG have separate icons. The pairs `.jpg` a
 and `.tif` and `.tiff`, each share an icon. The older `Pixstride.Image` association still opens
 files and uses the generic image icon after registration. The ICO and CUR association uses
 `%1` so Windows can show each file’s own icon.
+
+Pixstride registers the same handler for each extension in **Open with** and **Default apps**.
+If Windows still uses the old generic icon, choose Pixstride again for that extension in
+**Default apps**. Re-registering removes only Pixstride’s old empty `REG_NONE` candidate from
+`OpenWithProgids` when a format-specific handler replaces it. The old handler stays available
+for existing defaults. Pixstride never writes `UserChoice`.
+
+The generic and format-specific handlers all set `AllowSilentDefaultTakeOver`. Windows ignores
+them when automatically choosing a handler for a public file type. You can still choose Pixstride
+in **Open with**. See [Microsoft’s ProgID documentation](https://learn.microsoft.com/en-us/windows/win32/shell/fa-progids).
 
 ## Window sizes
 
