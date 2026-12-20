@@ -1,6 +1,6 @@
 [English](../en/viewer.md) | [简体中文](viewer.md)
 
-<!-- doc-id: viewer; revision: 5; status: active -->
+<!-- doc-id: viewer; revision: 6; status: active -->
 
 # 查看器界面
 
@@ -10,8 +10,16 @@
 
 ## Windows 图标
 
-主窗口使用 Pixstride 程序图标。Windows 可以为关联到 Pixstride 的文件显示格式图标。
-每种扩展名的默认应用由 Windows 管理。
+主窗口和对话框使用 Pixstride 程序图标。系统缩放为 175%（168 DPI）时，小图标和大图标
+分别使用 28 和 56 像素的图像。
+
+升级或移动 `pixstride.exe` 后，打开 Pixstride 的「设置 → 默认应用」，再次点击
+「前往 Windows 设置设为默认…」。这会为当前用户重新登记程序路径和图标，然后打开
+Windows 设置。请按扩展名逐项选择 Pixstride。登记本身不会更改默认应用。
+
+JPEG、PNG、GIF、WebP、BMP、TIFF 和 APNG 各有专用图标。`.jpg` 和 `.jpeg` 共用一个图标，
+`.tif` 和 `.tiff` 也共用一个。旧关联 `Pixstride.Image` 仍可打开文件，重新登记后使用通用图片图标。
+ICO 和 CUR 的格式关联用 `%1` 让 Windows 显示文件自身的图标。
 
 ## 窗口尺寸
 

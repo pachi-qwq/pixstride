@@ -1,6 +1,6 @@
 [English](viewer.md) | [简体中文](../zh-CN/viewer.md)
 
-<!-- doc-id: viewer; revision: 5; status: active -->
+<!-- doc-id: viewer; revision: 6; status: active -->
 
 # Viewer UI
 
@@ -10,8 +10,18 @@ window with a menu bar. All controls are themed through `EnableThemeDialogTextur
 
 ## Windows icons
 
-The main window uses the Pixstride application icon. Windows can show a format icon for files it
-associates with Pixstride. Windows manages the default app for each extension.
+The main window and dialogs use the Pixstride application icon. At 175% scaling (168 DPI),
+the small and large icons use the 28 and 56 pixel frames.
+
+After upgrading or moving `pixstride.exe`, open **Settings → Default apps** in Pixstride and
+click **Open Windows Default apps…** again. This registers the current executable and icons
+for your account, then opens Windows Settings. Choose Pixstride for each extension you want
+to change. Registration alone leaves your defaults unchanged.
+
+JPEG, PNG, GIF, WebP, BMP, TIFF and APNG have separate icons. The pairs `.jpg` and `.jpeg`,
+and `.tif` and `.tiff`, each share an icon. The older `Pixstride.Image` association still opens
+files and uses the generic image icon after registration. The ICO and CUR association uses
+`%1` so Windows can show each file’s own icon.
 
 ## Window sizes
 

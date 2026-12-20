@@ -85,7 +85,8 @@ public static class PixstrideIconResources
         Require(ico.Length >= 6 && BitConverter.ToUInt16(ico, 0) == 0 &&
             BitConverter.ToUInt16(ico, 2) == 1, $"Invalid ICO header in {source}.");
         int count = BitConverter.ToUInt16(ico, 4);
-        Require(count > 0 && ico.Length >= 6 + count * 16 &&
+        var sizes = new HashSet<int> { 16, 20, 24, 28, 32, 40, 48, 56, 64, 128, 256 };
+        Require(count == sizes.Count && ico.Length >= 6 + count * 16 &&
             group.Length == 6 + count * 14 && ico.Take(6).SequenceEqual(group.Take(6)),
             $"Invalid icon directory for group {id}.");
 
@@ -99,8 +100,17 @@ public static class PixstrideIconResources
                 $"Invalid ICO frame {i} in group {id}.");
             Require(ico.AsSpan(icoEntry, 12).SequenceEqual(group.AsSpan(groupEntry, 12)),
                 $"Icon group {id}, frame {i}: directory entry differs from {source}.");
+            int side = ico[icoEntry] == 0 ? 256 : ico[icoEntry];
+            Require(ico[icoEntry] == ico[icoEntry + 1] && sizes.Remove(side),
+                $"Icon group {id}: unexpected or duplicate size at frame {i}.");
             int resourceId = BitConverter.ToUInt16(group, groupEntry + 12);
             byte[] frame = ReadResource(module, Icon, resourceId);
+            // The generator writes PNG frames. Check the actual dimensions as well as the directory.
+            Require(frame.Length >= 33 && BitConverter.ToString(frame, 0, 16) ==
+                "89-50-4E-47-0D-0A-1A-0A-00-00-00-0D-49-48-44-52" &&
+                System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(frame.AsSpan(16)) == side &&
+                System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(frame.AsSpan(20)) == side,
+                $"Icon group {id}: expected a {side}x{side} PNG at frame {i}.");
             Require(ico.AsSpan((int)offset, (int)size).SequenceEqual(frame),
                 $"Icon group {id}, frame {i}: resource bytes differ from {source}.");
         }
@@ -125,6 +135,7 @@ public static class PixstrideIconResources
             }, IntPtr.Zero);
             Require(found && ids.Count > 0 && ids[0] == 101,
                 "The first icon group must be the Pixstride application icon (101).");
+            Require(ids.Count == filenames.Length, $"Unexpected icon group count: {ids.Count}.");
             for (int i = 0; i < filenames.Length; i++)
                 VerifyGroup(module, 101 + i, Path.Combine(iconDirectory, filenames[i]));
         }

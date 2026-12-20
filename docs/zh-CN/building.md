@@ -1,6 +1,6 @@
 [English](../en/building.md) | [简体中文](building.md)
 
-<!-- doc-id: building; revision: 5; status: active -->
+<!-- doc-id: building; revision: 6; status: active -->
 
 # 构建与测试
 
@@ -9,7 +9,9 @@
 - Windows 10 或 11，x64。
 - Rust Stable 1.88 或更高。用 `rustup toolchain install stable` 安装。
 - `x86_64-pc-windows-msvc` 目标。
-- Python 3.11 或更高（仅文档检查需要）。
+- Windows 10 或 11 SDK，包含着色器编译器 `fxc.exe` 和资源编译器 `rc.exe`。
+  MSVC 构建先在 `fxc.exe` 同目录查找 `rc.exe`，再查找 SDK 目录。
+- 验证门禁需要 PowerShell 7，文档检查需要 Python 3.11 或更高版本。
 
 ## 构建
 
@@ -19,6 +21,10 @@ cargo build --release --locked
 
 产物默认在 `target/release/pixstride.exe`。构建时会嵌入 `assets/icons/` 下的 Windows 图标。
 首组 101 是程序图标，102 至 109 依次是通用图片、JPEG、PNG、GIF、WebP、BMP、TIFF 和 APNG 图标。
+
+每个 ICO 含 11 档正方形图像，边长为 16、20、24、28、32、40、48、56、64、128 和 256 像素。
+构建直接使用仓库里的 ICO。只有修改图稿后才需要用支持 RSVG 的 ImageMagick 7 和
+`python -B scripts/generate_icons.py` 重新生成图标。
 
 PR 门禁和 Windows 打包流程会比对嵌入的图标组、各帧和源 ICO 文件。便携 ZIP 的图标包含在
 `pixstride.exe` 中。
