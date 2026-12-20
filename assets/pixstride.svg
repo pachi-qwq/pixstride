@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>Pixstride</title>
+  <path fill="#00C5A0"
+        d="M43 52 Q49 16 85 16 H187 Q252 16 242 80 L233 134 Q225 182 175 182
+           H121 L155 148 H123 L83 222 Q73 240 55 240 H32 Q10 240 14 218 Z"/>
+  <path fill="#073C56" d="M14 218 L43 52 Q49 16 85 16 H187 Q252 16 242 80
+                         L234 128 L172 78 Q166 73 160 78 L76 141 Z"/>
+  <path fill="#EEFFFA" d="M76 141 L89 66 Q91 56 101 56 H181 Q208 56 203 82
+                         L200 100.58 L172 78 Q166 73 160 78 Z"/>
+  <circle fill="#FF9229" cx="116" cy="84" r="16"/>
+  <path fill="none" stroke="#92E1D5" stroke-width="4" stroke-linejoin="round"
+        d="M43 52 Q49 16 85 16 H187 Q252 16 242 80 L233 134 Q225 182 175 182
+           H121 L155 148 H123 L83 222 Q73 240 55 240 H32 Q10 240 14 218 Z"/>
+</svg>
