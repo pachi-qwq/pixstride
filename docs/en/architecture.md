@@ -1,57 +1,86 @@
 [English](architecture.md) | [简体中文](../zh-CN/architecture.md)
 
-<!-- doc-id: architecture; revision: 1; status: active -->
+<!-- doc-id: architecture; revision: 2; status: active -->
 
 # Architecture
 
-Pixstride runs three threads. The UI thread owns the Win32 message loop. The Render Thread owns
-all D3D11 resources and the swap chain. A Loader thread decodes images through WIC. Large images
-add a Tile Worker that reads from the disk tile pyramid.
+Pixstride keeps the Win32 message loop on the UI thread and D3D11 submission on the Render Thread.
+File I/O and CPU decoding run on workers. The split lets the UI dispatch input while a decoder
+or a driver call is blocked.
 
 ## Thread ownership
 
-The UI thread creates windows, dispatches input, and posts intents to the Render Thread through
-a shared state struct (`src/app.rs:215`). The Render Thread reads those intents under a single
-lock and drives `Present`. The Loader thread receives file paths and returns decoded pixels.
-No thread other than the Render Thread touches a D3D11 resource.
+- The UI thread owns the window and publishes the requested view and pending work through `Shared`
+  in `src/app.rs`. It waits for the Render Thread to exit before destroying the window.
+- The Render Thread takes pending work under the shared-state lock. It owns the D3D11 device,
+  immediate context, textures, and DXGI swap chain. It uploads pixels and calls `Present`.
+- `ImageLoader` starts a decode worker and a separate file-identity worker. The decode worker
+  returns CPU pixels and uses WIC or a format-specific decoder. The file-identity worker resolves
+  selections without waiting for a decode to finish. See `src/image/worker.rs`.
+
+Animation can start a worker for frame decoding. The first large-image request creates a Tile
+Worker for builds and disk reads. Non-interlaced PNG streaming can run row decoding on a separate
+thread. The workers hand CPU pixels back to the renderer and hold no GPU resources.
+See [Large images](large-images.md) and [Animation](animation.md).
+
+On systems that offer device removal notifications, the renderer registers an event on the
+D3D11 device. That event wakes an idle renderer. A failed `Present` can also trigger recovery
+and remains the fallback when event registration is unavailable. The renderer unregisters the
+old device event and closes the removal and frame latency handles before releasing the old swap
+chain during a rebuild. It recreates resources on the same window. Recovery allows three rebuild
+attempts spaced at least 250 ms apart. After a rebuild, the first `S_OK` from `Present` restores
+the budget only if the device reports that it is healthy. See `src/renderer/d3d11.rs`,
+`src/renderer/device_lost.rs`, and [Verification](verification.md).
 
 ## Shared state and generation tagging
 
-The UI and Render Thread share a `Shared` struct. Images carry a generation counter. When the
-user opens a new file, the generation increments. The Render Thread rejects work that arrives
-with a stale generation. Three counters in `src/diagnostics.rs` track GPU probe claim attempts,
-rejections, and rejections that carried work. On the development machine the probe recorded
-310 claim attempts with zero rejections, so the stale-work path is judged unobserved in
-practice (`src/diagnostics.rs`, counters `GpuProbeClaimAttempt`, `GpuProbeClaimRejected`,
-`GpuProbeClaimRejectedWithWork`).
+A `RenderSnapshot` describes the latest requested view. UI changes advance the snapshot sequence.
+Navigation advances the selection generation. The renderer and workers use the selection generation
+to reject obsolete results before those results can replace the current image. `SourceIdentity`
+is the cache key for the path, length, modification time, and content tag. A file edited in place
+with the same metadata can still match that key. See `src/app.rs` and `src/image.rs`.
+
+`src/diagnostics.rs` counts GPU probe claims with `GpuProbeClaimAttempt`, `GpuProbeClaimRejected`,
+and `GpuProbeClaimRejectedWithWork`. A development-machine probe recorded 310 attempts and no
+rejections. Those runs observed no stale claims and cannot establish that the race never occurs.
 
 ## Resource budgets
 
-The default budgets are engineering starting values, not format or WIC limits.
+These values are application defaults. Format and decoder limits also apply.
 
-| Budget | Default | Source |
-|---|---|---|
-| CPU image cache | 512 MiB | `src/image.rs:97` |
-| GPU image cache | 512 MiB | `src/image.rs:98` |
-| Spread GPU budget (primary, companion, preload textures) | 256 MiB | `src/view_transform.rs:11` |
-| Tile edge | 1024 px (also 512, 2048) | `src/large/cache.rs:55` |
-| Disk tile pyramid format | `PXSTILE1` magic | `src/large/cache.rs:19` |
+| Budget or layout | Value | Source |
+| --- | --- | --- |
+| CPU pixel pool | 512 MiB | `src/image.rs` and `src/image/memory.rs` |
+| GPU image cache | 512 MiB | `src/image.rs` |
+| Ordinary decode, per image | 16,384 pixels per side and 256 MiB decoded | `src/image.rs` |
+| Spread GPU budget for primary, companion, and preload textures | 256 MiB | `src/view_transform.rs` |
+| Tile edge | 1024 pixels by default. The cache accepts 512 and 2048. | `src/large/cache.rs` |
+| Tile index | `PXSTILE1` magic bytes, version 3 | `src/large/cache.rs` |
 
-Large images have a separate budget. The tile pyramid lives on disk. The Render Thread uploads
-tiles into a `Texture2DArray` atlas with one `DrawInstanced` per frame
-(`src/renderer/tiles.rs:1-7`).
+The CPU pool charges pixel allocations while their owners still hold them. Cache eviction removes
+a cache reference and frees the allocation once its last owner releases it. Large-image construction
+uses separate builder and disk budgets. The Render Thread uploads viewport tiles to a
+`Texture2DArray` atlas and draws the tile content in one `DrawInstanced` call per frame.
+See `src/renderer/tiles.rs`.
 
 ## Pixel contract
 
-All decoded pixels go through `GUID_WICPixelFormat32bppPBGRA` (32-bit premultiplied BGRA).
-Each content type has a distinct tag: `Static`, `GifPosterV1`, `GifAnimationV1`,
-`WebPAnimationV1`, `ApngAnimationV1` (`src/image.rs:109-122`). A frame from one pipeline
-cannot enter the cache under another pipeline's tag.
+The ordinary WIC path usually requests `GUID_WICPixelFormat32bppPBGRA`, which yields 8-bit
+premultiplied BGRA. Other decoders can produce the same layout without WIC. The ordinary path also
+has 16-bit RGBA formats with explicit sRGB, BT.2020 PQ, BT.2020 HLG, and Display P3 encodings.
+The large-image path builds its tiles from premultiplied BGRA8. See [Image formats](formats.md)
+for the conditions that select a high-precision output.
+
+Content tags describe what the pixels represent. `Static`, `RawPreview`, and `TiffPage` identify
+a still image, a raw preview, and a selected TIFF page, respectively. `GifPosterV1` identifies
+a GIF poster. `GifAnimationV1`, `WebPAnimationV1`, and `ApngAnimationV1` identify composited
+animation frames. The cache includes the tag in the key, so a poster and an animation frame
+cannot share an entry merely because they came from the same file.
 
 ## View geometry
 
-`ViewTransform` (`src/view_transform.rs`) unifies image bounds and client-area physical pixels.
-It computes a base fit zoom, applies user zoom on top, then adds pan in client-area pixels.
-Pixel centres sit at `(x + 0.5, y + 0.5)`. Zoom range is 0.01 to 64.0
-(`src/view_transform.rs:7-8`). Pan is clamped to 10^15 to prevent accumulation without
-limiting visible edges.
+`ViewTransform` maps image bounds to physical pixels in the window's client area. It computes
+a base scale from the view mode, then applies the user's zoom and pan in client-area pixels.
+Pixel centres sit at `(x + 0.5, y + 0.5)`. The user zoom multiplier ranges from 0.01 to 64.0.
+The pan bound of 10^15 limits numerical accumulation while allowing the view to move past the
+image edges. See `src/view_transform.rs`.

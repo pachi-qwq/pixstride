@@ -1,168 +1,173 @@
 [English](large-images.md) | [简体中文](../zh-CN/large-images.md)
 
-<!-- doc-id: large-images; revision: 5; status: active -->
+<!-- doc-id: large-images; revision: 6; status: active -->
 
 # Large images
 
-Images above the WIC single-frame limit use a separate path. The decoder reads rows in batches,
-writes them into a disk tile pyramid, and the Render Thread uploads visible tiles into a
-`Texture2DArray` atlas.
+Pixstride tries ordinary decoding first. The default limit is 16,384 pixels per side and 256 MiB
+of decoded pixels per image. If the loader returns a `BudgetRejection` for the current selection
+and the extension is `.png`, `.jpg`, `.jpeg`, `.tif`, or `.tiff`, the viewer requests a disk tile
+pyramid. The streaming decoder then checks the file header and, for TIFF, the selected page.
+Compressed file size alone cannot predict whether an image needs this path.
+`src/image/worker.rs` contains the routing rule. See [Image formats](formats.md) for ordinary decoding.
 
 ## Tile pyramid
 
-The disk cache uses the `PXSTILE1` format (`src/large/cache.rs:19`). The default tile edge is
-1024 pixels. The cache also accepts 512 and 2048 (`src/large/cache.rs:107`). Each tile is a
-region of the source image at a specific pyramid level.
+Each tile covers a region at one resolution. The full-resolution level keeps the source dimensions.
+Each successive level halves both dimensions, rounding up. The disk index has the magic bytes
+`PXSTILE1` and currently uses version 3. The default tile edge is 1024 pixels. The cache code also
+accepts 512 and 2048. A valid cache must match the source revision, geometry, orientation, and tile
+edge. A mismatch triggers a new build. See `src/large/cache.rs`.
 
-The Tile Worker (`src/large/worker.rs`) receives requests from the Render Thread, reads rows
-from the source file through the streaming decoder, and writes completed tiles to disk. The
-Render Thread reads tiles back from disk and uploads them to the GPU.
+The Render Thread requests builds and viewport tiles from the Tile Worker. The worker reads the
+source in row batches, builds the pyramid, and reads requested tiles back from disk. The Render
+Thread uploads the returned pixels to its `Texture2DArray` atlas. A selection change cancels old
+work at the worker's cancellation checks and prevents stale results from taking over the view.
+See `src/large/worker.rs` and `src/renderer/tiles.rs`.
 
 ## Row-band streaming
 
-The streaming decoder (`src/large/stream.rs`) reads rows in batches, and memory is judged on the
-bytes the product reports for itself (`owned_row_bytes`, `src/large/stream.rs:138`) instead of the
-process working set.
+The Tile Builder works with premultiplied BGRA8 rows. It avoids allocating a full decoded bitmap
+for the pyramid. The streaming path has separate limits for row storage and decoder allocations under
+its control. WIC may allocate memory inside its codec. See `src/large/stream.rs`.
 
-Two gate steps read that field:
+| Input | Streaming support |
+| --- | --- |
+| Still PNG | The Rust decoder accepts 16-bit input and reduces it to 8-bit output for tiles. Adam7 uses temporary disk storage to assemble complete rows. APNG is rejected by the streaming path. |
+| JPEG | WIC decodes 8-bit grayscale and three-component JPEG with SOF0, SOF1, or SOF2. Four-component JPEG requires baseline SOF0, all four components in the first scan, and one Adobe APP14 marker with transform 0 (CMYK) or 2 (YCCK). |
+| Classic TIFF | WIC decodes the selected page. Preflight accepts 8-bit or 16-bit samples with one, three, or four components. CMYK requires standard 8-bit interleaved strips with no compression or LZW. The layout check excludes extra samples, separate planes, and tiled CMYK. |
+| BigTIFF | The Rust decoder reads uncompressed or Deflate strips and tiles with 8-bit or 16-bit unsigned grayscale, interleaved RGB, or interleaved RGBA samples with declared alpha. The decoder accepts normal bit order and either no predictor or horizontal differencing. |
+
+JPEG preflight examines up to 128 KiB after SOI and looks for EOI in the last 4096 bytes.
+JPEG and classic TIFF use WIC's default color conversion for the tile path, including CMYK.
+The tile path does not apply embedded ICC profiles. JPEG and TIFF orientation stays with the image
+geometry through the cache and into the view. The decoder can therefore return rows in source order.
+
+The default `StreamBudget` sets a 4 MiB row limit and a 64 MiB decoder allowance. The WIC band
+fits within the row limit. Non-interlaced PNG accounts for its row-batch pool separately.
+The default 128 MiB builder budget accounts for the decoder allowance, row and tile buffers, the
+index and run tables, the preview, and a safety margin. The disk check includes pixel data, the
+index, and Adam7 staging if needed. Cache admission checks both the configured limit and free space
+before it starts a new build.
+
+The memory probes check `owned_row_bytes`, the scan's own row buffers. The metric excludes the
+builder's other allocations, WIC's internal allocations, and the rest of the process.
 
 - `probe-streaming-memory` requires `owned_row_bytes=4161536` and `owned_row_bytes=12615680` for
-  its two fixtures.
-- `probe-wic-band-memory` reports `524288` for its 1024-edge fixture and `1572864` for both EXIF
-  orientations of the 3072-edge fixture. The step requires each value to stay under
-  `StreamBudget::row_bytes`, to stay below half of one full frame when doubled (37,748,736 bytes
-  at edge 3072), to grow by a factor of 3 rather than 9 from edge 1024 to edge 3072, and to be
-  byte-identical across orientations. Twelve consecutive runs on a fresh target directory pass.
+  its two PNG fixtures.
+- `probe-wic-band-memory` reports 524288 bytes at edge 1024 and 1572864 at edge 3072. Both EXIF
+  orientations of the larger fixture report the same value. The probe checks the row budget and
+  requires twice the buffer size to stay below a full frame (37,748,736 bytes at edge 3072).
+  Tripling the edge triples the buffer size. A fresh target directory passed 12 consecutive runs.
 
-The WIC step used to assert on the child process peak working set. On a cold target directory its
-first run read 25,169,920 while later runs of the same code read about 13,800,000, so it measured
-the process rather than the band path. The peak is still printed, so a failed sample is visible,
-but it no longer decides the outcome.
+The old WIC check read the child process peak working set. The first run in a fresh target directory
+reported 25,169,920 bytes. Later runs of the same code reported about 13,800,000 bytes. The probe still
+logs working-set samples, but only the row-buffer checks determine the result.
+See [Verification](verification.md) for the gate steps.
 
 ## Progressive preview
 
-A large image shows a progressive preview while the tile pyramid builds. The overview buffer
-(`src/large/overview.rs`) writes into a fixed CPU buffer and snapshots into an `OverviewFrame`
-when it reaches a publish threshold. The Render Thread receives `Reply::PreviewGrow` messages
-(`src/renderer/tiles.rs:788`) and draws the growing preview band on top of the checker
-background.
+During a cold build, the worker fills a bounded CPU overview buffer and publishes `OverviewFrame`
+snapshots as more rows become available. The Render Thread responds to `Reply::PreviewGrow` by
+drawing the preview over the checkerboard. The progress card remains visible until the result
+is ready. A cache hit can open the completed pyramid without repeating the build.
+
+The viewer handles pan and wheel zoom during construction. On zoom, `zoom_at` calls
+`register_preview_source` to use the published overview's native dimensions and orientation.
+When the completed tiles take over, the viewer keeps the zoom and pan for that selection.
 
 ### Probe measurements (48000x32000 PNG, cold cache)
 
-These numbers come from the probe
-`renderer::d3d11::preview_evidence_tests::release_large_preview_progressive_evidence` on
-branch `feat/large-preview-evidence`.
+The following values describe one sample and a particular build. They do not set latency targets.
+The probe was `renderer::d3d11::preview_evidence_tests::release_large_preview_progressive_evidence`
+on `feat/large-preview-evidence`.
 
-- Overview first publish reached the surface at 17 ms, but that frame carried only 1 overview
-  row (1 screen pixel, invisible to the eye).
-- The first frame the user can recognise the image in arrived at 728, 731, and 743 ms across
-  three runs (probe clock).
-- Cache construction completed at 10.93, 11.26, and 11.04 s.
-- Measured from the real Viewer process surface: first frame at 729 and 766 ms, construction
-  complete at 12.3, 12.6, and 14.7 s. The difference comes from UI-side routing.
+| Event | Observed times |
+| --- | --- |
+| First overview drawn by the probe | 17 ms. The preview contained one overview row, about one screen pixel high. |
+| First recognisable preview on the probe clock | 728, 731, and 743 ms across three runs. |
+| Complete cache on the probe clock | 10.93, 11.26, and 11.04 s. |
+| Viewer process, measured on screen | First recognisable preview at 729 and 766 ms. Cache complete at 12.3, 12.6, and 14.7 s. These timings include UI routing. |
 
-During construction the screen shows the checker background, a progress card, and a preview
-band that grows from top to bottom. The band advances in 17 steps, each adding 32 overview
-rows (about 43 screen pixels), at 0.65 to 0.75 s intervals. All 17 published band edges match
-the position computed by `ViewTransform` (worst case 1.3 pixels).
-
-Input during construction is live, not queued behind the build. Panning tracks the pointer, and
-wheel zoom works from the moment the overview band is on screen: `zoom_at` registers the published
-overview frame as the pixel source (`register_preview_source` in `src/app.rs`) instead of waiting for
-the Ready branch, because that frame already carries the image's native size and orientation. The zoom
-reached during the build also survives tile takeover — Ready reuses the registered generation rather
-than resetting the view back to fit.
-
-The probe asserts both halves: `pan_follows=true`, and `zoom_during_build_applied=true` measured by
-comparing published band geometry before and after the gesture, with the zoom anchor taken from the
-observed band centre. An earlier draft anchored at the client-area centre and went red, because at the
-first readable publish the band is 44 px tall against the top edge and a 2× zoom about the centre moves
-it off screen.
+Over the checkerboard, the band grew from top to bottom in 17 steps. Each step added 32 overview
+rows, about 43 screen pixels, at intervals of 0.65 to 0.75 s. All 17 edges agreed with
+`ViewTransform` within 1.3 pixels. The probe required `pan_follows=true` and
+`zoom_during_build_applied=true`. It compared the band geometry before and after a gesture around
+the observed band centre. The earlier client-centre test failed because a 2× zoom around that point
+pushed the first recognisable band, 44 pixels high at the top edge, off screen.
 
 ## Disk cache location, limit and retention
 
-Three settings control the on-disk pyramid. They live in
-`%LOCALAPPDATA%\Pixstride\settings.ini` and are edited in Settings → Large-image cache.
+In **Settings**, open **Large-image cache**. Pixstride saves the settings in
+`%LOCALAPPDATA%\Pixstride\settings.ini`.
 
 | Key | Values | Default | Meaning |
 | --- | --- | --- | --- |
-| `large_cache_dir` | absolute path, or absent | absent | Cache root. Absent means `%LOCALAPPDATA%\Pixstride\tiles-v1`. The line is only written once you pick a folder, so the default keeps following your Windows account. |
-| `large_cache_gib` | 1 to 10 | 2 | Disk budget for the whole cache root. It gates new builds and further writes. A cache that is already on disk still opens. |
-| `cache_expiry` | `never`, `30d`, `90d`, `180d` | `90d` | How long a cache entry is kept, counted from the moment it was built. |
+| `large_cache_dir` | Absolute path or absent | Absent | Cache root. Pixstride writes this key when you choose a folder. With no key, the root follows the Windows account at `%LOCALAPPDATA%\Pixstride\tiles-v1`. |
+| `large_cache_gib` | 1 to 10 GiB | 2 GiB | Disk limit for new builds in the cache root. Valid entries remain readable above the limit. |
+| `cache_expiry` | `never`, `30d`, `90d`, `180d` | `90d` | Age limit for managed entries, based on the cache directory's last-write time. |
 
-Invalid values are treated as unset rather than clamped: a relative path, a path containing a
-character Windows forbids, a non-numeric or out-of-range limit, and an unrecognised expiry key all
-fall back to the default. `parse_large_cache_dir` in `src/settings.rs` holds the rules and the
-reason for each.
+Invalid settings fall back to defaults. The parser rejects relative paths, paths with forbidden
+characters, nonnumeric or out-of-range limits, and unrecognised expiry values.
+The worker resolves the effective root and limit for each build. `PIXSTRIDE_TILE_CACHE` overrides
+the directory setting. `PIXSTRIDE_TILE_CACHE_GIB` takes precedence over a one-build limit and
+the stored limit. The environment limit must be an integer from 1 to 10 GiB. See `src/settings.rs`
+and `resolve` in `src/large/worker.rs`.
 
-`PIXSTRIDE_TILE_CACHE` and `PIXSTRIDE_TILE_CACHE_GIB` still work and still win. Precedence is
-**environment, then settings, then default**, resolved per build task by `resolve` in
-`src/large/worker.rs`, so changing a setting takes effect on the next image without a restart.
-The environment variables keep their original validation (positive integer, 1 to 10) because the
-gate and benchmark scripts depend on injecting an isolated cache root and budget.
+The limit applies when Pixstride needs to write a cache. For example, an 8 GiB pyramid built with
+a one-time allowance can still open after a restart with the 2 GiB default. Lowering the limit
+leaves existing files on disk. **Clear cache** reclaims space from managed entries, and the next
+build can evict old entries to stay within the limit.
 
-When an image needs more than the current limit, the error names the four numbers you can act on —
-bytes needed, current limit, cache root, and free space on that volume — plus which volume would
-fit it and where to change the setting. An earlier wording reported only the budget and told the
-reader that caches above 2 GiB required maintainer approval, which is no longer true.
+When a build exceeds the limit, the failure card uses `OverBudget` to report the space needed,
+the current limit and root, and available space there when known. The card can also name a volume
+that fits and direct you to the setting. The first eligible rejection for a path and selection
+generation can open a dialog with the same figures.
 
-A smaller limit does not make an existing cache unreadable. The limit gates new work. Build as
-suggested raises it for one image and never writes `large_cache_gib`, so the next launch is back at
-2 GiB while that same image still reads its 8 GiB pyramid from disk. Lowering the limit frees
-nothing by itself. To reclaim space, use Clear cache on the same tab, or let the next build evict
-old entries until the numbers fit.
+- **Build as suggested** retries the current image with the required bytes rounded up to GiB.
+  The retry keeps the current cache root and leaves `large_cache_gib` as saved.
+- **Open settings** opens the **Large-image cache** tab.
+- **Not this time** and `Esc` leave the failure card in place.
 
-The first time an image is rejected this way, the viewer asks instead of only failing. The dialog
-states both GiB figures, names the disk it would suggest and how much is free there, and offers
-Build as suggested, Open settings and Not this time, plus a Do not ask again checkbox.
-Build as suggested raises the budget for **this image only**: it never writes `large_cache_gib` and
-never moves the cache folder, so the next oversized image asks again. Open settings jumps straight
-to the Large-image cache tab. Esc and Not this time change nothing and leave the failure card up.
-The card and the dialog render the same `OverBudget` facts, so their numbers cannot drift apart.
-
-Three cases do not ask: the checkbox has been cleared, another modal dialog already owns the UI
-thread, or this image at this generation was already asked about, because a rejected build can
-report twice and a second copy of the same question is noise. A skip caused by a modal is not
-recorded, so the next time you actually look at that image it still asks. A dialog that could not
-be created is not treated as an answer either: the card stays and the next attempt asks again.
-Turning the question back on lives in Settings to the Large-image cache tab, where the same option
-is a checkbox row; a switch that only turns one way would be a trap. With the question switched off,
-later oversized images are cached on their own at the recommended size, but only when the free space
-on that volume can be read and covers 1.25 times the need: an uncountable disk must not be written
-to blindly, and in that case the card with the numbers is shown instead.
+Use **Don't ask again** to turn off future prompts and the cache tab to turn them back on.
+With prompts off, Pixstride retries only when it can read free space on the current volume and that
+space covers 1.25 times the need, rounded down to whole bytes. Otherwise the card remains. With prompts
+on, an open modal delays the question without marking it as asked. Repeated replies for the same
+path and generation are handled once. If the dialog fails to open, the card remains and a later
+selection can prompt again.
 
 ### Choosing a volume
 
-`src/large/volume.rs` probes local volumes and ranks them. Probing opens `\\.\X:` and
-`\\.\PhysicalDriveN` with a desired access of 0, which queries device properties only and needs no
-elevation. Solid state is established from `IOCTL_STORAGE_QUERY_PROPERTY`: a `BusType` of
-`BusTypeNvme`, or `StorageDeviceSeekPenaltyProperty` reporting `IncursSeekPenalty == FALSE`.
-`STORAGE_DEVICE_DESCRIPTOR` has no rotation-rate field, so no such check exists. If any IOCTL
-fails the medium is recorded as unknown and is never guessed to be solid state.
+`src/large/volume.rs` opens `\\.\X:` and `\\.\PhysicalDriveN` with access set to 0 and queries
+local storage properties without requesting elevation. A `BusTypeNvme` result identifies solid-state
+storage. Otherwise the code classifies the medium by the `StorageDeviceSeekPenaltyProperty` result
+from `IOCTL_STORAGE_QUERY_PROPERTY`. `IncursSeekPenalty == FALSE` identifies solid-state storage.
+If the queries cannot establish the medium, the code records it as unknown.
+`STORAGE_DEVICE_DESCRIPTOR` has no rotation-rate field.
 
-Ranking is a pure function, so the rules are unit-testable without that hardware: solid state
-before unknown before rotational; the volume holding `%LOCALAPPDATA%` first when it is already
-solid state, so an existing habit is not disturbed; within a tier, descending free space; and a
-volume only qualifies when its free space reaches 1.25 times what is needed. That headroom matches
-the extra 1 GiB the build path reserves on the volume. Removable media, network shares, and drives
-on a detachable bus (USB, SD, MMC, 1394) are rejected with their own reason. `GetDriveTypeW`
-reports a USB solid-state drive as `DRIVE_FIXED` and its descriptor reports `RemovableMedia` as
-false, so only `BusType` identifies it as external.
+The ranker prefers solid-state volumes, then unknown media, then rotational disks. The solid-state
+volume that holds `%LOCALAPPDATA%` ranks first if eligible. Within a tier, the ranker sorts by free
+space in descending order. A volume must report at least 1.25 times the required space, rounded
+down to whole bytes, to qualify. Before writing, the builder requires free space to exceed the
+required bytes plus 1 GiB.
+Removable media and network shares are excluded. So are volumes on USB, SD, MMC, or 1394 buses.
+`GetDriveTypeW` can report a USB SSD as `DRIVE_FIXED` and the descriptor can report
+`RemovableMedia` as false. The ranker uses `BusType` to recognise the external connection.
 
 ### Expiry cleanup
 
-`purge_expired` runs once per process, on the large-image I/O thread before it waits for its first
-task, so it happens while that thread is idle and adds no thread. Ownership is decided by the same
-`managed_entries` rules the build path uses, and unknown members are always kept. An entry whose
-timestamp cannot be trusted — a last-write time later than now — is skipped rather than deleted.
-The timestamp is the cache directory's last-write time, the same one `clean_for_build` evicts by.
-NTFS last-access time is not used: updating it is off by default since Vista, so it can report a
-value that has not moved in years. A cleanup failure is logged and never blocks viewing an image.
+The Tile Worker takes the startup cleanup plan once per process, before waiting for its first job.
+`purge_expired` uses the same `managed_entries` ownership rules as `clean_for_build`. It leaves
+unknown entries and entries with future timestamps in place. Both policies use the cache
+directory's last-write time. NTFS last-access updates have been disabled by default since Vista,
+so the last-access value is unsuitable for this policy. The worker logs cleanup failures and
+continues to accept image requests.
 
 ## Known gaps
 
-- After a device loss the tile pyramid is rebuilt: the last build request is kept and re-issued on
-  the new device. Not exercised against a real adapter removal or driver reset.
-- First full cache construction is slow (10 to 15 s for a 48000x32000 PNG).
-- Viewport tail latency is not attributed.
-- Long-duration stability is untested.
+- After device loss, Pixstride recreates the GPU tile resources and reissues the current build or
+  read request. A valid disk pyramid remains available. Software-device tests cover recovery before
+  the first preview. Physical adapter removal and driver reset remain unverified.
+- The cold 48000x32000 PNG took about 10 to 15 s to build its full pyramid in the runs above. Those
+  runs do not establish a general build-time bound.
+- The source of viewport tail latency is unknown. Long-duration stability remains untested.

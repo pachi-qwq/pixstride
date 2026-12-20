@@ -64,7 +64,7 @@
       "id": "architecture",
       "en": "docs/en/architecture.md",
       "zh-CN": "docs/zh-CN/architecture.md",
-      "revision": 1,
+      "revision": 2,
       "shared_literals": [
         "512 MiB",
         "256 MiB",
@@ -126,7 +126,7 @@
       "id": "large-images",
       "en": "docs/en/large-images.md",
       "zh-CN": "docs/zh-CN/large-images.md",
-      "revision": 5,
+      "revision": 6,
       "shared_literals": [
         "PXSTILE1",
         "1024",
