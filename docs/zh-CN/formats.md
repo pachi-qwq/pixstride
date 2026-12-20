@@ -13,7 +13,7 @@ Pixstride 按扩展名列出图片，打开时再检查文件内容。即使 Win
 
 在 Windows 中注册后，Pixstride 会出现在“打开方式”和“默认应用”的候选列表里。
 文件关联只涵盖 11 个扩展名，即 `.jpg`、`.jpeg`、`.png`、`.bmp`、`.gif`、`.webp`、`.apng`、`.ico`、`.cur`、
-`.tif` 和 `.tiff`。默认应用由你在 Windows 中指定。
+`.tif` 和 `.tiff`。可选的资源管理器右键命令也使用同一份清单。默认应用由你在 Windows 中指定。
 
 大多数静态图由 Windows 图像处理组件（Windows Imaging Component，WIC）整帧解码。
 Pixstride 通常使用预乘 Alpha 的 BGRA 像素（`GUID_WICPixelFormat32bppPBGRA`）。
@@ -31,7 +31,7 @@ Pixstride 通常使用预乘 Alpha 的 BGRA 像素（`GUID_WICPixelFormat32bppPB
 | PNG | `.png` | WIC 读取普通静态图。大幅静态图由流式解码器逐行读取。 |
 | BMP | `.bmp` | 符合条件的 24 位无压缩文件由 Pixstride 直接读取，其他布局交给 WIC。 |
 | GIF | `.gif` | WIC 解码各帧像素，Pixstride 检查文件结构并合成画面。 |
-| WebP | `.webp` | 内置解码器读取静态图、动图首帧和播放帧。详见 [WebP](#webp)。 |
+| WebP | `.webp` | 内置解码器读取静态图、动图的海报帧和播放帧。详见 [WebP](#webp)。 |
 | APNG | `.png`、`.apng` | WIC 读取默认图像，Pixstride 从 PNG 数据块读取动画帧。 |
 | ICO | `.ico` | Pixstride 检查前 64 帧，选出其中面积最大的可读帧，交给 WIC 解码。 |
 | CUR | `.cur` | WIC 读取光标图像。 |
@@ -40,13 +40,14 @@ Pixstride 通常使用预乘 Alpha 的 BGRA 像素（`GUID_WICPixelFormat32bppPB
 | QOI | `.qoi` | `qoi` 支持 RGB 和 RGBA。 |
 | TGA | `.tga` | 内置解码器支持真彩色、灰度和索引色图像，也支持游程编码（RLE）。 |
 | SVG | `.svg` | `resvg` 按文档尺寸栅格化，支持部分静态元素。 |
-| 相机 RAW | [10 个扩展名](#相机-raw) | Pixstride 先查找内嵌 JPEG。完整显影需要 Windows 解码器支持相机型号。 |
+| 相机 RAW | [10 个扩展名](#相机-raw) | Pixstride 先查找内嵌 JPEG。完整显影需要 Microsoft Raw Image Extension 支持相应机型。 |
 | AVIF | `.avif` | 系统必须装有能打开该图像的 WIC 解码器。 |
 | HEIC 和 HEIF | `.heic`、`.heif` | WIC 必须能打开图像，即使用到 [12 位 HEIC 软件解码](#色彩与显示) 也一样。 |
 
 ### WebP
 
-读取静态图或动图首帧前，Pixstride 在 `src/image.rs` 中选择解码器。
+读取静态图或动图的海报帧前，Pixstride 在 `src/image.rs` 中选择解码器。
+海报帧是播放前显示的静态预览，可能与合成后的动画第 0 帧不同。
 
 - **内置解码器**仅在三个条件同时满足时使用。初次读取的内容标记为 `ImageContent::Static`，
   扩展名是 `.webp`，文件头前 12 字节中偏移 0 处为 `RIFF`、偏移 8 处为 `WEBP`。
@@ -59,7 +60,7 @@ Pixstride 通常使用预乘 Alpha 的 BGRA 像素（`GUID_WICPixelFormat32bppPB
 再把它们合成到画布上（`src/image/animation/webp.rs`）。只有测试构建会调用 `wic_webp_probe`，
 在系统解码器可用时核对容器类型和帧数。
 
-`all_ten_webp_fixtures_decode_without_touching_wic` 检查静态图和动图首帧是否由内置解码器读取。
+`all_ten_webp_fixtures_decode_without_touching_wic` 检查静态图和动图的海报帧是否由内置解码器读取。
 `mislabeled_webp_falls_back_to_content_sniffing` 检查扩展名为 `.webp` 的 PNG 能否打开。
 
 ### 动画限制
@@ -135,10 +136,10 @@ Pixstride 用 `rawzip` 0.5.3 和 `flate2` 1.1.10 打开 ZIP 和 CBZ 压缩包。
 ## 相机 RAW
 
 文件列表接受 `.dng`、`.cr2`、`.cr3`、`.nef`、`.nrw`、`.arw`、`.raf`、`.rw2`、`.orf` 和 `.pef`。
-具体机型能否显影取决于 Windows RAW 解码器。
+完整显影需要 Microsoft Raw Image Extension 提供的 Microsoft Raw Image Decoder，且该扩展须支持相应机型。
 
-找到内嵌 JPEG 时，Pixstride 先显示图片并标明这是预览图。Windows 完成 RAW 显影后，显影结果会替换预览图。
-显影失败时，预览图仍然可见。文件没有内嵌预览图时，必须有支持该机型的解码器才能查看。
+找到内嵌 JPEG 时，Pixstride 先显示图片并标明这是预览图。显影成功后，结果会替换预览图。
+显影失败时，预览图仍然可见。没有可读的内嵌预览时，只有显影成功后才能看到图片。
 
 ## 色彩与显示
 
@@ -160,7 +161,8 @@ BT.2100 PQ 或 BT.2100 HLG。对于使用受支持的矩阵型 Display P3 ICC �
 
 WIC 报告的原生帧格式为 HDR10 或半精度浮点 RGBA 时，Pixstride 会请求 HDR10 输出。
 如果 WIC 支持该输出，Pixstride 会检查主图是否采用 10 位或 12 位编码。如果有 `nclx` 色彩信息，
-其中的原色必须是 BT.2020，传递函数必须是 PQ。WIC 输出 10 位 RGB。标有 HLG 的 HEIF 按普通 SDR 图像处理。
+其中的原色必须是 BT.2020，传递函数必须是 PQ。WIC 输出 10 位 RGB。已测的 HLG 样本（`tests/fixtures/heif-hlg.heic`）解码为 SDR。
+如果 WIC 能提供 HDR10 输出，而 `nclx` 指定了 HLG 传递函数，Pixstride 会拒绝该图片。
 
 **12 位 HEIC 软件解码**。在上文的测试电脑上，WIC 能识别 `tests/fixtures/pq12.heic`，
 但复制 HDR10 像素时，`CopyPixels` 返回 `MF_E_INVALID_FORMAT`（`0xC00D3E8C`）。

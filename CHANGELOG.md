@@ -11,7 +11,7 @@
   You can now browse pages in TIFF and BigTIFF files that previously opened on the first page only.
 - The viewer opens still JPEG XL, QOI, and TGA images, as well as static SVG files that use the
   supported SVG features. For camera RAW files, it shows the embedded preview when available.
-  Developing the full image requires a system decoder that supports the camera model.
+  Developing the full image requires Microsoft Raw Image Extension with support for the camera model.
 - The viewer preserves 16-bit samples in regular-size still PNGs and reads supported Display P3,
   PQ, and HLG tags. HDR output requires Windows HDR to be enabled. For some 12-bit PQ HEIC stills,
   Pixstride can use its built-in decoder if Windows Imaging Component (WIC) fails to copy HDR10 pixels.

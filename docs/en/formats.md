@@ -14,7 +14,8 @@ regardless of case. The file picker and search also accept `.zip` and `.cbz`.
 
 Registering Pixstride adds it to **Open with** and **Default apps** for just 11 extensions.
 These are `.jpg`, `.jpeg`, `.png`, `.bmp`, `.gif`, `.webp`, `.apng`, `.ico`,
-`.cur`, `.tif` and `.tiff`. You choose the default app in Windows.
+`.cur`, `.tif` and `.tiff`. The optional File Explorer right-click command uses the same list.
+You choose the default app in Windows.
 
 Windows Imaging Component (WIC) decodes most still images one frame at a time. Pixstride
 usually uses premultiplied BGRA pixels (`GUID_WICPixelFormat32bppPBGRA`). Some formats
@@ -43,13 +44,15 @@ uploads Tiles as needed for the current view. Preloading skips oversized images.
 | QOI | `.qoi` | `qoi` reads RGB and RGBA images. |
 | TGA | `.tga` | The built-in decoder reads true colour, greyscale and indexed images, including run-length encoding (RLE). |
 | SVG | `.svg` | `resvg` rasterises a static subset at the document size. |
-| Camera RAW | [Ten extensions](#camera-raw) | Pixstride looks for an embedded JPEG. Full development needs a Windows decoder for the camera. |
+| Camera RAW | [Ten extensions](#camera-raw) | Pixstride looks for an embedded JPEG. Full development needs Microsoft Raw Image Extension with support for the camera model. |
 | AVIF | `.avif` | A system WIC codec must open the image. |
 | HEIC and HEIF | `.heic`, `.heif` | WIC must open the image, even for the [12-bit HEIC fallback](#colour-and-display). |
 
 ### WebP
 
 For stills and animation posters, `src/image.rs` selects a decoder before it reads the pixels.
+The poster is the preview shown before playback. It can differ from the first composited
+animation frame (frame 0).
 
 - **Built-in decoder.** The initial request has the `ImageContent::Static` tag, the extension
   is `.webp` and the first 12 bytes contain `RIFF` at offset 0 and `WEBP` at offset 8.
@@ -152,11 +155,13 @@ links and encrypted entries. Each page can occupy up to 128 MiB after decompress
 ## Camera RAW
 
 The browser recognises `.dng`, `.cr2`, `.cr3`, `.nef`, `.nrw`, `.arw`, `.raf`, `.rw2`, `.orf`
-and `.pef`. Support for a particular camera depends on the Windows RAW decoder.
+and `.pef`. Full development requires the Microsoft Raw Image Decoder supplied by Microsoft
+Raw Image Extension, and the extension must support the camera model.
 
-If Pixstride finds an embedded JPEG, it labels the image as a preview while Windows develops
-the RAW image. The developed image replaces the preview when ready. If development fails, the
-preview stays visible. Without a preview, you need a decoder that supports the camera model.
+If Pixstride finds a readable embedded JPEG, it labels the image as a preview while the
+extension develops the RAW image. The result replaces the preview when ready. If development
+fails, the preview stays visible. Without a readable preview, the image appears only after
+successful development.
 
 ## Colour and display
 
@@ -183,7 +188,8 @@ the map is damaged or memory runs short, the SDR base image stays visible.
 Pixstride requests HDR10 output when WIC reports a native HDR10 or half-float RGBA frame.
 If WIC can supply HDR10, Pixstride checks that the primary image uses 10 or 12 bits.
 If `nclx` colour information is present, it must specify BT.2020 primaries and PQ transfer.
-WIC supplies 10-bit RGB. HEIF images tagged with HLG use the ordinary SDR path.
+WIC supplies 10-bit RGB. The tested HLG sample (`tests/fixtures/heif-hlg.heic`) decoded as SDR.
+If WIC can supply HDR10 and the `nclx` transfer is HLG, Pixstride rejects the image.
 
 **12-bit HEIC fallback.** On the Windows machine described above, WIC recognised
 `tests/fixtures/pq12.heic` but HDR10 `CopyPixels` returned `MF_E_INVALID_FORMAT` (`0xC00D3E8C`).

@@ -12,11 +12,11 @@ whether a file needs a Windows codec.
 
 | What you want to do | Where to look |
 |---|---|
-| Browse a folder or find a file | [Jump to Image](viewer.md#jump-to-image) lists the current folder. Optional Everything integration adds recursive search. |
+| Browse a folder or find a file | [Jump to Image](viewer.md#jump-to-image) lists the current folder. With Everything running, you can also search its index for images and archives outside the current folder. |
 | Inspect a detail | See [View modes](viewer.md#view-modes) for **Fit to Window** and **Actual Pixels 1:1** (100%). With the default controls, scroll to zoom around the pointer in ordinary browsing. In comic reading mode, hold `Ctrl` while scrolling to zoom. Drag with the left button to pan, even on animation frames and tiles. |
 | Read a comic | [Two-page reading](viewer.md#two-page-reading) explains how to turn pages at the edges of a ZIP or CBZ spread. Press `F11` for borderless fullscreen and `Esc` to leave it. |
 | Check an extension or codec | Check [format support](formats.md) for multi-page TIFF, BigTIFF, still JPEG XL, QOI, TGA and the supported subset of static SVG. |
-| Check why a RAW preview stays on screen | If the Windows decoder cannot develop the file, Pixstride keeps the embedded JPEG visible when available. See [Camera RAW](formats.md#camera-raw). |
+| Check why a RAW preview stays on screen | Full development requires Microsoft Raw Image Extension and a supported camera model. If development fails, Pixstride keeps the embedded JPEG visible when available. See [Camera RAW](formats.md#camera-raw). |
 | View wide-gamut or HDR photos | See [Colour and display](formats.md#colour-and-display) for regular-size 16-bit still PNGs, Display P3, tagged PQ and HLG, gain maps and HEIF limits. HDR output requires Windows HDR and an scRGB-capable swap chain. |
 | Zoom into a large scan | See [Large images](large-images.md) for row decoding, disk caching and EXIF orientation for tiled images. |
 | Inspect a moving image frame by frame | GIF, animated WebP and APNG [play automatically](animation.md). Press `Space` to pause or resume, `.` to step forward or `,` to step back. |

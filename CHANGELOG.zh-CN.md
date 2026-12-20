@@ -10,7 +10,7 @@
   `.apng` 文件，遇到 `.png` 文件只显示默认图像。此前只能显示首页的多页 TIFF 和 BigTIFF
   文件，现在也可以逐页浏览。
 - 查看器支持 JPEG XL、QOI 和 TGA 静态图像，也能打开仅使用受支持特性的静态 SVG 文件。
-  打开相机 RAW 文件时，如果文件内嵌了预览图，查看器会先显示预览。完整显影需要支持该机型的系统解码器。
+  打开相机 RAW 文件时，如果文件内嵌了预览图，查看器会先显示预览。完整显影需要 Microsoft Raw Image Extension 支持该机型。
 - 查看器可保留常规尺寸 16 位静态 PNG 的采样精度，并读取受支持的 Display P3、PQ 和 HLG 标记。
   输出 HDR 需要在 Windows 中启用 HDR。对于部分 12 位 PQ HEIC 静态图像，如果 Windows 图像处理组件
   （WIC）无法复制 HDR10 像素，Pixstride 可以改用内置解码器。

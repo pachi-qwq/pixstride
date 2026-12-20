@@ -21,9 +21,10 @@ In normal browsing, use the arrow keys to move through the current folder or arc
 | Go back or forward ten images | `Page Up` or `Page Down` |
 | Go to the first or last image | `Home` or `End` |
 
-In a multipage TIFF, `Left` and `Page Up` each go back one page. `Right` and `Page Down`
-each advance one page. Press `Home` or `End` to reach the first or last page. Step back from
-the first page or forward from the last to open the adjacent file in the folder.
+When you open a standalone multipage TIFF, `Left` and `Page Up` each go back one page.
+`Right` and `Page Down` each advance one page. Press `Home` or `End` to reach the first or
+last page. Step back from the first page or forward from the last to open the adjacent file
+in the folder. Inside a ZIP or CBZ archive, each TIFF counts as one entry.
 
 Use the **Browse** menu to change the sort order or return to a recent folder. The Loader thread scans
 the folder, and Pixstride can preload the next and previous images. The CPU cache holds decoded
@@ -35,7 +36,8 @@ Choose **Jump to Image…** from **Browse**, or right-click the image and choose
 Press `Ctrl+Tab` to cycle through the available tabs.
 
 - **Current folder** (`Ctrl+1`). Type part of a name to filter the list. In an archive, the list
-  shows the images inside it. In a multipage TIFF, it shows page numbers.
+  shows one entry per image file, including TIFF. When you open a standalone multipage TIFF,
+  the list shows page numbers.
 - **Open path** (`Ctrl+2`). Type or paste a local folder or image path. Press `Tab` to complete it.
 - **Search everywhere** (`Ctrl+3`). Search the Everything index for images and archives.
   If the tab is missing, start Everything and reopen **Jump to Image**.
@@ -104,7 +106,8 @@ changing the window.
 
 ## Two-page reading
 
-Open a folder of images or a comic in ZIP or CBZ format. Multipage TIFFs display one page at a time.
+Open a folder of images or a comic in ZIP or CBZ format. Standalone multipage TIFFs display
+one page at a time.
 
 1. In **Reading**, choose **Comic reading (left to right)** or **Comic reading (right to left)**.
    Pixstride fits the page to the window width. In right-to-left mode, `Left` moves forward.
@@ -144,7 +147,9 @@ After an upgrade or a move, start the copy of `pixstride.exe` you want to keep u
    association, select **Open Windows Default apps…** on the same tab.
 
 To add a separate File Explorer command without changing defaults, select **Add entry** on
-that tab. In File Explorer, right-click a single image. On Windows 11, choose **Show more options**.
+that tab. Pixstride registers the command only for the [11 file extensions](formats.md#decoding-paths)
+listed under Decoding paths. In File Explorer, right-click a single image with one of those
+extensions. On Windows 11, choose **Show more options**.
 Even in English, the command reads **用 Pixstride 打开**, which means "Open with Pixstride."
 Use **Remove entry** to remove the command.
 

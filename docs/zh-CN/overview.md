@@ -12,11 +12,11 @@ Pixstride 是一款 Windows 原生看图软件，面向 x64 版 Windows 10 和 1
 
 | 想做什么 | 去哪里查 |
 |---|---|
-| 浏览文件夹、查找图片 | [跳转到图片](viewer.md#跳转到图片) 列出当前目录中的文件。启用 Everything 搜索后，还能查找子目录里的图片。 |
+| 浏览文件夹、查找图片 | [跳转到图片](viewer.md#跳转到图片) 列出当前目录中的文件。Everything 运行时，还能从它的索引中查找当前目录之外的图片和压缩包。 |
 | 查看局部细节 | [视图模式](viewer.md#视图模式) 包括 **适应窗口** 和 **原始像素 1:1**（100%）。默认设置下，普通浏览时滚动滚轮可围绕指针缩放，漫画阅读时要按住 `Ctrl` 再滚动。按住左键拖动可平移。动画帧和大图分块也支持这些操作。 |
 | 看漫画 | [双页阅读](viewer.md#双页阅读) 介绍如何在 ZIP 或 CBZ 漫画的页面边缘翻页。按 `F11` 进入无边框全屏，按 `Esc` 退出。 |
 | 查文件后缀和解码器 | [支持的格式](formats.md) 列出了多页 TIFF、BigTIFF、静态 JPEG XL、QOI、TGA，以及静态 SVG 支持的部分功能。 |
-| RAW 一直显示预览图 | 如果 Windows 解码器无法显影，Pixstride 会保留已提取的内嵌 JPEG 预览。详见 [相机 RAW](formats.md#相机-raw)。 |
+| RAW 一直显示预览图 | 完整显影需要 Microsoft Raw Image Extension 支持该机型。显影失败时，Pixstride 会保留已提取的内嵌 JPEG 预览。详见 [相机 RAW](formats.md#相机-raw)。 |
 | 查看广色域或 HDR 照片 | [色彩与显示](formats.md#色彩与显示) 介绍常规尺寸的 16 位静态 PNG、Display P3、带标记的 PQ 和 HLG，以及增益图，也列出了 HEIF 的额外限制。输出 HDR 需要开启 Windows HDR，交换链也要支持 scRGB。 |
 | 放大扫描件 | [大图](large-images.md) 介绍如何分批读取图像行、在磁盘上缓存分块，以及按 EXIF 方向显示分块。 |
 | 逐帧查看动图 | GIF、动图 WebP 和 APNG 会 [自动播放](animation.md)。按 `Space` 暂停或继续，按 `.` 前进一帧，按 `,` 后退一帧。 |

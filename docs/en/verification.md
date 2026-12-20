@@ -30,7 +30,7 @@ The [build instructions](building.md) show how to list and run them.
 Each of the next 19 steps runs a named, ignored release test. Cargo can return exit code 0 when
 a filter matches nothing. The gate sums the passed counts in the successful test summaries and
 requires at least one pass per probe. The line `running 1 test` cannot establish the result.
-A full run has 25 steps. With `-SkipReleaseProbes`, a pass covers the first six only.
+The full gate runs 25 steps. With `-SkipReleaseProbes`, a pass covers the first six only.
 
 | Probe | Evidence |
 |---|---|

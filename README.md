@@ -34,10 +34,12 @@ but haven't verified it on a Windows 10 PC.
 | Control an animation | GIF, animated WebP, and APNG play automatically. Press `Space` to pause or resume. Use `.` for the next frame and `,` for the previous one. |
 | Read a comic | Choose a direction under **Reading**. Press `D` to toggle double-page view. Keep scrolling at the top or bottom to turn the page. Hold `Ctrl` while scrolling to zoom. |
 
-To make Pixstride the default viewer, go to **Settings** > **Default apps** in Pixstride.
-Click **Open Windows Default apps…** to register the program and its icons for your account.
-Registration alone leaves your defaults unchanged. In Windows Settings, choose Pixstride for
-each extension you want to change. Repeat these steps if you upgrade or move `pixstride.exe`.
+To make Pixstride the default viewer, choose **Settings** > **Windows default apps…** from the
+menu bar. This registers Pixstride and its icons for your account and opens Windows Settings.
+You can also open the Pixstride settings window, select the **Default apps** tab, and click
+**Open Windows Default apps…**. Registration alone leaves your defaults unchanged. In Windows
+Settings, choose Pixstride for each extension you want to change. Repeat these steps
+if you upgrade or move `pixstride.exe`.
 
 If the graphics device is lost, Pixstride can restore the current image in the same window.
 Tests cover recovery from injected failures. Physical adapter removal and driver resets
@@ -50,13 +52,13 @@ QOI, TGA, and a subset of static SVG. As you browse, Pixstride decodes nearby im
 background and caches images in system and GPU memory.
 
 - **Large images.** Zoom and pan across the preview while Pixstride builds a disk cache for
-  supported PNG, JPEG, and TIFF files. It reads rows in batches, applies EXIF orientation,
-  and saves tiles at several resolutions. The [large image tests](docs/en/large-images.md) include a
-  48,000 × 32,000 PNG.
+  supported PNG, JPEG, and TIFF files. Pixstride reads rows in batches and stores tiles at
+  several resolutions in decode order. It applies JPEG and TIFF orientation when drawing. The
+  [large image tests](docs/en/large-images.md) include a 48,000 × 32,000 PNG.
 - **Camera RAW.** If Pixstride finds a readable embedded JPEG, it shows that preview first.
-  RAW development requires a Windows decoder that supports your camera. If development
-  fails, the preview stays visible. Without a readable embedded preview, the image appears
-  only after successful RAW development.
+  Full development requires Microsoft Raw Image Extension to be installed and to support your
+  camera model. If development fails, the preview stays visible. Without a readable
+  embedded preview, the image appears only after successful RAW development.
 - **AVIF, HEIC, and HEIF.** You need a compatible Windows Imaging Component (WIC) codec.
   On tested builds, if WIC fails to copy HDR10 pixels, a built-in decoder can handle some
   12-bit PQ HEIC files within its size and format limits.
