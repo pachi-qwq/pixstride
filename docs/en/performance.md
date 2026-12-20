@@ -5,8 +5,8 @@
 # Measured performance
 
 On 2026-12-19, Pixstride took a median of 208.5 ms to start and present a 900×620 PNG on the
-test machine. For 174 image changes, the median time from scheduling the selection to the return
-of `Present` was 184 µs. Neither measurement records when the screen emitted light.
+test machine. For 174 image changes, the median time from requesting an image change to the
+return of `Present` was 184 µs. Neither measurement records when the screen emitted light.
 
 ## Conditions
 
@@ -91,10 +91,11 @@ had used the GPU driver.
 
 ## Warm path, from input to Present (application side)
 
-For 174 image changes, the time from scheduling a selection to the return of `Present` had a
-p50 of 184 µs. For the 147 GPU cache hit samples, p50 was 180 µs. Both timers start when the
-application schedules the selection. The flip probe stops when it observes that `Present` has
-returned for the selected image. The renderer records GPU hit times after `Present` returns.
+For 174 image changes, the time from requesting an image change to the return of `Present` had
+a p50 of 184 µs. For the 147 GPU cache hit samples, p50 was 180 µs. Both timers start when the
+application timestamps the request before handing it to the image loader. The flip probe stops
+when it observes that `Present` has returned for the selected image. The renderer records GPU
+hit times after `Present` returns.
 The application measures Win32 message handling separately. For display timing, see
 [Not measured](#not-measured).
 
@@ -105,7 +106,7 @@ The probe repeated the test with 64×64 images as a control.
 
 | Metric | n | min | p50 | p95 | max |
 |---|---|---|---|---|---|
-| Selection scheduled → Present returned (all passes) | 174 | 121 µs | 184 µs | 19,816 µs | 24,434 µs |
+| Image change requested → `Present` returned (all passes) | 174 | 121 µs | 184 µs | 19,816 µs | 24,434 µs |
 | Same, pass 1 (cold decodes included) | 58 | 121 µs | 224 µs | 23,135 µs | 24,434 µs |
 | Same, pass 2 (caches warm) | 58 | 161 µs | 186 µs | 235 µs | 284 µs |
 | Same, pass 3 | 58 | 149 µs | 173 µs | 210 µs | 261 µs |
@@ -120,7 +121,7 @@ The report includes activity outside the 174 image changes.
 | State published → render thread began processing the request | 205 | 139 µs | 18,854 µs | 195,271 µs |
 | Render command preparation | 205 | 5 µs | 6 µs | 22 µs |
 | The `Present` call itself | 205 | 39 µs | 56 µs | 979 µs |
-| Selection scheduled → Present returned on a GPU cache hit | 147 | 180 µs | 224 µs | 2,711 µs |
+| Image change requested → `Present` returned on a GPU cache hit | 147 | 180 µs | 224 µs | 2,711 µs |
 | Worker time per initial decode request, including cache lookup | 29 | 10.68 ms | 12.58 ms | 17.43 ms |
 
 The first pass included initial decodes and had a p95 of 23,135 µs. With warm caches, p95 fell
@@ -178,9 +179,9 @@ contribute to the four-run summary.
 
 In the 1920×1080 test, the probe observed a frame for all 174 selections over 3 round trips
 through 30 images (`missed=0`). No selection went unpresented because a later one replaced it.
-During key repeats, `key_repeat_gap` measures the interval between successive selections in
+During key repeats, `key_repeat_gap` measures the interval between successive image change requests in
 the same direction. Its p50 was 16.011 ms against a target of 16 ms. At that rate, the median
-time from scheduling a selection to the return of `Present` was under 0.2 ms. The test did
+time from requesting an image change to the return of `Present` was under 0.2 ms. The test did
 not measure display refreshes.
 
 ## Long-run stability (29.8 minutes, 88 samples)

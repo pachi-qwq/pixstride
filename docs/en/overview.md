@@ -13,7 +13,7 @@ whether a file needs a Windows codec.
 | What you want to do | Where to look |
 |---|---|
 | Browse a folder or find a file | [Jump to Image](viewer.md#jump-to-image) lists the current folder. Optional Everything integration adds recursive search. |
-| Inspect a detail | See [View modes](viewer.md#view-modes) for **Fit to Window** and **Actual Pixels 1:1** (100%). The wheel zooms around the pointer. Drag with the left button to pan, even on animation frames and tiles. |
+| Inspect a detail | See [View modes](viewer.md#view-modes) for **Fit to Window** and **Actual Pixels 1:1** (100%). With the default controls, scroll to zoom around the pointer in ordinary browsing. In comic reading mode, hold `Ctrl` while scrolling to zoom. Drag with the left button to pan, even on animation frames and tiles. |
 | Read a comic | [Two-page reading](viewer.md#two-page-reading) explains how to turn pages at the edges of a ZIP or CBZ spread. Press `F11` for borderless fullscreen and `Esc` to leave it. |
 | Check an extension or codec | Check [format support](formats.md) for multi-page TIFF, BigTIFF, still JPEG XL, QOI, TGA and the supported subset of static SVG. |
 | Check why a RAW preview stays on screen | If the Windows decoder cannot develop the file, Pixstride keeps the embedded JPEG visible when available. See [Camera RAW](formats.md#camera-raw). |
