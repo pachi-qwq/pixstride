@@ -31,7 +31,7 @@ fn main() {
     });
 
     if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
-        compile_icons(&fxc, &out_dir);
+        compile_windows_resources(&fxc, &out_dir);
     }
 
     compile_shader(
@@ -93,7 +93,7 @@ fn main() {
 
 /// 把 `app.manifest` 准备好交给链接器嵌入。清单决定 Windows 是否按主题绘制通用控件（按钮、
 /// 列表、组合框、滚动条），也是长路径支持的开关：缺它时进程加载 comctl32 v5，控件退回经典立体
-/// 边框。MSVC 仍由 link.exe 嵌入清单，图标资源单独编译。
+/// 边框。MSVC 仍由 link.exe 嵌入清单，图标和版本信息由资源编译器一并处理。
 fn embed_application_manifest() {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
         || env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc")
@@ -176,7 +176,7 @@ fn find_sdk_tool(name: &str) -> Option<PathBuf> {
 }
 
 /// 资源脚本只含 ASCII 相对路径，避免 rc.exe 按系统代码页解释工作树路径。
-fn compile_icons(fxc: &Path, out_dir: &Path) {
+fn compile_windows_resources(fxc: &Path, out_dir: &Path) {
     let sibling = fxc.with_file_name("rc.exe");
     let rc = if sibling.is_file() {
         sibling
@@ -199,9 +199,49 @@ fn compile_icons(fxc: &Path, out_dir: &Path) {
         println!("cargo:rerun-if-changed={file}");
         declarations.push_str(&format!("{id} ICON \"{file}\"\n"));
     }
-    let script = out_dir.join("icons.rc");
-    let resource = out_dir.join("icons.res");
-    fs::write(&script, declarations).expect("写入图标资源声明失败");
+    // 固定版本字段的每一段都是 16 位无符号数，字符串字段保留完整的 Cargo 版本。
+    let component = |value: &str| {
+        value
+            .parse::<u16>()
+            .expect("Windows 版本号的每一段须在 0 至 65535 之间")
+    };
+    let major = component(env!("CARGO_PKG_VERSION_MAJOR"));
+    let minor = component(env!("CARGO_PKG_VERSION_MINOR"));
+    let patch = component(env!("CARGO_PKG_VERSION_PATCH"));
+    let version = env!("CARGO_PKG_VERSION");
+    let license = env!("CARGO_PKG_LICENSE");
+    declarations.push_str(&format!(
+        r#"
+LANGUAGE 0, 0
+1 VERSIONINFO
+ FILEVERSION {major},{minor},{patch},0
+ PRODUCTVERSION {major},{minor},{patch},0
+ FILEOS 0x40004
+ FILETYPE 1
+BEGIN
+ BLOCK "StringFileInfo"
+ BEGIN
+  BLOCK "000004B0"
+  BEGIN
+   VALUE "FileDescription", "Pixstride"
+   VALUE "FileVersion", "{version}"
+   VALUE "ProductName", "Pixstride"
+   VALUE "ProductVersion", "{version}"
+   VALUE "OriginalFilename", "pixstride.exe"
+   VALUE "LegalCopyright", "Copyright (c) 2026 pachi-qwq"
+   VALUE "Comments", "{license}"
+  END
+ END
+ BLOCK "VarFileInfo"
+ BEGIN
+  VALUE "Translation", 0, 1200
+ END
+END
+"#
+    ));
+    let script = out_dir.join("pixstride.rc");
+    let resource = out_dir.join("pixstride.res");
+    fs::write(&script, declarations).expect("写入 Windows 资源声明失败");
     let result = Command::new(rc)
         .args(["/nologo", "/fo"])
         .arg(&resource)
@@ -210,7 +250,7 @@ fn compile_icons(fxc: &Path, out_dir: &Path) {
         .unwrap_or_else(|error| panic!("启动 rc.exe 失败：{error}"));
     if !result.status.success() {
         panic!(
-            "编译图标资源失败：{}{}",
+            "编译 Windows 资源失败：{}{}",
             String::from_utf8_lossy(&result.stdout),
             String::from_utf8_lossy(&result.stderr)
         );

@@ -126,6 +126,8 @@ public static class PixstrideIconResources
 
         try
         {
+            const int Version = 16; // RT_VERSION
+            ReadResource(module, Version, 1);
             var ids = new List<long>();
             bool found = EnumResourceNames(module, (IntPtr)GroupIcon, (_, _, name, _) =>
             {
@@ -153,3 +155,19 @@ $icons = Join-Path $repo 'assets/icons'
     'pixstride.ico', 'image.ico', 'jpeg.ico', 'png.ico', 'gif.ico',
     'webp.ico', 'bmp.ico', 'tiff.ico', 'apng.ico'
 ))
+
+$metadata = cargo metadata --format-version 1 --no-deps --locked --manifest-path (Join-Path $repo 'Cargo.toml')
+if ($LASTEXITCODE -ne 0) { throw 'Could not read the Cargo package version.' }
+$package = ($metadata | ConvertFrom-Json).packages | Where-Object name -eq 'pixstride'
+$info = [Diagnostics.FileVersionInfo]::GetVersionInfo($binary)
+$expectedFixed = ($package.version -split '[-+]', 2)[0] + '.0'
+$fileFixed = "$($info.FileMajorPart).$($info.FileMinorPart).$($info.FileBuildPart).$($info.FilePrivatePart)"
+$productFixed = "$($info.ProductMajorPart).$($info.ProductMinorPart).$($info.ProductBuildPart).$($info.ProductPrivatePart)"
+if ($fileFixed -ne $expectedFixed -or $productFixed -ne $expectedFixed -or
+    $info.FileVersion -cne $package.version -or $info.ProductVersion -cne $package.version -or
+    $info.ProductName -cne 'Pixstride' -or $info.FileDescription -cne 'Pixstride' -or
+    $info.OriginalFilename -cne 'pixstride.exe' -or $info.Comments -cne $package.license -or
+    $info.LegalCopyright -cne 'Copyright (c) 2026 pachi-qwq') {
+    throw "Unexpected version resource in $binary (expected $($package.version), file $($info.FileVersion), product $($info.ProductVersion))."
+}
+Write-Output "RT_VERSION 1: FileVersion=$($info.FileVersion) ProductVersion=$($info.ProductVersion)"
