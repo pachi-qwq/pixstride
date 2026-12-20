@@ -72,6 +72,7 @@ jobs:
           $expected = $inputs | ForEach-Object { Split-Path -Leaf $_ }
           $actual = Get-ChildItem -LiteralPath $probe -Force | Select-Object -ExpandProperty Name
           if (Compare-Object $expected $actual) { throw 'Unexpected ZIP contents' }
+          ./scripts/verify_icons.ps1 -Executable (Join-Path $probe 'pixstride.exe')
           (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant() + "  pixstride-windows-x64.zip" |
             Set-Content -LiteralPath (Join-Path $out 'SHA256SUMS.txt') -Encoding ascii
       - name: Create draft release

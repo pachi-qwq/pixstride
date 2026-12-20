@@ -1,12 +1,8 @@
 [English](verification.md) | [简体中文](../zh-CN/verification.md)
 
-<!-- doc-id: verification; revision: 5; status: active -->
+<!-- doc-id: verification; revision: 7; status: active -->
 
 # Verification
-
-Pixstride uses a layered verification strategy. Unit tests run in process. GPU probes need a
-real D3D11 device and a release build. The PR gate script combines both into a single
-unattended run.
 
 ## Default test suite
 
@@ -14,96 +10,85 @@ unattended run.
 cargo test --locked
 ```
 
-The default suite reports 580 passed, 0 failed, 72 ignored at the time of writing. The
-ignored tests are GPU probes marked `#[ignore]` that need `cargo test --release` and a real
-GPU.
+Use the test summary from the commit under review. An earlier run recorded 580 passed,
+0 failed, and 72 ignored. Tests marked `#[ignore]` have individual setup requirements.
+The [build instructions](building.md) show how to list and run them.
 
 ## The PR verification gate
 
-The gate script `scripts/verify_pr.ps1` runs 25 steps in sequence. Each step must see
-`running 1 test` in the output. `cargo test` exits 0 when a name filter matches zero tests,
-so the gate script enforces real execution. This is a guard against a false-green shape the
-repository has hit before.
+`scripts/verify_pr.ps1` runs six checks before the release probes, in this order.
 
-The 25 steps are:
-
-| Step | Type |
+| Step | What the gate checks |
 |---|---|
-| `cargo-fmt` | Static |
-| `cargo-clippy` | Static |
-| `cargo-test` | Unit tests |
-| `docs-check` | Documentation |
-| `docs-tests` | Documentation tooling |
-| `cargo-build-release` | Build |
-| `probe-a1-recovery` | GPU probe |
-| `probe-a1-unattended-viewer` | GPU probe |
-| `probe-tile-gpu-readback` | GPU probe |
-| `probe-checker-background-gpu-pixels` | GPU probe |
-| `probe-view-transform-gpu-pixels` | GPU probe |
-| `probe-fullscreen-gpu-pixels` | GPU probe |
-| `probe-fullscreen-viewer` | GPU probe |
-| `probe-tile-rotation-gpu-readback` | GPU probe |
-| `probe-tile-jpeg-gpu-readback` | GPU probe |
-| `probe-tile-exif-gpu-readback` | GPU probe |
-| `probe-webp-gpu-frames` | GPU probe |
-| `probe-webp-animation-memory` | GPU probe |
-| `probe-apng-animation-memory` | GPU probe |
-| `probe-apng-gpu-frames` | GPU probe |
-| `probe-streaming-memory` | GPU probe |
-| `probe-wic-band-memory` | GPU probe |
-| `probe-jump-resize` | GPU probe |
-| `probe-avif-heic-wic-codec` | Codec probe |
-| `probe-device-lost-rebuild` | GPU probe |
+| `cargo-fmt` | Rust formatting across the workspace |
+| `cargo-clippy` | All targets, with warnings treated as errors |
+| `cargo-test` | Default tests with the locked dependencies |
+| `docs-check` | Public documents and their bilingual catalog |
+| `docs-tests` | Tests under `scripts/tests` |
+| `cargo-build-release` | The executable reported by Cargo and the icons embedded in it |
 
-`probe-device-lost-rebuild` is the only step that carries its own environment: it sets
-`PIXSTRIDE_TEST_DEVICE_LOST_AT_FRAME=1`, because without the seam there is no device-loss path to
-observe. The probe refuses to run rather than passing quietly when the variable is absent.
+Each of the next 19 steps runs a named, ignored release test. Cargo can return exit code 0 when
+a filter matches nothing. The gate sums the passed counts in the successful test summaries and
+requires at least one pass per probe. The line `running 1 test` cannot establish the result.
+The full gate runs 25 steps. With `-SkipReleaseProbes`, a pass covers the first six only.
 
-`probe-avif-heic-wic-codec` has to survive two different machines. A developer box with the HEIF
-store package takes the decoded branch, where the probe requires the decoder identity (CLSID plus a
-non-empty friendly name) and the visible frame geometry `64x48` - the fixture's coded picture is
-64x64 and the visible area is cropped by an ISOBMFF `clap`. GitHub's `windows-latest` runners have no
-such package and take the missing-codec branch, where the failure HRESULT must be one of the three
-codes the probe records (`WINCODEC_ERR_COMPONENTNOTFOUND`, `REGDB_E_CLASSNOTREG`,
-`WINCODEC_ERR_COMPONENTINITIALIZEFAILURE`); a fourth code is a regression, not "this machine lacks a
-codec". The table records which HRESULT WIC returned, nothing more: feeding the same
-`CreateDecoderFromFilename` a file of garbage bytes named `bogus.avif` on this machine also returns
-`0x88982F50`, because an unrecognisable container produces the same code - so a recorded code cannot be
-read as proof about installed packages. That code table is itself covered by a default test,
-`image::formats_tests::avif_heic_failure_codes_map_to_recorded_shapes`, which CI runs on every push,
-so the gate step cannot rot into a no-op on runners that never decode.
+| Probe | Evidence |
+|---|---|
+| `probe-a1-recovery` | Median of 30 warm cache samples, `warm_p50_us` at most 1000 microseconds |
+| `probe-a1-unattended-viewer` | Cache hits across viewer sessions in the order `false,true,false,false,false,true` |
+| `probe-tile-gpu-readback` | GPU texture readback matches the expected tile pixels |
+| `probe-checker-background-gpu-pixels` | Pixel count, pan and zoom checks, and overlap after resize |
+| `probe-view-transform-gpu-pixels` | Readback matches the expected view transform |
+| `probe-fullscreen-gpu-pixels` | Pixel readback from the fullscreen renderer |
+| `probe-fullscreen-viewer` | The viewer enters and leaves fullscreen with a real window |
+| `probe-tile-rotation-gpu-readback` | The shader swaps the UV axes for a 90° clockwise rotation |
+| `probe-tile-jpeg-gpu-readback` | Four comparisons against full-image Windows Imaging Component (WIC) decoding. Identity, nearest-neighbor sampling, horizontal mirror, and 90° rotation must all match in every channel. |
+| `probe-tile-exif-gpu-readback` | Zero pixel difference in 32 configurations spanning all eight EXIF orientations, including native axis swaps |
+| `probe-webp-gpu-frames` | Exact pixels for both WebP fixtures, peak frame credits of two, and zero credits left at the end |
+| `probe-webp-animation-memory` | Peak credit and queue counts of two, with all credits returned |
+| `probe-apng-animation-memory` | Credit counts and peak memory for three cases, including the 524288-byte restore snapshot for `DISPOSE_OP_PREVIOUS` |
+| `probe-apng-gpu-frames` | Readback matches the expected frames in three cases, including transparent pixels |
+| `probe-streaming-memory` | Bytes owned by the row-streaming path for two image sizes |
+| `probe-wic-band-memory` | Bytes owned by WIC band buffers across image sizes and orientations |
+| `probe-jump-resize` | Ten controls fit at four window sizes. The list grows taller and the count moves down. |
+| `probe-avif-heic-wic-codec` | WIC decoder identity and visible dimensions, or a recorded failure code, for both fixtures |
+| `probe-device-lost-rebuild` | A new device and swap chain on the same window, with 1024 pixels identical to a fresh render after an injected failure |
+
+The WIC probe opens the AVIF and HEIC fixtures with `CreateDecoderFromFilename`. For a successful
+decode it requires the decoder's CLSID, a nonempty friendly name, and a visible frame of
+`64x48`. The encoded picture is 64 by 64 pixels. The container's `clap` box specifies the crop.
+
+Earlier runs decoded the fixtures on a developer machine with the HEIF extension and recorded codec failures on a `windows-latest` runner.
+On failure, the probe accepts only `WINCODEC_ERR_COMPONENTNOTFOUND`, `REGDB_E_CLASSNOTREG`, or
+`WINCODEC_ERR_COMPONENTINITIALIZEFAILURE`. Any other HRESULT fails the test.
+`image::formats_tests::avif_heic_failure_codes_map_to_recorded_shapes` checks that mapping
+in the default suite. A malformed file named `bogus.avif` also returned `0x88982F50` in a
+recorded test. That code alone cannot identify which codec packages are installed.
 
 ## Probe pattern
 
-Each GPU probe follows the same pattern. The test name starts with `release_` and ends with
-a descriptive suffix. The test creates a real HWND or D3D11 device, runs the operation,
-reads back GPU texture data, and prints structured key-value evidence to stdout. The gate
-script matches specific patterns in the output to confirm the probe actually proved what it
-claims.
+Read the named step's log alongside its assertions. A GPU pixel test reads back a texture.
+A memory test reports buffer sizes. A window test can measure control rectangles without
+reading pixels. Where the gate requires output fields, a successful exit with missing evidence fails.
 
-For example, `probe-checker-background-gpu-pixels` must print:
+For example, `probe-checker-background-gpu-pixels` must report all of the following.
 
-- `exact_pixels=N` where N is at least 20000.
-- `pan_invariant=[...]` with at least 5 characters of evidence.
-- `zoom2_pan32_identical=true`.
-- `resize_overlap_identical=true`.
-- `cell_screen_px_measured=100%:32x32 150%:32x32 200%:32x32`.
-
-If any pattern is missing, the gate fails even if the test itself exits 0.
+- `exact_pixels=N` with N at least 20000.
+- `pan_invariant=[...]` with at least five characters inside the brackets.
+- `zoom2_pan32_identical=true` and `resize_overlap_identical=true`.
+- `cell_screen_px_measured=100%:32x32 150%:32x32 200%:32x32`. These percentages are viewer zoom levels.
 
 ## Memory probe evolution
 
-`probe-wic-band-memory` (`large::stream::tests::release_wic_band_memory_probe`) changed its
-judgement criterion. It used to read the child process peak working set (`PeakWorkingSet64`), a
-whole-process figure that also carries test-binary overhead. On a fresh target directory its first
-run read 25,169,920 while the same code read roughly 13,800,000 in later runs, so the first round
-could turn the gate red without anything in the band path changing.
+`large::stream::tests::release_wic_band_memory_probe` measures `owned_row_bytes`, the bytes the
+product owns for its band buffers. At an edge of 1024 pixels the expected value is `524288`.
+At 3072 pixels both tested EXIF orientations require `1572864` bytes for a full frame of
+37,748,736 bytes. Twelve consecutive runs starting with a fresh target directory recorded those same buffer sizes.
 
-The criterion is now the field the product reports for the band buffers
-(`owned_row_bytes`, `src/large/stream.rs:138`): `524288` at edge 1024 and `1572864` for both EXIF
-orientations at edge 3072. Twelve consecutive runs on a fresh target directory pass with identical
-figures. `probe-streaming-memory` in the same module has always used its own `owned_row_bytes`
-readings (`4161536` and `12615680`) rather than process memory.
+The older check used `PeakWorkingSet64` for the whole child process. One first run recorded
+25,169,920 bytes, compared with about 13,800,000 on later runs of the same code. The probe
+still reports peak working set, but the gate applies its memory limits to the buffers.
+The separate row-streaming probe checks `owned_row_bytes` values of `4161536` and `12615680`.
 
 ## Documentation checks
 
@@ -112,56 +97,49 @@ python -B scripts/check_docs.py
 python -B -m unittest discover -s scripts/tests
 ```
 
-The first command validates:
-
-- UTF-8 without BOM, LF line endings, final newline.
-- Heading structure (one H1, no skipped levels).
-- Link targets exist and are not private paths.
-- Document pairs match their catalog entry in `docs/document-pairs.json`.
-- Shared technical literals appear in both English and Chinese versions.
-
-The second command tests the checker itself.
+The checker requires UTF-8 without a BOM, LF line endings, a final newline, one H1, and no
+skipped heading levels. It checks local link targets, flags private paths, and checks each
+language pair's metadata and shared literals against `docs/document-pairs.json`. The second
+command runs the documentation tooling tests.
 
 ## CI
 
-Two GitHub Actions workflows run on every push and pull request:
+On each push and pull request, `docs.yml` runs the two documentation commands above.
+`rust.yml` checks formatting, runs Clippy and the default tests, builds the release executable
+with `scripts/verify_icons.ps1 -Build`, and runs `cargo doc --no-deps --locked`. The full
+local gate additionally runs the 19 release probes.
 
-- `docs.yml` runs `check_docs.py` and the documentation unit tests.
-- `rust.yml` runs `cargo fmt`, `cargo clippy`, `cargo test`, `cargo build --release`, and
-  `cargo doc`.
-
-The full gate script (`verify_pr.ps1`) runs locally. It needs a Windows machine with a GPU.
+Both Windows package workflows test and build for `x86_64-pc-windows-msvc` with a static C
+runtime. Each extracts its ZIP and checks for exactly four files,
+`pixstride.exe`,
+`LICENSE-APACHE`, `LICENSE-MIT`, and `THIRD-PARTY-NOTICES.txt`. Each passes the extracted
+executable to `scripts/verify_icons.ps1 -Executable` and writes a SHA-256 checksum for the ZIP.
+`windows-package.yml` writes `SHA256SUMS` and compares each extracted file with its input by hash.
+`release.yml` checks the tag against the Cargo and manifest versions and creates a draft
+release with `SHA256SUMS.txt`. The resource check compares the PNG frames inside the executable. It does not inspect
+how the Windows shell displays them.
 
 ## What is not verified
 
-These areas have no automated or manual verification at this time:
+**Physical device loss.** The gate sets `PIXSTRIDE_TEST_DEVICE_LOST_AT_FRAME=1` for
+`renderer::d3d11::tests::release_device_lost_rebuild_gpu_readback`. The probe requires this
+setting. It substitutes `DXGI_ERROR_DEVICE_REMOVED` for the first `Present` result.
+A second flip-model swap chain on the same window failed with `0x80070005` on 2026-12-19,
+both with the original chain active and with an extra COM reference retained after
+`ClearState` and `Flush`. Releasing the old chain allowed creation of the replacement.
 
-- Device Lost recovery against a real adapter removal or driver reset. The rebuild path itself is
-  covered: eleven default tests (`renderer::device_lost::tests::*` and
-  `renderer::d3d11::tests::present_failure_mapping_hands_rebuild_to_the_loop_and_reports_the_rest`)
-  pin the code classification, the bounded retry budget, the give-up wording and the two obligations a
-  rebuild leaves behind, and the gated probe
-  `renderer::d3d11::tests::release_device_lost_rebuild_gpu_readback` asserts that after an injected
-  `DXGI_ERROR_DEVICE_REMOVED` the rebuilt renderer returns a frame **byte-identical** to a freshly
-  created renderer on the same content. That probe also prints two device-side negative controls:
-  building another flip-model chain while one is live on the HWND is rejected, and building one while
-  the renderer merely holds an **extra reference** to the old chain is rejected the same way
-  (`0x80070005`, measured 2026-12-19). The second reading replaces an inference from the previous
-  round, which claimed a retained COM reference stops blocking creation after `ClearState`+`Flush`;
-  that claim came from a surviving mutation whose diff was never kept, and measuring it came out the
-  other way. Whether the loop really redraws after a rebuild - the part no test covered before - is
-  checked by the window probe `renderer::d3d11::tests::release_device_lost_loop_presents_again_probe`:
-  it runs the actual render thread, injects the device loss on the first `Present`, then delivers no
-  further input and waits for the first successful `Present`, which can only come from the redraw the
-  rebuild owes. What no test can show here is the driver actually going away: the seam only replaces
-  the `Present` return code. Seeing a real removal needs the D3D11 debug layer (`d3d11SDKLayers.dll`,
-  shipped by the Windows SDK "Graphics Tools" optional feature; absent on this machine) plus a binding
-  for `D3D11RemoveDevice`, or a TDR forced through machine-wide driver settings. Both need an
-  administrator and change system state, so they stay outside this round's boundaries.
-- Input-to-photon latency. What is measured is application-side wall clock: cold start against the warm
-  selection path, wheel zoom, drag pan, the reset key, and a 29.8-minute mixed run - recorded in
-  [Performance](performance.md). Nothing on the display side of `Present` is observed.
-- PresentMon capture and WPA analysis.
-- Monitors and scaling factors other than 168 DPI.
-- Human visual inspection of animated WebP and APNG playback.
-- Cross-program Ctrl+V paste acceptance.
+Default tests in `renderer::device_lost::tests` cover error classification, the retry budget,
+the message on exhaustion, and the need to redraw and fetch a new snapshot.
+`renderer::d3d11::tests::present_failure_mapping_hands_rebuild_to_the_loop_and_reports_the_rest`
+checks which failures reach the recovery loop. The separate window probe
+`renderer::d3d11::tests::release_device_lost_loop_presents_again_probe` waits for the render
+thread to present again after the injected error, without further input. Other opt-in tests
+remove a process-local WARP software device. Physical adapter removal and a system driver
+reset remain unverified.
+
+**Display and desktop behavior.** The [performance measurements](performance.md) cover
+application-side time for cold start and warm image selection, wheel zoom, drag, reset, and
+a 29.8-minute mixed run. These timings end inside the viewer. Input-to-photon
+latency, PresentMon capture, and Windows Performance Analyzer (WPA) analysis remain unverified.
+Physical monitor coverage is limited to 168 DPI. Human inspection of animated WebP and APNG
+playback and cross-application Ctrl+V paste acceptance also remain open.

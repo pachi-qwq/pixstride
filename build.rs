@@ -1,3 +1,6 @@
+#[path = "src/window/icons.rs"]
+mod icons;
+
 use std::{
     env,
     fs::{self, File},
@@ -26,6 +29,10 @@ fn main() {
     let fxc = find_fxc().unwrap_or_else(|| {
         panic!("找不到 Windows SDK 的 fxc.exe；请安装 Windows 10/11 SDK，或设置 PIXSTRIDE_FXC")
     });
+
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        compile_icons(&fxc, &out_dir);
+    }
 
     compile_shader(
         &fxc,
@@ -86,8 +93,7 @@ fn main() {
 
 /// 把 `app.manifest` 准备好交给链接器嵌入。清单决定 Windows 是否按主题绘制通用控件（按钮、
 /// 列表、组合框、滚动条），也是长路径支持的开关：缺它时进程加载 comctl32 v5，控件退回经典立体
-/// 边框。只在 MSVC 工具链上走 link.exe 的 `/MANIFESTINPUT`，避免给构建新增 rc.exe 或 mt.exe
-/// 前置条件；其它工具链保持原有行为，不产出清单参数。
+/// 边框。MSVC 仍由 link.exe 嵌入清单，图标资源单独编译。
 fn embed_application_manifest() {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
         || env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc")
@@ -136,10 +142,14 @@ fn find_fxc() -> Option<PathBuf> {
         }
     }
 
+    find_sdk_tool("fxc.exe")
+}
+
+fn find_sdk_tool(name: &str) -> Option<PathBuf> {
     for variable in ["WindowsSdkBinPath", "WindowsSdkDir"] {
         if let Some(root) = env::var_os(variable) {
             let root = PathBuf::from(root);
-            for path in [root.join("x64/fxc.exe"), root.join("bin/x64/fxc.exe")] {
+            for path in [root.join("x64").join(name), root.join("bin/x64").join(name)] {
                 if path.is_file() {
                     return Some(path);
                 }
@@ -161,8 +171,51 @@ fn find_fxc() -> Option<PathBuf> {
 
     versions
         .into_iter()
-        .map(|version| version.join("x64/fxc.exe"))
+        .map(|version| version.join("x64").join(name))
         .find(|path| path.is_file())
+}
+
+/// 资源脚本只含 ASCII 相对路径，避免 rc.exe 按系统代码页解释工作树路径。
+fn compile_icons(fxc: &Path, out_dir: &Path) {
+    let sibling = fxc.with_file_name("rc.exe");
+    let rc = if sibling.is_file() {
+        sibling
+    } else {
+        find_sdk_tool("rc.exe").expect("找不到 rc.exe，请安装 Windows 10/11 SDK 的资源编译器")
+    };
+    let mut declarations = String::new();
+    for (id, name) in [
+        (icons::APP, "pixstride"),
+        (icons::IMAGE, "image"),
+        (icons::JPEG, "jpeg"),
+        (icons::PNG, "png"),
+        (icons::GIF, "gif"),
+        (icons::WEBP, "webp"),
+        (icons::BMP, "bmp"),
+        (icons::TIFF, "tiff"),
+        (icons::APNG, "apng"),
+    ] {
+        let file = format!("assets/icons/{name}.ico");
+        println!("cargo:rerun-if-changed={file}");
+        declarations.push_str(&format!("{id} ICON \"{file}\"\n"));
+    }
+    let script = out_dir.join("icons.rc");
+    let resource = out_dir.join("icons.res");
+    fs::write(&script, declarations).expect("写入图标资源声明失败");
+    let result = Command::new(rc)
+        .args(["/nologo", "/fo"])
+        .arg(&resource)
+        .arg(&script)
+        .output()
+        .unwrap_or_else(|error| panic!("启动 rc.exe 失败：{error}"));
+    if !result.status.success() {
+        panic!(
+            "编译图标资源失败：{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    println!("cargo:rustc-link-arg={}", resource.display());
 }
 
 fn compile_shader(fxc: &Path, source: &Path, output: &Path, entry: &str, profile: &str) {

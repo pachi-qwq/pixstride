@@ -56,6 +56,7 @@ jobs:
             }
           }
 
+          ./scripts/verify_icons.ps1 -Executable (Join-Path $extracted 'pixstride.exe')
           $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  pixstride-windows-x64.zip" | Set-Content -LiteralPath (Join-Path $outputDir 'SHA256SUMS') -Encoding ascii
       - name: Upload ZIP and checksum

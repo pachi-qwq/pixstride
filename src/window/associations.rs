@@ -16,8 +16,9 @@ use windows::{
         System::Registry::{
             HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE,
             REG_CREATE_KEY_DISPOSITION, REG_CREATED_NEW_KEY, REG_NONE, REG_OPTION_NON_VOLATILE,
-            REG_SAM_FLAGS, REG_SZ, RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW,
-            RegGetValueW, RegOpenKeyExW, RegSetValueExW,
+            REG_SAM_FLAGS, REG_SZ, REG_VALUE_TYPE, RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW,
+            RegDeleteTreeW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegQueryValueExW,
+            RegSetValueExW,
         },
         UI::{
             Shell::{
@@ -32,8 +33,7 @@ use windows::{
 };
 
 const APP_NAME: &str = "Pixstride";
-/// 本应用的 ProgID。归属查询拿到的 ProgID 与它比对才算「归属 Pixstride」，
-/// 因此设置页要用它做判定，见 `src/window/settings.rs` 的 `classify`。
+/// 保留旧版通用 ProgID，已有的默认选择仍可使用它打开文件。
 pub(crate) const PROG_ID: &str = "Pixstride.Image";
 const CAPABILITIES: &str = r"Software\Pixstride\Capabilities";
 const REGISTERED_APPS: &str = r"Software\RegisteredApplications";
@@ -41,6 +41,96 @@ const CLASSES: &str = r"Software\Classes";
 const WINDOWS_11_BUILD: u32 = 22000;
 const EXPLORER_VERB: &str = "Pixstride.OpenImage";
 const EXPLORER_OWNER: &str = "PixstrideOwner";
+
+/// 按格式登记的一组扩展名共用一个专属 ProgID 与一个图标资源号，资源号取自
+/// `icons` 模块（与 `assets/icons` 的统一约定一致）。后缀集合必须是
+/// `ASSOCIATION_EXTENSIONS` 的子集（契约测试钉死）；jpg/jpeg 与 tif/tiff 同组；
+/// ico/cur 的 `icon` 为 `None`，图标位置写 `%1`，让系统显示文件自身内容的图标，
+/// 避免用程序图标覆盖 .ico 本体。
+struct IconGroup {
+    prog_id: &'static str,
+    friendly: &'static str,
+    extensions: &'static [&'static str],
+    icon: Option<u16>,
+}
+
+const ICON_GROUPS: &[IconGroup] = &[
+    IconGroup {
+        prog_id: "Pixstride.Jpeg",
+        friendly: "Pixstride JPEG 图片",
+        extensions: &["jpg", "jpeg"],
+        icon: Some(super::icons::JPEG),
+    },
+    IconGroup {
+        prog_id: "Pixstride.Png",
+        friendly: "Pixstride PNG 图片",
+        extensions: &["png"],
+        icon: Some(super::icons::PNG),
+    },
+    IconGroup {
+        prog_id: "Pixstride.Gif",
+        friendly: "Pixstride GIF 图片",
+        extensions: &["gif"],
+        icon: Some(super::icons::GIF),
+    },
+    IconGroup {
+        prog_id: "Pixstride.Webp",
+        friendly: "Pixstride WebP 图片",
+        extensions: &["webp"],
+        icon: Some(super::icons::WEBP),
+    },
+    IconGroup {
+        prog_id: "Pixstride.Bmp",
+        friendly: "Pixstride BMP 图片",
+        extensions: &["bmp"],
+        icon: Some(super::icons::BMP),
+    },
+    IconGroup {
+        prog_id: "Pixstride.Tiff",
+        friendly: "Pixstride TIFF 图片",
+        extensions: &["tif", "tiff"],
+        icon: Some(super::icons::TIFF),
+    },
+    IconGroup {
+        prog_id: "Pixstride.Apng",
+        friendly: "Pixstride APNG 图片",
+        extensions: &["apng"],
+        icon: Some(super::icons::APNG),
+    },
+    IconGroup {
+        prog_id: "Pixstride.Ico",
+        friendly: "Pixstride ICO 文件",
+        extensions: &["ico", "cur"],
+        icon: None,
+    },
+];
+
+/// 扩展名所属的格式组。未入组的后缀（含旧版本登记的后缀）回落通用 `Pixstride.Image`。
+fn icon_group(extension: &str) -> Option<&'static IconGroup> {
+    ICON_GROUPS
+        .iter()
+        .find(|group| group.extensions.contains(&extension))
+}
+
+/// ProgID 归属判定：旧别名 `Pixstride.Image` 与各格式组都算 Pixstride 的。
+/// 设置页的 `classify` 与此共用一份名单，避免两处各写一遍。
+pub(crate) fn owns_prog_id(value: &str) -> bool {
+    let value = value.trim();
+    value.eq_ignore_ascii_case(PROG_ID)
+        || ICON_GROUPS
+            .iter()
+            .any(|group| value.eq_ignore_ascii_case(group.prog_id))
+}
+
+/// 图标位置串：`<exe 路径>,-<资源号>`，负号表示按资源 ID 取图标。路径不加引号——
+/// Explorer 按最后一个逗号切分图标位置，引号会进入路径本体。`icon` 为 `None` 时
+/// 返回 `%1`，即「用文件自身的图标」。
+fn icon_location(executable: &Path, icon: Option<u16>) -> String {
+    match icon {
+        Some(resource) => format!("{},-{}", executable.display(), resource),
+        None => "%1".to_owned(),
+    }
+}
 
 /// 同名右键命令归属其他程序时的结构化错误，供设置页将其与权限/注册表错误区分呈现。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,7 +163,7 @@ pub(super) fn open_settings(owner: HWND) -> Result<()> {
             "Could not locate the Pixstride executable",
         )
     })?;
-    register(&executable).with_context(|| {
+    register(HKEY_CURRENT_USER, &executable).with_context(|| {
         localized(
             "登记 Pixstride 文件类型失败",
             "Could not register Pixstride file associations",
@@ -99,31 +189,76 @@ pub(super) fn open_settings(owner: HWND) -> Result<()> {
     Ok(())
 }
 
-fn register(executable: &Path) -> Result<()> {
+// 测试传入独占临时根键，走相同的登记路径，不改用户关联，也不通知 Shell。
+fn register(root: HKEY, executable: &Path) -> Result<()> {
+    let set_value = |key: &str, name: &str, value: Option<&[u16]>| {
+        let (registry_key, _) = create_key(root, key, KEY_SET_VALUE)?;
+        write_value(registry_key.0, name, value)
+            .with_context(|| format!("写入当前用户注册表项 {key} 失败"))
+    };
+    let set_string =
+        |key: &str, name: &str, value: &OsStr| set_value(key, name, Some(&wide(value)));
     let prog_id_key = format!(r"{CLASSES}\{PROG_ID}");
     set_string(&prog_id_key, "", OsStr::new("Pixstride 图片"))?;
     set_value(&prog_id_key, "AllowSilentDefaultTakeOver", None)?;
+    // 旧别名保持可直接打开：命令不变，另配通用图标。老用户已有的 UserChoice 指向它，
+    // 升级后再点一次登记就会拿到图标；没点也仍能正常打开。
+    set_string(
+        &format!(r"{prog_id_key}\DefaultIcon"),
+        "",
+        OsStr::new(&icon_location(executable, Some(super::icons::IMAGE))),
+    )?;
     let command = open_command(executable);
     set_value(
         &format!(r"{prog_id_key}\shell\open\command"),
         "",
         Some(&command),
     )?;
+    // 每个格式组一个专属 ProgID，指向同一个 exe 的不同图标资源。
+    for group in ICON_GROUPS {
+        let key = format!(r"{CLASSES}\{}", group.prog_id);
+        set_string(&key, "", OsStr::new(group.friendly))?;
+        // 和旧别名一样，Windows 推断公共类型的默认程序时跳过此项，用户仍可在打开方式中选择。
+        set_value(&key, "AllowSilentDefaultTakeOver", None)?;
+        set_string(
+            &format!(r"{key}\DefaultIcon"),
+            "",
+            OsStr::new(&icon_location(executable, group.icon)),
+        )?;
+        set_value(&format!(r"{key}\shell\open\command"), "", Some(&command))?;
+    }
     set_string(CAPABILITIES, "ApplicationName", OsStr::new(APP_NAME))?;
     set_string(
         CAPABILITIES,
         "ApplicationDescription",
         OsStr::new("使用 Pixstride 浏览图片。"),
     )?;
+    // 程序图标（资源号 101）供默认应用界面与"应用"条目取图。
+    set_string(
+        CAPABILITIES,
+        "ApplicationIcon",
+        OsStr::new(&icon_location(executable, Some(super::icons::APP))),
+    )?;
     let associations = format!(r"{CAPABILITIES}\FileAssociations");
     for extension in crate::image::ASSOCIATION_EXTENSIONS {
-        let extension = format!(".{extension}");
-        set_string(&associations, &extension, OsStr::new(PROG_ID))?;
-        set_value(
-            &format!(r"{CLASSES}\{extension}\OpenWithProgids"),
-            PROG_ID,
-            None,
-        )?;
+        // 默认应用按类型选择时落在格式组 ProgID 上；未入组的后缀仍登记通用别名。
+        let advertised = icon_group(extension).map_or(PROG_ID, |group| group.prog_id);
+        let dotted = format!(".{extension}");
+        set_string(&associations, &dotted, OsStr::new(advertised))?;
+        let path = format!(r"{CLASSES}\{dotted}\OpenWithProgids");
+        let (key, _) = create_key(root, &path, KEY_QUERY_VALUE | KEY_SET_VALUE)?;
+        write_value(key.0, advertised, None)?;
+        // 先写新候选，再移除旧版本在本后缀下写的零字节 REG_NONE。保留别名本身和其他值。
+        if advertised != PROG_ID && value_info(key.0, PROG_ID)? == Some((REG_NONE, 0)) {
+            let old = wide(OsStr::new(PROG_ID));
+            // SAFETY: key 是上面查询过且持有写权限的同一键，old 在调用结束前有效并以 NUL 结尾。
+            let status = unsafe { RegDeleteValueW(key.0, PCWSTR(old.as_ptr())) };
+            if status != ERROR_FILE_NOT_FOUND {
+                status
+                    .ok()
+                    .with_context(|| format!("无法移除 {path} 下的旧候选"))?;
+            }
+        }
     }
     // 只有所有候选类型已经就位，才向默认应用设置公布 Capabilities。
     set_string(REGISTERED_APPS, APP_NAME, OsStr::new(CAPABILITIES))
@@ -174,7 +309,7 @@ fn explorer_verb_key(extension: &str) -> String {
 fn register_explorer_verb(root: HKEY, executable: &Path) -> Result<()> {
     for extension in crate::image::ASSOCIATION_EXTENSIONS {
         let path = explorer_verb_key(extension);
-        if let Some(key) = open_verb(root, &path)?
+        if let Some(key) = open_for_query(root, &path)?
             && !owns_explorer_verb(key.0, PCWSTR::null())?
         {
             return Err(ExplorerVerbConflict { extension }.into());
@@ -221,7 +356,7 @@ fn unregister_explorer_verb(root: HKEY) -> Result<()> {
     Ok(())
 }
 
-fn open_verb(root: HKEY, path: &str) -> Result<Option<RegistryKey>> {
+fn open_for_query(root: HKEY, path: &str) -> Result<Option<RegistryKey>> {
     let path = wide(OsStr::new(path));
     let mut handle = HKEY::default();
     // SAFETY: path 以 NUL 结尾，handle 供系统填入。
@@ -237,7 +372,7 @@ fn open_verb(root: HKEY, path: &str) -> Result<Option<RegistryKey>> {
     if matches!(status, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) {
         return Ok(None);
     }
-    status.ok().context("无法查询右键命令")?;
+    status.ok().context("无法打开注册表项进行查询")?;
     Ok(Some(RegistryKey(handle)))
 }
 
@@ -281,16 +416,6 @@ fn open_command(executable: &Path) -> Vec<u16> {
         .collect()
 }
 
-fn set_string(key: &str, name: &str, value: &OsStr) -> Result<()> {
-    set_value(key, name, Some(&wide(value)))
-}
-
-fn set_value(key: &str, name: &str, value: Option<&[u16]>) -> Result<()> {
-    let (registry_key, _) = create_key(HKEY_CURRENT_USER, key, KEY_SET_VALUE)?;
-    write_value(registry_key.0, name, value)
-        .with_context(|| format!("写入当前用户注册表项 {key} 失败"))
-}
-
 struct RegistryKey(HKEY);
 
 impl Drop for RegistryKey {
@@ -321,6 +446,28 @@ fn create_key(root: HKEY, path: &str, access: REG_SAM_FLAGS) -> Result<(Registry
     .ok()
     .with_context(|| format!("无法打开注册表项 {path}"))?;
     Ok((RegistryKey(handle), disposition == REG_CREATED_NEW_KEY))
+}
+
+fn value_info(key: HKEY, name: &str) -> Result<Option<(REG_VALUE_TYPE, u32)>> {
+    let name = wide(OsStr::new(name));
+    let mut kind = REG_VALUE_TYPE::default();
+    let mut size = 0;
+    // SAFETY: 调用方在查询期间持有可读键，名称以 NUL 结尾，只向栈变量写入类型和字节数。
+    let status = unsafe {
+        RegQueryValueExW(
+            key,
+            PCWSTR(name.as_ptr()),
+            None,
+            Some(&mut kind),
+            None,
+            Some(&mut size),
+        )
+    };
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    status.ok().context("无法查询关联候选的类型和长度")?;
+    Ok(Some((kind, size)))
 }
 
 fn write_value(key: HKEY, name: &str, value: Option<&[u16]>) -> Result<()> {
@@ -596,7 +743,7 @@ mod contract_tests;
 mod tests {
     use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf, time::SystemTime};
 
-    use windows::Win32::System::Registry::KEY_ALL_ACCESS;
+    use windows::Win32::System::Registry::{KEY_ALL_ACCESS, RegQueryInfoKeyW};
 
     use super::*;
 
@@ -622,6 +769,102 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn open_with_matches_capabilities_and_requires_explicit_choice() -> Result<()> {
+        let scratch = ScratchRegistry::new()?;
+        let root = scratch.key.0;
+        let exe = Path::new(concat!("C:", r"\图片 工具\pixstride.exe"));
+        register(root, exe)?;
+        // 空临时树上登记后不应出现 Explorer 保存用户默认选择的分支。
+        let choices = r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts";
+        assert!(open_for_query(root, choices)?.is_none());
+        let marker = Some((REG_NONE, 0));
+        for ext in crate::image::ASSOCIATION_EXTENSIONS {
+            let id = icon_group(ext).unwrap().prog_id;
+            let path = format!(r"{CLASSES}\.{ext}\OpenWithProgids");
+            assert_eq!(
+                query_string(
+                    root,
+                    &format!(r"{CAPABILITIES}\FileAssociations"),
+                    &format!(".{ext}")
+                )?
+                .as_deref(),
+                Some(id)
+            );
+            let key = open_for_query(root, &path)?.unwrap();
+            assert_eq!(value_info(key.0, id)?, marker, "{ext}");
+            let mut count = 0;
+            // SAFETY: key 持有可查询的临时键，count 在调用期间可写，未请求其他输出。
+            unsafe {
+                RegQueryInfoKeyW(
+                    key.0,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(&mut count),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .ok()?;
+            assert_eq!(count, 1, "{ext}");
+        }
+        for id in ICON_GROUPS
+            .iter()
+            .map(|group| group.prog_id)
+            .chain([PROG_ID])
+        {
+            let key = open_for_query(root, &format!(r"{CLASSES}\{id}"))?.unwrap();
+            assert_eq!(value_info(key.0, "AllowSilentDefaultTakeOver")?, marker);
+        }
+        assert_eq!(
+            query_string(root, &format!(r"{CLASSES}\Pixstride.Ico\DefaultIcon"), "")?.as_deref(),
+            Some("%1")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn open_with_upgrade_removes_only_the_old_empty_marker() -> Result<()> {
+        let scratch = ScratchRegistry::new()?;
+        let root = scratch.key.0;
+        let path = |ext: &str| format!(r"{CLASSES}\.{ext}\OpenWithProgids");
+        let (png, _) = create_key(root, &path("png"), KEY_QUERY_VALUE | KEY_SET_VALUE)?;
+        write_value(png.0, PROG_ID, None)?;
+        write_value(png.0, "Another.Image", None)?;
+        let (jpg, _) = create_key(root, &path("jpg"), KEY_QUERY_VALUE | KEY_SET_VALUE)?;
+        write_value(jpg.0, PROG_ID, Some(&[0]))?;
+        let (gif, _) = create_key(root, &path("gif"), KEY_QUERY_VALUE | KEY_SET_VALUE)?;
+        // SAFETY: gif 只指向临时树，值名是静态宽字符串，单字节数据在调用期间有效。
+        unsafe { RegSetValueExW(gif.0, w!("Pixstride.Image"), None, REG_NONE, Some(&[42])) }
+            .ok()?;
+        let exe = Path::new(concat!("C:", r"\移动 后\pixstride.exe"));
+        for _ in 0..2 {
+            register(root, exe)?;
+            assert_eq!(value_info(png.0, PROG_ID)?, None);
+            assert_eq!(value_info(png.0, "Pixstride.Png")?, Some((REG_NONE, 0)));
+            assert_eq!(value_info(png.0, "Another.Image")?, Some((REG_NONE, 0)));
+            assert_eq!(value_info(jpg.0, PROG_ID)?, Some((REG_SZ, 2)));
+            assert_eq!(value_info(gif.0, PROG_ID)?, Some((REG_NONE, 1)));
+            let alias = format!(r"{CLASSES}\{PROG_ID}");
+            assert_eq!(
+                query_string(root, &format!(r"{alias}\shell\open\command"), "")?,
+                Some(format!("\"{}\" \"%1\"", exe.display()))
+            );
+            assert_eq!(
+                query_string(root, &format!(r"{alias}\DefaultIcon"), "")?,
+                Some(format!("{},-102", exe.display()))
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn explorer_action_touches_only_its_own_picture_verbs() -> Result<()> {
         let scratch = ScratchRegistry::new()?;

@@ -1,22 +1,39 @@
 [English](CHANGELOG.md) | [简体中文](CHANGELOG.zh-CN.md)
 
-<!-- doc-id: changelog; revision: 9; status: active -->
+<!-- doc-id: changelog; revision: 10; status: active -->
 
 # Changelog
 
 ## 1.0.0
 
-- Play APNG, open multi-page TIFF and BigTIFF, and view still JPEG XL, QOI, TGA and supported static SVG.
-- View embedded camera RAW previews and develop the full image when the installed decoder supports
-  the camera.
-- Display regular-size 16-bit PNG and tagged Display P3, PQ and HLG content. HDR output requires
-  Windows HDR. Some 12-bit PQ HEIC stills can use the built-in decoder when WIC's HDR10 copy fails.
-- Recover the current image on the same window after D3D11 device loss, including when the window
-  is idle. Recovery tests use WARP and injected failures. Physical adapter removal and driver
-  reset remain unverified.
-- Refresh the fullscreen view and information dialog when window DPI changes.
+- Pixstride now plays supported APNG animations with either the `.png` or `.apng` extension.
+  Version 0.4.1 played `.apng` files but showed only the default image for `.png` files.
+  You can now browse pages in TIFF and BigTIFF files that previously opened on the first page only.
+- The viewer opens still JPEG XL, QOI, and TGA images, as well as static SVG files that use the
+  supported SVG features. For camera RAW files, it shows the embedded preview when available.
+  Developing the full image requires Microsoft Raw Image Extension with support for the camera model.
+- The viewer preserves 16-bit samples in regular-size still PNGs and reads supported Display P3,
+  PQ, and HLG tags. HDR output requires Windows HDR to be enabled. For some 12-bit PQ HEIC stills,
+  Pixstride can use its built-in decoder if Windows Imaging Component (WIC) fails to copy HDR10 pixels.
+- The Pixstride application icon appears in the title bar, on the taskbar, and in Alt+Tab. JPEG,
+  PNG, GIF, WebP, BMP, TIFF, and APNG associations each have a format-specific icon. Windows
+  continues to show each ICO or CUR file’s own image.
+- When a window changes DPI, Pixstride refreshes the fullscreen view. The information dialog
+  updates its fonts and row height and keeps the current file selected.
+- After a D3D11 device loss, Pixstride attempts to restore the current image in the same window,
+  even without further input. Recovery tests cover the WARP software adapter and simulated
+  failures. They do not cover physical adapter removal or a system driver reset.
+- Windows MSVC builds (`*-pc-windows-msvc`) require the Windows SDK resource compiler
+  `rc.exe`. The build script, `build.rs`, uses it to embed the icons in the executable.
 
-See [supported formats](docs/en/formats.md) for decoder and image limits.
+Pixstride registers file types for the current user only when you open Windows **Default apps**
+settings from Pixstride. You choose the default application for each extension in Windows.
+Re-registering preserves existing defaults, including associations that already use Pixstride.
+
+The registered extensions are `.jpg`, `.jpeg`, `.png`, `.bmp`, `.gif`, `.webp`, `.apng`, `.ico`,
+`.cur`, `.tif`, and `.tiff`. Registration excludes HEIC, AVIF, JPEG XL, QOI, TGA, SVG, and
+archive formats. See [Viewer UI](docs/en/viewer.md) for icon sizes and registry entries, and
+[Supported formats](docs/en/formats.md) for decoder requirements and image limits.
 
 ## 0.4.1 - 2026-12-19
 

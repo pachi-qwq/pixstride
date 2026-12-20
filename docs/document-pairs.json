@@ -5,7 +5,7 @@
       "id": "readme",
       "en": "README.md",
       "zh-CN": "README.zh-CN.md",
-      "revision": 35,
+      "revision": 37,
       "shared_literals": [
         "MIT OR Apache-2.0",
         "0.2.0",
@@ -20,7 +20,7 @@
       "id": "contributing",
       "en": "CONTRIBUTING.md",
       "zh-CN": "CONTRIBUTING.zh-CN.md",
-      "revision": 3,
+      "revision": 4,
       "shared_literals": [
         "python -B scripts/check_docs.py",
         "python -B -m unittest discover -s scripts/tests",
@@ -31,7 +31,7 @@
       "id": "changelog",
       "en": "CHANGELOG.md",
       "zh-CN": "CHANGELOG.zh-CN.md",
-      "revision": 9,
+      "revision": 10,
       "shared_literals": [
         "0.1.0",
         "0.2.0",
@@ -48,7 +48,7 @@
       "id": "overview",
       "en": "docs/en/overview.md",
       "zh-CN": "docs/zh-CN/overview.md",
-      "revision": 14,
+      "revision": 15,
       "shared_literals": [
         "MIT OR Apache-2.0",
         "0.2.0",
@@ -64,7 +64,7 @@
       "id": "architecture",
       "en": "docs/en/architecture.md",
       "zh-CN": "docs/zh-CN/architecture.md",
-      "revision": 1,
+      "revision": 2,
       "shared_literals": [
         "512 MiB",
         "256 MiB",
@@ -82,8 +82,14 @@
       "id": "building",
       "en": "docs/en/building.md",
       "zh-CN": "docs/zh-CN/building.md",
-      "revision": 4,
+      "revision": 7,
       "shared_literals": [
+        "fxc.exe",
+        "rc.exe",
+        "assets/icons/",
+        "scripts/generate_icons.py",
+        "28",
+        "56",
         "1.88",
         "25",
         "19",
@@ -96,7 +102,7 @@
       "id": "formats",
       "en": "docs/en/formats.md",
       "zh-CN": "docs/zh-CN/formats.md",
-      "revision": 13,
+      "revision": 14,
       "shared_literals": [
         "This product includes Gain Map technology under license by Adobe.",
         "GUID_WICPixelFormat32bppPBGRA",
@@ -120,7 +126,7 @@
       "id": "large-images",
       "en": "docs/en/large-images.md",
       "zh-CN": "docs/zh-CN/large-images.md",
-      "revision": 5,
+      "revision": 6,
       "shared_literals": [
         "PXSTILE1",
         "1024",
@@ -136,8 +142,16 @@
       "id": "viewer",
       "en": "docs/en/viewer.md",
       "zh-CN": "docs/zh-CN/viewer.md",
-      "revision": 4,
+      "revision": 8,
       "shared_literals": [
+        "AllowSilentDefaultTakeOver",
+        "OpenWithProgids",
+        "UserChoice",
+        "Pixstride.Image",
+        "%1",
+        "175%",
+        "28",
+        "56",
         "980",
         "903",
         "352",
@@ -154,7 +168,7 @@
       "id": "animation",
       "en": "docs/en/animation.md",
       "zh-CN": "docs/zh-CN/animation.md",
-      "revision": 1,
+      "revision": 2,
       "shared_literals": [
         "GifPosterV1",
         "GifAnimationV1",
@@ -171,7 +185,7 @@
       "id": "verification",
       "en": "docs/en/verification.md",
       "zh-CN": "docs/zh-CN/verification.md",
-      "revision": 5,
+      "revision": 7,
       "shared_literals": [
         "580",
         "25",
@@ -188,7 +202,7 @@
       "id": "performance",
       "en": "docs/en/performance.md",
       "zh-CN": "docs/zh-CN/performance.md",
-      "revision": 3,
+      "revision": 4,
       "shared_literals": [
         "D3D11CreateDevice",
         "release_flip_throughput_profile",

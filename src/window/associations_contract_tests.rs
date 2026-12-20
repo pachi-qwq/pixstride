@@ -65,6 +65,83 @@ fn registry_identifiers_are_pinned_because_users_keep_them() {
 }
 
 #[test]
+fn format_prog_ids_are_pinned_and_stay_inside_the_advertised_set() {
+    // 图标分组一旦上线就会留在用户机器上：改名等于制造孤儿键，扩后缀等于悄悄扩大关联面。
+    let expected: [(&str, u16, &[&str]); 8] = [
+        ("Pixstride.Jpeg", 103, &["jpg", "jpeg"][..]),
+        ("Pixstride.Png", 104, &["png"][..]),
+        ("Pixstride.Gif", 105, &["gif"][..]),
+        ("Pixstride.Webp", 106, &["webp"][..]),
+        ("Pixstride.Bmp", 107, &["bmp"][..]),
+        ("Pixstride.Tiff", 108, &["tif", "tiff"][..]),
+        ("Pixstride.Apng", 109, &["apng"][..]),
+        // ico/cur 用 `%1` 保留文件自身图标，不占用程序资源号。
+        ("Pixstride.Ico", 0, &["ico", "cur"][..]),
+    ];
+    assert_eq!(ICON_GROUPS.len(), expected.len());
+    for (prog_id, resource, extensions) in expected {
+        let group = ICON_GROUPS
+            .iter()
+            .find(|group| group.prog_id == prog_id)
+            .unwrap_or_else(|| panic!("缺少格式组 {prog_id}"));
+        assert_eq!(group.extensions, extensions, "{prog_id} 的后缀不对");
+        assert_eq!(
+            group.icon,
+            if resource == 0 { None } else { Some(resource) },
+            "{prog_id} 的资源号与 assets/icons 约定不符"
+        );
+        for extension in group.extensions {
+            assert!(
+                crate::image::ASSOCIATION_EXTENSIONS.contains(extension),
+                "{prog_id} 把未进候选表的后缀 {extension} 带进了关联",
+            );
+        }
+    }
+    // 每个已登记后缀都有归宿（旧别名兜底之外，全部入组），且 ProgID 不重复、不撞旧别名。
+    for extension in crate::image::ASSOCIATION_EXTENSIONS {
+        assert!(icon_group(extension).is_some(), "{extension} 没有格式组");
+    }
+    for group in ICON_GROUPS {
+        assert_ne!(group.prog_id, PROG_ID);
+        assert!(group.prog_id.starts_with("Pixstride."));
+        assert!(
+            ICON_GROUPS
+                .iter()
+                .filter(|other| other.prog_id == group.prog_id)
+                .count()
+                == 1
+        );
+    }
+}
+
+#[test]
+fn icon_locations_and_ownership_are_exact() {
+    // 图标位置串按 Explorer 的解析形状钉死：路径原样 + 逗号 + 负资源号，无引号；
+    // ico/cur 组返回 `%1`。归属判定认旧别名与全部格式组，但不认前缀相近的外家。
+    let joined = [r"C:", r"\图片 工具\pixstride.exe"].concat();
+    let exe = Path::new(&joined);
+    assert_eq!(
+        icon_location(exe, Some(super::super::icons::APP)),
+        format!("{},-101", exe.display())
+    );
+    assert_eq!(icon_location(exe, None), "%1");
+    assert!(owns_prog_id("Pixstride.Image"));
+    assert!(owns_prog_id(" pixstride.jpeg "));
+    assert!(owns_prog_id("Pixstride.Ico"));
+    for group in ICON_GROUPS {
+        assert!(owns_prog_id(group.prog_id), "{}", group.prog_id);
+    }
+    for foreign in [
+        "PixstrideImages",
+        "Pixstride.Image.Extra",
+        "PhotoViewer",
+        "",
+    ] {
+        assert!(!owns_prog_id(foreign), "{foreign} 不该被判为本家");
+    }
+}
+
+#[test]
 fn verb_keys_point_at_the_system_file_associations_tree_only() {
     // verb 只能落在 SystemFileAssociations 下，且每个候选类型一格；
     // 写到某个具体后缀键上会盖掉其它程序给该后缀配的动词。

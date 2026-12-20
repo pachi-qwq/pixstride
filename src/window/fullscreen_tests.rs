@@ -131,6 +131,20 @@ fn rect(x: i32, y: i32, w: i32, h: i32) -> RECT {
     }
 }
 
+#[cfg(target_env = "msvc")]
+#[test]
+fn hidden_main_window_uses_app_icons_across_dpi_changes() -> Result<()> {
+    use crate::window::{app_icon::assert_window_icons, send_test_dpi, window_dpi};
+
+    let window = Window::hidden()?;
+    assert_window_icons(window.hwnd, window_dpi(window.hwnd));
+    for dpi in [96, 144, 192, 96] {
+        send_test_dpi(window.hwnd, dpi, window_rect(window.hwnd)?);
+        assert_window_icons(window.hwnd, dpi);
+    }
+    Ok(())
+}
+
 #[test]
 fn hidden_window_follows_dpi_rectangles_without_drift_or_redundant_output_checks() -> Result<()> {
     let w = Window::hidden()?;

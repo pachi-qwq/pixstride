@@ -1,23 +1,57 @@
 [English](building.md) | [简体中文](../zh-CN/building.md)
 
-<!-- doc-id: building; revision: 4; status: active -->
+<!-- doc-id: building; revision: 7; status: active -->
 
 # Building and testing
 
 ## Prerequisites
 
-- Windows 10 or 11, x64.
-- Rust Stable 1.88 or later. Install with `rustup toolchain install stable`.
-- The `x86_64-pc-windows-msvc` target.
-- Python 3.11 or later (documentation checks only).
+Use Windows 10 or 11 on x64 with the MSVC linker and the Windows 10 or 11 SDK.
+Install stable Rust 1.88 or later with `rustup toolchain install stable`. Select the
+`x86_64-pc-windows-msvc` target. For the full pull request (PR) check, install the Rust
+components `rustfmt` and `clippy`, PowerShell 7, and Python 3.11 or later.
+
+The build needs two SDK tools. `fxc.exe` compiles the shaders. If the build cannot find it,
+set `PIXSTRIDE_FXC` to the executable's path. For the icons, the MSVC build looks for
+`rc.exe` beside `fxc.exe` first, then searches the SDK.
 
 ## Build
+
+Run this command from the repository root.
 
 ```sh
 cargo build --release --locked
 ```
 
-The binary lands in `target/release/pixstride.exe`.
+With the default target directory and no explicit target triple, the executable is
+`target/release/pixstride.exe`. The build embeds the application manifest and the ICO files
+from `assets/icons/`. The first icon group (101) is the application icon. Groups 102 through
+109 are the generic image, JPEG, PNG, GIF, WebP, BMP, TIFF, and APNG icons, respectively.
+
+Use the checked-in ICO files for a normal build. If you change the artwork, regenerate them with
+`python -B scripts/generate_icons.py` using ImageMagick 7 with RSVG support. Each file contains
+11 square PNG frames with sides of 16, 20, 24, 28, 32, 40, 48, 56, 64, 128, and 256 pixels.
+
+To reproduce the Windows package build, run the following in a PowerShell session. The workflows
+select the x64 target explicitly and link the C runtime statically.
+
+```powershell
+$env:RUSTFLAGS = '-C target-feature=+crt-static'
+cargo +stable test --release --locked --target x86_64-pc-windows-msvc
+cargo +stable build --release --locked --target x86_64-pc-windows-msvc
+```
+
+The default output for this build is `target/x86_64-pc-windows-msvc/release/pixstride.exe`.
+To check the icons in an existing executable, pass its path to the verifier. Use the extracted
+copy when checking a ZIP.
+
+```powershell
+pwsh -File scripts/verify_icons.ps1 -Executable target/x86_64-pc-windows-msvc/release/pixstride.exe
+```
+
+The verifier reads the executable's resources without starting the viewer. It checks the order
+of the application icon, the nine group IDs, and all 99 frames against the source ICO files.
+See [what the package workflows check](verification.md#ci) for the ZIP contents and checksums.
 
 ## Run the default test suite
 
@@ -25,47 +59,32 @@ The binary lands in `target/release/pixstride.exe`.
 cargo test --locked
 ```
 
-The default suite runs unit and in-process integration tests. Some tests need a D3D11 device,
-an optional system codec or a specific sample. List them with `cargo test --locked -- --list --ignored`,
-run them individually by name and check that at least one test passed.
+This runs the default unit and in-process integration tests. List the opt-in cases with
+`cargo test --locked -- --list --ignored`. Check the named test's requirements before running
+it. Some need a D3D11 device, a particular codec, or a local sample. For an ignored release
+probe, use its full test name in place of the placeholder.
+
+```sh
+cargo test --release --locked <full-test-name> -- --exact --ignored --nocapture
+```
+
+Check the test summary for a pass. Cargo can exit successfully when a name matches zero tests.
 
 ## Run the PR verification gate
 
-The gate script `scripts/verify_pr.ps1` runs 25 steps: static checks, unit tests, documentation
-checks, release build, and 19 named probes (18 GPU probes plus one WIC codec probe). Each probe
-step requires at least one test to execute. `cargo test` exits 0 even when a name filter matches
-zero tests, so the gate script checks the `running 1 test` line itself.
+Use a Windows machine that can run the D3D11 and window tests. To choose where the gate writes
+its test data and logs, set `PIXSTRIDE_TEST_ROOT` or pass `-TestRoot`. The path must be outside
+the repository and have no reparse points in its ancestry. The default is
+`..\..\logs\pixstride-verify` relative to the repository root.
 
 ```powershell
 pwsh -File scripts/verify_pr.ps1
 ```
 
-The probe steps need a test fixture directory outside the repository. Set `PIXSTRIDE_TEST_ROOT`
-or let the script create one under `..\..\logs\pixstride-verify` relative to the repo.
-
-The 19 named probes are:
-
-| Step name | What it proves |
-|---|---|
-| `probe-a1-recovery` | Tile cache warm path under 1000 us p50 |
-| `probe-a1-unattended-viewer` | Cache hit sequence across viewer sessions |
-| `probe-tile-gpu-readback` | Tile pixels reach the GPU texture |
-| `probe-checker-background-gpu-pixels` | Checker background pixel count, pan and zoom invariance, resize anchor |
-| `probe-view-transform-gpu-pixels` | ViewTransform output matches GPU readback |
-| `probe-fullscreen-gpu-pixels` | Fullscreen render produces correct pixels |
-| `probe-fullscreen-viewer` | Fullscreen viewer window lifecycle |
-| `probe-tile-rotation-gpu-readback` | 90-degree tile rotation swaps UV in shader |
-| `probe-tile-jpeg-gpu-readback` | Large JPEG tiles match across four quality levels |
-| `probe-tile-exif-gpu-readback` | All 8 EXIF orientations produce correct tiles, 32 configurations |
-| `probe-webp-gpu-frames` | WebP animation frames reach the GPU with correct pixels |
-| `probe-webp-animation-memory` | WebP animation credit and queue bounds |
-| `probe-apng-animation-memory` | APNG animation credit bounds and DISPOSE_OP_PREVIOUS snapshot cost |
-| `probe-apng-gpu-frames` | APNG frames reach the GPU with correct pixels and alpha |
-| `probe-streaming-memory` | Row-streaming memory uses `owned_row_bytes`, not process working set |
-| `probe-wic-band-memory` | WIC band path stays below half the full frame size |
-| `probe-jump-resize` | Jump dialog controls stay inside the client area across four resize steps |
-| `probe-avif-heic-wic-codec` | Which WIC component decodes AVIF/HEIC and whether it reports the visible geometry; with no codec installed only the three recorded failure codes are accepted |
-| `probe-device-lost-rebuild` | After one injected device loss the rebuilt frame is byte-identical to a freshly created renderer on the same content |
+A full run has 25 steps, including 19 named release probes. Open `verify-report.json` in the
+run directory for the commit, step results, and log paths. When investigating a failure, look
+for both a passing test summary and the evidence required for that probe. A line such as
+`running 1 test` only reports the start. See the [probe requirements](verification.md#the-pr-verification-gate).
 
 ## Documentation checks
 
@@ -74,5 +93,5 @@ python -B scripts/check_docs.py
 python -B -m unittest discover -s scripts/tests
 ```
 
-The first command validates UTF-8 without BOM, LF line endings, final newlines, heading
-structure, link targets, and the document-pairs catalog. The second tests the checker itself.
+Run the first command after editing prose. It checks file encoding, Markdown structure, local
+links, and the bilingual catalog. Run both commands after changing documentation tools.

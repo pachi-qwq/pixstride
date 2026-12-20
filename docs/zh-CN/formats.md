@@ -1,155 +1,209 @@
 [English](../en/formats.md) | [简体中文](formats.md)
 
-<!-- doc-id: formats; revision: 13; status: active -->
+<!-- doc-id: formats; revision: 14; status: active -->
 
 # 支持的格式
 
+Pixstride 按扩展名列出图片，打开时再检查文件内容。即使 Windows 缺少相应的解码器，文件仍会出现在文件夹里。
+
 ## 解码路径
 
-Pixstride 使用三条解码路径，按文件大小和格式选择。
+文件选择器、文件夹和压缩包都识别下文列出的 28 个图片扩展名，不区分大小写。文件选择器和搜索还接受
+`.zip` 和 `.cbz`。
 
-**WIC 单帧路径。** Windows Imaging Component 解码 JPEG、PNG、BMP、静态 WebP、ICO、CUR、
-经典 TIFF、AVIF、HEIC 和 HEIF。常规输出为 `GUID_WICPixelFormat32bppPBGRA`，高精度 PNG 使用
-16 位 RGBA。JPEG 和 TIFF 按方向标签显示，ICO 取最大帧。系统组件要求见下文。
+在 Windows 中注册后，Pixstride 会出现在“打开方式”和“默认应用”的候选列表里。
+文件关联只涵盖 11 个扩展名，即 `.jpg`、`.jpeg`、`.png`、`.bmp`、`.gif`、`.webp`、`.apng`、`.ico`、`.cur`、
+`.tif` 和 `.tiff`。可选的资源管理器右键命令也使用同一份清单。默认应用由你在 Windows 中指定。
 
-**Rust 原生路径。** GIF 用内置解码器（`src/image/gif.rs`）。动图 WebP 用 `image-webp`
-0.2.5（`src/image/animation/webp.rs`）。APNG 用内置解码器直接读 PNG chunk 流
-（`src/image/animation/apng.rs`）。
+大多数静态图由 Windows 图像处理组件（Windows Imaging Component，WIC）整帧解码。
+Pixstride 通常使用预乘 Alpha 的 BGRA 像素（`GUID_WICPixelFormat32bppPBGRA`）。
+部分格式由内置解码器读取，部分格式可保留更高的像素精度。
 
-**大图流式路径。** PNG、JPEG、TIFF 超过 WIC 单帧上限时走行批流式解码
-（`src/large/stream.rs`）。解码器按批读行，上传到瓦片金字塔，不在内存中物化整帧。
+默认情况下，整帧解码要求宽和高各不超过 16,384 像素，解码后的像素最多占 256 MiB。
+当前选中的 PNG、JPEG 或 TIFF 超过其中一项限制时，Pixstride 可以分批读取图像行，在磁盘上构建分块金字塔。
+金字塔按多种分辨率保存同一幅图，每层分成小块。查看器按需上传当前视图所用的分块。预加载会跳过超限图片。
 
 ## 格式明细
 
-| 格式 | 扩展名 | 路径 | 备注 |
-|---|---|---|---|
-| JPEG | `.jpg`、`.jpeg` | WIC 或流式 | 瓦片路径校正 EXIF 方向，1–8 逐档接受 |
-| PNG | `.png` | WIC 或流式 | `.apng` 共用 PNG 属性检查 |
-| BMP | `.bmp` | WIC | |
-| GIF | `.gif` | Rust 原生 | 海报与动画是不同的内容标签 |
-| WebP（静态） | `.webp` | WIC | |
-| WebP（动图） | `.webp` | `image-webp` 0.2.5 | 与 GIF 共用动画管线 |
-| APNG | `.png`、`.apng` | Rust 原生 | 两种后缀都可播放，隔行和超大动图除外 |
-| ICO | `.ico` | WIC | 选最大帧 |
-| CUR | `.cur` | WIC | |
-| TIFF、BigTIFF | `.tif`、`.tiff` | WIC 或 Rust | 可翻页，各页分别读取方向和尺寸 |
-| JPEG XL | `.jxl` | `jxl-oxide` | 静态裸码流和容器 |
-| QOI | `.qoi` | `qoi` | RGB 或 RGBA |
-| TGA | `.tga` | Rust 原生 | 真彩色、灰度、调色板，支持 RLE |
-| SVG | `.svg` | `resvg` | 静态子集，按文档尺寸绘制 |
-| 相机 RAW | 见下文 | WIC | 能否显影取决于相机和系统组件 |
-| AVIF | `.avif` | WIC | 需要系统 WIC 组件；不进大图流式路径 |
-| HEIC / HEIF | `.heic`、`.heif` | WIC | 需要系统 WIC 组件；部分 12 位 PQ HEIC 可用内置的有界回退（见下文）；不进大图流式路径 |
+| 格式 | 扩展名 | 读取方式 |
+|---|---|---|
+| JPEG | `.jpg`、`.jpeg` | WIC 可整帧读取，也可分批读取。两种方式都按 EXIF 方向显示。 |
+| PNG | `.png` | WIC 读取普通静态图。大幅静态图由流式解码器逐行读取。 |
+| BMP | `.bmp` | 符合条件的 24 位无压缩文件由 Pixstride 直接读取，其他布局交给 WIC。 |
+| GIF | `.gif` | WIC 解码各帧像素，Pixstride 检查文件结构并合成画面。 |
+| WebP | `.webp` | 内置解码器读取静态图、动图的海报帧和播放帧。详见 [WebP](#webp)。 |
+| APNG | `.png`、`.apng` | WIC 读取默认图像，Pixstride 从 PNG 数据块读取动画帧。 |
+| ICO | `.ico` | Pixstride 检查前 64 帧，选出其中面积最大的可读帧，交给 WIC 解码。 |
+| CUR | `.cur` | WIC 读取光标图像。 |
+| TIFF 和 BigTIFF | `.tif`、`.tiff` | WIC 读取经典 TIFF，Pixstride 直接读取 BigTIFF。每页分别读取尺寸和方向。 |
+| JPEG XL | `.jxl` | `jxl-oxide` 支持裸码流和封装在容器里的静态图。 |
+| QOI | `.qoi` | `qoi` 支持 RGB 和 RGBA。 |
+| TGA | `.tga` | 内置解码器支持真彩色、灰度和索引色图像，也支持游程编码（RLE）。 |
+| SVG | `.svg` | `resvg` 按文档尺寸栅格化，支持部分静态元素。 |
+| 相机 RAW | [10 个扩展名](#相机-raw) | Pixstride 先查找内嵌 JPEG。完整显影需要 Microsoft Raw Image Extension 支持相应机型。 |
+| AVIF | `.avif` | 系统必须装有能打开该图像的 WIC 解码器。 |
+| HEIC 和 HEIF | `.heic`、`.heif` | WIC 必须能打开图像，即使用到 [12 位 HEIC 软件解码](#色彩与显示) 也一样。 |
+
+### WebP
+
+读取静态图或动图的海报帧前，Pixstride 在 `src/image.rs` 中选择解码器。
+海报帧是播放前显示的静态预览，可能与合成后的动画第 0 帧不同。
+
+- **内置解码器**仅在三个条件同时满足时使用。初次读取的内容标记为 `ImageContent::Static`，
+  扩展名是 `.webp`，文件头前 12 字节中偏移 0 处为 `RIFF`、偏移 8 处为 `WEBP`。
+  Pixstride 直接返回 `image-webp` 0.2.5 的解码结果，无需安装 WebP 图像扩展。解码失败后也不会再用 WIC 重试。
+- 扩展名是 `.webp` 但文件头不匹配时，**WIC** 会按内容识别格式。例如，名为 `photo.webp` 的 PNG 仍可按 PNG 打开。
+  WebP 文件用其他可浏览的扩展名时，也可能交给 WIC 读取。这时只有系统安装了能识别
+  `GUID_ContainerFormatWebp` 的 WebP 解码器，WIC 才能读取第 0 帧。
+
+播放 WebP 动画要求文件扩展名为 `.webp`。Pixstride 用 `image-webp` 解码各个 `ANMF` 数据块中的帧，
+再把它们合成到画布上（`src/image/animation/webp.rs`）。只有测试构建会调用 `wic_webp_probe`，
+在系统解码器可用时核对容器类型和帧数。
+
+`all_ten_webp_fixtures_decode_without_touching_wic` 检查静态图和动图的海报帧是否由内置解码器读取。
+`mislabeled_webp_falls_back_to_content_sniffing` 检查扩展名为 `.webp` 的 PNG 能否打开。
+
+### 动画限制
+
+动画有两帧或更多帧时，Pixstride 才会启动播放。GIF 首帧（`GifPosterV1`）和播放内容（`GifAnimationV1`）
+使用不同的缓存标识。`src/image/gif.rs` 在解码首帧前检查 GIF 文件。APNG 的默认图像可以独立于动画第一帧。
+`.png` 和 `.apng` 共用 PNG 属性检查。`src/image/animation/apng.rs` 不播放隔行扫描的 APNG。
+
+GIF、动图 WebP 和 APNG 的播放上限为每个文件 64 MiB、10,000 帧。动画默认最多占用 256 MiB 内存。
+GIF 在显示首帧前就会检查文件大小和帧数，元数据另有 4 MiB 上限。
+WebP 和 APNG 每帧的压缩数据最多 16 MiB，解码后该帧对应的图像区域最多占
+64 MiB。播放所需内存超限时，已经解码成功的预览图仍可显示。
 
 ## 超大 JPEG 的方向
 
-超大 JPEG 按解码顺序逐行读取，原生方向随 `StreamSize` 写入磁盘索引。视图层负责旋转和翻转。
-以下两项检查验证方向。默认套件
-`large::stream::tests::exif_oriented_jpegs_stream_in_decode_order_and_match_the_baked_reference`
-（`for code in 1..=8u16`，几何保持原生、像素保持解码序、并与已烘焙方向的静态整帧逐像素相等），
-以及门禁步骤 `probe-tile-exif-gpu-readback`（探针
-`renderer::d3d11::tests::release_tile_exif_orientation_gpu_readback`，同样 1 到 8 逐档 GPU 回读）。
-CHANGELOG 0.2.0 曾写着「方向 2 到 8 在分配前被拒绝」——那句在写下时就已经是假的，本轮删掉。
+分块显示 JPEG 时，EXIF 的 8 种方向都有效。`src/large/stream.rs` 按解码顺序分批读取图像行，
+通过 `StreamSize` 把原始尺寸和方向写入磁盘索引。查看器在绘制时旋转或镜像图像。
+
+默认测试 `large::stream::tests::exif_oriented_jpegs_stream_in_decode_order_and_match_the_baked_reference`
+用 `for code in 1..=8u16` 逐一核对原始尺寸和行序，再与整帧解码并校正方向的参考图逐像素比较。
+`probe-tile-exif-gpu-readback` 步骤运行
+`renderer::d3d11::tests::release_tile_exif_orientation_gpu_readback`，
+从 GPU 回读像素，检查同样的 8 种方向。
 
 ## 依赖系统组件的格式
 
-AVIF、HEIC、HEIF 出现在文件打开对话框、目录列表和浏览路径里，解码交给系统装的 WIC 编解码
-组件。组件缺失时浏览器显示按界面语言给出的可读提示和原始 HRESULT，不崩溃也不静默过滤
-（`src/image.rs` 的扩展名准入、`src/image.rs` 的 `wic_open_hint`）。
+AVIF、HEIC 和 HEIF 需要系统安装相应的 WIC 解码器，图片也必须符合整帧解码限制。
+WIC 打不开文件时，Pixstride 显示原始 HRESULT。`src/image.rs` 中的 `wic_open_hint` 按错误码给出提示。
 
-缺组件有两种实测到的形态，各给各的一句话：系统里没有认领该容器的组件时 WIC 报
-`WINCODEC_ERR_COMPONENTNOTFOUND 0x88982F50`（或 `REGDB_E_CLASSNOTREG 0x80040154`），提示会点名
-要装的图像扩展；GitHub CI 的 `windows-latest` 镜像没装 HEIF/AVIF 商店包，实测报
-`WINCODEC_ERR_COMPONENTINITIALIZEFAILURE 0x88982F8B`（和缺 WebP 组件时同一个码），提示会说
-「解码组件未能启动」，给出的动作是安装或重装。这句没有并进「缺少组件」那条：按 SDK 语义这个码
-是初始化失败，组件装了但起不来也回它，而验证用的这台机器装了组件、走不到那条分支，没有证据把
-原因锁死成一种。原始 HRESULT 两种形态都照旧显示。两种形态都由
-`avif_and_heic_either_show_the_recorded_picture_or_name_the_missing_codec` 的失败分支钉住。
+| WIC 返回值 | 排查方法 |
+|---|---|
+| `WINCODEC_ERR_COMPONENTNOTFOUND 0x88982F50` 或 `REGDB_E_CLASSNOTREG 0x80040154` | Windows 找不到合适的组件。请安装对应的图像扩展。 |
+| `WINCODEC_ERR_COMPONENTINITIALIZEFAILURE 0x88982F8B` | 组件启动失败。请安装或修复扩展。已安装的组件也可能返回这个错误。 |
 
-2026-12-19 在一台 Windows 11 build 26300 上实测（装了 `Microsoft.HEIFImageExtension 1.2.70.0`，
-`Microsoft.AV1VideoExtension 2.0.35.0` 也在装）：仓库自带的两份合成夹具
-`tests/fixtures/formats-avif-64x48.avif` 与 `tests/fixtures/formats-heic-64x48.heic` 都能解出
-64x48 的画面，两者拿到的是**同一个组件**——容器 GUID
-`{E1E62521-6787-405B-A339-500715B5763F}`、解码器 CLSID
-`{E9A4A80A-44FE-4DE4-8971-7150B10A5199}`、友好名 `Microsoft HEIF Decoder`、版本 `1.0.0.0`，
-首帧原生像素 GUID `{6FDDC324-4E03-4BFE-B185-3D77768DC90E}`（32bppBGRA），产品再转成
-`GUID_WICPixelFormat32bppPBGRA`。也就是说 AVIF 与 HEIC 在这一版系统组件上走同一个 HEIF 家族
-容器入口，没有单独的 "AVIF Image Extension" 也能解。
+GitHub Actions 曾在未安装 HEIF/AVIF 商店扩展的 `windows-latest` 环境中返回 `0x88982F8B`。
+仅凭这个错误码无法判断是否缺少扩展。
 
-这条实测只说明**这台机器**的组件状态：组件是商店包，按用户安装，未装或 Windows 版本更旧时
-同一份文件会走上面那条缺组件提示。该 CLSID 不在 `HKCR\CLSID` 里（商店包按用户注册），
-所以拿注册表或 `System32` 文件名枚举来判断"有没有 AVIF 支持"不可靠——`avifil32.dll` 是老的
-Audio Video Interleave 解码器，与 AVIF 无关。
+### AVIF 和 HEIC 实测记录
 
-取证复跑（2026-12-19 起是 25 步门禁的第 24 步 `probe-avif-heic-wic-codec`；它同时钉两种形状——
-装了组件必须交出解码器身份与 `64x48` 可见几何，没装组件必须落在已认账的三种失败码之内）：
+2026-12-19 的测试在一台 Windows 11 电脑（内部版本 26300）上进行。该机已安装 `Microsoft.HEIFImageExtension 1.2.70.0`
+和 `Microsoft.AV1VideoExtension 2.0.35.0`。在这台电脑上，`tests/fixtures/formats-avif-64x48.avif`
+和 `tests/fixtures/formats-heic-64x48.heic` 由同一个解码器读取，均得到预期的 `64x48` 图像，
+无需另装 AVIF 图像扩展。
+
+| 属性 | 两个文件的共同结果 |
+|---|---|
+| 解码器 | `Microsoft HEIF Decoder`，版本 `1.0.0.0` |
+| 容器 GUID | `{E1E62521-6787-405B-A339-500715B5763F}` |
+| 解码器 CLSID | `{E9A4A80A-44FE-4DE4-8971-7150B10A5199}` |
+| 首帧原生像素格式 | `{6FDDC324-4E03-4BFE-B185-3D77768DC90E}`（32bppBGRA） |
+| 转换后的像素格式 | `GUID_WICPixelFormat32bppPBGRA` |
+
+不同用户安装的商店解码器可能不同。测试电脑的 `HKCR\CLSID` 下查不到这个解码器的 CLSID。
+查看 `System32` 文件列表也无法判断能否解码 AVIF。`avifil32.dll` 处理的是音频视频交错格式（AVI）。
+
+下面的命令可检查当前用户能用的解码器。`probe-avif-heic-wic-codec` 在 2026-12-19 是 25 项检查中的第 24 项。
+解码成功时核对解码器身份和可见尺寸，失败时要求错误码属于上表列出的三种之一。
 
 ```sh
 cargo test --locked -- --ignored --exact image::formats_tests::release_avif_heic_wic_codec_probe --nocapture
 ```
 
-夹具的容器身份与像素判据由三条默认用例守住：`avif_and_heic_fixtures_declare_their_own_containers`、
-`avif_and_heic_either_show_the_recorded_picture_or_name_the_missing_codec`、
-`new_format_extensions_are_browsable`；夹具可用
-`python -B tests/fixtures/make_avif_heic.py --check` 复核结构与字节。
+用 `python -B tests/fixtures/make_avif_heic.py --check` 校验样本。默认测试分别检查容器签名
+（`avif_and_heic_fixtures_declare_their_own_containers`）、解码画面和错误提示
+（`avif_and_heic_either_show_the_recorded_picture_or_name_the_missing_codec`），以及文件列表
+（`new_format_extensions_are_browsable`）。
 
 ## 归档格式
 
-识别 ZIP 和 CBZ 归档。归档读取器使用 `rawzip` 0.5.3 和 `flate2` 1.1.10。
+Pixstride 用 `rawzip` 0.5.3 和 `flate2` 1.1.10 打开 ZIP 和 CBZ 压缩包。
+列表只显示未经压缩或用 Deflate 压缩的图片，跳过目录、符号链接和加密条目。每页解压后最多占 128 MiB。
 
 ## 相机 RAW
 
-可浏览 `.dng`、`.cr2`、`.cr3`、`.nef`、`.nrw`、`.arw`、`.raf`、`.rw2`、`.orf` 和 `.pef`。
-如果能从文件中定位内嵌 JPEG，查看器会先显示预览并标明状态。Windows RAW 解码器完成显影后，
-查看器再显示显影结果。显影失败时，已有预览仍可查看。没有预览时需要系统能解码该相机的原始数据。
-可浏览的后缀不代表已验证该系列的所有机型，也不会自动更改 Windows 文件关联。
+文件列表接受 `.dng`、`.cr2`、`.cr3`、`.nef`、`.nrw`、`.arw`、`.raf`、`.rw2`、`.orf` 和 `.pef`。
+完整显影需要 Microsoft Raw Image Extension 提供的 Microsoft Raw Image Decoder，且该扩展须支持相应机型。
+
+找到内嵌 JPEG 时，Pixstride 先显示图片并标明这是预览图。显影成功后，结果会替换预览图。
+显影失败时，预览图仍然可见。没有可读的内嵌预览时，只有显影成功后才能看到图片。
 
 ## 色彩与显示
 
-常规 WIC 静态图在预乘透明度前尝试将内嵌 ICC 转到 sRGB。配置缺失、损坏或系统不支持时，
-沿用解码器输出。常规尺寸的 16 位静态 PNG 保留高精度采样。对于带全范围 RGB `cICP` 标记的 PNG，
-查看器能识别 Display P3 和 BT.2100 的 PQ、HLG。含受支持的 Display P3 矩阵型 ICC 的 PNG 也保留宽色域。
+对于由 WIC 解码的普通静态图，Pixstride 会尝试按内嵌的 ICC 色彩配置将图像转换到 sRGB，
+然后再预乘 Alpha。缺少配置、配置无效或不受支持时，保留解码器输出的颜色。
+
+### PNG 与 Ultra HDR JPEG
+
+普通尺寸的 16 位静态 PNG 保留 16 位 RGBA 样本。全范围 RGB 的 `cICP` 标签可以指定 Display P3、
+BT.2100 PQ 或 BT.2100 HLG。对于使用受支持的矩阵型 Display P3 ICC 配置的 PNG，Pixstride 也会保留广色域。
 
 > This product includes Gain Map technology under license by Adobe.
 
-常规尺寸的 Google Ultra HDR 1.0 JPEG 可以包含一张 SDR 主图和一张增益图。查看器读取文件头
-前 64 KiB 内的 XMP 目录，按主图方向和色彩配置重建 BT.2020 PQ。增益图的压缩数据上限为
-16 MiB，解码后上限为 32 MiB。目录不受支持、增益图损坏或内存不足时，查看器保留 SDR 主图。
+对于普通尺寸的 Google Ultra HDR 1.0 JPEG，Pixstride 从文件前 64 KiB 读取 XMP 目录，
+将标准动态范围（SDR）底图与增益图合成，按底图的方向和色彩配置重建 BT.2020 PQ 图像。
+增益图压缩后最多 16 MiB，解码后最多 32 MiB。目录结构不受支持、增益图损坏或内存不足时，仍显示 SDR 底图。
 
-系统 HEIF 解码器能直接输出 HDR10 时，查看器会检查 AVIF 或 HEIC 主图的编码位深和色彩标记。
-支持的 BT.2020 PQ 输入为 10 或 12 位，解码器交付的 RGB 精度为 10 位。不同系统组件的能力可能不同。
+### AVIF 和 HEIC
 
-测量机（`Microsoft.HEIFImageExtension 1.2.70.0`）上，12 位 PQ 样本 `tests/fixtures/pq12.heic`
-能被 WIC 打开并识别，但请求 HDR10 的 `CopyPixels` 返回 `0xC00D3E8C`。此时查看器尝试一个
-内置的有界回退：仅覆盖带直接图像项的单幅 `heix`/`hvc1`、单 IDR、12 位 4:2:0 全范围、
-nclx 9/16/9 的码流，结果写入同一块 16 位 PQ 缓冲。分片（tiles）排列的 HEVC 码流不支持；
-单切片并行波前（WPP）码流在尺寸限额内仍可读取，但按 64 像素对齐向上取整后超过可见面积
-两倍的尺寸会被拒绝。被接受的图像必须每个 CTB 都成功解出：存在未解出或无法核对区域的
-文件按失败报告，不会用填充补齐后发布；此类发布前检查也不能检出一切形式的损坏。可回退
-读取的 HEIC 受上述结构和额度限制，而非任意尺寸、任意排布都可读。AVIF、10 位与 SDR
-输入不在回退范围内。
-回退仍要求系统组件能打开并识别容器；在 WIC HDR10 拷贝成功的机器上，WIC 保持优先。回退
-判定码流不适用或无效时，仍按原始 WIC 错误与 HRESULT 报告失败。在测量机上，该回退已用
-`tests/fixtures/pq12.heic` 通过入口级测试；取消或源文件变化都不发布像素，显示端行为仍未验证。
+WIC 报告的原生帧格式为 HDR10 或半精度浮点 RGBA 时，Pixstride 会请求 HDR10 输出。
+如果 WIC 支持该输出，Pixstride 会检查主图是否采用 10 位或 12 位编码。如果有 `nclx` 色彩信息，
+其中的原色必须是 BT.2020，传递函数必须是 PQ。WIC 输出 10 位 RGB。已测的 HLG 样本（`tests/fixtures/heif-hlg.heic`）解码为 SDR。
+如果 WIC 能提供 HDR10 输出，而 `nclx` 指定了 HLG 传递函数，Pixstride 会拒绝该图片。
 
-另有一个高精度子集覆盖 Display P3 PQ 的 HEIF 图像。它只在以下条件同时成立时生效：WIC 未
-提供 HDR10；主图帧以原生 16 位半浮点 RGB（`GUID_WICPixelFormat64bppRGBAHalf`）交付；编码为
-10 或 12 位；主图的 nclx 色彩信息恰为 Display P3 原色、PQ 传输特性与 BT.2020 矩阵标记。
-此时 WIC 交付线性 scRGB，查看器以 80 nit 白点转为绝对亮度，再转入 BT.2020 PQ，交给现有
-HDR 管线。`tests/fixtures/heif-p3-pq.avif` 与 `tests/fixtures/heif-p3-pq.heic` 仅在测量机上
-做过解码入口检查，未在物理屏幕上确认过这些数值。带 HLG 标记的 HEIF 仍走普通 SDR 路径。
-上文关于 Display P3 与 PQ/HLG `cICP` 的支持针对 PNG，不能套用到 HEIF。
+**12 位 HEIC 软件解码**。在上文的测试电脑上，WIC 能识别 `tests/fixtures/pq12.heic`，
+但复制 HDR10 像素时，`CopyPixels` 返回 `MF_E_INVALID_FORMAT`（`0xC00D3E8C`）。
+只有 WIC 已识别 12 位 HEVC 输入且复制时遇到这个错误，Pixstride 才会尝试内置解码器。
+复制成功就使用 WIC 的输出。软件解码不适用于 AVIF、10 位或 SDR 图像，也不能替代缺失的系统解码器。
 
-Windows 开启 HDR 且交换链支持 scRGB 时使用浮点输出，按当前显示器的峰值亮度和 SDR 白点调整。
-SDR 显示器使用色调映射。动图和大图瓦片仍使用 8 位像素。
+内置解码器将结果写入同一个 16 位 PQ 缓冲区。输入必须同时满足以下条件。
+
+- 单幅 `heix` 图像，主图直接指向 `hvc1` 图像项，只有一幅 IDR 图像。样本为全范围 12 位 4:2:0，
+  `nclx` 值为 9/16/9。
+- 输入不超过 8 MiB，可见像素不超过 4,194,304 个。宽和高都是 2 到 8,192 之间的偶数，
+  分别向上取整到 64 的倍数后，面积不得超过可见面积的两倍。
+- HEVC 码流不能采用分块布局。单切片可以使用波前并行处理（WPP）。在交付像素前，
+  解码器必须确认每个编码树块（CTB）都已解码。
+
+只要有区域无法确认已完整解码，Pixstride 就会拒绝整幅图像。这项检查无法发现所有损坏。码流不符合条件或无效时，
+Pixstride 报告原来的 WIC 错误和 HRESULT。`tests/fixtures/pq12.heic` 在这台电脑上通过了解码测试。
+取消操作或源文件发生变化时，解码器没有交付像素。
+
+**Display P3 PQ**。WIC 不提供 HDR10 输出时，Pixstride 可以使用原生半精度浮点帧
+（`GUID_WICPixelFormat64bppRGBAHalf`）。主图须为 10 位或 12 位，`nclx` 须标明全范围和 12/16/9
+（Display P3 原色、PQ 传递函数、BT.2020 矩阵）。Pixstride 以 80 尼特为白点，把 WIC 输出的线性 scRGB
+换算为绝对亮度，再转换到 BT.2020 PQ。`tests/fixtures/heif-p3-pq.avif` 和
+`tests/fixtures/heif-p3-pq.heic` 的实测只覆盖这台电脑的解码输出。上述两组解码测试都没有测量实体屏幕的显示效果。
+
+### 显示输出
+
+开启 Windows HDR 且交换链支持 scRGB 时，Pixstride 根据当前显示器的峰值亮度和 SDR 白电平输出浮点像素。
+在 SDR 显示器上，Pixstride 对 HDR 图像做色调映射。动画和大图分块使用 8 位像素。
 
 ## 编码及大小限制
 
-- 查看独立多页 TIFF 时，方向键和翻页键切换页面，Home 和 End 跳到首页和末页。
-  在首页向前或末页向后翻时，查看器会打开目录中的相邻文件。
-  BigTIFF 支持无压缩或 Deflate 的条带和瓦片，限 8 位或 16 位无符号灰度、交错 RGB 或 RGBA。
-- 大图支持静态 16 位 PNG 和 Adam7。Adam7 在构建目录暂存部分扫描行，开始前检查磁盘空间。
-  大图 CMYK JPEG 限带 Adobe APP14 的基线 CMYK 或 YCCK。大图 CMYK TIFF 限无压缩或 LZW 的 8 位交错条带。
-- 静态 JPEG XL 文件上限为 64 MiB，文件头上限为 2 MiB。交错 TGA 不受支持。
-- SVG 限 256 KiB、2,048 个 XML 节点、4,096 像素边长和 16 MiB 画布。支持基本形状、路径、分组和渐变。
-  不加载脚本、字体或外部资源。含文本、图片、滤镜、遮罩或裁剪路径的文件会被拒绝。
+- **TIFF 翻页**。单独打开多页 TIFF 时，用方向键或 Page Up、Page Down 翻页，Home 和 End 跳到首页和末页。
+  翻过首尾会打开文件夹中相邻的文件。BigTIFF 支持无压缩或 Deflate 压缩的条带和分块，
+  样本可用 8 位或 16 位无符号灰度、交错 RGB 或交错 RGBA。
+- **大幅静态图**。只有 `.png`、`.jpg`、`.jpeg`、`.tif` 和 `.tiff` 可以流式解码。
+  文件须在本地可读，磁盘要有足够空间构建分块金字塔。按每像素 4 字节计算，每行最多 4 MiB。动图 PNG 不支持流式解码。
+- **大幅 PNG**。支持 16 位样本和 Adam7 隔行扫描。读取 Adam7 文件时，解码器先检查剩余磁盘空间，
+  再把尚未完整的图像行暂存到构建目录。
+- **大幅 CMYK 图像**。JPEG 须采用基线 CMYK 或 YCCK 编码并带有 Adobe APP14 标记。
+  经典 TIFF 须采用 8 位交错条带，可不压缩或使用 LZW 压缩。
+- **JPEG XL 和 TGA**。静态 JPEG XL 输入最多 64 MiB，文件头最多 2 MiB。Pixstride 不支持交错扫描的 TGA。
+- **SVG**。文件最多 256 KiB，最多 2,048 个 XML 节点，宽和高各不超过 4,096 像素，画布最多占 16 MiB。
+  支持基本形状、路径、分组和渐变。Pixstride 不加载脚本、字体或外部资源。含文字、图像、滤镜、蒙版或裁剪路径的文件会被拒绝。

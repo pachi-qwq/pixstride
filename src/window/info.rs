@@ -800,6 +800,7 @@ unsafe extern "system" fn handle(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> isize {
+    super::app_icon::on_message(dialog, message, wparam);
     if message == 0x004E {
         // WM_NOTIFY: 读 NMHDR 的 idFrom/code，看按钮到底发了什么。
         if lparam.0 != 0 {

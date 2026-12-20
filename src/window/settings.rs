@@ -1,4 +1,4 @@
-//! 纯原生 Windows 设置对话框：三个标签页（常规 / 默认应用 / 关于）。
+//! 纯原生 Windows 设置对话框：四个标签页（常规 / 大图缓存 / 默认应用 / 关于）。
 //!
 //! # 架构与取舍
 //! - 全部使用 Windows 通用控件（comctl32 v6，由 `app.manifest` 启用）：顶栏为原生
@@ -31,7 +31,7 @@ use std::{
 use anyhow::{Context, Result};
 use windows::{
     Win32::{
-        Foundation::{ERROR_CANCELLED, HWND, LPARAM, RECT, WPARAM},
+        Foundation::{COLORREF, ERROR_CANCELLED, HWND, LPARAM, POINT, RECT, SIZE, WPARAM},
         Graphics::Gdi::{
             COLOR_BTNFACE, DT_CALCRECT, DT_EDITCONTROL, DT_NOPREFIX, DT_WORDBREAK, DrawTextW,
             GetDC, GetMonitorInfoW, GetStockObject, GetSysColorBrush, HDC, HFONT, HGDIOBJ,
@@ -41,21 +41,21 @@ use windows::{
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Controls::{
-                DrawThemeParentBackground, EM_SCROLLCARET, EM_SETSEL, ETDT_ENABLE,
-                ETDT_USETABTEXTURE, EnableThemeDialogTexture, ICC_LISTVIEW_CLASSES,
+                DRAWITEMSTRUCT, DrawThemeParentBackground, EM_SCROLLCARET, EM_SETSEL, ETDT_ENABLE,
+                ETDT_USETABTEXTURE, EnableThemeDialogTexture, ICC_LINK_CLASS, ICC_LISTVIEW_CLASSES,
                 ICC_TAB_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, IsAppThemed,
-                LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW, LVIF_TEXT, LVITEMW, LVM_DELETEALLITEMS,
-                LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETCOLUMNW, LVM_SETCOLUMNWIDTH,
-                LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMTEXTW, LVS_EX_DOUBLEBUFFER,
-                LVS_EX_FULLROWSELECT, LVS_NOSORTHEADER, LVS_REPORT, LVS_SHOWSELALWAYS,
-                LVS_SINGLESEL, NMHDR, SetScrollInfo, TASKDIALOGCONFIG, TCIF_TEXT, TCITEMW,
-                TCM_ADJUSTRECT, TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURSEL, TCM_SETITEMW,
-                TCN_SELCHANGE, TDCBF_NO_BUTTON, TDCBF_YES_BUTTON, TDF_ALLOW_DIALOG_CANCELLATION,
-                TaskDialogIndirect, WC_LISTVIEWW, WC_TABCONTROLW,
+                LM_GETIDEALSIZE, LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW, LVIF_TEXT, LVITEMW,
+                LVM_DELETEALLITEMS, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETCOLUMNW,
+                LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMTEXTW,
+                LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_NOSORTHEADER, LVS_REPORT,
+                LVS_SHOWSELALWAYS, LVS_SINGLESEL, LWS_TRANSPARENT, NM_CLICK, NM_RETURN, NMHDR,
+                ODT_STATIC, SetScrollInfo, TASKDIALOGCONFIG, TCIF_TEXT, TCITEMW, TCM_ADJUSTRECT,
+                TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURSEL, TCM_SETITEMW, TCN_SELCHANGE,
+                TDCBF_NO_BUTTON, TDCBF_YES_BUTTON, TDF_ALLOW_DIALOG_CANCELLATION,
+                TaskDialogIndirect, WC_LINK, WC_LISTVIEWW, WC_TABCONTROLW,
             },
             HiDpi::GetDpiForWindow,
             Input::KeyboardAndMouse::SetFocus,
-            Shell::ShellExecuteW,
             WindowsAndMessaging::{
                 BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_PUSHBUTTON, CB_ADDSTRING,
                 CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST,
@@ -65,13 +65,13 @@ use windows::{
                 IDYES, KillTimer, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MESSAGEBOX_STYLE,
                 MessageBoxW, PostMessageW, SB_BOTTOM, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN,
                 SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, SB_VERT, SCROLLINFO, SIF_ALL,
-                SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-                SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos,
+                SW_HIDE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+                SWP_NOZORDER, SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos,
                 SetWindowTextW, ShowWindow, WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE,
                 WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY,
-                WM_DPICHANGED, WM_GETTEXTLENGTH, WM_INITDIALOG, WM_MOUSEWHEEL, WM_NCDESTROY,
-                WM_NOTIFY, WM_SETFONT, WM_TIMER, WM_VSCROLL, WS_BORDER, WS_CHILD, WS_CLIPSIBLINGS,
-                WS_EX_CONTROLPARENT, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+                WM_DPICHANGED, WM_DRAWITEM, WM_GETTEXTLENGTH, WM_INITDIALOG, WM_MOUSEWHEEL,
+                WM_NCDESTROY, WM_NOTIFY, WM_SETFONT, WM_TIMER, WM_VSCROLL, WS_BORDER, WS_CHILD,
+                WS_CLIPSIBLINGS, WS_EX_CONTROLPARENT, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
             },
         },
     },
@@ -93,6 +93,7 @@ use crate::{
 };
 
 const REPO_URL: &str = "https://github.com/pachi-qwq/pixstride";
+const AUTHOR_URL: &str = "https://github.com/pachi-qwq";
 const LICENSE_TEXT: &str = "MIT OR Apache-2.0";
 const BUILD_TARGET: &str = env!("PIXSTRIDE_TARGET_TRIPLE");
 
@@ -109,6 +110,7 @@ const BST_UNCHECKED: usize = 0;
 
 /// Winuser.h 静态控件样式常量（`Win32_System_SystemServices` 未在 Cargo.toml 开启，按原值定义）。
 const SS_RIGHT: u32 = 0x0002;
+const SS_OWNERDRAW: u32 = 0x000D;
 const SS_ETCHEDHORZ: u32 = 0x0010;
 
 /// 设置窗口关闭后需要同步到主窗口的影响。
@@ -186,9 +188,9 @@ fn ensure_common_controls() {
     let _ = INIT.get_or_init(|| {
         let icc = INITCOMMONCONTROLSEX {
             dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_TAB_CLASSES | ICC_LISTVIEW_CLASSES,
+            dwICC: ICC_TAB_CLASSES | ICC_LISTVIEW_CLASSES | ICC_LINK_CLASS,
         };
-        // SAFETY: icc 为栈上有效结构体，只注册本进程通用的 Tab 与 ListView 窗口类。
+        // SAFETY: icc 为栈上有效结构体，只注册本进程通用的 Tab、ListView 和 SysLink 窗口类。
         let _ = unsafe { InitCommonControlsEx(&raw const icc) };
     });
 }
@@ -308,6 +310,8 @@ const LBL_ABOUT_LICENSE_KEY: u16 = 403;
 const LBL_ABOUT_LICENSE_VAL: u16 = 404;
 const LBL_ABOUT_ENV_KEY: u16 = 405;
 const LBL_ABOUT_ENV_VAL: u16 = 406;
+const LINK_CREDIT: u16 = 407;
+const LBL_HEART: u16 = 408;
 
 const GENERAL_CONTROLS: &[u16] = &[
     LBL_LANGUAGE,
@@ -359,6 +363,8 @@ const LARGE_CACHE_CONTROLS: &[u16] = &[
 const ABOUT_CONTROLS: &[u16] = &[
     LBL_ABOUT_NAME,
     LBL_ABOUT_VERSION,
+    LINK_CREDIT,
+    LBL_HEART,
     SEP_ABOUT,
     LBL_ABOUT_LICENSE_KEY,
     LBL_ABOUT_LICENSE_VAL,
@@ -495,7 +501,8 @@ fn classify(prog_id: Option<&str>, friendly: Option<&str>, read_failed: bool) ->
     if read_failed {
         return OwnerState::Unknown;
     }
-    if prog_id.is_some_and(|value| value.eq_ignore_ascii_case(associations::PROG_ID)) {
+    // 旧别名与按格式的专属 ProgID 都归属 Pixstride，判定名单由 associations 单源提供。
+    if prog_id.is_some_and(associations::owns_prog_id) {
         return OwnerState::Pixstride;
     }
     if friendly.is_some() || prog_id.is_some() {
@@ -673,6 +680,7 @@ struct LayoutInputs {
     add_btn_w: i32,
     remove_btn_w: i32,
     about_key_w: i32,
+    credit_size: (i32, i32),
     defaults_guide_h: i32,
     defaults_guide_narrow_h: i32,
     footer_left_w: i32,
@@ -949,7 +957,16 @@ fn layout_page_slots(
             page_slots.push((LBL_ABOUT_NAME, (PAGE_PAD, y, inner_w, line_h + 2)));
             y += line_h + 6;
             page_slots.push((LBL_ABOUT_VERSION, (PAGE_PAD, y, inner_w, line_h)));
-            y += line_h + 12;
+            y += line_h + 4;
+            let (width, height) = inputs.credit_size;
+            let width = width.min(inner_w - line_h - 3).max(1);
+            let height = height.max(line_h);
+            page_slots.push((LINK_CREDIT, (PAGE_PAD, y, width, height)));
+            page_slots.push((
+                LBL_HEART,
+                (PAGE_PAD + width + 3, y + height - line_h, line_h, line_h),
+            ));
+            y += height + 12;
 
             page_slots.push((SEP_ABOUT, (PAGE_PAD, y, inner_w, SEP_H)));
             y += SEP_H + 12;
@@ -1245,6 +1262,51 @@ fn with_session<R>(dialog: HWND, action: impl FnOnce(&mut Session<'_>) -> R) -> 
     Some(action(&mut guard))
 }
 
+/// 用控件的行高缩放心形，避免缺字或单色表情。画刷和 DC 均由系统持有。
+fn draw_credit_heart(item: &DRAWITEMSTRUCT) {
+    use windows::Win32::Graphics::Gdi::{
+        BeginPath, DC_BRUSH, EndPath, FillPath, FillRect, PolyBezier, SetDCBrushColor,
+    };
+    let dc = item.hDC;
+    let r = item.rcItem;
+    let side = (r.right - r.left).min(r.bottom - r.top);
+    let point = |x, y| POINT {
+        x: r.left + (x * side + 50) / 100,
+        y: r.top + (y * side + 50) / 100,
+    };
+    let outline = [
+        point(50, 87),
+        point(42, 79),
+        point(7, 54),
+        point(7, 35),
+        point(7, 11),
+        point(35, 6),
+        point(50, 26),
+        point(65, 6),
+        point(93, 11),
+        point(93, 35),
+        point(93, 54),
+        point(58, 79),
+        point(50, 87),
+    ];
+    // SAFETY: WM_DRAWITEM 期间控件与 DC 有效，轮廓点在同步绘制时存活，返回前恢复原画刷和颜色。
+    unsafe {
+        if DrawThemeParentBackground(item.hwndItem, dc, None).is_err() {
+            FillRect(dc, &r, GetSysColorBrush(COLOR_BTNFACE));
+        }
+        let old = SelectObject(dc, GetStockObject(DC_BRUSH));
+        const HEART_PINK: COLORREF = COLORREF(0x009267F5);
+        let color = SetDCBrushColor(dc, HEART_PINK);
+        if BeginPath(dc).as_bool() {
+            let _ = PolyBezier(dc, &outline);
+            let _ = EndPath(dc);
+            let _ = FillPath(dc);
+        }
+        SetDCBrushColor(dc, color);
+        SelectObject(dc, old);
+    }
+}
+
 unsafe extern "system" fn page_host_proc(
     page: HWND,
     message: u32,
@@ -1257,6 +1319,29 @@ unsafe extern "system" fn page_host_proc(
             // SAFETY: page 是刚创建的子对话框句柄，属于当前 UI 线程。
             let _ = unsafe { EnableThemeDialogTexture(page, ETDT_ENABLE | ETDT_USETABTEXTURE) };
             1
+        }
+        WM_DRAWITEM if wparam.0 == usize::from(LBL_HEART) && lparam.0 != 0 => {
+            // SAFETY: 系统在本次 WM_DRAWITEM 回调期间提供有效的 DRAWITEMSTRUCT。
+            let item = unsafe { &*(lparam.0 as *const DRAWITEMSTRUCT) };
+            if item.CtlType == ODT_STATIC && item.CtlID == u32::from(LBL_HEART) {
+                draw_credit_heart(item);
+                return 1;
+            }
+            0
+        }
+        WM_NOTIFY if wparam.0 == usize::from(LINK_CREDIT) && lparam.0 != 0 => {
+            // SAFETY: 通知头只在本线程处理 WM_NOTIFY 期间读取，page 是当前子对话框。
+            let header = unsafe { &*(lparam.0 as *const NMHDR) };
+            if matches!(header.code, NM_CLICK | NM_RETURN)
+                && Some(header.hwndFrom) == dlg_item(page, LINK_CREDIT)
+                // SAFETY: page 在同步通知期间仍属于本线程。
+                && let Ok(dialog) = unsafe { GetParent(page) }
+                && with_session(dialog, |s| s.tab == Tab::About) == Some(true)
+            {
+                execute_deferred(dialog, DeferredAction::OpenShell(AUTHOR_URL.to_owned()));
+                return 1;
+            }
+            0
         }
         WM_CTLCOLORSTATIC => {
             let child = HWND(lparam.0 as *mut c_void);
@@ -1373,6 +1458,7 @@ unsafe extern "system" fn dialog_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> isize {
+    super::app_icon::on_message(dialog, message, wparam);
     match message {
         WM_INITDIALOG => {
             // SAFETY: lparam 为 `show` 栈上 `RefCell<Session>` 的指针。
@@ -2039,6 +2125,25 @@ fn init_dialog(dialog: HWND, session: &mut Session<'_>) -> Result<()> {
     create_control(
         page_host,
         instance,
+        WC_LINK,
+        LINK_CREDIT,
+        &format!(r#"Made by <a href="{AUTHOR_URL}">Pachi</a> with Codex and"#),
+        WS_CHILD.0 | WS_TABSTOP.0 | LWS_TRANSPARENT,
+        WINDOW_EX_STYLE::default(),
+    )?;
+    // 静态控件保留可读的字符。GDI 不保证系统消息字体能画出彩色表情。
+    create_control(
+        page_host,
+        instance,
+        w!("STATIC"),
+        LBL_HEART,
+        "🩷",
+        WS_CHILD.0 | SS_OWNERDRAW,
+        WINDOW_EX_STYLE::default(),
+    )?;
+    create_control(
+        page_host,
+        instance,
         w!("STATIC"),
         SEP_ABOUT,
         "",
@@ -2124,11 +2229,7 @@ fn rebuild_fonts(dialog: HWND, session: &mut Session<'_>, force: bool) {
             set_font(hwnd, regular);
         }
     }
-    for id in GENERAL_CONTROLS
-        .iter()
-        .chain(DEFAULTS_CONTROLS)
-        .chain(ABOUT_CONTROLS)
-    {
+    for id in Tab::ALL.into_iter().flat_map(page_controls) {
         if let Some(hwnd) = dlg_item(session.page_host, *id) {
             let font = if *id == LBL_ABOUT_NAME {
                 semibold
@@ -2139,8 +2240,10 @@ fn rebuild_fonts(dialog: HWND, session: &mut Session<'_>, force: bool) {
         }
     }
     // WM_SETFONT 会重置 EDIT 控件的左右边距，挂完新字体后立即按当前 DPI 重新套用 6 DIP 内边距。
-    if let Some(edit) = dlg_item(session.page_host, EDT_CONFIG_PATH) {
-        font::apply_edit_padding(edit, session.dpi as i32, false);
+    for id in [EDT_CONFIG_PATH, EDT_CACHE_DIR] {
+        if let Some(edit) = dlg_item(session.page_host, id) {
+            font::apply_edit_padding(edit, dpi as i32, false);
+        }
     }
     session.fonts = Some(set);
 }
@@ -2162,11 +2265,7 @@ fn detach_all_fonts(dialog: HWND, session: &Session<'_>) {
             reset(hwnd);
         }
     }
-    for id in GENERAL_CONTROLS
-        .iter()
-        .chain(DEFAULTS_CONTROLS)
-        .chain(ABOUT_CONTROLS)
-    {
+    for id in Tab::ALL.into_iter().flat_map(page_controls) {
         if let Some(hwnd) = dlg_item(session.page_host, *id) {
             reset(hwnd);
         }
@@ -2254,6 +2353,36 @@ fn measure_wrapped_dip(session: &Session<'_>, text: &str, width_dip: i32, line_h
     }
 }
 
+fn credit_size(session: &Session<'_>, line_h: i32) -> (i32, i32) {
+    if session.tab != Tab::About {
+        return (0, 0);
+    }
+    // 为滚动条和粉心留出宽度，字体变更后让 SysLink 自己测量带链接的文本。
+    let max_width = (NARROW_INNER_W - line_h - 3).max(1);
+    if let Some(link) = dlg_item(session.page_host, LINK_CREDIT) {
+        let mut size = SIZE::default();
+        // SAFETY: link 是本线程已挂上消息字体的 SysLink，size 在同步查询期间可写。
+        unsafe {
+            SendMessageW(
+                link,
+                LM_GETIDEALSIZE,
+                Some(WPARAM(sc(session.dpi, max_width) as usize)),
+                Some(LPARAM((&raw mut size) as isize)),
+            );
+        }
+        if size.cx > 0 && size.cy > 0 {
+            return (
+                unpip_up(size.cx, session.dpi),
+                unpip_up(size.cy, session.dpi),
+            );
+        }
+    }
+    (
+        measure_dip(session, "Made by Pachi with Codex and") + 2,
+        line_h,
+    )
+}
+
 fn layout_inputs(session: &Session<'_>) -> LayoutInputs {
     let line_h = session
         .fonts
@@ -2309,6 +2438,7 @@ fn layout_inputs(session: &Session<'_>) -> LayoutInputs {
         add_btn_w: button_dip(session, t(TextKey::SettingsExplorerAdd)),
         remove_btn_w: button_dip(session, t(TextKey::SettingsExplorerRemove)),
         about_key_w,
+        credit_size: credit_size(session, line_h.max(16)),
         defaults_guide_h,
         defaults_guide_narrow_h,
         footer_left_w,
@@ -2503,13 +2633,18 @@ fn relayout(dialog: HWND, session: &mut Session<'_>) {
         }
     }
 
-    if session.tab == Tab::General && session.config_path.is_some() {
-        // 首次建框时控件仅 10px 宽，EM_SETMARGINS 会被 Win32 夹回 0；摆完最终宽度后再补一次内边距，
-        // 随后再滚动到路径末尾，保证左右各有 6 DIP 留白且 `...\Pixstride\settings.ini` 可见。
-        if let Some(edit) = dlg_item(session.page_host, EDT_CONFIG_PATH) {
-            font::apply_edit_padding(edit, dpi as i32, false);
-        }
-        scroll_config_path_to_tail(session.page_host);
+    let path_edit = match session.tab {
+        Tab::General if session.config_path.is_some() => Some(EDT_CONFIG_PATH),
+        Tab::LargeCache if session.cache_root.is_some() => Some(EDT_CACHE_DIR),
+        _ => None,
+    };
+    // 初建的编辑框只有 10px 宽。等布局定好宽度后再补内边距、滚到末尾，
+    // 避免首次切到缓存页时，按旧宽度滚动后只剩最后一个字符。
+    if let Some(id) = path_edit
+        && let Some(edit) = dlg_item(session.page_host, id)
+    {
+        font::apply_edit_padding(edit, dpi as i32, false);
+        scroll_edit_to_tail(session.page_host, id);
     }
     if session.tab == Tab::Defaults {
         resize_lv_columns(session.page_host, dpi);
@@ -2627,12 +2762,6 @@ fn dlg_item(parent: HWND, id: u16) -> Option<HWND> {
     }
     // SAFETY: `parent` 为当前 UI 线程创建的设置主对话框或其子页容器，只查询其直接子控件句柄。
     unsafe { GetDlgItem(Some(parent), i32::from(id)) }.ok()
-}
-
-/// 将只读配置文件路径框滚动到末尾，保证 `...\Pixstride\settings.ini` 直接可见，
-/// 同时保留完整路径供用户选中和复制。
-fn scroll_config_path_to_tail(page: HWND) {
-    scroll_edit_to_tail(page, EDT_CONFIG_PATH);
 }
 
 /// 把只读单行路径框滚到末尾。两个路径框（配置文件、缓存位置）共用这一条：
@@ -2937,9 +3066,15 @@ fn refresh_cache_page(session: &mut Session<'_>) {
     );
     let usage = session.cache_usage.text();
     set_text(page, EDT_CACHE_DIR, &text);
-    // 与常规页「配置文件」那一格同一条处理：不滚到末尾用户看到的就是盘符，
-    // 而盘符恰恰是路径里最没信息量的一段。
-    scroll_edit_to_tail(page, EDT_CACHE_DIR);
+    // 已布局的缓存页可直接更新滚动位置，首次切页交给 relayout 按最终宽度处理。
+    if session.tab == Tab::LargeCache
+        && session
+            .page_slot_rects_px
+            .iter()
+            .any(|slot| slot.0 == EDT_CACHE_DIR)
+    {
+        scroll_edit_to_tail(page, EDT_CACHE_DIR);
+    }
     populate_cache_limit_combo(page, gib);
     populate_cache_expiry_combo(page, expiry);
     set_text(page, LBL_CACHE_USAGE_VAL, &usage);
@@ -3936,7 +4071,20 @@ fn consume_probes(dialog: HWND, session: &mut Session<'_>) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static OPENED_URLS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn shell_open(_owner: HWND, target: &str) -> bool {
+    OPENED_URLS.with_borrow_mut(|urls| urls.push(target.to_owned()));
+    true
+}
+
+#[cfg(not(test))]
 fn shell_open(owner: HWND, target: &str) -> bool {
+    use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
     let target = WideString::new(target);
     // SAFETY: target 活到同步 ShellExecuteW 返回，owner 归当前 UI 线程所有。
     let result = unsafe {
@@ -3985,6 +4133,278 @@ mod tests {
     use crate::settings::JumpWindow;
     use crate::view_transform::ViewMode;
 
+    fn with_hidden_settings(
+        check: impl FnOnce(HWND, &RefCell<Session<'_>>, &dyn Fn(Tab)) -> Result<()>,
+    ) -> Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        struct Dialog(HWND);
+        impl Drop for Dialog {
+            fn drop(&mut self) {
+                // SAFETY: HWND 由当前线程创建且仅由此守卫销毁，回调所需的 Session 仍在。
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+
+        ensure_common_controls();
+        let mut prefs = Preferences::default();
+        let session = RefCell::new(Session::new(HWND::default(), &mut prefs, Tab::General));
+        let sheet = DialogTemplate::new(t(TextKey::SettingsTitle), 260, 200);
+        // SAFETY: 对话框从未显示，回调与全部测试消息均在此线程执行；Session 活到销毁之后。
+        let dialog = Dialog(unsafe {
+            sheet.create_hidden(
+                Some(dialog_proc),
+                LPARAM(std::ptr::from_ref(&session) as isize),
+            )?
+        });
+        let hwnd = dialog.0;
+        let switch = |tab: Tab| {
+            let tabs = session.borrow().tab_hwnd;
+            let header = NMHDR {
+                hwndFrom: tabs,
+                idFrom: TAB_CONTROL.into(),
+                code: TCN_SELCHANGE,
+            };
+            // SAFETY: tabs 和 hwnd 都由当前线程持有，header 在同步 WM_NOTIFY 返回前有效。
+            unsafe {
+                SendMessageW(tabs, TCM_SETCURSEL, Some(WPARAM(tab as usize)), None);
+                SendMessageW(
+                    hwnd,
+                    WM_NOTIFY,
+                    Some(WPARAM(TAB_CONTROL.into())),
+                    Some(LPARAM((&raw const header) as isize)),
+                );
+            }
+            assert_eq!(session.borrow().tab, tab);
+        };
+
+        check(hwnd, &session, &switch)
+    }
+
+    #[test]
+    #[ignore = "在私有桌面运行，浏览器请求由测试程序截获"]
+    fn hidden_about_credit_opens_only_the_author() -> Result<()> {
+        use windows::Win32::UI::{
+            Controls::{LHITTESTINFO, LM_HITTEST},
+            HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
+            WindowsAndMessaging::{
+                GetNextDlgTabItem, IsWindowVisible, WM_GETFONT, WM_KEYDOWN, WM_KEYUP,
+                WM_LBUTTONDOWN, WM_LBUTTONUP,
+            },
+        };
+
+        // SAFETY: 仅在独立测试进程创建第一个窗口前设置进程 DPI 感知。
+        unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)? };
+        with_hidden_settings(|hwnd, session, switch| {
+            let page = session.borrow().page_host;
+            let link = dlg_item(page, LINK_CREDIT).context("缺少作者链接")?;
+            let heart = dlg_item(page, LBL_HEART).context("缺少粉心")?;
+            let style = |control| {
+                // SAFETY: 只读本测试线程的设置子控件样式。
+                unsafe { GetWindowLongPtrW(control, GWL_STYLE) as u32 }
+            };
+            let rect = |control| {
+                let mut r = RECT::default();
+                // SAFETY: 控件在当前线程存活，r 在同步调用期间可写。
+                unsafe { GetWindowRect(control, &mut r).unwrap() };
+                r
+            };
+            for locale in [Locale::En, Locale::ZhCn] {
+                switch(Tab::General);
+                assert_eq!((style(link) | style(heart)) & WS_VISIBLE.0, 0);
+                switch(Tab::About);
+                let old = session.borrow().fonts.as_ref().unwrap().regular();
+                i18n::with_locale(locale, || {
+                    session.borrow_mut().dpi = 0;
+                    refresh_all_texts(hwnd, &mut session.borrow_mut());
+                });
+                let regular = session.borrow().fonts.as_ref().unwrap().regular();
+                assert_ne!(old, regular);
+                assert!(font::font_descriptor(old).is_none());
+                // SAFETY: 仅读取当前线程的隐藏对话框和 SysLink 字体。
+                unsafe {
+                    assert!(!IsWindowVisible(hwnd).as_bool());
+                    assert_eq!(GetNextDlgTabItem(page, None, false)?, link);
+                    assert_eq!(
+                        SendMessageW(link, WM_GETFONT, None, None).0,
+                        regular.0 as isize
+                    );
+                }
+                assert_ne!(style(link) & style(heart) & WS_VISIBLE.0, 0);
+                assert_ne!(style(link) & WS_TABSTOP.0, 0);
+                assert_eq!(style(heart) & WS_TABSTOP.0, 0);
+                let r = rect(link);
+                let h = rect(heart);
+                let y = (r.bottom - r.top) / 2;
+                let width = r.right - r.left;
+                eprintln!(
+                    "{locale:?} dpi={} credit={r:?} heart={h:?}",
+                    session.borrow().dpi
+                );
+                assert!(rect(dlg_item(page, LBL_ABOUT_VERSION).unwrap()).bottom <= r.top);
+                assert!(r.right <= h.left && h.right <= rect(page).right);
+                assert!(h.bottom <= rect(dlg_item(page, SEP_ABOUT).unwrap()).top);
+                let hits: Vec<_> = (0..width)
+                    .filter(|&x| {
+                        let mut hit = LHITTESTINFO {
+                            pt: POINT { x, y },
+                            ..Default::default()
+                        };
+                        // SAFETY: hit 在 SysLink 同步命中测试期间有效，坐标相对该控件。
+                        unsafe {
+                            SendMessageW(
+                                link,
+                                LM_HITTEST,
+                                None,
+                                Some(LPARAM((&raw mut hit) as isize)),
+                            )
+                            .0 != 0
+                        }
+                    })
+                    .collect();
+                let start = font::text_width(regular, "Made by ");
+                let end = start + font::text_width(regular, "Pachi");
+                eprintln!(
+                    "hits={:?}..{:?} expected={start}..{end}",
+                    hits.first(),
+                    hits.last()
+                );
+                assert!(!hits.is_empty());
+                assert!(
+                    (hits[0] - start).abs() <= 2 && (hits[hits.len() - 1] + 1 - end).abs() <= 2
+                );
+                assert_eq!(hits.len() as i32, hits[hits.len() - 1] - hits[0] + 1);
+                let click = |control, x| {
+                    let pos = Some(LPARAM(((y << 16) | x) as isize));
+                    // SAFETY: 消息只发给本线程的隐藏子控件，不移动鼠标或注入系统输入。
+                    unsafe {
+                        SendMessageW(control, WM_LBUTTONDOWN, Some(WPARAM(1)), pos);
+                        SendMessageW(control, WM_LBUTTONUP, None, pos);
+                    }
+                };
+                click(link, start / 2);
+                click(link, (end + width) / 2);
+                click(heart, (h.right - h.left) / 2);
+                assert!(OPENED_URLS.take().is_empty());
+                click(link, (start + end) / 2);
+                assert_eq!(OPENED_URLS.take(), ["https://github.com/pachi-qwq"]);
+                // SAFETY: 回车只发送给当前测试的 SysLink，测试版本在 ShellExecuteW 前记录目标。
+                unsafe {
+                    SendMessageW(link, WM_KEYDOWN, Some(WPARAM(13)), None);
+                    SendMessageW(link, WM_KEYUP, Some(WPARAM(13)), None);
+                }
+                assert_eq!(OPENED_URLS.take(), ["https://github.com/pachi-qwq"]);
+                eprintln!("non-link=0 click=1 enter=1");
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    #[ignore = "在私有桌面运行，并将 PIXSTRIDE_TILE_CACHE 与 LOCALAPPDATA 指向测试目录"]
+    fn hidden_settings_cache_page_keeps_message_fonts_and_path_tail() -> Result<()> {
+        use windows::Win32::UI::{
+            Controls::{EM_GETMARGINS, EM_POSFROMCHAR},
+            WindowsAndMessaging::{IsWindowVisible, WM_GETFONT},
+        };
+
+        let root = std::env::var("PIXSTRIDE_TILE_CACHE")?;
+        anyhow::ensure!(root.ends_with("SyntheticCacheTailXYZ"), "需要合成缓存路径");
+        let length = root.encode_utf16().count();
+        with_hidden_settings(|hwnd, session, switch| {
+            let inspect = |stage: &str, check_path: bool| -> Result<(usize, bool)> {
+                let state = session.borrow();
+                let regular = state
+                    .fonts
+                    .as_ref()
+                    .context("设置窗口未初始化字体")?
+                    .regular();
+                let descriptor = font::font_descriptor(regular).context("系统消息字体已失效")?;
+                let get_font = |control| {
+                    // SAFETY: 只向当前线程拥有的有效控件读取字体句柄。
+                    HFONT(unsafe { SendMessageW(control, WM_GETFONT, None, None) }.0 as *mut c_void)
+                };
+                for control in [
+                    state.tab_hwnd,
+                    dlg_item(hwnd, BTN_RESTORE_DEFAULTS).context("缺少页脚按钮")?,
+                    dlg_item(state.page_host, CMB_LANGUAGE).context("缺少常规页控件")?,
+                ] {
+                    assert_eq!(get_font(control), regular);
+                }
+                let mut missing = Vec::new();
+                for &id in LARGE_CACHE_CONTROLS {
+                    if matches!(id, SEP_CACHE_1 | SEP_CACHE_2) {
+                        continue;
+                    }
+                    let control = dlg_item(state.page_host, id).context("缺少大图缓存页控件")?;
+                    if get_font(control) != regular {
+                        missing.push((id, font::font_descriptor(get_font(control)).is_some()));
+                    }
+                }
+                // SAFETY: hwnd 归当前线程所有；只检查顶层对话框从未变为可见。
+                assert!(!unsafe { IsWindowVisible(hwnd) }.as_bool());
+                let mut tail_visible = true;
+                if check_path {
+                    let edit =
+                        dlg_item(state.page_host, EDT_CACHE_DIR).context("缺少缓存路径框")?;
+                    let mut rect = RECT::default();
+                    // SAFETY: edit 属于当前线程，rect 在同步 GetClientRect 调用期间可写；其余消息只读。
+                    unsafe {
+                        GetClientRect(edit, &mut rect)?;
+                        let margins = SendMessageW(edit, EM_GETMARGINS, None, None).0 as u32;
+                        let left = (margins & 0xffff) as i32;
+                        let right = rect.right - (margins >> 16) as i32;
+                        let pos = |index| {
+                            let raw =
+                                SendMessageW(edit, EM_POSFROMCHAR, Some(WPARAM(index)), None).0;
+                            if raw == -1 {
+                                None
+                            } else {
+                                Some((raw as i16) as i32)
+                            }
+                        };
+                        let start = pos(length - "SyntheticCacheTailXYZ".len());
+                        let end = pos(length - 1);
+                        tail_visible = matches!((start, end), (Some(a), Some(b)) if a >= left && b < right && b > a);
+                        println!(
+                            "{stage}: path viewport={left}..{right} suffix={start:?}..{end:?}"
+                        );
+                    }
+                }
+                println!(
+                    "{stage}: regular={} height={} weight={} mismatched={missing:?}",
+                    font::face_name(&descriptor),
+                    descriptor.lfHeight,
+                    descriptor.lfWeight,
+                );
+                Ok((missing.len(), tail_visible))
+            };
+
+            let initial = inspect("initial-general", false)?;
+            switch(Tab::LargeCache);
+            let first = inspect("first-cache", true)?;
+            switch(Tab::General);
+            switch(Tab::LargeCache);
+            let switched = inspect("return-to-cache", true)?;
+            refresh_cache_page(&mut session.borrow_mut());
+            let usage_refresh = inspect("usage-refresh", true)?;
+            let old = session.borrow().fonts.as_ref().unwrap().regular();
+            {
+                let mut state = session.borrow_mut();
+                state.dpi = 0;
+                refresh_all_texts(hwnd, &mut state);
+            }
+            let refreshed = inspect("refreshed-cache", true)?;
+            assert_ne!(session.borrow().fonts.as_ref().unwrap().regular(), old);
+            assert!(font::font_descriptor(old).is_none(), "旧字体仍未释放");
+            assert_eq!(
+                [initial, first, switched, usage_refresh, refreshed],
+                [(0, true); 5]
+            );
+            Ok(())
+        })
+    }
+
     fn sample_inputs() -> LayoutInputs {
         LayoutInputs {
             has_config_path: true,
@@ -4001,6 +4421,7 @@ mod tests {
             add_btn_w: 92,
             remove_btn_w: 92,
             about_key_w: 76,
+            credit_size: (194, 16),
             defaults_guide_h: 38,
             defaults_guide_narrow_h: 38,
             footer_left_w: 118,
@@ -4077,6 +4498,39 @@ mod tests {
                 tab.restore_scope().is_some(),
                 "{tab:?} 的恢复默认按钮与它的恢复范围对不上"
             );
+        }
+    }
+
+    #[test]
+    fn about_credit_fits_the_scrollable_page_at_common_scales() {
+        for dpi in [96, 120, 144, 168, 192] {
+            let fonts = FontSet::new(dpi);
+            let mut inputs = sample_inputs();
+            inputs.line_h = unpip_up(font::line_height(fonts.regular()), dpi);
+            let text = font::text_width(fonts.regular(), "Made by Pachi with Codex and");
+            inputs.credit_size = (unpip_up(text, dpi) + 2, inputs.line_h);
+            for budget in [MIN_CLIENT_H, MAX_SHEET_H] {
+                let layout = layout_tab(Tab::About, inputs, budget);
+                let slot = |id| {
+                    layout
+                        .page_slots
+                        .iter()
+                        .find(|(key, _)| *key == id)
+                        .unwrap()
+                        .1
+                };
+                let (x, y, w, h) = slot(LINK_CREDIT);
+                let (hx, hy, hw, hh) = slot(LBL_HEART);
+                let reserve = if layout.page_scrollable {
+                    SCROLLBAR_RESERVE
+                } else {
+                    0
+                };
+                assert!(sc(dpi, w) >= text && x + w < hx);
+                assert!(hx + hw + PAGE_PAD + reserve <= layout.page_rect.2);
+                assert_eq!(y + h, hy + hh);
+                assert!(hy + hh < slot(SEP_ABOUT).1);
+            }
         }
     }
 
@@ -4611,6 +5065,23 @@ mod tests {
             classify(Some("pixstride.image"), None, false),
             OwnerState::Pixstride
         );
+        // 升级后按类型选默认会落在格式组上，设置页必须仍认作 Pixstride。
+        assert_eq!(
+            classify(Some("Pixstride.Jpeg"), Some("Pixstride JPEG 图片"), false),
+            OwnerState::Pixstride
+        );
+        assert_eq!(
+            classify(Some("Pixstride.Ico"), None, false),
+            OwnerState::Pixstride
+        );
+        // 前缀相近但非本家的 ProgID 不能被误认。
+        assert_eq!(
+            classify(Some("PixstrideImages"), None, false),
+            OwnerState::Other {
+                friendly: None,
+                prog_id: Some("PixstrideImages".to_owned()),
+            }
+        );
         assert_eq!(
             classify(Some(associations::PROG_ID), Some("Pixstride"), true),
             OwnerState::Unknown
@@ -4751,7 +5222,7 @@ mod tests {
             move_hwnd(edit, 0, 0, 220, 24);
             let dpi = 144i32;
             font::apply_edit_padding(edit, dpi, false);
-            scroll_config_path_to_tail(host);
+            scroll_edit_to_tail(host, EDT_CONFIG_PATH);
 
             let margins = SendMessageW(edit, EM_GETMARGINS, None, None).0 as u32;
             let expected_pad = (6 * dpi + 48) / 96;

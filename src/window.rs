@@ -1,11 +1,13 @@
 //! 创建 Win32 主窗口，并把输入和尺寸变化转换为最新渲染状态。
 
+mod app_icon;
 mod associations;
 pub(crate) mod boundary;
 pub(crate) mod choice;
 mod dialog_template;
 pub(crate) mod font;
 pub(crate) mod fullscreen;
+pub(crate) mod icons;
 pub(crate) mod info;
 pub(crate) mod input_bindings;
 pub(crate) mod large_prompt;
@@ -301,6 +303,7 @@ pub(crate) fn create_main_window(context: &mut Box<WindowContext>) -> Result<HWN
         style: CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW,
         lpfnWndProc: Some(window_proc),
         hInstance: instance,
+        hIcon: app_icon::class_icon(instance),
         hCursor: cursor,
         hbrBackground: HBRUSH::default(),
         lpszClassName: class_name,
@@ -554,6 +557,9 @@ unsafe extern "system" fn window_proc(
         // SAFETY: WM_NCCREATE 之前或 WM_NCDESTROY 之后的消息使用系统默认处理，不访问应用指针。
         return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
     }
+
+    // WM_SETICON 会同步进入窗口过程。先更新图标，再借用上下文或进入全屏消息处理。
+    app_icon::on_message(hwnd, message, wparam);
 
     // SAFETY: 指针来自本 HWND 的活动 Box，当前线程即其 UI 所有者。
     // 全屏 API 会同步发送 WM_SIZE/DPI；先处理事务，避免独占 context 借用跨越这些回调。
