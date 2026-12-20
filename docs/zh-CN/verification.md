@@ -1,6 +1,6 @@
 [English](../en/verification.md) | [简体中文](verification.md)
 
-<!-- doc-id: verification; revision: 7; status: active -->
+<!-- doc-id: verification; revision: 8; status: active -->
 
 # 验证
 
@@ -25,7 +25,7 @@ cargo test --locked
 | `cargo-test` | 按锁定的依赖运行默认测试 |
 | `docs-check` | 公开文档及双语文档目录 |
 | `docs-tests` | `scripts/tests` 下的测试 |
-| `cargo-build-release` | 读取 Cargo 报告的可执行文件，检查其中的图标 |
+| `cargo-build-release` | 检查 Cargo 报告的可执行文件中的图标和版本资源 |
 
 接下来的 19 步各运行一个默认跳过的 release 用例。名称匹配不到用例时，Cargo 也可能返回
 0。门禁会把成功测试摘要中的通过数相加，每个探针至少要有一个用例通过。仅凭
@@ -106,8 +106,9 @@ python -B -m unittest discover -s scripts/tests
 两者都会解压 ZIP，确认包内恰有 `pixstride.exe`、`LICENSE-APACHE`、`LICENSE-MIT` 和
 `THIRD-PARTY-NOTICES.txt` 四项，再将解包后的程序交给 `scripts/verify_icons.ps1 -Executable`
 检查，并为 ZIP 生成 SHA-256 校验值。`windows-package.yml` 将校验值写入 `SHA256SUMS`，还会逐个比对打包前后的文件哈希。
-`release.yml` 核对标签、Cargo 版本和应用清单版本，然后创建含 `SHA256SUMS.txt` 的发布草稿。资源检查比较嵌入程序的 PNG 帧，
-不检验 Windows 桌面上实际显示的图标。
+`release.yml` 核对标签、Cargo 版本和应用清单版本，然后创建含 `SHA256SUMS.txt` 的发布草稿。
+检查脚本将程序内的 PNG 帧与源图标逐帧比对，并核对文件版本和产品版本是否与 Cargo 包版本一致。
+脚本不检查 Windows 桌面上实际显示的图标。
 
 ## 未验证的部分
 

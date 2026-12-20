@@ -31,7 +31,7 @@
       "id": "changelog",
       "en": "CHANGELOG.md",
       "zh-CN": "CHANGELOG.zh-CN.md",
-      "revision": 10,
+      "revision": 11,
       "shared_literals": [
         "0.1.0",
         "0.2.0",
@@ -82,7 +82,7 @@
       "id": "building",
       "en": "docs/en/building.md",
       "zh-CN": "docs/zh-CN/building.md",
-      "revision": 7,
+      "revision": 8,
       "shared_literals": [
         "fxc.exe",
         "rc.exe",
@@ -185,7 +185,7 @@
       "id": "verification",
       "en": "docs/en/verification.md",
       "zh-CN": "docs/zh-CN/verification.md",
-      "revision": 7,
+      "revision": 8,
       "shared_literals": [
         "580",
         "25",

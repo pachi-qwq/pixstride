@@ -1,6 +1,6 @@
 [English](../en/building.md) | [简体中文](building.md)
 
-<!-- doc-id: building; revision: 7; status: active -->
+<!-- doc-id: building; revision: 8; status: active -->
 
 # 构建与测试
 
@@ -12,8 +12,8 @@
 `rustfmt` 和 `clippy` 组件、PowerShell 7，以及 Python 3.11 或更高版本。
 
 构建需要两个 SDK 工具。着色器由 `fxc.exe` 编译。如果找不到它，把 `PIXSTRIDE_FXC`
-设为该程序的路径。图标由 `rc.exe` 编译，MSVC 构建会先在 `fxc.exe` 所在目录查找，
-再查 SDK 目录。
+设为该程序的路径。MSVC 构建用 `rc.exe` 编译图标和版本信息。构建脚本先在
+`fxc.exe` 所在目录查找 `rc.exe`，再查 SDK 目录。
 
 ## 构建
 
@@ -24,8 +24,11 @@ cargo build --release --locked
 ```
 
 使用默认输出目录且未显式指定目标平台时，产物为 `target/release/pixstride.exe`。
-构建时会把应用清单和 `assets/icons/` 下的 ICO 嵌入程序。程序图标排在首位，资源号为
-101。102 至 109 依次对应通用图片、JPEG、PNG、GIF、WebP、BMP、TIFF 和 APNG。
+构建时会把应用清单、`assets/icons/` 下的 ICO 和 Windows 版本资源（`RT_VERSION`）嵌入程序。
+PR 门禁会从生成的程序中读取文件版本（`FileVersion`）和产品版本（`ProductVersion`），
+检查两者是否都与 `Cargo.toml` 中的包版本一致。
+
+程序图标排在首位，资源号为 101。102 至 109 依次对应通用图片、JPEG、PNG、GIF、WebP、BMP、TIFF 和 APNG。
 
 平时构建直接使用仓库内的 ICO。改过图稿后，才需要安装支持 RSVG 的 ImageMagick 7，
 并运行 `python -B scripts/generate_icons.py`。每个 ICO 含 11 帧正方形 PNG，
@@ -41,7 +44,7 @@ cargo +stable build --release --locked --target x86_64-pc-windows-msvc
 ```
 
 这次构建的默认产物为 `target/x86_64-pc-windows-msvc/release/pixstride.exe`。
-要检查已有程序的图标，把程序路径传给检查脚本。检查 ZIP 时，传入解包后的程序路径。
+要检查已有程序的图标和版本信息，把程序路径传给检查脚本。检查 ZIP 时，传入解包后的程序路径。
 
 ```powershell
 pwsh -File scripts/verify_icons.ps1 -Executable target/x86_64-pc-windows-msvc/release/pixstride.exe

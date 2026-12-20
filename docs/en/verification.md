@@ -1,6 +1,6 @@
 [English](verification.md) | [简体中文](../zh-CN/verification.md)
 
-<!-- doc-id: verification; revision: 7; status: active -->
+<!-- doc-id: verification; revision: 8; status: active -->
 
 # Verification
 
@@ -25,7 +25,7 @@ The [build instructions](building.md) show how to list and run them.
 | `cargo-test` | Default tests with the locked dependencies |
 | `docs-check` | Public documents and their bilingual catalog |
 | `docs-tests` | Tests under `scripts/tests` |
-| `cargo-build-release` | The executable reported by Cargo and the icons embedded in it |
+| `cargo-build-release` | Icon and version resources in the executable reported by Cargo |
 
 Each of the next 19 steps runs a named, ignored release test. Cargo can return exit code 0 when
 a filter matches nothing. The gate sums the passed counts in the successful test summaries and
@@ -116,8 +116,9 @@ runtime. Each extracts its ZIP and checks for exactly four files,
 executable to `scripts/verify_icons.ps1 -Executable` and writes a SHA-256 checksum for the ZIP.
 `windows-package.yml` writes `SHA256SUMS` and compares each extracted file with its input by hash.
 `release.yml` checks the tag against the Cargo and manifest versions and creates a draft
-release with `SHA256SUMS.txt`. The resource check compares the PNG frames inside the executable. It does not inspect
-how the Windows shell displays them.
+release with `SHA256SUMS.txt`. The verifier compares the embedded PNG frames with the source
+icons and checks the file and product versions against the Cargo package version. It does not
+inspect how the Windows shell displays the icons.
 
 ## What is not verified
 
