@@ -1370,13 +1370,19 @@ fn tga_rejects_truncation_bad_packets_and_oversized_dimensions() -> Result<()> {
         &mut std::io::stderr(),
         b"BEGIN tga_rejects_truncation_bad_packets_and_oversized_dimensions\n",
     );
+    let _com = std::env::var_os("PIXSTRIDE_DIAG_OWN_MTA")
+        .map(|_| ComMta::initialize())
+        .transpose()?;
     let scratch = Scratch::new("tga-invalid")?;
     let path = scratch.path("invalid.tga");
     let mut complete = tga_header(10, 2, 1, 24, 32);
     complete.extend_from_slice(&[0x81, 100, 60, 20]);
     for end in 0..complete.len() {
         fs::write(&path, &complete[..end])?;
+        let _ = writeln!(std::io::stderr(), "ENTER tga {end}");
         assert!(decode(&path).is_err());
+        let cached = super::WIC_FACTORY.with(|slot| slot.borrow().is_some());
+        let _ = writeln!(std::io::stderr(), "LEAVE tga {end} cached={cached}");
     }
     complete[18] = 0x82;
     fs::write(&path, &complete)?;
@@ -1384,6 +1390,7 @@ fn tga_rejects_truncation_bad_packets_and_oversized_dimensions() -> Result<()> {
     fs::write(&path, tga_header(2, u16::MAX, 1, 24, 32))?;
     let error = decode(&path).expect_err("TGA 超限尺寸");
     assert!(error.downcast_ref::<super::BudgetRejection>().is_some());
+    let _ = writeln!(std::io::stderr(), "DONE tga assertions");
     Ok(())
 }
 
@@ -1541,12 +1548,18 @@ fn jxl_rejects_truncated_corrupt_and_oversized_data() -> Result<()> {
         &mut std::io::stderr(),
         b"BEGIN jxl_rejects_truncated_corrupt_and_oversized_data\n",
     );
+    let _com = std::env::var_os("PIXSTRIDE_DIAG_OWN_MTA")
+        .map(|_| ComMta::initialize())
+        .transpose()?;
     let scratch = Scratch::new("jxl-invalid")?;
     let path = scratch.path("invalid.jxl");
     for end in 0..JXL_RGBA.len() {
         fs::write(&path, &JXL_RGBA[..end])?;
         let _ = writeln!(std::io::stderr(), "TRACE jxl decode {end}");
+        let _ = writeln!(std::io::stderr(), "ENTER jxl {end}");
         assert!(decode(&path).is_err(), "意外接受了 {end} 字节的 JPEG XL");
+        let cached = super::WIC_FACTORY.with(|slot| slot.borrow().is_some());
+        let _ = writeln!(std::io::stderr(), "LEAVE jxl {end} cached={cached}");
     }
     fs::write(&path, b"\0\0\0\x0cJXL \r\n\x87\ninvalid")?;
     assert!(decode(&path).is_err());
@@ -1567,6 +1580,7 @@ fn jxl_rejects_truncated_corrupt_and_oversized_data() -> Result<()> {
         error.downcast_ref::<super::BudgetRejection>(),
         Some(super::BudgetRejection::Dimension { .. })
     ));
+    let _ = writeln!(std::io::stderr(), "DONE jxl assertions");
     Ok(())
 }
 
