@@ -1,6 +1,6 @@
 [English](../en/overview.md) | [简体中文](overview.md)
 
-<!-- doc-id: overview; revision: 15; status: active -->
+<!-- doc-id: overview; revision: 16; status: active -->
 
 # 概述
 
@@ -46,7 +46,7 @@ Pixstride 是一款 Windows 原生看图软件，面向 x64 版 Windows 10 和 1
 
 ## 项目状态
 
-当前源码版本为 1.0.0。首个公开版本是 v0.2.0，持续集成系统（CI）根据发布标签构建了
+当前源码版本为 1.0.1。首个公开版本是 v0.2.0，持续集成系统（CI）根据发布标签构建了
 Windows x64 便携 ZIP 包和校验文件 `SHA256SUMS.txt`。许可证为 MIT OR Apache-2.0。
 
 Pixstride 使用 Rust Stable（Rust 2024 版，最低要求 1.88），通过 `windows-rs` 0.62 调用 Win32，

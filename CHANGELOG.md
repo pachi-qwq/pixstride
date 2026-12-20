@@ -1,8 +1,13 @@
 [English](CHANGELOG.md) | [简体中文](CHANGELOG.zh-CN.md)
 
-<!-- doc-id: changelog; revision: 11; status: active -->
+<!-- doc-id: changelog; revision: 12; status: active -->
 
 # Changelog
+
+## 1.0.1 - Unreleased
+
+- Fixed a console window flashing when opening an image from File Explorer or using Pixstride as
+  the default app.
 
 ## 1.0.0 - 2026-12-20
 

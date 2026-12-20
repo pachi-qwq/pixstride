@@ -1,6 +1,6 @@
 [English](../en/building.md) | [简体中文](building.md)
 
-<!-- doc-id: building; revision: 8; status: active -->
+<!-- doc-id: building; revision: 9; status: active -->
 
 # 构建与测试
 
@@ -27,6 +27,10 @@ cargo build --release --locked
 构建时会把应用清单、`assets/icons/` 下的 ICO 和 Windows 版本资源（`RT_VERSION`）嵌入程序。
 PR 门禁会从生成的程序中读取文件版本（`FileVersion`）和产品版本（`ProductVersion`），
 检查两者是否都与 `Cargo.toml` 中的包版本一致。
+
+PR 门禁和 ZIP 验证都会检查程序是否使用 Windows GUI 子系统（`Subsystem = 2`），
+这样从文件资源管理器打开图片时就不会弹出控制台窗口。要记录查看器的诊断信息，
+请将 stdout 和 stderr 重定向到文件。测试程序保留控制台，探针仍可用 `--nocapture` 输出结果。
 
 程序图标排在首位，资源号为 101。102 至 109 依次对应通用图片、JPEG、PNG、GIF、WebP、BMP、TIFF 和 APNG。
 

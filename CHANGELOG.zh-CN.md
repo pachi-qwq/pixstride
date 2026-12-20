@@ -1,8 +1,12 @@
 [English](CHANGELOG.md) | [简体中文](CHANGELOG.zh-CN.md)
 
-<!-- doc-id: changelog; revision: 11; status: active -->
+<!-- doc-id: changelog; revision: 12; status: active -->
 
 # 变更日志
+
+## 1.0.1 - 尚未发布
+
+- 修复了从文件资源管理器打开图片或用 Pixstride 作为默认程序打开图片时，控制台窗口会一闪而过的问题。
 
 ## 1.0.0 - 2026-12-20
 

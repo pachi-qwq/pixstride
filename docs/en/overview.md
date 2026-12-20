@@ -1,6 +1,6 @@
 [English](overview.md) | [简体中文](../zh-CN/overview.md)
 
-<!-- doc-id: overview; revision: 15; status: active -->
+<!-- doc-id: overview; revision: 16; status: active -->
 
 # Overview
 
@@ -52,7 +52,7 @@ capture events with PresentMon or analyse traces in Windows Performance Analyzer
 
 ## Project status
 
-The source version is 1.0.0. For the first public release, v0.2.0, continuous integration (CI)
+The source version is 1.0.1. For the first public release, v0.2.0, continuous integration (CI)
 built a portable Windows x64 ZIP and `SHA256SUMS.txt` from the release tag.
 The licence is MIT OR Apache-2.0.
 

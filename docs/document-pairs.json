@@ -5,11 +5,11 @@
       "id": "readme",
       "en": "README.md",
       "zh-CN": "README.zh-CN.md",
-      "revision": 37,
+      "revision": 38,
       "shared_literals": [
         "MIT OR Apache-2.0",
         "0.2.0",
-        "1.0.0",
+        "1.0.1",
         "windows-rs",
         "D3D11",
         "DXGI",
@@ -31,7 +31,7 @@
       "id": "changelog",
       "en": "CHANGELOG.md",
       "zh-CN": "CHANGELOG.zh-CN.md",
-      "revision": 11,
+      "revision": 12,
       "shared_literals": [
         "0.1.0",
         "0.2.0",
@@ -40,6 +40,7 @@
         "0.4.0",
         "0.4.1",
         "1.0.0",
+        "1.0.1",
         "492",
         "MIT OR Apache-2.0"
       ]
@@ -48,11 +49,11 @@
       "id": "overview",
       "en": "docs/en/overview.md",
       "zh-CN": "docs/zh-CN/overview.md",
-      "revision": 15,
+      "revision": 16,
       "shared_literals": [
         "MIT OR Apache-2.0",
         "0.2.0",
-        "1.0.0",
+        "1.0.1",
         "windows-rs",
         "D3D11",
         "DXGI",
@@ -82,7 +83,7 @@
       "id": "building",
       "en": "docs/en/building.md",
       "zh-CN": "docs/zh-CN/building.md",
-      "revision": 8,
+      "revision": 9,
       "shared_literals": [
         "fxc.exe",
         "rc.exe",

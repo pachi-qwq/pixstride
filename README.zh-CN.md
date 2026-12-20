@@ -1,6 +1,6 @@
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-<!-- doc-id: readme; revision: 37; status: active -->
+<!-- doc-id: readme; revision: 38; status: active -->
 
 # Pixstride
 
@@ -73,7 +73,7 @@ QOI、TGA 和部分静态 SVG。翻图时，程序会在后台预先解码相邻
 
 ## 状态
 
-本仓库的源码版本为 1.0.0，首个公开发布的版本为 v0.2.0。许可证为 `MIT OR Apache-2.0`。
+本仓库的源码版本为 1.0.1，首个公开发布的版本为 v0.2.0。许可证为 `MIT OR Apache-2.0`。
 
 构建 Pixstride 需要 Rust Stable 1.88 或更高版本（edition 2024）。原生 Win32 界面使用
 `windows-rs` 0.62，不依赖 Electron、WebView 或跨平台界面框架。Pixstride 用 Direct3D 11（D3D11）
