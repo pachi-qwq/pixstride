@@ -6,23 +6,29 @@
 
 ## 1.0.0
 
-- 可以播放 APNG，打开多页 TIFF 和 BigTIFF，也能看静态 JPEG XL、QOI、TGA，以及解析器接受的静态 SVG。
-- 相机 RAW 显示内嵌预览。要显影完整 RAW，得有支持该机型的系统解码器。
-- 常规尺寸的 16 位 PNG 正常显示，也认 Display P3、PQ、HLG 标记。输出 HDR 要求 Windows 开着
-  HDR。部分 12 位 PQ HEIC 静态图在 WIC 的 HDR10 拷贝失败时改用内置解码器。
-- Pixstride 现在有了自己的图标，标题栏、任务栏和 Alt+Tab 都会显示它。
-- JPEG、PNG、GIF、WebP、BMP、TIFF 和 APNG 各有自己的文件图标。图标文件和光标仍旧显示自身的内容。
-- Pixstride 会把这些图片类型登记到当前 Windows 用户下。用谁打开还得你在 Windows 里定：想让它负责
-  哪类文件，就在「默认应用」里选 Pixstride。原本已经归 Pixstride 的类型，重新登记后照常能打开。
-- D3D11 设备丢失后仍在同一窗口恢复当前图片，窗口空着不动也能恢复。验证用的是 WARP 和注入的
-  失败。真机拔卡、驱动重置还没测。
-- 窗口 DPI 变化时刷新全屏视图。信息对话框会重载字体和行高，选中的文件不丢。
-- 构建 `*-pc-windows-msvc` 需要 Windows SDK 的资源编译器 `rc.exe`，因为 `build.rs` 现在会把图标
-  编进可执行文件。
+- Pixstride 现在可以播放扩展名为 `.png` 或 `.apng` 的受支持 APNG 动画。0.4.1 仅播放
+  `.apng` 文件，遇到 `.png` 文件只显示默认图像。此前只能显示首页的多页 TIFF 和 BigTIFF
+  文件，现在也可以逐页浏览。
+- 查看器支持 JPEG XL、QOI 和 TGA 静态图像，也能打开仅使用受支持特性的静态 SVG 文件。
+  打开相机 RAW 文件时，如果文件内嵌了预览图，查看器会先显示预览。完整显影需要支持该机型的系统解码器。
+- 查看器可保留常规尺寸 16 位静态 PNG 的采样精度，并读取受支持的 Display P3、PQ 和 HLG 标记。
+  输出 HDR 需要在 Windows 中启用 HDR。对于部分 12 位 PQ HEIC 静态图像，如果 Windows 图像处理组件
+  （WIC）无法复制 HDR10 像素，Pixstride 可以改用内置解码器。
+- 标题栏、任务栏和 Alt+Tab 界面会显示 Pixstride 的程序图标。JPEG、PNG、GIF、WebP、BMP、
+  TIFF 和 APNG 的文件关联分别使用对应格式的图标。Windows 仍会显示 ICO 和 CUR 文件自身的图像。
+- 窗口 DPI 变化时，Pixstride 会刷新全屏视图。信息对话框会更新字体和行高，并保留当前选中的文件。
+- D3D11 设备丢失后，即使用户没有继续操作，Pixstride 也会尝试在原窗口恢复当前图片。
+  恢复测试覆盖 WARP 软件适配器和模拟故障。物理显卡移除和系统驱动重置尚未验证。
+- 针对 Windows MSVC 目标（`*-pc-windows-msvc`）构建时，需要 Windows SDK 的资源编译器
+  `rc.exe`。构建脚本 `build.rs` 使用它将图标嵌入可执行文件。
 
-登记的类型是 `.jpg`、`.jpeg`、`.png`、`.bmp`、`.gif`、`.webp`、`.apng`、`.ico`、`.cur`、`.tif`、
-`.tiff`，不含 HEIC、AVIF、JPEG XL、QOI、TGA、SVG 和压缩包类型。图标的尺寸档和背后的注册表写法见
-[查看器界面](docs/zh-CN/viewer.md)，解码与图片限制见[支持的格式](docs/zh-CN/formats.md)。
+只有从 Pixstride 打开 Windows 的“默认应用”设置时，Pixstride 才会为当前用户登记文件类型。
+每种扩展名使用哪个默认应用，由用户在 Windows 设置中选择。重新登记会保留已有的默认应用选择，
+之前选择用 Pixstride 打开的文件类型仍可用它打开。
+
+登记的扩展名为 `.jpg`、`.jpeg`、`.png`、`.bmp`、`.gif`、`.webp`、`.apng`、`.ico`、
+`.cur`、`.tif` 和 `.tiff`。HEIC、AVIF、JPEG XL、QOI、TGA、SVG 和压缩包格式不在登记范围内。
+图标尺寸和注册表项见[查看器界面](docs/zh-CN/viewer.md)，解码器要求和图像限制见[支持的格式](docs/zh-CN/formats.md)。
 
 ## 0.4.1 - 2026-12-19
 

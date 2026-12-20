@@ -6,31 +6,34 @@
 
 ## 1.0.0
 
-- Plays APNG, opens multi-page TIFF and BigTIFF, and shows still JPEG XL, QOI, TGA, and static SVG
-  files that the parser accepts.
-- Shows the embedded preview of a camera RAW file. Developing the full RAW image needs a system
-  decoder for that camera model.
-- Renders 16-bit PNG at ordinary sizes and reads the Display P3, PQ, and HLG tags. HDR output
-  requires Windows HDR. Some 12-bit PQ HEIC stills fall back to the built-in decoder when WIC's
-  HDR10 copy fails.
-- Pixstride now has its own icon in the title bar, on the taskbar, and in Alt+Tab.
-- JPEG, PNG, GIF, WebP, BMP, TIFF, and APNG files get a format icon of their own. Icon files and
-  cursors keep showing their own picture instead.
-- Pixstride registers these image types for your Windows account. Windows still decides which app
-  opens a type, so pick Pixstride under **Default apps** for the types you want. A type you already
-  set to Pixstride still opens there after you register again.
-- Recovers the current image in the same window after a D3D11 device loss, including when the window
-  sits idle. The tests use WARP and injected failures. A real adapter removal and a driver reset
-  stay unverified.
-- Refreshes the fullscreen view when the window DPI changes. The information dialog reloads its
-  fonts and row height and keeps the selected file.
-- Needs the Windows SDK resource compiler `rc.exe` for `*-pc-windows-msvc` builds, because `build.rs`
-  now compiles the icon files into the executable.
+- Pixstride now plays supported APNG animations with either the `.png` or `.apng` extension.
+  Version 0.4.1 played `.apng` files but showed only the default image for `.png` files.
+  You can now browse pages in TIFF and BigTIFF files that previously opened on the first page only.
+- The viewer opens still JPEG XL, QOI, and TGA images, as well as static SVG files that use the
+  supported SVG features. For camera RAW files, it shows the embedded preview when available.
+  Developing the full image requires a system decoder that supports the camera model.
+- The viewer preserves 16-bit samples in regular-size still PNGs and reads supported Display P3,
+  PQ, and HLG tags. HDR output requires Windows HDR to be enabled. For some 12-bit PQ HEIC stills,
+  Pixstride can use its built-in decoder if Windows Imaging Component (WIC) fails to copy HDR10 pixels.
+- The Pixstride application icon appears in the title bar, on the taskbar, and in Alt+Tab. JPEG,
+  PNG, GIF, WebP, BMP, TIFF, and APNG associations each have a format-specific icon. Windows
+  continues to show each ICO or CUR file’s own image.
+- When a window changes DPI, Pixstride refreshes the fullscreen view. The information dialog
+  updates its fonts and row height and keeps the current file selected.
+- After a D3D11 device loss, Pixstride attempts to restore the current image in the same window,
+  even without further input. Recovery tests cover the WARP software adapter and simulated
+  failures. They do not cover physical adapter removal or a system driver reset.
+- Windows MSVC builds (`*-pc-windows-msvc`) require the Windows SDK resource compiler
+  `rc.exe`. The build script, `build.rs`, uses it to embed the icons in the executable.
 
-Pixstride registers `.jpg`, `.jpeg`, `.png`, `.bmp`, `.gif`, `.webp`, `.apng`, `.ico`, `.cur`,
-`.tif`, and `.tiff`. It does not register HEIC, AVIF, JPEG XL, QOI, TGA, SVG, or the archive types.
-Icon frame sizes and the registry entries behind this behavior are in [Viewer UI](docs/en/viewer.md).
-[supported formats](docs/en/formats.md) lists the decoder and image limits.
+Pixstride registers file types for the current user only when you open Windows **Default apps**
+settings from Pixstride. You choose the default application for each extension in Windows.
+Re-registering preserves existing defaults, including associations that already use Pixstride.
+
+The registered extensions are `.jpg`, `.jpeg`, `.png`, `.bmp`, `.gif`, `.webp`, `.apng`, `.ico`,
+`.cur`, `.tif`, and `.tiff`. Registration excludes HEIC, AVIF, JPEG XL, QOI, TGA, SVG, and
+archive formats. See [Viewer UI](docs/en/viewer.md) for icon sizes and registry entries, and
+[Supported formats](docs/en/formats.md) for decoder requirements and image limits.
 
 ## 0.4.1 - 2026-12-19
 
