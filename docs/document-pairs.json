@@ -48,7 +48,7 @@
       "id": "overview",
       "en": "docs/en/overview.md",
       "zh-CN": "docs/zh-CN/overview.md",
-      "revision": 14,
+      "revision": 15,
       "shared_literals": [
         "MIT OR Apache-2.0",
         "0.2.0",
@@ -168,7 +168,7 @@
       "id": "animation",
       "en": "docs/en/animation.md",
       "zh-CN": "docs/zh-CN/animation.md",
-      "revision": 1,
+      "revision": 2,
       "shared_literals": [
         "GifPosterV1",
         "GifAnimationV1",
