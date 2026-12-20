@@ -13,18 +13,12 @@
 - Renders 16-bit PNG at ordinary sizes and reads the Display P3, PQ, and HLG tags. HDR output
   requires Windows HDR. Some 12-bit PQ HEIC stills fall back to the built-in decoder when WIC's
   HDR10 copy fails.
-- Gives the application an icon. Windows uses it for the main window, its dialogs, the title bar,
-  the taskbar, and Alt-Tab, and picks the frame for the display scale: at 168 DPI the small and
-  large icons use the 28 and 56 pixel frames rather than a shrunk copy.
-- Registers a file icon per format. JPEG, PNG, GIF, WebP, BMP, TIFF, and APNG each get one.
-  `.jpg` and `.jpeg` share one, and `.tif` and `.tiff` share one. `.ico` and `.cur` use `%1`, so
-  Windows draws each file's own content instead of a Pixstride picture.
-- Writes those entries for your user account, and only when you open **Settings → Default apps** in
-  Pixstride and choose **Open Windows Default apps…**. Registration does not pick a default for you:
-  Pixstride reads `UserChoice` and never writes it. If a type you already set to Pixstride keeps
-  showing the generic icon, choose Pixstride for it once more in **Default apps**. Re-registering
-  removes the zero-byte `REG_NONE` entry that an older Pixstride build wrote under
-  `OpenWithProgids` for that extension, and leaves `Pixstride.Image` in place for existing defaults.
+- Pixstride now has its own icon in the title bar, on the taskbar, and in Alt+Tab.
+- JPEG, PNG, GIF, WebP, BMP, TIFF, and APNG files get a format icon of their own. Icon files and
+  cursors keep showing their own picture instead.
+- Pixstride registers these image types for your Windows account. Windows still decides which app
+  opens a type, so pick Pixstride under **Default apps** for the types you want. A type you already
+  set to Pixstride still opens there after you register again.
 - Recovers the current image in the same window after a D3D11 device loss, including when the window
   sits idle. The tests use WARP and injected failures. A real adapter removal and a driver reset
   stay unverified.
@@ -33,12 +27,10 @@
 - Needs the Windows SDK resource compiler `rc.exe` for `*-pc-windows-msvc` builds, because `build.rs`
   now compiles the icon files into the executable.
 
-The default-association list covers `.jpg`, `.jpeg`, `.png`, `.bmp`, `.gif`, `.webp`, `.apng`,
-`.ico`, `.cur`, `.tif`, and `.tiff`. It does not cover HEIC, AVIF, JPEG XL, QOI, TGA, SVG, or the
-archive types. The PR gate compares every embedded icon frame with its source file, but how Windows
-caches and repaints those icons on a given desktop is not verified here. See
-[supported formats](docs/en/formats.md) for decoder and image limits, and
-[Viewer UI](docs/en/viewer.md) for the icon and association behavior.
+Pixstride registers `.jpg`, `.jpeg`, `.png`, `.bmp`, `.gif`, `.webp`, `.apng`, `.ico`, `.cur`,
+`.tif`, and `.tiff`. It does not register HEIC, AVIF, JPEG XL, QOI, TGA, SVG, or the archive types.
+Icon frame sizes and the registry entries behind this behavior are in [Viewer UI](docs/en/viewer.md).
+[supported formats](docs/en/formats.md) lists the decoder and image limits.
 
 ## 0.4.1 - 2026-12-19
 

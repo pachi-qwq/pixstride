@@ -5,9 +5,9 @@
 # Contributing
 
 Pixstride has a working viewer. The large-image streaming, tile rendering, and viewer UI work has
-merged, and every published version comes from a tag on `main`. Stage D is planned. Do not add its
-features without approval. Contributions also cover documentation, review proposals, repository
-configuration, CI, and the documentation tools.
+merged. The `Release` workflow runs when someone pushes a `v*` tag, and tagging and publishing belong
+to the owner. Stage D is planned. Do not add its features without approval. Contributions also cover
+documentation, review proposals, repository configuration, CI, and the documentation tools.
 
 ## Prepare a change
 
