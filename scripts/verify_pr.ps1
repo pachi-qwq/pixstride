@@ -127,7 +127,7 @@ try {
     $null = Invoke-GateStep 'cargo-test' 'cargo' @('test', '--locked')
     $null = Invoke-GateStep 'docs-check' 'python' @('-B', 'scripts/check_docs.py')
     $null = Invoke-GateStep 'docs-tests' 'python' @('-B', '-m', 'unittest', 'discover', '-s', 'scripts/tests')
-    $null = Invoke-GateStep 'cargo-build-release' 'cargo' @('build', '--release', '--locked')
+    $null = Invoke-GateStep 'cargo-build-release' 'pwsh' @('-NoProfile', '-File', 'scripts/verify_icons.ps1', '-Build')
 
     if (-not $SkipReleaseProbes) {
         $a1Probe = Invoke-GateStep 'probe-a1-recovery' 'cargo' @('test', '--release', '--locked', 'large::cache::recovery_tests::release_a1_recovery_probe', '--', '--exact', '--ignored', '--nocapture') -RequireTested

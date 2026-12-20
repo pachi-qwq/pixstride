@@ -40,6 +40,7 @@ jobs:
       - name: Run tests
         run: cargo test --locked
       - name: Build release binary
-        run: cargo build --release --locked
+        shell: pwsh
+        run: ./scripts/verify_icons.ps1 -Build
       - name: Build Rust documentation
         run: cargo doc --no-deps --locked

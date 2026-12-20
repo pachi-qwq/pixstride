@@ -1,12 +1,17 @@
 [English](../en/viewer.md) | [简体中文](viewer.md)
 
-<!-- doc-id: viewer; revision: 4; status: active -->
+<!-- doc-id: viewer; revision: 5; status: active -->
 
 # 查看器界面
 
 查看器是 Win32 原生应用。模态对话框用 `DialogBoxIndirectParamW`，非模态用
 `CreateDialogIndirectParamW`。主窗口是标准重叠窗口带菜单栏。所有控件通过
 `EnableThemeDialogTexture` 主题化。
+
+## Windows 图标
+
+主窗口使用 Pixstride 程序图标。Windows 可以为关联到 Pixstride 的文件显示格式图标。
+每种扩展名的默认应用由 Windows 管理。
 
 ## 窗口尺寸
 

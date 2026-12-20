@@ -1,12 +1,17 @@
 [English](viewer.md) | [简体中文](../zh-CN/viewer.md)
 
-<!-- doc-id: viewer; revision: 4; status: active -->
+<!-- doc-id: viewer; revision: 5; status: active -->
 
 # Viewer UI
 
 The viewer is a native Win32 application. It uses `DialogBoxIndirectParamW` for modal dialogs
 and `CreateDialogIndirectParamW` for modeless ones. The main window is a standard overlapped
 window with a menu bar. All controls are themed through `EnableThemeDialogTexture`.
+
+## Windows icons
+
+The main window uses the Pixstride application icon. Windows can show a format icon for files it
+associates with Pixstride. Windows manages the default app for each extension.
 
 ## Window sizes
 

@@ -1,8 +1,10 @@
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-<!-- doc-id: readme; revision: 35; status: active -->
+<!-- doc-id: readme; revision: 36; status: active -->
 
 # Pixstride
+
+<img src="assets/pixstride.svg" alt="Pixstride application icon" width="48">
 
 A native Windows image viewer written in Rust. Targets Windows 10 and 11 on x64. The statically
 imported `SetProcessDpiAwarenessContext` and the Per Monitor V2 awareness it selects require at

@@ -1,6 +1,6 @@
 [English](verification.md) | [简体中文](../zh-CN/verification.md)
 
-<!-- doc-id: verification; revision: 5; status: active -->
+<!-- doc-id: verification; revision: 6; status: active -->
 
 # Verification
 
@@ -34,7 +34,7 @@ The 25 steps are:
 | `cargo-test` | Unit tests |
 | `docs-check` | Documentation |
 | `docs-tests` | Documentation tooling |
-| `cargo-build-release` | Build |
+| `cargo-build-release` | Build and compare the embedded icon resources with the source ICO files |
 | `probe-a1-recovery` | GPU probe |
 | `probe-a1-unattended-viewer` | GPU probe |
 | `probe-tile-gpu-readback` | GPU probe |

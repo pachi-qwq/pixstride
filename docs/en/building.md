@@ -1,6 +1,6 @@
 [English](building.md) | [简体中文](../zh-CN/building.md)
 
-<!-- doc-id: building; revision: 4; status: active -->
+<!-- doc-id: building; revision: 5; status: active -->
 
 # Building and testing
 
@@ -17,7 +17,12 @@
 cargo build --release --locked
 ```
 
-The binary lands in `target/release/pixstride.exe`.
+The binary lands in `target/release/pixstride.exe` by default. The build embeds the Windows icons
+from `assets/icons/`. The application icon is the first group (101). Groups 102–109 are the
+generic image, JPEG, PNG, GIF, WebP, BMP, TIFF and APNG icons, in that order.
+
+The PR gate and the Windows package workflows check the embedded groups and their frames against
+the source ICO files. The portable ZIP carries the icons inside `pixstride.exe`.
 
 ## Run the default test suite
 

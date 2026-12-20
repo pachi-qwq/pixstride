@@ -5,7 +5,7 @@
       "id": "readme",
       "en": "README.md",
       "zh-CN": "README.zh-CN.md",
-      "revision": 35,
+      "revision": 36,
       "shared_literals": [
         "MIT OR Apache-2.0",
         "0.2.0",
@@ -82,7 +82,7 @@
       "id": "building",
       "en": "docs/en/building.md",
       "zh-CN": "docs/zh-CN/building.md",
-      "revision": 4,
+      "revision": 5,
       "shared_literals": [
         "1.88",
         "25",
@@ -136,7 +136,7 @@
       "id": "viewer",
       "en": "docs/en/viewer.md",
       "zh-CN": "docs/zh-CN/viewer.md",
-      "revision": 4,
+      "revision": 5,
       "shared_literals": [
         "980",
         "903",
@@ -171,7 +171,7 @@
       "id": "verification",
       "en": "docs/en/verification.md",
       "zh-CN": "docs/zh-CN/verification.md",
-      "revision": 5,
+      "revision": 6,
       "shared_literals": [
         "580",
         "25",

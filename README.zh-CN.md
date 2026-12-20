@@ -1,8 +1,10 @@
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-<!-- doc-id: readme; revision: 35; status: active -->
+<!-- doc-id: readme; revision: 36; status: active -->
 
 # Pixstride
+
+<img src="assets/pixstride.svg" alt="Pixstride 程序图标" width="48">
 
 用 Rust 编写的 Windows 原生图片查看器。目标平台 Windows 10 和 11 x64。可执行文件静态导入了
 `SetProcessDpiAwarenessContext`，它与所选的 Per Monitor V2 感知要求至少 Windows 10 1703 版，

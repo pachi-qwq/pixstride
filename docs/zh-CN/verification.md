@@ -1,6 +1,6 @@
 [English](../en/verification.md) | [简体中文](verification.md)
 
-<!-- doc-id: verification; revision: 5; status: active -->
+<!-- doc-id: verification; revision: 6; status: active -->
 
 # 验证
 
@@ -31,7 +31,7 @@ cargo test --locked
 | `cargo-test` | 单元测试 |
 | `docs-check` | 文档 |
 | `docs-tests` | 文档工具 |
-| `cargo-build-release` | 构建 |
+| `cargo-build-release` | 构建并比对嵌入的图标资源与源 ICO 文件 |
 | `probe-a1-recovery` | GPU 探针 |
 | `probe-a1-unattended-viewer` | GPU 探针 |
 | `probe-tile-gpu-readback` | GPU 探针 |
