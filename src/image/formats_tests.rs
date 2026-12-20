@@ -465,6 +465,10 @@ fn declared_oversize_tiff_is_rejected_without_allocating() -> Result<()> {
 /// 判据先于修复演示过——本用例配旧裸墙钟公式（`create_dir_all`）会撞出共享目录（变异记录见提交说明）。
 #[test]
 fn scratch_dirs_are_exclusive_under_one_clock_tick() {
+    let _ = std::io::Write::write_all(
+        &mut std::io::stderr(),
+        b"BEGIN scratch_dirs_are_exclusive_under_one_clock_tick\n",
+    );
     const THREADS: usize = 32;
     let barrier = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
     let handles: Vec<_> = (0..THREADS)
@@ -1237,6 +1241,10 @@ fn bigtiff_rejects_truncation_and_out_of_range_long8_offsets() -> Result<()> {
 
 #[test]
 fn qoi_browses_rgb_and_rgba_with_exact_pixels() -> Result<()> {
+    let _ = std::io::Write::write_all(
+        &mut std::io::stderr(),
+        b"BEGIN qoi_browses_rgb_and_rgba_with_exact_pixels\n",
+    );
     let scratch = Scratch::new("qoi")?;
     let rgb = scratch.path("1.qoi");
     let rgba = scratch.path("2.QOI");
@@ -1259,11 +1267,16 @@ fn qoi_browses_rgb_and_rgba_with_exact_pixels() -> Result<()> {
 
 #[test]
 fn qoi_rejects_truncated_corrupt_and_oversized_data() -> Result<()> {
+    let _ = std::io::Write::write_all(
+        &mut std::io::stderr(),
+        b"BEGIN qoi_rejects_truncated_corrupt_and_oversized_data\n",
+    );
     let scratch = Scratch::new("qoi-invalid")?;
     let path = scratch.path("invalid.qoi");
     let complete = qoi::encode_to_vec([80, 30, 60, 128], 1, 1)?;
     for end in 4..complete.len() {
         fs::write(&path, &complete[..end])?;
+        let _ = writeln!(std::io::stderr(), "TRACE qoi decode {end}");
         assert!(decode(&path).is_err(), "意外接受了 {end} 字节的 QOI");
     }
 
@@ -1303,6 +1316,10 @@ fn tga_header(kind: u8, width: u16, height: u16, depth: u8, descriptor: u8) -> V
 
 #[test]
 fn tga_browses_original_rle_gray_and_palette_pixels() -> Result<()> {
+    let _ = std::io::Write::write_all(
+        &mut std::io::stderr(),
+        b"BEGIN tga_browses_original_rle_gray_and_palette_pixels\n",
+    );
     let scratch = Scratch::new("tga")?;
     let path = scratch.path("image.TGA");
     for descriptor in [0, 16, 32, 48] {
@@ -1349,6 +1366,10 @@ fn tga_browses_original_rle_gray_and_palette_pixels() -> Result<()> {
 
 #[test]
 fn tga_rejects_truncation_bad_packets_and_oversized_dimensions() -> Result<()> {
+    let _ = std::io::Write::write_all(
+        &mut std::io::stderr(),
+        b"BEGIN tga_rejects_truncation_bad_packets_and_oversized_dimensions\n",
+    );
     let scratch = Scratch::new("tga-invalid")?;
     let path = scratch.path("invalid.tga");
     let mut complete = tga_header(10, 2, 1, 24, 32);
@@ -1368,6 +1389,10 @@ fn tga_rejects_truncation_bad_packets_and_oversized_dimensions() -> Result<()> {
 
 #[test]
 fn svg_browses_and_rasterizes_exact_premultiplied_pixels() -> Result<()> {
+    let _ = std::io::Write::write_all(
+        &mut std::io::stderr(),
+        b"BEGIN svg_browses_and_rasterizes_exact_premultiplied_pixels\n",
+    );
     let scratch = Scratch::new("svg")?;
     let path = scratch.path("image.SVG");
     fs::write(
@@ -1389,6 +1414,10 @@ fn svg_browses_and_rasterizes_exact_premultiplied_pixels() -> Result<()> {
 
 #[test]
 fn svg_rejects_external_content_and_excess_complexity() -> Result<()> {
+    let _ = std::io::Write::write_all(
+        &mut std::io::stderr(),
+        b"BEGIN svg_rejects_external_content_and_excess_complexity\n",
+    );
     let scratch = Scratch::new("svg-invalid")?;
     let path = scratch.path("invalid.svg");
     for invalid in [
@@ -1422,6 +1451,10 @@ fn svg_rejects_external_content_and_excess_complexity() -> Result<()> {
 
 #[test]
 fn svg_declaration_passes_and_renamed_raster_falls_back() -> Result<()> {
+    let _ = std::io::Write::write_all(
+        &mut std::io::stderr(),
+        b"BEGIN svg_declaration_passes_and_renamed_raster_falls_back\n",
+    );
     let _com = ComMta::initialize()?;
     let scratch = Scratch::new("svg-routing")?;
     // Inkscape 等标准导出首行带 XML 声明，必须可浏览。
@@ -1473,6 +1506,10 @@ const JXL_RGBA: &[u8] = b"\xff\x0a\x08\x40\xb0\x12\x08\x00\x10\x00\xcc\x00\x4b\x
 
 #[test]
 fn jxl_browses_codestream_and_container_with_exact_pixels() -> Result<()> {
+    let _ = std::io::Write::write_all(
+        &mut std::io::stderr(),
+        b"BEGIN jxl_browses_codestream_and_container_with_exact_pixels\n",
+    );
     let scratch = Scratch::new("jxl")?;
     let bare = scratch.path("1.jxl");
     let boxed = scratch.path("2.JXL");
@@ -1500,10 +1537,15 @@ fn jxl_browses_codestream_and_container_with_exact_pixels() -> Result<()> {
 
 #[test]
 fn jxl_rejects_truncated_corrupt_and_oversized_data() -> Result<()> {
+    let _ = std::io::Write::write_all(
+        &mut std::io::stderr(),
+        b"BEGIN jxl_rejects_truncated_corrupt_and_oversized_data\n",
+    );
     let scratch = Scratch::new("jxl-invalid")?;
     let path = scratch.path("invalid.jxl");
     for end in 0..JXL_RGBA.len() {
         fs::write(&path, &JXL_RGBA[..end])?;
+        let _ = writeln!(std::io::stderr(), "TRACE jxl decode {end}");
         assert!(decode(&path).is_err(), "意外接受了 {end} 字节的 JPEG XL");
     }
     fs::write(&path, b"\0\0\0\x0cJXL \r\n\x87\ninvalid")?;
