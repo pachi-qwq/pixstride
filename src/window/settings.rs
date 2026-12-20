@@ -2126,11 +2126,7 @@ fn rebuild_fonts(dialog: HWND, session: &mut Session<'_>, force: bool) {
             set_font(hwnd, regular);
         }
     }
-    for id in GENERAL_CONTROLS
-        .iter()
-        .chain(DEFAULTS_CONTROLS)
-        .chain(ABOUT_CONTROLS)
-    {
+    for id in Tab::ALL.into_iter().flat_map(page_controls) {
         if let Some(hwnd) = dlg_item(session.page_host, *id) {
             let font = if *id == LBL_ABOUT_NAME {
                 semibold
@@ -2141,8 +2137,10 @@ fn rebuild_fonts(dialog: HWND, session: &mut Session<'_>, force: bool) {
         }
     }
     // WM_SETFONT 会重置 EDIT 控件的左右边距，挂完新字体后立即按当前 DPI 重新套用 6 DIP 内边距。
-    if let Some(edit) = dlg_item(session.page_host, EDT_CONFIG_PATH) {
-        font::apply_edit_padding(edit, session.dpi as i32, false);
+    for id in [EDT_CONFIG_PATH, EDT_CACHE_DIR] {
+        if let Some(edit) = dlg_item(session.page_host, id) {
+            font::apply_edit_padding(edit, dpi as i32, false);
+        }
     }
     session.fonts = Some(set);
 }
@@ -2164,11 +2162,7 @@ fn detach_all_fonts(dialog: HWND, session: &Session<'_>) {
             reset(hwnd);
         }
     }
-    for id in GENERAL_CONTROLS
-        .iter()
-        .chain(DEFAULTS_CONTROLS)
-        .chain(ABOUT_CONTROLS)
-    {
+    for id in Tab::ALL.into_iter().flat_map(page_controls) {
         if let Some(hwnd) = dlg_item(session.page_host, *id) {
             reset(hwnd);
         }
@@ -2505,13 +2499,18 @@ fn relayout(dialog: HWND, session: &mut Session<'_>) {
         }
     }
 
-    if session.tab == Tab::General && session.config_path.is_some() {
-        // 首次建框时控件仅 10px 宽，EM_SETMARGINS 会被 Win32 夹回 0；摆完最终宽度后再补一次内边距，
-        // 随后再滚动到路径末尾，保证左右各有 6 DIP 留白且 `...\Pixstride\settings.ini` 可见。
-        if let Some(edit) = dlg_item(session.page_host, EDT_CONFIG_PATH) {
-            font::apply_edit_padding(edit, dpi as i32, false);
-        }
-        scroll_config_path_to_tail(session.page_host);
+    let path_edit = match session.tab {
+        Tab::General if session.config_path.is_some() => Some(EDT_CONFIG_PATH),
+        Tab::LargeCache if session.cache_root.is_some() => Some(EDT_CACHE_DIR),
+        _ => None,
+    };
+    // 初建的编辑框只有 10px 宽。等布局定好宽度后再补内边距、滚到末尾，
+    // 避免首次切到缓存页时，按旧宽度滚动后只剩最后一个字符。
+    if let Some(id) = path_edit
+        && let Some(edit) = dlg_item(session.page_host, id)
+    {
+        font::apply_edit_padding(edit, dpi as i32, false);
+        scroll_edit_to_tail(session.page_host, id);
     }
     if session.tab == Tab::Defaults {
         resize_lv_columns(session.page_host, dpi);
@@ -2629,12 +2628,6 @@ fn dlg_item(parent: HWND, id: u16) -> Option<HWND> {
     }
     // SAFETY: `parent` 为当前 UI 线程创建的设置主对话框或其子页容器，只查询其直接子控件句柄。
     unsafe { GetDlgItem(Some(parent), i32::from(id)) }.ok()
-}
-
-/// 将只读配置文件路径框滚动到末尾，保证 `...\Pixstride\settings.ini` 直接可见，
-/// 同时保留完整路径供用户选中和复制。
-fn scroll_config_path_to_tail(page: HWND) {
-    scroll_edit_to_tail(page, EDT_CONFIG_PATH);
 }
 
 /// 把只读单行路径框滚到末尾。两个路径框（配置文件、缓存位置）共用这一条：
@@ -2939,9 +2932,15 @@ fn refresh_cache_page(session: &mut Session<'_>) {
     );
     let usage = session.cache_usage.text();
     set_text(page, EDT_CACHE_DIR, &text);
-    // 与常规页「配置文件」那一格同一条处理：不滚到末尾用户看到的就是盘符，
-    // 而盘符恰恰是路径里最没信息量的一段。
-    scroll_edit_to_tail(page, EDT_CACHE_DIR);
+    // 已布局的缓存页可直接更新滚动位置，首次切页交给 relayout 按最终宽度处理。
+    if session.tab == Tab::LargeCache
+        && session
+            .page_slot_rects_px
+            .iter()
+            .any(|slot| slot.0 == EDT_CACHE_DIR)
+    {
+        scroll_edit_to_tail(page, EDT_CACHE_DIR);
+    }
     populate_cache_limit_combo(page, gib);
     populate_cache_expiry_combo(page, expiry);
     set_text(page, LBL_CACHE_USAGE_VAL, &usage);
@@ -3987,6 +3986,145 @@ mod tests {
     use crate::settings::JumpWindow;
     use crate::view_transform::ViewMode;
 
+    #[test]
+    #[ignore = "在私有桌面运行，并将 PIXSTRIDE_TILE_CACHE 与 LOCALAPPDATA 指向测试目录"]
+    fn hidden_settings_cache_page_keeps_message_fonts_and_path_tail() -> Result<()> {
+        use windows::Win32::UI::{
+            Controls::{EM_GETMARGINS, EM_POSFROMCHAR},
+            WindowsAndMessaging::{DestroyWindow, IsWindowVisible, WM_GETFONT},
+        };
+
+        struct Dialog(HWND);
+        impl Drop for Dialog {
+            fn drop(&mut self) {
+                // SAFETY: HWND 由当前线程创建且仅由此守卫销毁，回调所需的 Session 仍在。
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+
+        let root = std::env::var("PIXSTRIDE_TILE_CACHE")?;
+        anyhow::ensure!(root.ends_with("SyntheticCacheTailXYZ"), "需要合成缓存路径");
+        let length = root.encode_utf16().count();
+        ensure_common_controls();
+        let mut prefs = Preferences::default();
+        let session = RefCell::new(Session::new(HWND::default(), &mut prefs, Tab::General));
+        let sheet = DialogTemplate::new(t(TextKey::SettingsTitle), 260, 200);
+        // SAFETY: 对话框从未显示，回调与全部测试消息均在此线程执行；Session 活到销毁之后。
+        let dialog = Dialog(unsafe {
+            sheet.create_hidden(
+                Some(dialog_proc),
+                LPARAM(std::ptr::from_ref(&session) as isize),
+            )?
+        });
+        let hwnd = dialog.0;
+        let switch = |tab: Tab| {
+            let tabs = session.borrow().tab_hwnd;
+            let header = NMHDR {
+                hwndFrom: tabs,
+                idFrom: TAB_CONTROL.into(),
+                code: TCN_SELCHANGE,
+            };
+            // SAFETY: tabs 和 hwnd 都由当前线程持有，header 在同步 WM_NOTIFY 返回前有效。
+            unsafe {
+                SendMessageW(tabs, TCM_SETCURSEL, Some(WPARAM(tab as usize)), None);
+                SendMessageW(
+                    hwnd,
+                    WM_NOTIFY,
+                    Some(WPARAM(TAB_CONTROL.into())),
+                    Some(LPARAM((&raw const header) as isize)),
+                );
+            }
+            assert_eq!(session.borrow().tab, tab);
+        };
+
+        let inspect = |stage: &str, check_path: bool| -> Result<(usize, bool)> {
+            let state = session.borrow();
+            let regular = state
+                .fonts
+                .as_ref()
+                .context("设置窗口未初始化字体")?
+                .regular();
+            let descriptor = font::font_descriptor(regular).context("系统消息字体已失效")?;
+            let get_font = |control| {
+                // SAFETY: 只向当前线程拥有的有效控件读取字体句柄。
+                HFONT(unsafe { SendMessageW(control, WM_GETFONT, None, None) }.0 as *mut c_void)
+            };
+            for control in [
+                state.tab_hwnd,
+                dlg_item(hwnd, BTN_RESTORE_DEFAULTS).context("缺少页脚按钮")?,
+                dlg_item(state.page_host, CMB_LANGUAGE).context("缺少常规页控件")?,
+            ] {
+                assert_eq!(get_font(control), regular);
+            }
+            let mut missing = Vec::new();
+            for &id in LARGE_CACHE_CONTROLS {
+                if matches!(id, SEP_CACHE_1 | SEP_CACHE_2) {
+                    continue;
+                }
+                let control = dlg_item(state.page_host, id).context("缺少大图缓存页控件")?;
+                if get_font(control) != regular {
+                    missing.push((id, font::font_descriptor(get_font(control)).is_some()));
+                }
+            }
+            // SAFETY: hwnd 归当前线程所有；只检查顶层对话框从未变为可见。
+            assert!(!unsafe { IsWindowVisible(hwnd) }.as_bool());
+            let mut tail_visible = true;
+            if check_path {
+                let edit = dlg_item(state.page_host, EDT_CACHE_DIR).context("缺少缓存路径框")?;
+                let mut rect = RECT::default();
+                // SAFETY: edit 属于当前线程，rect 在同步 GetClientRect 调用期间可写；其余消息只读。
+                unsafe {
+                    GetClientRect(edit, &mut rect)?;
+                    let margins = SendMessageW(edit, EM_GETMARGINS, None, None).0 as u32;
+                    let left = (margins & 0xffff) as i32;
+                    let right = rect.right - (margins >> 16) as i32;
+                    let pos = |index| {
+                        let raw = SendMessageW(edit, EM_POSFROMCHAR, Some(WPARAM(index)), None).0;
+                        if raw == -1 {
+                            None
+                        } else {
+                            Some((raw as i16) as i32)
+                        }
+                    };
+                    let start = pos(length - "SyntheticCacheTailXYZ".len());
+                    let end = pos(length - 1);
+                    tail_visible = matches!((start, end), (Some(a), Some(b)) if a >= left && b < right && b > a);
+                    println!("{stage}: path viewport={left}..{right} suffix={start:?}..{end:?}");
+                }
+            }
+            println!(
+                "{stage}: regular={} height={} weight={} mismatched={missing:?}",
+                font::face_name(&descriptor),
+                descriptor.lfHeight,
+                descriptor.lfWeight,
+            );
+            Ok((missing.len(), tail_visible))
+        };
+
+        let initial = inspect("initial-general", false)?;
+        switch(Tab::LargeCache);
+        let first = inspect("first-cache", true)?;
+        switch(Tab::General);
+        switch(Tab::LargeCache);
+        let switched = inspect("return-to-cache", true)?;
+        refresh_cache_page(&mut session.borrow_mut());
+        let usage_refresh = inspect("usage-refresh", true)?;
+        let old = session.borrow().fonts.as_ref().unwrap().regular();
+        {
+            let mut state = session.borrow_mut();
+            state.dpi = 0;
+            refresh_all_texts(hwnd, &mut state);
+        }
+        let refreshed = inspect("refreshed-cache", true)?;
+        assert_ne!(session.borrow().fonts.as_ref().unwrap().regular(), old);
+        assert!(font::font_descriptor(old).is_none(), "旧字体仍未释放");
+        assert_eq!(
+            [initial, first, switched, usage_refresh, refreshed],
+            [(0, true); 5]
+        );
+        Ok(())
+    }
+
     fn sample_inputs() -> LayoutInputs {
         LayoutInputs {
             has_config_path: true,
@@ -4770,7 +4908,7 @@ mod tests {
             move_hwnd(edit, 0, 0, 220, 24);
             let dpi = 144i32;
             font::apply_edit_padding(edit, dpi, false);
-            scroll_config_path_to_tail(host);
+            scroll_edit_to_tail(host, EDT_CONFIG_PATH);
 
             let margins = SendMessageW(edit, EM_GETMARGINS, None, None).0 as u32;
             let expected_pad = (6 * dpi + 48) / 96;
