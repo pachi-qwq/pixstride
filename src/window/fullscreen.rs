@@ -129,6 +129,13 @@ pub(super) unsafe fn handle_message(
                 eprintln!("全屏 DPI 更新失败：{error:#}");
             }
         }
+        // 全屏矩形没变时不会收到 WM_SIZE。仍要按当前 DPI 重排反馈层，
+        // 并重新查询显示器，让棋盘格和高精度输出跟随窗口所在的屏幕。
+        // SAFETY: 定位已返回，当前 UI 线程仍持有 hwnd 对应的活动 Box，分别借用两个字段。
+        unsafe {
+            (*context).notices.relayout(hwnd);
+            super::sync_checker_cell_px(hwnd, &(*context).shared);
+        }
         return Some(LRESULT(0));
     }
     if (message == WM_DISPLAYCHANGE

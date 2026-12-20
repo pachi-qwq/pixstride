@@ -39,7 +39,7 @@ fn release_apng_playback_viewer() -> Result<()> {
     memory("apng-viewer-before")?;
     let dir = Directory::new()?;
     // 4×3 画布、3 帧、acTL num_plays=1 → 应播出 2 轮共 6 帧（第 1 帧带 dispose=BACKGROUND）。
-    let animated = make_fixture(&dir, "loop-1")?;
+    let animated = apng_fixture::write(&dir.0.join("loop-1.png"), "loop-1")?;
     // 步进判据用 `delays`（4 帧，延迟 250/尽快/330/655.35 秒）。它最后一帧的延迟被夹到
     // u16::MAX 百分秒，Session 会停在第 3 帧不走完两轮，因此按键一定发生在"仍在播放"的窗口里；
     // 快样本会在按键之前自己播完，播完后 `animation_available=false`，`step_frame` 按既有
@@ -47,13 +47,6 @@ fn release_apng_playback_viewer() -> Result<()> {
     let slow = make_fixture(&dir, "delays")?;
     // 单帧 acTL：容器合法，但渲染侧靠 frames > 1 起播，所以它不该进动画流水线。
     let single = make_fixture(&dir, "single-frame")?;
-    // 静态那两条：一张普通 PNG，一张"同一份 APNG 字节改叫 `.png`"——后者按本轮范围边界必须
-    // 显示成静态默认图、不起播。
-    let renamed = {
-        let path = dir.0.join("renamed.png");
-        apng_fixture::write(&path, "idat-frame0")?;
-        path
-    };
     let plain = {
         let path = dir.0.join("plain.png");
         let mut encoder = png::Encoder::new(std::fs::File::create(&path)?, 2, 2);
@@ -64,7 +57,6 @@ fn release_apng_playback_viewer() -> Result<()> {
         writer.finish()?;
         path
     };
-    let statics = [renamed, plain];
     let (shared, _event) = tests::test_shared()?;
     let mut loader = ImageLoader::start(crate::image::ImageBudget::default(), Arc::clone(&shared))?;
     shared.set_ui_ready_event(loader.ready_handle());
@@ -197,13 +189,8 @@ fn release_apng_playback_viewer() -> Result<()> {
         })
         .context("等待恢复播放后继续上屏")?;
 
-        // ---- 单帧容器与 `.png` 后缀的 APNG 都不起播 ----
-        for (path, label) in std::iter::once((single.clone(), "单帧 APNG")).chain(
-            statics
-                .iter()
-                .cloned()
-                .map(|p| (p, "静态 PNG（含改名成 .png 的 APNG）")),
-        ) {
+        // 单帧 APNG 与普通静态 PNG 不起播。
+        for (path, label) in [(single, "单帧 APNG"), (plain, "静态 PNG")] {
             let started = count(&shared, Counter::AnimationStarted);
             schedule_selection(&mut context, &loader, path);
             let generation = context.navigation.generation;

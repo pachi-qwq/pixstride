@@ -29,12 +29,16 @@ struct Window {
 }
 impl Window {
     fn new() -> Result<Self> {
+        let window = Self::hidden()?;
+        // SAFETY: 只显示本测试创建的窗口，不激活或移动其他程序。
+        let _ = unsafe { ShowWindow(window.hwnd, SW_SHOWNOACTIVATE) };
+        Ok(window)
+    }
+    fn hidden() -> Result<Self> {
         let dpi = Dpi::new();
         let (shared, wake) = crate::app::tests::test_shared()?;
         let mut context = crate::app::tests::window_context(shared);
         let hwnd = crate::window::create_main_window(&mut context)?;
-        // SAFETY: 只显示本测试创建的窗口，不激活或移动其他程序。
-        let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
         Ok(Self {
             hwnd,
             context,
@@ -125,6 +129,57 @@ fn rect(x: i32, y: i32, w: i32, h: i32) -> RECT {
         right: x + w,
         bottom: y + h,
     }
+}
+
+#[test]
+fn hidden_window_follows_dpi_rectangles_without_drift_or_redundant_output_checks() -> Result<()> {
+    let w = Window::hidden()?;
+    let shared = Arc::clone(&w.context.shared);
+    let screen = display_for_window(w.hwnd)?.work;
+    let (width, height) = dimensions(screen)?;
+    // 取工作区一半附近的奇数作逻辑尺寸，让两档舍入不同且矩形都留在同一屏内。
+    // 合成通知只验证应用怎样使用建议矩形，系统实际 DPI 保持不变。
+    let suggested = |dpi: i32| {
+        let px = |dip: i32| (dip * dpi + 48) / 96;
+        rect(
+            screen.left,
+            screen.top,
+            px((width / 2) | 1),
+            px((height / 2) | 1),
+        )
+    };
+    position(w.hwnd, suggested(120))?;
+    let initial = w.client_size()?;
+    assert!(shared.take_output_change());
+    for dpi in [168, 120].into_iter().cycle().take(40) {
+        let mut target = suggested(dpi);
+        // SAFETY: 本线程拥有隐藏窗口，栈上矩形在同步消息返回前有效。
+        unsafe {
+            SendMessageW(
+                w.hwnd,
+                WM_DPICHANGED,
+                Some(WPARAM((dpi | dpi << 16) as usize)),
+                Some(LPARAM((&raw mut target) as isize)),
+            )
+        };
+        assert_eq!(window_rect(w.hwnd)?, suggested(dpi));
+        let client = w.client_size()?;
+        let snapshot = shared.current_snapshot();
+        assert_eq!(
+            (snapshot.width, snapshot.height),
+            (client.0 as u32, client.1 as u32)
+        );
+        if dpi == 120 {
+            assert_eq!(client, initial);
+        }
+        assert!(!shared.take_output_change());
+    }
+    // SAFETY: 只通知自有隐藏窗口显示配置变化，不修改系统显示设置。
+    unsafe { SendMessageW(w.hwnd, WM_DISPLAYCHANGE, Some(WPARAM(32)), None) };
+    assert!(shared.take_output_change());
+    // SAFETY: w 在本线程上仍持有该 HWND。
+    assert!(!unsafe { IsWindowVisible(w.hwnd) }.as_bool());
+    Ok(())
 }
 
 #[test]

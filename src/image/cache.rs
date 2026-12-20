@@ -2,7 +2,6 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    path::Path,
     sync::Arc,
 };
 
@@ -60,7 +59,7 @@ impl CpuCache {
 
     pub(crate) fn insert(&mut self, image: Arc<DecodedImage>) {
         let key = image.source.clone();
-        self.remove_older_revision(&key.path);
+        self.remove_older_revision(&key);
         let cost = image.byte_cost();
         if cost > self.budget_bytes {
             return;
@@ -96,11 +95,11 @@ impl CpuCache {
             .map(|(_, error)| error.clone())
     }
 
-    fn remove_older_revision(&mut self, path: &Path) {
+    fn remove_older_revision(&mut self, source: &SourceIdentity) {
         let stale: Vec<_> = self
             .entries
             .keys()
-            .filter(|key| key.path == path)
+            .filter(|key| key.path == source.path && !key.same_revision(source))
             .cloned()
             .collect();
         for key in stale {

@@ -19,8 +19,8 @@ use rawzip::{
 };
 
 use super::{
-    DecodeCancelled, SOURCE_SHARE_MODE, check_decode_current, is_supported_path,
-    navigation::natural_cmp,
+    ARCHIVE_EXTENSIONS, DecodeCancelled, SOURCE_SHARE_MODE, check_decode_current,
+    is_supported_path, navigation::natural_cmp,
 };
 
 const MAX_ENTRIES: u64 = 20_000;
@@ -30,8 +30,11 @@ const MAX_STAGED_PAGES: usize = 8;
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn is_archive_path(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip") || ext.eq_ignore_ascii_case("cbz"))
+    path.extension().is_some_and(|ext| {
+        ARCHIVE_EXTENSIONS
+            .iter()
+            .any(|archive| ext.eq_ignore_ascii_case(archive))
+    })
 }
 
 /// 中央目录的显示名与验证长度。解包时始终使用独立的页编号和已验证后缀。
@@ -137,10 +140,10 @@ impl ArchiveReader {
         let mut staging = self.0.staging.lock().unwrap_or_else(|e| e.into_inner());
         check_decode_current(&is_current)?;
         for slot in &staging.files {
-            if slot.index == index {
-                if let Some(lease) = slot.lease.upgrade() {
-                    return Ok(StagedPage(lease));
-                }
+            if slot.index == index
+                && let Some(lease) = slot.lease.upgrade()
+            {
+                return Ok(StagedPage(lease));
             }
         }
         staging.files.retain(|slot| {
@@ -379,6 +382,11 @@ fn copy_exact(
     ensure!(copied == expected, "压缩包页面长度与目录记录不符");
     Ok(())
 }
+
+/// 1.0 验收补充用例：目录审计、资源上限、异形成员形状与跨包切换（独立文件，不动既有断言）。
+#[cfg(test)]
+#[path = "archive_limits_tests.rs"]
+mod limits_tests;
 
 #[cfg(test)]
 mod tests {

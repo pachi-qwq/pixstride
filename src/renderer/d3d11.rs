@@ -2,6 +2,15 @@
 
 #[path = "animation.rs"]
 mod animation;
+#[path = "color_output.rs"]
+mod color_output;
+
+#[cfg(test)]
+#[path = "color_tests.rs"]
+mod color_tests;
+#[cfg(test)]
+#[path = "hdr_hwnd_tests.rs"]
+mod hdr_hwnd_tests;
 
 #[cfg(test)]
 #[path = "gif_tests.rs"]
@@ -54,10 +63,7 @@ use windows::{
                 ID3D11Texture2D, ID3D11VertexShader,
             },
             Dxgi::{
-                Common::{
-                    DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN,
-                    DXGI_SAMPLE_DESC,
-                },
+                Common::{DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC},
                 DXGI_FEATURE_PRESENT_ALLOW_TEARING, DXGI_MWA_NO_ALT_ENTER,
                 DXGI_MWA_NO_WINDOW_CHANGES, DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_STRETCH,
                 DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
@@ -67,7 +73,7 @@ use windows::{
         },
         System::Threading::{INFINITE, WaitForMultipleObjects},
     },
-    core::{Error, HRESULT, Interface},
+    core::{Error, HRESULT, Interface, Owned},
 };
 
 use super::device_lost::{self, Budget, FailureAction};
@@ -92,7 +98,7 @@ const CHECKER_PIXEL_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ch
 
 /// 单图路径 `cbuffer TileTransform` 的 Rust 侧镜像：destination + tile_uv + 一个 16 字节标志槽。
 ///
-/// 前两个数组就是 `ViewTransform::quad()` 交出来的那两对角点，第三个只放一个开关：
+/// 前两个数组就是 `ViewTransform::quad()` 交出来的那两对角点，第三个存放方向和色彩标记：
 /// `swap_uv` 非零时 shader 对 uv 改用 `corner.yx`，这是 90°/270° 唯一画不出来的那一步。
 /// 结构必须与 shader 逐字节对应，`renderer::d3d11` 的上传按本结构的字节写进常量缓冲，
 /// 尺寸由下面的编译期断言与 `tiles` 侧的 shader 文本断言双向钉住。
@@ -101,7 +107,7 @@ const CHECKER_PIXEL_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ch
 struct QuadConstants {
     destination: [f32; 4],
     tile_uv: [f32; 4],
-    /// 对应 HLSL `uint4 flags`：只有 flags.x 有含义（uv 是否交换轴）。
+    /// 对应 HLSL `uint4 flags`：依次为交换轴、输入色彩空间、SDR 白点倍率和峰值亮度的浮点位模式。
     swap_uv: [u32; 4],
 }
 const _: () = assert!(std::mem::size_of::<QuadConstants>() == 48);
@@ -140,10 +146,43 @@ pub(crate) fn render_thread_with_animation(
 #[derive(Clone, Copy)]
 struct CheckerParams {
     cell_px: f32,
-    _pad: [f32; 3],
+    scrgb: f32,
+    _pad: [f32; 2],
 }
 
 const _: () = assert!(std::mem::size_of::<CheckerParams>() == 16);
+
+/// 空闲窗口没有后续 Present。用设备自己的事件唤醒渲染线程，避免轮询。
+struct RemovalEvent {
+    device: windows::Win32::Graphics::Direct3D11::ID3D11Device4,
+    handle: Owned<HANDLE>,
+    cookie: u32,
+}
+
+impl RemovalEvent {
+    fn register(device: &ID3D11Device) -> Option<Self> {
+        use windows::Win32::{
+            Graphics::Direct3D11::ID3D11Device4, System::Threading::CreateEventW,
+        };
+        let device = device.cast::<ID3D11Device4>().ok()?;
+        // SAFETY: 新建匿名自动复位事件，Owned 唯一负责关闭。注册失败也会释放句柄。
+        let handle = unsafe { Owned::new(CreateEventW(None, false, false, None).ok()?) };
+        // SAFETY: 注册期间持有设备和事件。析构先注销同一设备返回的 cookie，再关闭事件。
+        let cookie = unsafe { device.RegisterDeviceRemovedEvent(*handle) }.ok()?;
+        Some(Self {
+            device,
+            handle,
+            cookie,
+        })
+    }
+}
+
+impl Drop for RemovalEvent {
+    fn drop(&mut self) {
+        // SAFETY: 仅渲染线程等待此事件，此刻已经退出等待，设备和句柄仍由 self 持有。
+        unsafe { self.device.UnregisterDeviceRemoved(self.cookie) };
+    }
+}
 
 struct Renderer {
     #[cfg(test)]
@@ -162,8 +201,11 @@ struct Renderer {
     /// 设备丢失重建期间必须能把旧交换链**释放干净**再建新的（见 `rebuild_device_objects`），
     /// 而 windows-rs 的 COM 接口没有 null 值可以替换，所以这条只能是 `Option`。
     swap_chain: Option<IDXGISwapChain2>,
-    /// 帧延迟等待句柄，属于 `swap_chain`；链没了它就没意义，因此随链一起变成 `None`。
-    frame_latency_handle: Option<HANDLE>,
+    output: color_output::Output,
+    /// DXGI 将帧延迟句柄交给调用方关闭，重建时先结束等待再释放旧句柄。
+    frame_latency_handle: Option<Owned<HANDLE>>,
+    // 设备不支持移除通知或注册失败时，仍由 Present 报错触发恢复。
+    removal_event: Option<RemovalEvent>,
     /// 重建要回到同一个 HWND。UI 保证渲染线程退出前窗口有效（见 `app.rs` 的完成事件顺序），
     /// 所以这里存的就是那条既有的不变量，不引入新的生命周期假设。
     hwnd: HWND,
@@ -180,7 +222,7 @@ struct Renderer {
     vertex_shader: ID3D11VertexShader,
     quad_constants: ID3D11Buffer,
     pixel_shader: ID3D11PixelShader,
-    // 棋盘背景：一次全屏 Draw，仅传屏幕级标量格宽，不含任何视图状态，也不碰 t0/s0。
+    // 棋盘背景只需格宽和输出色彩空间，不绑定图片资源。
     background_vertex_shader: ID3D11VertexShader,
     background_pixel_shader: ID3D11PixelShader,
     checker_params_buffer: ID3D11Buffer,
@@ -191,13 +233,15 @@ struct Renderer {
     point_sampler: ID3D11SamplerState,
     blend: ID3D11BlendState,
     rasterizer: ID3D11RasterizerState,
-    image_cache: HashMap<SourceIdentity, (ID3D11ShaderResourceView, u64, u32, u32)>,
+    image_cache: HashMap<SourceIdentity, (ID3D11ShaderResourceView, u64, u32, u32, PixelFormat)>,
     image_lru: VecDeque<SourceIdentity>,
     pending_preloads: VecDeque<Arc<DecodedImage>>,
     current_image: Option<SourceIdentity>,
     current_companion: Option<SourceIdentity>,
     selection_generation: Option<u64>,
+    // 预览和显影图共用选择代际，各自首次 Present 成功后都要通知 UI。
     presented_generation: Option<u64>,
+    presented_raw_preview: bool,
     current_dimensions: (u32, u32),
     gpu_cache_bytes: u64,
     gpu_cache_budget: u64,
@@ -211,15 +255,17 @@ struct Renderer {
     /// 最近一次大图构建请求的留档。`Tiles` 的全部对象都绑在 device 上，设备丢失时必须跟着
     /// 旧设备一起释放；留着这份请求才能在重建后的新 device 上原样接回瓦片路径。
     large_request: Option<LargeRequestRecord>,
-    /// 设备丢失后的重建预算，**跨设备丢失事件**保留：一次成功的重建把次数还回去
-    /// （见 `device_lost::Budget::record_success`）。
+    /// 新设备成功提交一帧之前，再次失效仍计入同一轮次数和重试间隔。
     rebuild_budget: Budget,
+    last_rebuild_attempt: Option<Instant>,
     /// 本进程内 `Present` 调用的序号，从 1 起。测试缝按它定位注入点。
     present_calls: u64,
     /// 测试缝真正改写过的 `Present` 返回码次数。未设置 `PIXSTRIDE_TEST_DEVICE_LOST_AT_FRAME`
     /// 时恒为 0——探针用它证明"产品路径没被缝碰过"。
     #[cfg(test)]
     present_seam_fired: u64,
+    #[cfg(test)]
+    hdr_probe: Option<hdr_hwnd_tests::Probe>,
 }
 
 /// `build_device_objects` 的产物：一整套绑在同一个 device 上的绘制对象。
@@ -231,7 +277,7 @@ struct DeviceObjects {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     swap_chain: IDXGISwapChain2,
-    frame_latency_handle: HANDLE,
+    frame_latency_handle: Owned<HANDLE>,
     swap_chain_flags: DXGI_SWAP_CHAIN_FLAG,
     tearing_supported: bool,
     vertex_shader: ID3D11VertexShader,
@@ -278,7 +324,14 @@ fn outcome_for(
     present: HRESULT,
     device_reason: HRESULT,
 ) -> Result<DrawOutcome> {
-    let present_error = Error::from_hresult(present);
+    let present_result = if present.is_err() {
+        format!("Present 失败：{}", Error::from_hresult(present))
+    } else {
+        format!(
+            "Present 返回 {}，随后确认设备失效",
+            device_lost::hex(present)
+        )
+    };
     let reason_text = if device_reason == HRESULT(0) {
         "设备未报告移除原因".to_owned()
     } else {
@@ -290,10 +343,10 @@ fn outcome_for(
             device_reason,
         }),
         FailureAction::Hung => Err(anyhow!(
-            "Present 失败：{present_error}; DeviceRemovedReason：{reason_text}；设备挂死是应用提交了格式错误的命令（DXGI 把它定义为设计期缺陷），换新设备只会再挂一次，因此不做重建。请更新显卡驱动后重新打开 Pixstride。"
+            "{present_result}；DeviceRemovedReason：{reason_text}；设备挂死是应用提交了格式错误的命令（DXGI 把它定义为设计期缺陷），换新设备只会再挂一次，因此不做重建。请更新显卡驱动后重新打开 Pixstride。"
         )),
         FailureAction::Contract => Err(anyhow!(
-            "Present 失败：{present_error}; DeviceRemovedReason：{reason_text}"
+            "{present_result}；DeviceRemovedReason：{reason_text}"
         )),
     }
 }
@@ -322,16 +375,17 @@ enum DrawOutcome {
 struct VisibleContent {
     /// 静态纹理路径当前显示的那张图（代际 + 源标识）；瓦片场景接管画面时为 `None`。
     still: Option<(u64, SourceIdentity)>,
-    /// 设备丢失之前是否正在显示瓦片场景或构建期粗览（`Tiles::active`）。
-    tiles_active: bool,
+    /// 正在构建或已经显示的瓦片请求，包括首个预览送达之前的阶段。
+    restore_tiles: bool,
 }
 
 /// 大图构建请求的留档形态。
 ///
 /// 为什么不直接存 `crate::large::worker::Request`：它没有 `Clone`，而且里面的 `started` 是
 /// "UI 发起这一次构建的时刻"，重发一份带旧时刻的请求会让大图队列等待与进度耗时凭空变大。
-/// 所以这里只留可复制的三项，重发时重新计时。
+/// 所以这里保留页码等可复制字段，重发时重新计时。
 struct LargeRequestRecord {
+    page: Option<crate::image::tiff::Page>,
     generation: u64,
     path: std::path::PathBuf,
     settings: crate::large::worker::CacheSettings,
@@ -340,6 +394,7 @@ struct LargeRequestRecord {
 impl LargeRequestRecord {
     fn from_request(request: &crate::large::worker::Request) -> Self {
         Self {
+            page: request.page,
             generation: request.generation,
             path: request.path.clone(),
             settings: request.settings.clone(),
@@ -349,6 +404,7 @@ impl LargeRequestRecord {
     /// 重建之后重发同一个构建任务：代际、路径与当时的缓存设置原样保留，只重新计时。
     fn reissue(&self) -> crate::large::worker::Request {
         crate::large::worker::Request {
+            page: self.page,
             generation: self.generation,
             path: self.path.clone(),
             started: Instant::now(),
@@ -381,7 +437,7 @@ const PAN_GESTURE_GAP: std::time::Duration = std::time::Duration::from_millis(10
 /// 两套 VS/PS + 两张常量缓冲 + 两张采样器 + blend + rasterizer。
 ///
 /// 首启（`Renderer::new`）与设备丢失重建（`rebuild_device_objects`）**必须**走这一个函数：
-/// Swap Chain 的契约字段（`DXGI_FORMAT_R8G8B8A8_UNORM`、`BufferCount = 2`、
+/// Swap Chain 的初始字段（`DXGI_FORMAT_R8G8B8A8_UNORM`、`BufferCount = 2`、
 /// `DXGI_SCALING_STRETCH`、`DXGI_SWAP_EFFECT_FLIP_DISCARD`、以及创建时协商下来的
 /// `Flags`）只在这里出现一次，重建路径不可能把它改漂；撕裂能力也在这里重新协商一次，
 /// 因为驱动重置之后回来的可能不是同一块适配器（甚至可能是 WARP）。
@@ -389,6 +445,14 @@ const PAN_GESTURE_GAP: std::time::Duration = std::time::Duration::from_millis(10
 /// `stage` 只决定要不要记冷启动指标与时间线，见 `BuildStage`。
 fn build_device_objects(hwnd: HWND, shared: &Shared, stage: BuildStage) -> Result<DeviceObjects> {
     let device_started = Instant::now();
+    #[cfg(test)]
+    let create_device = || {
+        if device_removal_tests::active() {
+            device_removal_tests::create(stage)
+        } else {
+            create_device()
+        }
+    };
     let (device, feature_level, context, driver_type) = create_device()?;
     if stage.records_cold_start() {
         shared.record(Metric::DeviceCreation, device_started.elapsed());
@@ -470,11 +534,14 @@ fn build_device_objects(hwnd: HWND, shared: &Shared, stage: BuildStage) -> Resul
     let swap_chain: IDXGISwapChain2 = swap_chain1.cast()?;
     // SAFETY: `swap_chain` 是当前线程持有的有效 IDXGISwapChain2；渲染开始前设置帧延迟符合接口约束。
     unsafe { swap_chain.SetMaximumFrameLatency(1) }.context("设置 Swap Chain 最大帧延迟失败")?;
-    // SAFETY: 帧延迟句柄由 DXGI 管理；只要 `swap_chain` 存活，该句柄就有效。
+    // SAFETY: 交换链启用了帧延迟事件，此处只获取一次句柄。
     let frame_latency_handle = unsafe { swap_chain.GetFrameLatencyWaitableObject() };
     if frame_latency_handle.0.is_null() {
         bail!("DXGI 未提供 Frame Latency Waitable Object");
     }
+    // SAFETY: GetFrameLatencyWaitableObject 要求调用者 CloseHandle。非空句柄只交给
+    // 这一份 Owned，等待时仅借用，后续创建着色器失败或销毁交换链时也能关闭。
+    let frame_latency_handle = unsafe { Owned::new(frame_latency_handle) };
     if stage.records_cold_start() {
         shared.record(Metric::SwapChainCreation, swap_chain_started.elapsed());
         crate::diagnostics::cold_start_mark("swapchain_ready");
@@ -597,9 +664,11 @@ impl Renderer {
             animation_posters: HashMap::new(),
             poster_presented_at: None,
             selection_started: render_thread_started,
+            removal_event: RemovalEvent::register(&device),
             device,
             context,
             swap_chain: Some(swap_chain),
+            output: Default::default(),
             frame_latency_handle: Some(frame_latency_handle),
             hwnd,
             swap_chain_flags,
@@ -625,6 +694,7 @@ impl Renderer {
             current_companion: None,
             selection_generation: None,
             presented_generation: None,
+            presented_raw_preview: false,
             current_dimensions: (0, 0),
             gpu_cache_bytes: 0,
             gpu_cache_budget: ImageBudget::default().gpu_cache_bytes,
@@ -637,9 +707,12 @@ impl Renderer {
             tiles: None,
             large_request: None,
             rebuild_budget: Budget::default(),
+            last_rebuild_attempt: None,
             present_calls: 0,
             #[cfg(test)]
             present_seam_fired: 0,
+            #[cfg(test)]
+            hdr_probe: None,
         };
 
         let snapshot = shared.current_snapshot();
@@ -697,6 +770,9 @@ impl Renderer {
         self.render_target = None;
         self.image_cache.clear();
         self.image_lru.clear();
+        if let Some(player) = self.playback.as_mut() {
+            player.device_lost(shared);
+        }
         self.animation_gpu.reset_device_objects();
         if let Some(tiles) = self.tiles.as_mut() {
             tiles.clear(shared);
@@ -708,8 +784,9 @@ impl Renderer {
         self.pending_selection_present = None;
         self.gpu_cache_bytes = 0;
         shared.set_gpu_cache_bytes(0);
-        //    帧延迟句柄属于旧链：链一没，句柄就无效，留着会让 `wait_for_work` 等死在
-        //    一个已销毁的对象上。先置空，再释放链本身。
+        //    渲染线程已经退出等待，先注销移除通知并关闭帧延迟句柄，避免下一次等待仍使用
+        //    旧设备的事件。
+        self.removal_event = None;
         self.frame_latency_handle = None;
         self.swap_chain = None;
         // 3. 再清一次绑定并 Flush：上一步释放的引用（**含旧交换链**）在这里被强制销毁。
@@ -743,9 +820,11 @@ impl Renderer {
             blend,
             rasterizer,
         } = objects;
+        self.removal_event = RemovalEvent::register(&device);
         self.device = device;
         self.context = context;
         self.swap_chain = Some(swap_chain);
+        self.output.reset_device();
         self.frame_latency_handle = Some(frame_latency_handle);
         self.swap_chain_flags = swap_chain_flags;
         self.tearing_supported = tearing_supported;
@@ -775,7 +854,7 @@ impl Renderer {
         Ok(())
     }
 
-    /// Present 判为设备丢失之后的有界恢复。
+    /// Present 失败或收到设备移除通知后尝试有界恢复。
     ///
     /// 成功：`Ok(())`，新设备已经装好，内容也已交回既有通道，调用方只需按当前快照重画一帧。
     /// 预算用尽：先把可读文案经既有 notice 通路（`Shared::publish_gpu_probe_reply` →
@@ -790,7 +869,7 @@ impl Renderer {
         &mut self,
         shared: &Arc<Shared>,
         snapshot: &RenderSnapshot,
-        present: HRESULT,
+        present: impl Into<Option<HRESULT>>,
         device_reason: HRESULT,
     ) -> Result<()> {
         // 显示内容要在 `rebuild_device_objects` 清空它们之前抄下来，否则补帧没有目标。
@@ -800,26 +879,29 @@ impl Renderer {
                 .clone()
                 .zip(self.selection_generation)
                 .map(|(identity, generation)| (generation, identity)),
-            // 瓦片场景接管画面时 `current_image` 会被 `tiles.pump` 清空，所以两条补给线
-            // 只能各自看各自的事实：不抄下来，重建之后就分不清"刚才在显示大图"还是"早就翻走了"。
-            tiles_active: self.tiles.as_ref().is_some_and(|tiles| tiles.active()),
+            restore_tiles: self
+                .tiles
+                .as_ref()
+                .zip(self.large_request.as_ref())
+                .is_some_and(|(tiles, record)| tiles.needs_restore(record.generation)),
         };
-        let mut last_attempt: Option<Instant> = None;
-        let mut last_error = String::from("尚未发起重建");
+        let mut last_error = String::from("新设备在成功提交首帧前再次失效");
         let reason = device_reason.is_err().then_some(device_reason);
         loop {
+            if shared.shutdown_requested() {
+                return Ok(());
+            }
             match self
                 .rebuild_budget
-                .decision(last_attempt.map(|at| at.elapsed()))
+                .decision(self.last_rebuild_attempt.map(|at| at.elapsed()))
             {
                 device_lost::Decision::Attempt => {
                     shared.increment(crate::diagnostics::Counter::DeviceLostRebuildAttempt);
                     self.rebuild_budget.record_attempt();
-                    last_attempt = Some(Instant::now());
+                    self.last_rebuild_attempt = Some(Instant::now());
                     match self.rebuild_device_objects(shared, snapshot) {
                         Ok(()) => {
                             let used = self.rebuild_budget.attempts();
-                            self.rebuild_budget.record_success();
                             shared
                                 .increment(crate::diagnostics::Counter::DeviceLostRebuildSucceeded);
                             self.restore_visible_content(shared, visible);
@@ -859,14 +941,13 @@ impl Renderer {
     ///   未命中——那是真话，SRV 确实随旧设备一起没了。
     /// - 大图：用留存的 `large_request` 在新 device 上重建 `Tiles` 并重发同一个构建任务。
     /// - 邻居预加载：队列里的 `Arc<DecodedImage>` 还在，`upload_one_preload` 会自己补上。
-    /// - 动画：`animation_gpu` 归零后由下一帧重建纹理（`GpuFrames::upload` 在空槽时建）。
+    /// - 动画：等待同代际的首帧重新上传，再启动被中断的播放。
     /// - 空棋盘（没有当前图片）：什么都不用补，重建后的第一帧就是有效画面。
     fn restore_visible_content(&mut self, shared: &Arc<Shared>, visible: VisibleContent) {
         // 当前图片/副页：把这一代际按 Miss 交回 UI，由解码层重发像素。UI 侧的收件条件
-        // （代际仍是当前、路径仍是当前选择）由 `process_gpu_probe_reply` 自己把关，
-        // 用户已经翻走图时这条 Miss 会被自然丢弃。
+        // 由 UI 核对代际和路径。写入时也检查代际，避免先覆盖槽内的新选图答复。
         if let Some((generation, identity)) = visible.still {
-            shared.publish_gpu_probe_reply(GpuProbeReply::Miss(ResolvedSelection {
+            shared.publish_recovery_miss(ResolvedSelection {
                 generation,
                 path: identity.path.clone(),
                 identity,
@@ -874,20 +955,17 @@ impl Renderer {
                 // 邻居预加载不在这里重发：`pending_preloads` 里的 Arc 仍然有效，
                 // 循环尾部的 `upload_one_preload` 会自己把它们的 SRV 补回来。
                 preloads: Vec::new(),
-            }));
+            });
         }
-        // 只有设备丢失那一刻**正在显示**瓦片场景，才值得在新 device 上重建整套瓦片对象：
-        // `large_request` 是"最近一次构建请求"，翻走图之后它还会留着，无条件重发等于给一张
-        // 已经不在屏幕上的大图再起一条 Worker 线程、再读一遍磁盘。
-        if !visible.tiles_active {
-            return;
-        }
-        let Some(record) = self.large_request.as_ref() else {
+        // 重建期间可能已经换图。旧请求即使原先有场景也不能再次启动。
+        let Some(record) = self.large_request.as_ref().filter(|record| {
+            visible.restore_tiles && shared.is_image_generation_current(record.generation)
+        }) else {
             return;
         };
         let request = record.reissue();
         match super::tiles::Tiles::new(&self.device, shared) {
-            Ok(tiles) => {
+            Ok(mut tiles) => {
                 if let Err(error) = tiles.request(request) {
                     eprintln!("Device lost rebuild: re-issued large request failed: {error:#}");
                 }
@@ -905,19 +983,41 @@ impl Renderer {
         loop {
             let wait_result = self.wait_for_work(shared, needs_render)?;
             shared.increment(crate::diagnostics::Counter::AnimationRenderWake);
+            if wait_result == WaitResult::DeviceRemoved {
+                if shared.shutdown_requested() {
+                    break;
+                }
+                // 事件可能在静止画面上触发，没有失败的 Present 可供记录。
+                // SAFETY: 等待期间设备由渲染线程持有，仍是注册该事件时的设备。
+                let Err(error) = (unsafe { self.device.GetDeviceRemovedReason() }) else {
+                    continue;
+                };
+                let reason = error.code();
+                if reason == windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_HUNG {
+                    shared.increment(crate::diagnostics::Counter::DeviceLostHungReported);
+                    bail!("设备挂死，无法继续绘制。请更新显卡驱动后重新打开 Pixstride。{error}");
+                }
+                eprintln!("Device removed event: reason={}", device_lost::hex(reason));
+                snapshot = shared.current_snapshot();
+                self.recover_from_device_loss(shared, &snapshot, None, reason)?;
+                snapshot = shared.current_snapshot();
+                needs_render = snapshot.width > 0 && snapshot.height > 0;
+                continue;
+            }
             if wait_result == WaitResult::Work {
                 if !self.first_present_reported {
                     crate::diagnostics::cold_start_mark("work_taken");
                 }
                 let mut work = shared.take_pending();
                 #[cfg(test)]
-                if work.image.is_some() && work.gpu_probe.is_some() {
-                    if let Some((entered, release)) = self.batch_gate.take() {
-                        let _ = entered.send(());
-                        release
-                            .recv_timeout(std::time::Duration::from_secs(5))
-                            .context("渲染批次测试门控未放行")?;
-                    }
+                if work.image.is_some()
+                    && work.gpu_probe.is_some()
+                    && let Some((entered, release)) = self.batch_gate.take()
+                {
+                    let _ = entered.send(());
+                    release
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .context("渲染批次测试门控未放行")?;
                 }
                 if work.shutdown {
                     break;
@@ -949,24 +1049,24 @@ impl Renderer {
                     }
                     needs_render = true;
                 }
-                if let Some(request) = work.large_request {
-                    if shared.is_image_generation_current(request.generation) {
-                        // 记下这份请求：`Tiles` 的图集、着色器与实例缓冲全绑在 device 上，
-                        // 设备丢失时必须随旧设备一起释放，重建之后就靠它把瓦片路径原样接回。
-                        self.large_request = Some(LargeRequestRecord::from_request(&request));
-                        if self.tiles.is_none() {
-                            self.tiles = Some(super::tiles::Tiles::new(&self.device, shared)?);
-                        }
-                        if let Some(tiles) = &self.tiles {
-                            let generation = request.generation;
-                            if let Err(error) = tiles.request(request) {
-                                shared.publish_gpu_probe_reply(GpuProbeReply::LargeError {
-                                    generation,
-                                    message: format!("{error:#}"),
-                                    // 请求入队失败（Worker 已停/已失败），不是超限拒绝构建。
-                                    over_budget: None,
-                                });
-                            }
+                if let Some(request) = work.large_request
+                    && shared.is_image_generation_current(request.generation)
+                {
+                    // 记下这份请求：`Tiles` 的图集、着色器与实例缓冲全绑在 device 上，
+                    // 设备丢失时必须随旧设备一起释放，重建之后就靠它把瓦片路径原样接回。
+                    self.large_request = Some(LargeRequestRecord::from_request(&request));
+                    if self.tiles.is_none() {
+                        self.tiles = Some(super::tiles::Tiles::new(&self.device, shared)?);
+                    }
+                    if let Some(tiles) = &mut self.tiles {
+                        let generation = request.generation;
+                        if let Err(error) = tiles.request(request) {
+                            shared.publish_gpu_probe_reply(GpuProbeReply::LargeError {
+                                generation,
+                                message: format!("{error:#}"),
+                                // 请求入队失败（Worker 已停/已失败），不是超限拒绝构建。
+                                over_budget: None,
+                            });
                         }
                     }
                 }
@@ -1041,71 +1141,74 @@ impl Renderer {
                 }
                 snapshot = work.snapshot;
                 let mut probe_hit = false;
-                if let Some(selection) = work.gpu_probe {
-                    if shared.is_image_generation_current(selection.generation) {
-                        if let Some((_, _, width, height)) =
-                            self.image_cache.get(&selection.identity)
-                        {
-                            let dimensions = (*width, *height);
-                            // 认领失败 → `continue`，本帧尾部的 resize 检查、`tiles.pump`、companion
-                            // 上传、`needs_render` 合并、动画泵与一个预加载槽一起被跳过。台账
-                            // P1-LIVENESS 要的取证计数由 `claim_probe_generation` 负责，判据写在
-                            // `ProbeFrameWork::skips_render_work`，与本批次尾部代码逐条对应。
-                            let claim_frame = ProbeFrameWork {
-                                viewport: (snapshot.width, snapshot.height),
-                                surface: (self.width, self.height),
-                                needs_render,
-                                redraw: work.redraw,
-                                companion: work.companion.is_some(),
-                                tiles: self.tiles.is_some(),
-                                playback: self.playback.is_some(),
-                                queued_preloads: self.pending_preloads.len(),
-                            };
-                            if !claim_probe_generation(shared, selection.generation, claim_frame) {
-                                continue;
-                            }
-                            if let Some(tiles) = self.tiles.as_mut() {
-                                tiles.clear(shared);
-                            }
-                            self.current_image = Some(selection.identity.clone());
-                            self.current_companion = None;
-                            self.current_dimensions = dimensions;
-                            self.touch_gpu(&selection.identity);
-                            shared.increment(crate::diagnostics::Counter::GpuCacheHit);
-                            shared.increment(crate::diagnostics::Counter::GpuCurrentHit);
-                            self.pending_selection_present =
-                                Some((selection.requested_at, true, false));
-                            let delay = selection.requested_at.elapsed();
-                            shared.record(Metric::RequestToRender, delay);
-                            shared.record(Metric::ImageRequestToRender, delay);
-                            self.selection_generation = Some(selection.generation);
-                            // GPU 命中复用的是同一份已烘焙像素，base 与解码路径同为恒等。
-                            if let Some(view) = shared.activate_view(
-                                selection.generation,
-                                dimensions,
-                                ViewOrientation::IDENTITY,
-                            ) {
-                                snapshot = view;
-                            }
-                            self.selection_started = selection.requested_at;
-                            self.poster_presented_at = None;
-                            snapshot.requested_at = selection.requested_at;
-                            snapshot.request_origin = RequestOrigin::ImageReady;
-                            shared.publish_gpu_probe_reply(GpuProbeReply::Hit {
-                                generation: selection.generation,
-                                path: selection.path,
-                            });
-                            probe_hit = true;
-                        } else {
-                            crate::diagnostics::cold_start_mark("probe_miss_render");
-                            shared.publish_gpu_probe_reply(GpuProbeReply::Miss(selection));
+                if let Some(selection) = work.gpu_probe
+                    && shared.is_image_generation_current(selection.generation)
+                {
+                    if let Some((_, _, width, height, _)) =
+                        self.image_cache.get(&selection.identity)
+                    {
+                        let dimensions = (*width, *height);
+                        // 认领失败 → `continue`，本帧尾部的 resize 检查、`tiles.pump`、companion
+                        // 上传、`needs_render` 合并、动画泵与一个预加载槽一起被跳过。台账
+                        // P1-LIVENESS 要的取证计数由 `claim_probe_generation` 负责，判据写在
+                        // `ProbeFrameWork::skips_render_work`，与本批次尾部代码逐条对应。
+                        let claim_frame = ProbeFrameWork {
+                            viewport: (snapshot.width, snapshot.height),
+                            surface: (self.width, self.height),
+                            needs_render,
+                            redraw: work.redraw,
+                            companion: work.companion.is_some(),
+                            tiles: self.tiles.is_some(),
+                            playback: self.playback.is_some(),
+                            queued_preloads: self.pending_preloads.len(),
+                        };
+                        if !claim_probe_generation(shared, selection.generation, claim_frame) {
+                            continue;
                         }
+                        if let Some(tiles) = self.tiles.as_mut() {
+                            tiles.clear(shared);
+                        }
+                        self.current_image = Some(selection.identity.clone());
+                        self.current_companion = None;
+                        self.current_dimensions = dimensions;
+                        self.touch_gpu(&selection.identity);
+                        shared.increment(crate::diagnostics::Counter::GpuCacheHit);
+                        shared.increment(crate::diagnostics::Counter::GpuCurrentHit);
+                        self.pending_selection_present =
+                            Some((selection.requested_at, true, false));
+                        let delay = selection.requested_at.elapsed();
+                        shared.record(Metric::RequestToRender, delay);
+                        shared.record(Metric::ImageRequestToRender, delay);
+                        self.selection_generation = Some(selection.generation);
+                        // GPU 缓存中的像素已按方向旋转，命中时无需再转。
+                        if let Some(view) = shared.activate_view(
+                            selection.generation,
+                            dimensions,
+                            ViewOrientation::IDENTITY,
+                        ) {
+                            snapshot = view;
+                        }
+                        self.selection_started = selection.requested_at;
+                        self.poster_presented_at = None;
+                        snapshot.requested_at = selection.requested_at;
+                        snapshot.request_origin = RequestOrigin::ImageReady;
+                        shared.publish_gpu_probe_reply(GpuProbeReply::Hit {
+                            generation: selection.generation,
+                            path: selection.path,
+                        });
+                        probe_hit = true;
+                    } else {
+                        crate::diagnostics::cold_start_mark("probe_miss_render");
+                        shared.publish_gpu_probe_reply(GpuProbeReply::Miss(selection));
                     }
                 }
 
+                // 零尺寸期间重建会跳过渲染目标。恢复到原尺寸时也要重新取得后缓冲。
                 if snapshot.width > 0
                     && snapshot.height > 0
-                    && (snapshot.width != self.width || snapshot.height != self.height)
+                    && (self.render_target.is_none()
+                        || snapshot.width != self.width
+                        || snapshot.height != self.height)
                 {
                     crate::diagnostics::cold_start_mark("resize_buffers_start");
                     self.resize_resources(snapshot.width, snapshot.height, true, shared)?;
@@ -1141,17 +1244,18 @@ impl Renderer {
             }
 
             // 视口切换后没写完的瓦片按帧限流继续上传；借帧就绪唤醒推进，排队瓦片不会饿死。
-            if let Some(tiles) = self.tiles.as_mut() {
-                if tiles.pending_uploads() > 0 && tiles.flush_pending(&self.context, shared)? > 0 {
-                    needs_render = true;
-                }
+            if let Some(tiles) = self.tiles.as_mut()
+                && tiles.pending_uploads() > 0
+                && tiles.flush_pending(&self.context, shared)? > 0
+            {
+                needs_render = true;
             }
 
             if wait_result == WaitResult::Animation || wait_result == WaitResult::Deadline {
-                if wait_result == WaitResult::Deadline {
-                    if let Some(timer) = self.playback.as_mut().and_then(|p| p.timer.as_mut()) {
-                        timer.fired();
-                    }
+                if wait_result == WaitResult::Deadline
+                    && let Some(timer) = self.playback.as_mut().and_then(|p| p.timer.as_mut())
+                {
+                    timer.fired();
                 }
                 needs_render |= self.pump_animation(shared, &snapshot)?;
                 continue;
@@ -1176,7 +1280,11 @@ impl Renderer {
                         .as_ref()
                         .is_none_or(|p| p.pending_valid(shared))
                 {
-                    post_draw = match self.draw(&snapshot, shared)? {
+                    let drawn = self.draw(&snapshot, shared);
+                    if !matches!(drawn, Ok(DrawOutcome::Presented)) && shared.shutdown_requested() {
+                        break;
+                    }
+                    post_draw = match drawn? {
                         DrawOutcome::Presented => device_lost::POST_PRESENTED,
                         DrawOutcome::DeviceLost {
                             present,
@@ -1191,6 +1299,9 @@ impl Renderer {
                                 present,
                                 device_reason,
                             )?;
+                            if shared.shutdown_requested() {
+                                break;
+                            }
                             device_lost::POST_REBUILT
                         }
                     };
@@ -1226,32 +1337,39 @@ impl Renderer {
 
     fn wait_for_work(&mut self, shared: &Shared, needs_render: bool) -> Result<WaitResult> {
         let wake = HANDLE(shared.wake_event() as _);
-        let mut handles = vec![wake];
-        let mut targets = vec![WaitResult::Work];
+        let mut handles = Vec::new();
+        let mut targets = Vec::new();
+        // 同时有工作到达时先处理已经失效的设备，不消耗仍在等待的工作事件。
+        if let Some(event) = &self.removal_event {
+            handles.push(*event.handle);
+            targets.push(WaitResult::DeviceRemoved);
+        }
+        handles.push(wake);
+        targets.push(WaitResult::Work);
         if let Some(player) = &mut self.playback {
             if let Some(ready) = player.ready() {
                 handles.push(ready);
                 targets.push(WaitResult::Animation);
             }
             let deadline = player.deadline();
-            if let Some(timer) = &mut player.timer {
-                if let Some(timer) = timer.set(self.render_thread_started, deadline)? {
-                    handles.push(timer);
-                    targets.push(WaitResult::Deadline);
-                }
+            if let Some(timer) = &mut player.timer
+                && let Some(timer) = timer.set(self.render_thread_started, deadline)?
+            {
+                handles.push(timer);
+                targets.push(WaitResult::Deadline);
             }
         }
         let acquired = needs_render && self.render_target.is_some() && self.frame_available;
         if needs_render && self.render_target.is_some() && !acquired {
             // 帧延迟句柄与交换链同生共死：设备丢失重建会先把句柄置空再装新链，
             // 所以句柄缺失时只是少了"帧就绪"这一路唤醒来源，不会等在一个已销毁的句柄上。
-            if let Some(handle) = self.frame_latency_handle {
+            if let Some(&handle) = self.frame_latency_handle.as_deref() {
                 handles.push(handle);
                 targets.push(WaitResult::FrameReady);
             }
         }
 
-        // SAFETY: Shared 的工作事件、Player 保活的 Worker/Timer 和 DXGI 句柄均活到本次等待返回。
+        // SAFETY: 设备移除事件、Shared 的工作事件、Worker/Timer 和 DXGI 句柄均活到等待返回。
         // Render Thread 独占计时器和 Swap Chain，UI 在 Render join 后才释放工作事件。
         // 已取得准入时只非阻塞检查更高优先级工作/动画通知；静态空闲仍无限等待。
         // 这不是 GPU 完成 Fence，也不允许一次通知提交两帧。
@@ -1297,19 +1415,9 @@ impl Renderer {
             .context("调整缓冲区时没有可用的 Swap Chain（设备重建未完成）")?;
 
         if self.width != 0 || self.height != 0 {
-            // SAFETY: 调用前已释放旧 Render Target 并清空 Immediate Context，解除旧 Back Buffer 引用。
-            // SAFETY: Swap Chain 只由当前 Render Thread 使用，尺寸来自仍有效窗口的客户区状态。
-            unsafe {
-                // 复用创建时协商的 Flags，保证 WAITABLE 与 ALLOW_TEARING 在 resize 后不丢失。
-                swap_chain.ResizeBuffers(
-                    0,
-                    width,
-                    height,
-                    DXGI_FORMAT_UNKNOWN,
-                    self.swap_chain_flags,
-                )
-            }
-            .context("调整 DXGI Swap Chain 缓冲区失败")?;
+            self.output
+                .resize(&swap_chain, width, height, self.swap_chain_flags)?;
+            self.uploaded_checker_cell_px.set(0);
         }
 
         let back_buffer: ID3D11Texture2D =
@@ -1377,7 +1485,7 @@ impl Renderer {
             self.context.OMSetBlendState(&self.blend, None, u32::MAX);
             self.context
                 .IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            // 客户区铺满屏幕空间棋盘，空窗和图片透明区都可见；仅在格宽变化时更新 16 字节标量缓冲。
+            // 格宽变化或后缓冲重建后，更新格宽和输出色彩空间。
             let cell_px = snapshot.checker_cell_px.clamp(
                 crate::checker::CHECKER_MIN_CELL_PX,
                 crate::checker::CHECKER_MAX_CELL_PX,
@@ -1385,7 +1493,8 @@ impl Renderer {
             if self.uploaded_checker_cell_px.get() != cell_px {
                 let params = CheckerParams {
                     cell_px: cell_px as f32,
-                    _pad: [0.0; 3],
+                    scrgb: self.output.levels().white_scale,
+                    _pad: [0.0; 2],
                 };
                 self.context.UpdateSubresource(
                     &self.checker_params_buffer,
@@ -1408,7 +1517,7 @@ impl Renderer {
         if let Some(tiles) = tiles {
             tiles.draw(&self.context, snapshot);
         } else if let Some(key) = self.current_image.as_ref() {
-            let (srv, _, _, _) = self
+            let (srv, _, _, _, format) = self
                 .image_cache
                 .get(key)
                 .context("当前图片纹理不在 GPU 缓存中")?;
@@ -1421,7 +1530,7 @@ impl Renderer {
                 .as_ref()
                 .filter(|key| snapshot.companion_image.as_ref() == Some(*key))
                 .and_then(|key| self.image_cache.get(key));
-            let dimensions = companion.map_or(self.current_dimensions, |(_, _, w, h)| {
+            let dimensions = companion.map_or(self.current_dimensions, |(_, _, w, h, _)| {
                 spread_size(self.current_dimensions, (*w, *h), snapshot.spread_gap_px)
             });
             let Some(view) = ViewTransform::oriented(
@@ -1434,21 +1543,23 @@ impl Renderer {
             ) else {
                 return Ok(());
             };
-            if let Some((second, _, w, h)) = companion {
+            if let Some((second, _, w, h, second_format)) = companion {
                 let first_width = spread_page_width(self.current_dimensions, dimensions.1);
                 let second_width = spread_page_width((*w, *h), dimensions.1);
                 self.draw_page(
                     snapshot,
                     srv,
+                    *format,
                     view.page_quad(first_width, snapshot.spread_rtl),
                 );
                 self.draw_page(
                     snapshot,
                     second.clone(),
+                    *second_format,
                     view.page_quad(second_width, !snapshot.spread_rtl),
                 );
             } else {
-                self.draw_page(snapshot, srv, view.quad());
+                self.draw_page(snapshot, srv, *format, view.quad());
             }
         }
         Ok(())
@@ -1458,6 +1569,7 @@ impl Renderer {
         &self,
         snapshot: &RenderSnapshot,
         srv: ID3D11ShaderResourceView,
+        format: PixelFormat,
         quad: Option<[[f32; 4]; 2]>,
     ) {
         // 平移后任意一页都可能完全在视口外，另一页仍要独立提交。
@@ -1468,7 +1580,11 @@ impl Renderer {
         let constants = QuadConstants {
             destination,
             tile_uv,
-            swap_uv: [u32::from(snapshot.orientation.swaps_axes()), 0, 0, 0],
+            swap_uv: color_flags(
+                snapshot.orientation.swaps_axes(),
+                format,
+                self.output.levels(),
+            ),
         };
         // SAFETY: Renderer 持有所有绑定的 COM 接口；SRV/Sampler 切片覆盖调用期间。
         // QuadConstants 是 48 字节的 repr(C) 结构，和缓冲大小同源，UpdateSubresource 返回前完成复制。
@@ -1494,6 +1610,8 @@ impl Renderer {
             );
             self.context
                 .VSSetConstantBuffers(0, Some(&[Some(self.quad_constants.clone())]));
+            self.context
+                .PSSetConstantBuffers(0, Some(&[Some(self.quad_constants.clone())]));
             self.context.Draw(6, 0);
         }
     }
@@ -1526,13 +1644,18 @@ impl Renderer {
                 Some(&mut mapped),
             )?;
         }
+        let pixel_bytes = match desc.Format {
+            DXGI_FORMAT_R8G8B8A8_UNORM => 4,
+            windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT => 8,
+            _ => unreachable!("未知的回读格式"),
+        };
         let mut bytes = Vec::new();
         for y in 0..desc.Height as usize {
             // SAFETY: Map 已成功，行数/宽度来自同一纹理；RowPitch 保证有效行容量，借用不越过 Unmap。
             bytes.extend_from_slice(unsafe {
                 std::slice::from_raw_parts(
                     (mapped.pData as *const u8).add(y * mapped.RowPitch as usize),
-                    desc.Width as usize * 4,
+                    desc.Width as usize * pixel_bytes,
                 )
             });
         }
@@ -1546,7 +1669,59 @@ impl Renderer {
             return Ok(DrawOutcome::Presented);
         }
         let started = Instant::now();
+        let high = |key: &SourceIdentity| {
+            self.image_cache
+                .get(key)
+                .is_some_and(|entry| entry.4 != PixelFormat::Bgra8Premultiplied)
+        };
+        let high_visible = !self.tiles.as_ref().is_some_and(|tiles| tiles.active())
+            && (self.current_image.as_ref().is_some_and(high)
+                || self
+                    .current_companion
+                    .as_ref()
+                    .filter(|k| snapshot.companion_image.as_ref() == Some(*k))
+                    .is_some_and(high));
+        if self.output.needs_resize(
+            high_visible,
+            high_visible && shared.take_output_change(),
+            || {
+                #[cfg(test)]
+                if let Some(probe) = self.hdr_probe.as_mut() {
+                    probe.queries += 1;
+                    if probe.simulate_sdr {
+                        return color_output::Levels::default();
+                    }
+                }
+                color_output::display_levels(self.hwnd)
+            },
+        ) {
+            self.resize_resources(snapshot.width, snapshot.height, false, shared)?;
+        }
         self.draw_content(snapshot)?;
+        #[cfg(test)]
+        device_removal_tests::capture(self)?;
+        #[cfg(test)]
+        if self.pending_selection_present.is_some() {
+            let observer = shared.raw_frames.lock().unwrap().clone();
+            if let (Some(observer), Some(generation), Some(source)) = (
+                observer,
+                self.selection_generation,
+                self.current_image.as_ref(),
+            ) {
+                crate::app::raw_tests::before_present(
+                    &observer,
+                    generation,
+                    source,
+                    &self.target_pixels()?,
+                )?;
+            }
+        }
+        #[cfg(test)]
+        if let Some(mut probe) = self.hdr_probe.take() {
+            // FLIP_DISCARD 在 Present 后不再保证后缓冲内容，必须在这里复制。
+            probe.bytes = self.target_pixels()?;
+            self.hdr_probe = Some(probe);
+        }
         if !self.first_present_reported {
             crate::diagnostics::cold_start_mark("content_drawn");
         }
@@ -1580,16 +1755,22 @@ impl Renderer {
         // ALLOW_TEARING 只在 tearing_supported（Swap Chain 创建时带 ALLOW_TEARING）时传入，
         // 否则该标志会触发 DXGI_ERROR_INVALID_CALL。
         let raw_status = unsafe { swap_chain.Present(sync_interval, present_flags) };
+        #[cfg(test)]
+        let raw_status = device_removal_tests::after_present(self, shared, raw_status)?;
         self.present_calls += 1;
         // 测试缝：`PIXSTRIDE_TEST_DEVICE_LOST_AT_FRAME=N` 时在第 N 次 Present 把返回码换成
         // `DXGI_ERROR_DEVICE_REMOVED`。未设置该变量时 `apply_seam` 恒返回 `None`（默认套件里
         // `seam_stays_inert_until_the_env_var_names_a_frame` 用替换次数=0 钉住这一点），
         // 于是这一次 Present 的处置与改动前逐字节一致。
-        let present_status = match device_lost::apply_seam(
-            raw_status,
-            self.present_calls,
-            device_lost::seam_frame(),
-        ) {
+        let seam = device_lost::seam_frame();
+        #[cfg(test)]
+        let seam = if let Some(probe) = self.hdr_probe.as_mut() {
+            probe.raw = Some(raw_status);
+            probe.inject_at
+        } else {
+            seam
+        };
+        let present_status = match device_lost::apply_seam(raw_status, self.present_calls, seam) {
             Some(injected) => {
                 #[cfg(test)]
                 {
@@ -1614,17 +1795,23 @@ impl Renderer {
         // 变化且间隔够短"。平移停止后不再有 Present，最后记录的 pan 保持不变；下一次离散
         // 变化（缩放/切图）pan 未变即判为手势外，自然回到 vsync。
         self.last_motion_present = Some((snapshot.sequence, snapshot.pan, present_started));
-        if present_status.is_err() {
-            // SAFETY: Present 返回失败后 Renderer 仍持有 Device，因此可查询设备移除原因；此调用不接收外部内存。
-            let device_reason = unsafe { self.device.GetDeviceRemovedReason() };
-            // windows-0.62 的 `GetDeviceRemovedReason` 交回 `Result<()>`；分类表与文案都要的是
-            // 裸 HRESULT，所以在这里折算：设备没报告原因 = `S_OK`，落在分类表的"与设备无关"
-            // 一侧，不会因为一个不存在的错误码被当成掉卡。
-            let reason_code = device_reason
+        // 重建后的第一次 S_OK 也可能和移除同时到达，确认健康才归还预算。
+        let confirm_rebuild = present_status == HRESULT(0) && self.rebuild_budget.attempts() != 0;
+        let reason_code = if present_status.is_err() || confirm_rebuild {
+            // SAFETY: Renderer 仍持有 Device，此调用不接收外部内存。
+            unsafe { self.device.GetDeviceRemovedReason() }
                 .err()
-                .map(|error| error.code())
-                .unwrap_or(HRESULT(0));
-            let action = device_lost::classify(present_status, reason_code);
+                .map_or(HRESULT(0), |error| error.code())
+        } else {
+            HRESULT(0)
+        };
+        if present_status.is_err() || reason_code.is_err() {
+            let failed = if present_status.is_err() {
+                present_status
+            } else {
+                reason_code
+            };
+            let action = device_lost::classify(failed, reason_code);
             // 两条"不重建"的分支各自计数：挂死、契约错误与"进入重建"三档的读数互不吞并。
             match action {
                 FailureAction::Hung => {
@@ -1645,14 +1832,24 @@ impl Renderer {
         if !self.first_present_reported {
             shared.record(Metric::FirstPresent, self.render_thread_started.elapsed());
         }
+        if confirm_rebuild {
+            self.rebuild_budget.record_success();
+            self.last_rebuild_attempt = None;
+        }
         shared.record(Metric::Present, present_started.elapsed());
-        if let Some(generation) = self
-            .selection_generation
-            .filter(|generation| Some(*generation) != self.presented_generation)
-        {
-            self.poster_presented_at = Some(Instant::now());
-            shared.record_presented_generation(generation);
-            self.presented_generation = Some(generation);
+        if let Some(generation) = self.selection_generation {
+            let preview = self
+                .current_image
+                .as_ref()
+                .is_some_and(|key| key.content == crate::image::ImageContent::RawPreview);
+            if self.presented_generation != Some(generation)
+                || self.presented_raw_preview != preview
+            {
+                self.poster_presented_at = Some(Instant::now());
+                shared.record_image_present(generation, preview);
+                self.presented_generation = Some(generation);
+                self.presented_raw_preview = preview;
+            }
         }
         if let Some(player) = &mut self.playback {
             player.presented(self.render_thread_started, shared);
@@ -1784,9 +1981,6 @@ impl Renderer {
         } else {
             crate::diagnostics::Counter::GpuPreloadMiss
         });
-        if image.format != PixelFormat::Bgra8Premultiplied {
-            bail!("Renderer 收到不支持的像素格式");
-        }
         let started = Instant::now();
         let byte_cost = u64::from(image.stride) * u64::from(image.height);
         self.animation_gpu.collect(&self.context)?;
@@ -1814,45 +2008,12 @@ impl Renderer {
                 <= self.gpu_cache_budget,
             "GPU 共享缓存额度不足"
         );
-        let desc = D3D11_TEXTURE2D_DESC {
-            Width: image.width,
-            Height: image.height,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Usage: windows::Win32::Graphics::Direct3D11::D3D11_USAGE_IMMUTABLE,
-            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-            CPUAccessFlags: 0,
-            MiscFlags: 0,
-        };
-        let data = D3D11_SUBRESOURCE_DATA {
-            pSysMem: image.pixels.as_ptr().cast(),
-            SysMemPitch: image.stride,
-            SysMemSlicePitch: 0,
-        };
-        let mut texture = None;
-        // SAFETY: 像素 Vec 在同步上传期间保持存活，布局已在 WIC 解码前检查；D3D11 创建调用返回后才释放 CPU 数据。
-        unsafe {
-            self.device
-                .CreateTexture2D(&desc, Some(&data), Some(&mut texture))
-        }
-        .context("创建图片 GPU Texture 失败")?;
-        let texture = texture.context("D3D11 未返回图片 Texture")?;
-        let mut view = None;
-        // SAFETY: 创建 SRV 时仍持有 Texture，输出槽有效；成功返回的 COM 引用转由 GPU 缓存持有。
-        unsafe {
-            self.device
-                .CreateShaderResourceView(&texture, None, Some(&mut view))
-        }
-        .context("创建图片 Shader Resource View 失败")?;
-        let view = view.context("D3D11 未返回图片 Shader Resource View")?;
+        let view = upload_static_texture(&self.device, &image)?;
         let key = image.source.clone();
-        self.image_cache
-            .insert(key.clone(), (view, byte_cost, image.width, image.height));
+        self.image_cache.insert(
+            key.clone(),
+            (view, byte_cost, image.width, image.height, image.format),
+        );
         // 缓存从此可能命中；UI 依据该单向标记决定是否还要为下一张图付一次探测往返。
         shared.mark_gpu_cache_warm();
         if let Some(poster) = image.animation_poster {
@@ -1916,7 +2077,7 @@ impl Renderer {
                 self.image_lru.push_back(key);
                 continue;
             }
-            if let Some((_, cost, _, _)) = self.image_cache.remove(&key) {
+            if let Some((_, cost, _, _, _)) = self.image_cache.remove(&key) {
                 self.animation_posters.remove(&key);
                 self.gpu_cache_bytes = self.gpu_cache_bytes.saturating_sub(cost);
             }
@@ -2044,6 +2205,7 @@ fn fit_viewport(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WaitResult {
+    DeviceRemoved,
     Work,
     FrameReady,
     Animation,
@@ -2081,6 +2243,64 @@ impl Drop for Renderer {
             self.context.Flush();
         }
     }
+}
+
+fn color_flags(swap: bool, format: PixelFormat, levels: color_output::Levels) -> [u32; 4] {
+    [
+        swap as u32,
+        match format {
+            PixelFormat::Bgra8Premultiplied | PixelFormat::Rgba16Srgb => 0,
+            PixelFormat::Rgba16Pq2020 => 1,
+            PixelFormat::Rgba16Hlg2020 => 2,
+            PixelFormat::Rgba16DisplayP3 => 3,
+        },
+        levels.white_scale.to_bits(),
+        levels.peak.to_bits(),
+    ]
+}
+
+fn upload_static_texture(
+    device: &ID3D11Device,
+    image: &DecodedImage,
+) -> Result<ID3D11ShaderResourceView> {
+    use windows::Win32::Graphics::Dxgi::Common as dxgi;
+    let texture_format = match image.format {
+        PixelFormat::Bgra8Premultiplied => dxgi::DXGI_FORMAT_B8G8R8A8_UNORM,
+        PixelFormat::Rgba16Srgb
+        | PixelFormat::Rgba16Pq2020
+        | PixelFormat::Rgba16Hlg2020
+        | PixelFormat::Rgba16DisplayP3 => dxgi::DXGI_FORMAT_R16G16B16A16_UNORM,
+    };
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: image.width,
+        Height: image.height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: texture_format,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: windows::Win32::Graphics::Direct3D11::D3D11_USAGE_IMMUTABLE,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let data = D3D11_SUBRESOURCE_DATA {
+        pSysMem: image.pixels.as_ptr().cast(),
+        SysMemPitch: image.stride,
+        SysMemSlicePitch: 0,
+    };
+    let mut texture = None;
+    // SAFETY: 像素 Vec 在同步上传期间保持存活，布局已在 WIC 解码前检查；D3D11 创建调用返回后才释放 CPU 数据。
+    unsafe { device.CreateTexture2D(&desc, Some(&data), Some(&mut texture)) }
+        .context("创建图片 GPU Texture 失败")?;
+    let texture = texture.context("D3D11 未返回图片 Texture")?;
+    let mut view = None;
+    // SAFETY: 创建 SRV 时仍持有 Texture，输出槽有效；成功返回的 COM 引用转由 GPU 缓存持有。
+    unsafe { device.CreateShaderResourceView(&texture, None, Some(&mut view)) }
+        .context("创建图片 Shader Resource View 失败")?;
+    view.context("D3D11 未返回图片 Shader Resource View")
 }
 
 fn create_device() -> Result<(
@@ -2228,6 +2448,15 @@ fn create_rasterizer(device: &ID3D11Device) -> Result<ID3D11RasterizerState> {
         .context("创建 Rasterizer State 失败")?;
     rasterizer.context("D3D11 未返回 Rasterizer State")
 }
+
+/// 1.0 验收补充用例：WARP 软件渲染回退底线（不建窗口、不建 SwapChain）。
+#[cfg(test)]
+#[path = "d3d11_warp_tests.rs"]
+mod warp_tests;
+
+#[cfg(test)]
+#[path = "device_removal_tests.rs"]
+mod device_removal_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2524,6 +2753,7 @@ mod tests {
         let (device, _, context, _) = create_device()?;
         let mut tiles = crate::renderer::tiles::Tiles::new(&device, &shared)?;
         tiles.request(Request {
+            page: None,
             generation: 1,
             path: source,
             started: Instant::now(),
@@ -2644,7 +2874,11 @@ mod tests {
                 for y in 0..17usize {
                     for x in 0..1025usize {
                         let ox = x + base;
-                        let alpha = if (ox + y) % 3 == 0 { 128u32 } else { 255 };
+                        let alpha = if (ox + y).is_multiple_of(3) {
+                            128u32
+                        } else {
+                            255
+                        };
                         let src = [(ox % 256) as u32, y as u32, ((ox + y) % 256) as u32];
                         // SAFETY: x/y 严格小于已映射尺寸，RowPitch 由 D3D11 返回，读取 4 字节不会越过当前行。
                         let actual = unsafe {
@@ -2765,6 +2999,7 @@ mod tests {
         let (device, _, context, _) = create_device()?;
         let mut tiles = crate::renderer::tiles::Tiles::new(&device, &shared)?;
         tiles.request(Request {
+            page: None,
             generation: 1,
             path: source,
             started: Instant::now(),
@@ -3118,6 +3353,7 @@ mod tests {
             let (device, _, context, _) = create_device()?;
             let mut tiles = crate::renderer::tiles::Tiles::new(&device, &shared)?;
             tiles.request(Request {
+                page: None,
                 generation: 1,
                 path: source.clone(),
                 started: Instant::now(),
@@ -3410,6 +3646,7 @@ mod tests {
         let (device, _, context, _) = create_device()?;
         let mut tiles = crate::renderer::tiles::Tiles::new(&device, &shared)?;
         tiles.request(Request {
+            page: None,
             generation: 1,
             path: source,
             started: Instant::now(),
@@ -3532,7 +3769,11 @@ mod tests {
                     // 顺时针 90° 的定义式，不调用被测换算函数。
                     let col = y;
                     let row = SOURCE_H - 1 - x;
-                    let alpha = if (col + row) % 3 == 0 { 128u32 } else { 255 };
+                    let alpha = if (col + row).is_multiple_of(3) {
+                        128u32
+                    } else {
+                        255
+                    };
                     let src = [(col % 256) as u32, row as u32, ((col + row) % 256) as u32];
                     // SAFETY: x/y 严格小于已映射尺寸，RowPitch 由 D3D11 返回，读取 4 字节不会越过当前行。
                     let actual = unsafe {
@@ -3670,10 +3911,10 @@ mod tests {
     /// 隐藏窗口。客户区故意不等于回读尺寸（与 `interaction_tests` 同一手法），这样
     /// `ResizeBuffers` 必须真的参与，比对的两侧才是同一块画布，而不是各自躺在 HWND
     /// 初始客户区上把差异糊过去。
-    struct ProbeWindow(windows::Win32::Foundation::HWND);
+    pub(super) struct ProbeWindow(pub(super) windows::Win32::Foundation::HWND);
 
     impl ProbeWindow {
-        fn new() -> anyhow::Result<Self> {
+        pub(super) fn new() -> anyhow::Result<Self> {
             use windows::{
                 Win32::UI::WindowsAndMessaging::{CreateWindowExW, WS_OVERLAPPEDWINDOW},
                 core::w,
@@ -4013,7 +4254,9 @@ mod tests {
         );
         // 防空转：两侧都只画出一块棋盘时上面的等式也会成立，所以必须证明图片块真的上屏了。
         let colors = rebuilt_pixels
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|pixel| [pixel[0], pixel[1], pixel[2], pixel[3]])
             .collect::<HashSet<_>>();
         anyhow::ensure!(

@@ -5,15 +5,15 @@
       "id": "readme",
       "en": "README.md",
       "zh-CN": "README.zh-CN.md",
-      "revision": 30,
+      "revision": 35,
       "shared_literals": [
         "MIT OR Apache-2.0",
         "0.2.0",
-        "0.4.1",
+        "1.0.0",
         "windows-rs",
         "D3D11",
         "DXGI",
-        "1.85"
+        "1.88"
       ]
     },
     {
@@ -31,7 +31,7 @@
       "id": "changelog",
       "en": "CHANGELOG.md",
       "zh-CN": "CHANGELOG.zh-CN.md",
-      "revision": 8,
+      "revision": 9,
       "shared_literals": [
         "0.1.0",
         "0.2.0",
@@ -39,6 +39,7 @@
         "0.3.1",
         "0.4.0",
         "0.4.1",
+        "1.0.0",
         "492",
         "MIT OR Apache-2.0"
       ]
@@ -47,16 +48,16 @@
       "id": "overview",
       "en": "docs/en/overview.md",
       "zh-CN": "docs/zh-CN/overview.md",
-      "revision": 9,
+      "revision": 14,
       "shared_literals": [
         "MIT OR Apache-2.0",
         "0.2.0",
-        "0.4.1",
+        "1.0.0",
         "windows-rs",
         "D3D11",
         "DXGI",
         "Rust Stable",
-        "1.85"
+        "1.88"
       ]
     },
     {
@@ -81,9 +82,9 @@
       "id": "building",
       "en": "docs/en/building.md",
       "zh-CN": "docs/zh-CN/building.md",
-      "revision": 3,
+      "revision": 4,
       "shared_literals": [
-        "580",
+        "1.88",
         "25",
         "19",
         "running 1 test",
@@ -95,9 +96,18 @@
       "id": "formats",
       "en": "docs/en/formats.md",
       "zh-CN": "docs/zh-CN/formats.md",
-      "revision": 5,
+      "revision": 13,
       "shared_literals": [
+        "This product includes Gain Map technology under license by Adobe.",
         "GUID_WICPixelFormat32bppPBGRA",
+        "Ultra HDR 1.0",
+        "Display P3",
+        "BigTIFF",
+        "JPEG XL",
+        ".cr3",
+        ".jxl",
+        "scRGB",
+        "BT.2020 PQ",
         "image-webp",
         "0.2.5",
         "rawzip",
@@ -126,7 +136,7 @@
       "id": "viewer",
       "en": "docs/en/viewer.md",
       "zh-CN": "docs/zh-CN/viewer.md",
-      "revision": 3,
+      "revision": 4,
       "shared_literals": [
         "980",
         "903",

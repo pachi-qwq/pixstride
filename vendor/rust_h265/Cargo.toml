@@ -1,0 +1,14 @@
+# 来自 https://crates.io/crates/rust_h265/0.4.1
+# 上游提交 f582ce89d110491b159a093c82a27400a0ce08e0
+# .crate SHA-256 673f6ab280648836c8a4b2bdaf4877532b2715e3fdcf6e37a2f46ebed41c8cfd
+# 保留库源码及两份原许可，省略文件末尾的测试模块、开发依赖和示例。
+# Pixstride 只在 decoder.rs 增加 Decoder::current_picture_complete，
+# 读取单线程解码已完成的连续 CTB 行，供静态图在 flush 补灰前检查。
+[package]
+name = "rust_h265"
+version = "0.4.1"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/roticv/rust_h265"
+publish = false

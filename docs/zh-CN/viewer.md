@@ -1,6 +1,6 @@
 [English](../en/viewer.md) | [简体中文](viewer.md)
 
-<!-- doc-id: viewer; revision: 3; status: active -->
+<!-- doc-id: viewer; revision: 4; status: active -->
 
 # 查看器界面
 
@@ -88,8 +88,9 @@ F11 进入无边框全屏，Esc 退出。实现用 `WINDOWPLACEMENT` 和 `Monito
 
 进程通过 `SetProcessDpiAwarenessContext` 设置
 `DPI_AWARENESS_CONTEXT_PER_MONITOR_AVE_V2`。应用处理 `WM_DPICHANGED` 调整窗口大小
-和重排控件。棋盘底格子在 100%、150%、200% 缩放下都是恒定 32 屏幕像素，由门禁
-`probe-checker-background-gpu-pixels` 确认。
+和重排控件。棋盘底格子按显示器物理分辨率与窗口 DPI 自适应：以 1080p@100% 的 32 屏幕像素
+为基准，按 4 像素步进圆整，范围 24～96；4K 屏在 96 与 168 DPI 下实测为 48 和 60 像素。
+平移和图片缩放不会改变格宽与相位，由门禁 `probe-checker-background-gpu-pixels` 确认。
 
 ## 国际化
 

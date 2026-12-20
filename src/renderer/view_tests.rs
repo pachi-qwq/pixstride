@@ -49,11 +49,11 @@ fn release_empty_startup_gpu_pixels() -> Result<()> {
     let pixels = renderer.target_pixels()?;
     assert_eq!(pixels.len(), 128 * 96 * 4);
     let mut light_pixels = 0;
-    for (index, pixel) in pixels.chunks_exact(4).enumerate() {
+    for (index, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
         let x = index % 128;
         let y = index / 128;
         let gray = crate::checker::byte_at(x as f32 + 0.5, y as f32 + 0.5);
-        assert_eq!(pixel, [gray, gray, gray, 255], "空窗像素 ({x}, {y})");
+        assert_eq!(*pixel, [gray, gray, gray, 255], "空窗像素 ({x}, {y})");
         light_pixels += usize::from(gray == crate::checker::CHECKER_LIGHT_BYTE);
     }
     assert!(light_pixels > 0 && light_pixels < pixels.len() / 4);
@@ -68,7 +68,7 @@ fn release_empty_startup_gpu_pixels() -> Result<()> {
 #[ignore = "Windows Release：过期帧取消后保留已取得的 DXGI 准入，工作通知仍优先"]
 fn release_frame_admission_survives_stale_selection() -> Result<()> {
     use windows::Win32::{
-        Foundation::{CloseHandle, WAIT_OBJECT_0},
+        Foundation::WAIT_OBJECT_0,
         System::Threading::{CreateEventW, SetEvent, WaitForSingleObject},
     };
     // SAFETY: 系统 STATIC 类，无外部指针；当前线程拥有 HWND 并在 Renderer 后销毁。
@@ -97,6 +97,8 @@ fn release_frame_admission_survives_stale_selection() -> Result<()> {
     // 句柄随交换链一起变成 `Option`（设备丢失重建要先释放旧链），这里取出来就是同一条链的句柄。
     let latency = r
         .frame_latency_handle
+        .as_deref()
+        .copied()
         .expect("测试前提：正式出帧路径必须持有帧延迟句柄");
     assert_eq!(unsafe { WaitForSingleObject(latency, 5000) }, WAIT_OBJECT_0);
     // SAFETY: 同一存活句柄立即再次探测；未 Present，验证通知确已被消费而非始终置位。
@@ -110,7 +112,7 @@ fn release_frame_admission_survives_stale_selection() -> Result<()> {
     assert!(!shared.can_present_image_generation(1));
     // 无后续通知的确定性替身：新选择不能依赖另一次 DXGI 事件才能提交。
     // SAFETY: 此事件只由本测试使用，直到恢复 Renderer 句柄后才关闭。
-    let unsignaled = unsafe { CreateEventW(None, false, false, None) }?;
+    let unsignaled = unsafe { windows::core::Owned::new(CreateEventW(None, false, false, None)?) };
     let real = r.frame_latency_handle.replace(unsignaled);
     let result = (|| -> Result<()> {
         assert_eq!(r.wait_for_work(&shared, true)?, WaitResult::Work);
@@ -126,8 +128,6 @@ fn release_frame_admission_survives_stale_selection() -> Result<()> {
         Ok(())
     })();
     r.frame_latency_handle = real;
-    // SAFETY: Renderer 不再引用替身，当前线程是其唯一所有者。
-    unsafe { CloseHandle(unsignaled) }?;
     result?;
     println!(
         "FRAME admission stale_skipped=true next_selection_ready=true work_priority=true idle_polling=false"
@@ -239,7 +239,7 @@ fn release_spread_gpu_pixels() -> Result<()> {
         std::fs::write(&path, [id])?;
         let mut pixels = vec![0; (width * height * 4) as usize];
         if id < 2 {
-            for (index, pixel) in pixels.chunks_exact_mut(4).enumerate() {
+            for (index, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let x = index as u32 % width;
                 let y = index as u32 / width;
                 let check = if (x / 3 + y / 2).is_multiple_of(2) {
@@ -320,7 +320,7 @@ fn release_spread_gpu_pixels() -> Result<()> {
         let actual_bytes: u64 = r
             .image_cache
             .values()
-            .map(|(_, _, w, h)| u64::from(*w) * u64::from(*h) * 4)
+            .map(|(_, _, w, h, _)| u64::from(*w) * u64::from(*h) * 4)
             .sum();
         assert_eq!(r.gpu_cache_bytes, actual_bytes);
         peak = peak.max(actual_bytes);
@@ -382,7 +382,7 @@ fn release_spread_gpu_pixels() -> Result<()> {
             r.draw_content(&s)?;
             let pixels = r.target_pixels()?;
             assert_eq!(pixels.len(), 240 * 144 * 4);
-            for (index, pixel) in pixels.chunks_exact(4).enumerate() {
+            for (index, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
                 let x = (index % 240) as f64 + 0.5;
                 let y = (index / 240) as f64 + 0.5;
                 let u = (x - origin.0) / scale;
@@ -407,7 +407,7 @@ fn release_spread_gpu_pixels() -> Result<()> {
                         [b, b, b, 255]
                     };
                 assert_eq!(
-                    pixel, expected,
+                    *pixel, expected,
                     "({x},{y}) {mode:?} zoom={zoom} rtl={rtl} rotate={rotate}"
                 );
                 checked += 1;
@@ -595,8 +595,8 @@ fn release_view_transform_gpu_pixels() -> Result<()> {
         drop(frame);
         r.draw_content(&s)?;
         let mut expected = fixture::oracle()[ordinal % 5].clone();
-        for pixel in expected.chunks_exact_mut(4) {
-            if pixel == [0, 0, 0, 255] {
+        for pixel in expected.as_chunks_mut::<4>().0 {
+            if *pixel == [0, 0, 0, 255] {
                 pixel.fill(0);
             }
         }
@@ -1075,5 +1075,160 @@ fn release_checker_background_gpu_pixels() -> Result<()> {
     );
     drop(r);
     drop(window);
+    Ok(())
+}
+
+/// 只替换主窗口查询到的 DPI。其余走正式消息、控件、渲染快照和后缓冲，不向桌面提交帧。
+#[test]
+#[ignore = "Windows D3D11 隐藏主窗口，合成 DPI 往返并回读棋盘像素"]
+fn hidden_dpi_round_trip_updates_alert_and_checker_pixels() -> Result<()> {
+    use crate::{
+        page_text::PageKey,
+        window::{self, font, notice},
+    };
+    use windows::Win32::{
+        Foundation::{LPARAM, POINT, RECT, WPARAM},
+        Graphics::Gdi::{
+            ClientToScreen, GetMonitorInfoW, HFONT, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+            MonitorFromWindow,
+        },
+        UI::{Input::KeyboardAndMouse::VK_F11, WindowsAndMessaging::*},
+    };
+
+    let _dpi = window::fullscreen::tests::Dpi::new();
+    let (shared, _wake) = crate::app::tests::test_shared()?;
+    let mut context = crate::app::tests::window_context(Arc::clone(&shared));
+    let window = Window(window::create_main_window(&mut context)?);
+    let hwnd = window.0;
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: 本线程拥有隐藏窗口，系统只写入已填好长度的显示器信息。
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        GetMonitorInfoW(monitor, &mut info).ok()?;
+    }
+    let screen = info.rcMonitor;
+    let alert = notice::Notice::Alert {
+        occurrence: 1,
+        heading: PageKey::ErrorImageHeading,
+        summary: "bad.png".to_owned(),
+        detail: None,
+    };
+    context.notices.sync(hwnd, Some(&alert))?;
+    let mut renderer = Renderer::new(hwnd, &shared, Instant::now())?;
+    let mut initial = None;
+    for fullscreen in [false, true] {
+        if fullscreen {
+            // SAFETY: 只对隐藏窗口发 F11，全屏定位不激活窗口。
+            unsafe { SendMessageW(hwnd, WM_KEYDOWN, Some(WPARAM(VK_F11.0 as usize)), None) };
+            assert!(context.fullscreen.is_fullscreen());
+        }
+        for dpi in [96u32, 168, 96] {
+            let px = |dip: i32| (dip * dpi as i32 + 48) / 96;
+            let suggested = RECT {
+                left: screen.left,
+                top: screen.top,
+                right: screen.left + px(760),
+                bottom: screen.top + px(480),
+            };
+            // 模拟旧屏幕标识，只有窗口重新查询输出才会再次设置变化标志。
+            shared.update_monitor(0);
+            assert!(shared.take_output_change());
+            window::send_test_dpi(hwnd, dpi, suggested);
+            assert!(shared.take_output_change());
+            let snapshot = shared.current_snapshot();
+            let mut bounds = RECT::default();
+            let mut client = RECT::default();
+            let mut origin = POINT::default();
+            let mut card = RECT::default();
+            let heading = context
+                .notices
+                .control_hwnd(notice::ID_TEXT_HEADING)
+                .context("缺少错误标题")?;
+            // SAFETY: owner、卡片和标题均由当前线程持有，矩形和原点在调用期间可写。
+            let handle = unsafe {
+                assert!(!IsWindowVisible(hwnd).as_bool());
+                GetWindowRect(hwnd, &mut bounds)?;
+                GetClientRect(hwnd, &mut client)?;
+                ClientToScreen(hwnd, &mut origin).ok()?;
+                GetWindowRect(context.notices.card_hwnd(), &mut card)?;
+                SendMessageW(heading, WM_GETFONT, None, None).0
+            };
+            assert_eq!(bounds, if fullscreen { screen } else { suggested });
+            let (width, height) = (client.right as u32, client.bottom as u32);
+            assert_eq!((snapshot.width, snapshot.height), (width, height));
+            assert_eq!(card.left - origin.x, px(14));
+            assert_eq!(origin.y + client.bottom - card.bottom, px(14));
+            assert!(card.top >= origin.y && card.right <= origin.x + client.right);
+            let title = font::font_descriptor(HFONT(handle as *mut _)).context("标题没有字体")?;
+            assert_eq!(title.lfHeight, font::message_font(dpi).lfHeight);
+            let cell = crate::checker::cell_px_for_screen(
+                (screen.right - screen.left) as u32,
+                (screen.bottom - screen.top) as u32,
+                dpi,
+            );
+            assert_eq!(snapshot.checker_cell_px, cell);
+            if dpi == 96 {
+                let metrics = (
+                    title.lfHeight,
+                    cell,
+                    card.right - card.left,
+                    card.bottom - card.top,
+                );
+                assert_eq!(*initial.get_or_insert(metrics), metrics);
+            }
+            if (renderer.width, renderer.height) != (width, height) {
+                renderer.resize_resources(width, height, false, &shared)?;
+            }
+            renderer.draw_content(&snapshot)?;
+            let pixels = renderer.target_pixels()?;
+            assert_eq!(pixels.len(), width as usize * height as usize * 4);
+            // 沿两轴检查完整格宽和每个边界，两档格色与 Alpha 都要求逐字节相等。
+            for (x, y) in (0..width)
+                .map(|x| (x, 0))
+                .chain((0..height).map(|y| (0, y)))
+            {
+                let gray = crate::checker::byte_at_cell(x as f32 + 0.5, y as f32 + 0.5, cell);
+                let offset = ((y * width + x) * 4) as usize;
+                assert_eq!(
+                    &pixels[offset..offset + 4],
+                    &[gray, gray, gray, 255],
+                    "dpi={dpi} ({x},{y})"
+                );
+            }
+            println!(
+                "fullscreen={fullscreen} dpi={dpi} client={width}x{height} font={} cell={cell} samples={}",
+                title.lfHeight,
+                width + height
+            );
+        }
+    }
+    // 已收起的同一次错误不能因换屏重新出现。
+    let dismiss = context
+        .notices
+        .control_hwnd(notice::ID_DISMISS)
+        .context("缺少关闭按钮")?;
+    // SAFETY: 按钮和主窗口均属于当前线程，消息不经过鼠标或焦点。
+    unsafe {
+        SendMessageW(
+            hwnd,
+            WM_COMMAND,
+            Some(WPARAM(notice::ID_DISMISS as usize)),
+            Some(LPARAM(dismiss.0 as isize)),
+        )
+    };
+    assert!(context.notices.card_hwnd().is_invalid());
+    window::send_test_dpi(hwnd, 168, screen);
+    assert!(context.notices.card_hwnd().is_invalid());
+    // 同一张图的下一次错误仍须显示，避免把整类提示都屏蔽掉。
+    let mut next = alert;
+    if let notice::Notice::Alert { occurrence, .. } = &mut next {
+        *occurrence += 1;
+    }
+    context.notices.sync(hwnd, Some(&next))?;
+    assert!(!context.notices.card_hwnd().is_invalid());
+    assert_eq!(renderer.present_calls, 0);
     Ok(())
 }

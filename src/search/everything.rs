@@ -31,7 +31,7 @@ use windows::{
     core::{PCWSTR, w},
 };
 
-use crate::image::ASSOCIATION_EXTENSIONS;
+use crate::image::{archive, is_supported_path, openable_extensions};
 
 /// 通知只唤醒对话框，数据留在邮箱里，已销毁的窗口没有需要回收的消息载荷。
 pub(crate) const WM_APP_EVERYTHING_RESULTS: u32 = WM_APP + 0x22;
@@ -85,8 +85,8 @@ fn query_text(input: &str) -> Option<String> {
         return None;
     }
     Some(format!(
-        "ext:{};zip;cbz {keywords}",
-        ASSOCIATION_EXTENSIONS.join(";")
+        "ext:{} {keywords}",
+        openable_extensions().collect::<Vec<_>>().join(";")
     ))
 }
 
@@ -110,7 +110,13 @@ fn wide_string(bytes: &[u8], start: usize, table_end: usize) -> Option<String> {
         return None;
     }
     let mut units = Vec::new();
-    for pair in bytes.get(start..)?.chunks_exact(2).take(MAX_PATH_UNITS) {
+    for pair in bytes
+        .get(start..)?
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .take(MAX_PATH_UNITS)
+    {
         let unit = u16::from_le_bytes([pair[0], pair[1]]);
         if unit == 0 {
             return String::from_utf16(&units).ok();
@@ -136,7 +142,7 @@ fn parse_list(bytes: &[u8]) -> Option<EverythingEvent> {
     }
     let table_end = HEADER.checked_add((count as usize).checked_mul(ITEM)?)?;
     let mut hits = Vec::with_capacity(count as usize);
-    for item in bytes.get(HEADER..table_end)?.chunks_exact(ITEM) {
+    for item in bytes.get(HEADER..table_end)?.as_chunks::<ITEM>().0 {
         let flags = dword(item, 0)?;
         let file_name = wide_string(bytes, dword(item, 4)? as usize, table_end)?;
         let mut parent_dir =
@@ -153,16 +159,8 @@ fn parse_list(bytes: &[u8]) -> Option<EverythingEvent> {
             return None;
         }
         let full_path = parent_dir.join(&file_name);
-        if flags & 3 == 0
-            && full_path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|ext| {
-                    ASSOCIATION_EXTENSIONS
-                        .iter()
-                        .chain(["zip", "cbz"].iter())
-                        .any(|allowed| allowed.eq_ignore_ascii_case(ext))
-                })
+        // 返回过滤与查询过滤同源：可浏览图片（含缺组件的 avif/heic/heif）加 zip/cbz 归档。
+        if flags & 3 == 0 && (is_supported_path(&full_path) || archive::is_archive_path(&full_path))
         {
             hits.push(EverythingHit {
                 file_name,

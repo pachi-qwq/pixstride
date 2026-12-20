@@ -107,8 +107,16 @@ fn tiff_pixel(x: u32, y: u32, seed: u32) -> [u8; 3] {
 /// `write_pixels` 为 false 时只写头部与 IFD、不落像素，用来构造"声明尺寸超限"这一类
 /// 必须在分配前被预算挡住的用例——否则会先把上 GB 数据写进磁盘，测试自己就成了压力源。
 fn write_tiff(path: &Path, sizes: &[(u32, u32)], write_pixels: bool) -> Result<()> {
-    // 每页布局：[IFD(2 + 12*10 + 4) + BitsPerSample 数组 6 B + 像素]。
-    const IFD_BYTES: u32 = 2 + 12 * 10 + 4;
+    write_oriented_tiff(path, sizes, write_pixels, 1)
+}
+
+pub(crate) fn write_oriented_tiff(
+    path: &Path,
+    sizes: &[(u32, u32)],
+    write_pixels: bool,
+    code: u16,
+) -> Result<()> {
+    const IFD_BYTES: u32 = 2 + 12 * 11 + 4;
     let mut file = fs::File::create(path)?;
     file.write_all(b"II")?;
     file.write_all(&tiff_short(42))?;
@@ -126,19 +134,20 @@ fn write_tiff(path: &Path, sizes: &[(u32, u32)], write_pixels: bool) -> Result<(
             0
         };
 
-        file.write_all(&tiff_short(10))?;
+        file.write_all(&tiff_short(11))?;
         // 标签必须按编号升序，这是 TIFF 规范的要求；StripOffsets 是 273，284 是 PlanarConfiguration。
-        let entries: [(u16, u16, u32, u32); 10] = [
+        let entries: [(u16, u16, u32, u32); 11] = [
             (256, 4, 1, *width),     // ImageWidth
             (257, 4, 1, *height),    // ImageLength
             (258, 3, 3, samples_at), // BitsPerSample，3 个 SHORT 放在外部
             (259, 3, 1, 1),          // Compression = 无压缩
             (262, 3, 1, 2),          // PhotometricInterpretation = RGB
             (273, 4, 1, data_at),    // StripOffsets
-            (277, 3, 1, 3),          // SamplesPerPixel
-            (278, 4, 1, *height),    // RowsPerStrip
-            (279, 4, 1, data_len),   // StripByteCounts
-            (284, 3, 1, 1),          // PlanarConfiguration = 交叠
+            (274, 3, 1, u32::from(code)),
+            (277, 3, 1, 3),        // SamplesPerPixel
+            (278, 4, 1, *height),  // RowsPerStrip
+            (279, 4, 1, data_len), // StripByteCounts
+            (284, 3, 1, 1),        // PlanarConfiguration = 交叠
         ];
         for (tag, field_type, count, value) in entries {
             file.write_all(&tiff_short(tag))?;
@@ -170,7 +179,7 @@ fn write_tiff(path: &Path, sizes: &[(u32, u32)], write_pixels: bool) -> Result<(
 fn new_format_extensions_are_browsable() {
     for extension in [
         "webp", "WEBP", "apng", "APNG", "ico", "ICO", "cur", "tif", "TIFF", "tiff", "avif", "heic",
-        "heif",
+        "heif", "cr2", "DNG", "JxL", "qoi", "tga", "svg",
     ] {
         let path = PathBuf::from(format!("image.{extension}"));
         assert!(is_supported_path(&path), "{extension} 应可浏览");
@@ -179,7 +188,7 @@ fn new_format_extensions_are_browsable() {
     for extension in ["jpg", "jpeg", "png", "bmp", "gif"] {
         assert!(is_supported_path(&PathBuf::from(format!("a.{extension}"))));
     }
-    for extension in ["txt", "exe", "cr2", "pdf"] {
+    for extension in ["txt", "exe", "cr2.exe", "pdf", "psd"] {
         assert!(
             !is_supported_path(&PathBuf::from(format!("a.{extension}"))),
             "{extension} 不应进入图片目录"
@@ -281,7 +290,7 @@ fn webp_fixtures_decode_and_keep_transparency() -> Result<()> {
         "无损 WebP 的透明条没有落到 alpha 0，棋盘透区语义无法验证"
     );
     // 预乘契约：alpha 0 的像素三通道必须也是 0，否则混合会把底色算进去。
-    for chunk in alpha.pixels.chunks_exact(4) {
+    for chunk in alpha.pixels.as_chunks::<4>().0 {
         if chunk[3] == 0 {
             assert_eq!(&chunk[..3], &[0, 0, 0], "预乘 Alpha 不一致");
         }
@@ -1043,4 +1052,1017 @@ fn avif_heic_failure_codes_map_to_recorded_shapes() {
     assert_eq!(wic_open_failure_shape(0x0000_0000), None);
     assert_eq!(wic_open_failure_shape(0x8898_2F61), None);
     assert_eq!(wic_open_failure_shape(0x887A_0005), None);
+}
+
+#[test]
+fn tiff_large_directory_keeps_decodable_wic_pixels() -> Result<()> {
+    let _com = ComMta::initialize()?;
+    let scratch = Scratch::new("tiff-many-tags")?;
+    let path = scratch.path("many.tif");
+    write_tiff(&path, &[(5, 4)], true)?;
+    let mut bytes = fs::read(&path)?;
+    // 将目录复制到像素之后并补齐私有标签，原有外部数据偏移仍然有效。
+    let offset = u32::try_from(bytes.len())?;
+    bytes[4..8].copy_from_slice(&offset.to_le_bytes());
+    bytes.extend(513u16.to_le_bytes());
+    bytes.extend_from_within(10..10 + 11 * 12);
+    for tag in 40000u16..40502 {
+        bytes.extend(tag.to_le_bytes());
+        bytes.extend(3u16.to_le_bytes());
+        bytes.extend(1u32.to_le_bytes());
+        bytes.extend(0u32.to_le_bytes());
+    }
+    bytes.extend(0u32.to_le_bytes());
+    fs::write(&path, bytes)?;
+    assert!(crate::large::stream::inspect(&path).is_err());
+    let image = decode(&path)?;
+    assert_eq!((image.width, image.height), (5, 4));
+    assert_eq!(&image.pixels[4..8], &[17, 21, 31, 255]);
+    Ok(())
+}
+
+/// 生成 BigTIFF，行数据按条带或 16×16 瓦片排列，边缘瓦片也写满。
+pub(crate) fn write_bigtiff(
+    path: &Path,
+    width: u32,
+    height: u32,
+    big_endian: bool,
+    tiled: bool,
+    deflate: bool,
+) -> Result<()> {
+    use flate2::{Compression, write::ZlibEncoder};
+    let number = |v: u64, n: usize| {
+        if big_endian {
+            v.to_be_bytes()[8 - n..].to_vec()
+        } else {
+            v.to_le_bytes()[..n].to_vec()
+        }
+    };
+    let mut bytes = if big_endian {
+        b"MM".to_vec()
+    } else {
+        b"II".to_vec()
+    };
+    bytes.extend(number(43, 2));
+    bytes.extend(number(8, 2));
+    bytes.extend([0; 2]);
+    bytes.extend(number(16, 8));
+    let (cw, ch) = if tiled { (16, 16) } else { (width, 3) };
+    let mut chunks = Vec::new();
+    for j in 0..height.div_ceil(ch) {
+        for i in 0..width.div_ceil(cw) {
+            let mut raw = Vec::new();
+            for y in j * ch..(j + 1) * ch {
+                if y >= height && !tiled {
+                    break;
+                }
+                for x in i * cw..(i + 1) * cw {
+                    raw.extend(tiff_pixel(x, y, 20));
+                }
+            }
+            if deflate {
+                let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+                encoder.write_all(&raw)?;
+                raw = encoder.finish()?;
+            }
+            chunks.push(raw);
+        }
+    }
+    let count = chunks.len() as u64;
+    let tags = if tiled { 11 } else { 10 };
+    let table_end = 16 + 8 + tags * 20 + 8;
+    let mut offset = table_end + if count > 1 { count * 16 } else { 0 };
+    let mut offsets = Vec::new();
+    for chunk in &chunks {
+        offsets.push(offset);
+        offset += chunk.len() as u64;
+    }
+    let starts = if count == 1 { offsets[0] } else { table_end };
+    let lengths = if count == 1 {
+        chunks[0].len() as u64
+    } else {
+        table_end + count * 8
+    };
+    let mut entries = vec![
+        (256, 4, 1, width as u64),
+        (257, 4, 1, height as u64),
+        (258, 3, 3, 8),
+        (259, 3, 1, if deflate { 8 } else { 1 }),
+        (262, 3, 1, 2),
+        (274, 3, 1, 6),
+        (277, 3, 1, 3),
+    ];
+    if tiled {
+        entries.extend([
+            (322, 4, 1, 16),
+            (323, 4, 1, 16),
+            (324, 16, count, starts),
+            (325, 16, count, lengths),
+        ]);
+    } else {
+        entries.extend([
+            (273, 16, count, starts),
+            (278, 4, 1, ch as u64),
+            (279, 16, count, lengths),
+        ]);
+    }
+    entries.sort_unstable();
+    bytes.extend(number(tags, 8));
+    for (tag, kind, n, value) in entries {
+        bytes.extend(number(tag, 2));
+        bytes.extend(number(kind, 2));
+        bytes.extend(number(n, 8));
+        let mut data = match kind {
+            3 => number(value, 2).repeat(n as usize),
+            4 => number(value, 4),
+            _ => number(value, 8),
+        };
+        data.resize(8, 0);
+        bytes.extend(data);
+    }
+    bytes.extend([0; 8]);
+    if count > 1 {
+        for offset in offsets {
+            bytes.extend(number(offset, 8));
+        }
+        for chunk in &chunks {
+            bytes.extend(number(chunk.len() as u64, 8));
+        }
+    }
+    for chunk in chunks {
+        bytes.extend(chunk);
+    }
+    fs::write(path, bytes)?;
+    Ok(())
+}
+
+#[test]
+fn bigtiff_pixels_match_for_both_byte_orders_strips_and_tiles() -> Result<()> {
+    let _com = ComMta::initialize()?;
+    let scratch = Scratch::new("big-tiff")?;
+    let path = scratch.path("big.tiff");
+    for big_endian in [false, true] {
+        for tiled in [false, true] {
+            for deflate in [false, true] {
+                write_bigtiff(&path, 21, 17, big_endian, tiled, deflate)?;
+                let image = decode(&path)?;
+                assert_eq!((image.width, image.height), (17, 21));
+                for y in 0..17 {
+                    for x in 0..21 {
+                        let [r, g, b] = tiff_pixel(x, y, 20);
+                        let at = ((x * 17 + 16 - y) * 4) as usize;
+                        assert_eq!(&image.pixels[at..at + 4], &[b, g, r, 255]);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn bigtiff_rejects_truncation_and_out_of_range_long8_offsets() -> Result<()> {
+    let _com = ComMta::initialize()?;
+    let scratch = Scratch::new("big-tiff-invalid")?;
+    let path = scratch.path("bad.tif");
+    write_bigtiff(&path, 4, 2, false, false, false)?;
+    let mut bytes = fs::read(&path)?;
+    fs::write(&path, &bytes[..bytes.len() - 1])?;
+    assert!(decode(&path).is_err());
+    bytes[24 + 5 * 20 + 12..24 + 6 * 20].copy_from_slice(&u64::MAX.to_le_bytes());
+    fs::write(&path, bytes)?;
+    assert!(decode(&path).is_err());
+    Ok(())
+}
+
+#[test]
+fn qoi_browses_rgb_and_rgba_with_exact_pixels() -> Result<()> {
+    let scratch = Scratch::new("qoi")?;
+    let rgb = scratch.path("1.qoi");
+    let rgba = scratch.path("2.QOI");
+    fs::write(&rgb, qoi::encode_to_vec([231, 122, 18, 30, 53, 171], 2, 1)?)?;
+    fs::write(
+        &rgba,
+        qoi::encode_to_vec([201, 91, 37, 128, 30, 53, 171, 0], 1, 2)?,
+    )?;
+    let directory = super::navigation::ImageDirectory::scan(&scratch.0, &rgb)?;
+    assert_eq!(directory.files, [rgb.clone(), rgba.clone()]);
+
+    let image = decode(&directory.files[directory.selected])?;
+    assert_eq!((image.width, image.height, image.stride), (2, 1, 8));
+    assert_eq!(image.pixels, [18, 122, 231, 255, 171, 53, 30, 255]);
+    let image = decode(&rgba)?;
+    assert_eq!((image.width, image.height, image.stride), (1, 2, 4));
+    assert_eq!(image.pixels, [19, 46, 101, 128, 0, 0, 0, 0]);
+    Ok(())
+}
+
+#[test]
+fn qoi_rejects_truncated_corrupt_and_oversized_data() -> Result<()> {
+    let scratch = Scratch::new("qoi-invalid")?;
+    let path = scratch.path("invalid.qoi");
+    let complete = qoi::encode_to_vec([80, 30, 60, 128], 1, 1)?;
+    for end in 4..complete.len() {
+        fs::write(&path, &complete[..end])?;
+        assert!(decode(&path).is_err(), "意外接受了 {end} 字节的 QOI");
+    }
+
+    let mut corrupt = complete.clone();
+    corrupt[12] = 5;
+    fs::write(&path, &corrupt)?;
+    assert!(decode(&path).is_err());
+
+    let mut oversized = complete;
+    oversized[4..8].copy_from_slice(&32_768u32.to_be_bytes());
+    fs::write(&path, &oversized)?;
+    let identity = super::SourceIdentity::read(&path)?;
+    let error = super::decode_wic_reserved(
+        &path,
+        &identity,
+        super::ImageBudget::default(),
+        |_, _| {},
+        || true,
+        &mut |_| panic!("QOI 尺寸检查必须在像素分配前运行"),
+    )
+    .expect_err("QOI 超限尺寸");
+    assert!(matches!(
+        error.downcast_ref::<super::BudgetRejection>(),
+        Some(super::BudgetRejection::Dimension { .. })
+    ));
+    Ok(())
+}
+
+fn tga_header(kind: u8, width: u16, height: u16, depth: u8, descriptor: u8) -> Vec<u8> {
+    let mut bytes = vec![0; 18];
+    bytes[2] = kind;
+    bytes[12..14].copy_from_slice(&width.to_le_bytes());
+    bytes[14..16].copy_from_slice(&height.to_le_bytes());
+    bytes[16..18].copy_from_slice(&[depth, descriptor]);
+    bytes
+}
+
+#[test]
+fn tga_browses_original_rle_gray_and_palette_pixels() -> Result<()> {
+    let scratch = Scratch::new("tga")?;
+    let path = scratch.path("image.TGA");
+    for descriptor in [0, 16, 32, 48] {
+        let source = [
+            [5, 7, 9, 255],
+            [11, 13, 15, 255],
+            [17, 19, 21, 255],
+            [23, 25, 27, 255],
+        ];
+        let mut file = tga_header(2, 2, 2, 24, descriptor);
+        for i in 0..4 {
+            let index = i
+                ^ (if descriptor & 32 == 0 { 2 } else { 0 })
+                ^ (if descriptor & 16 != 0 { 1 } else { 0 });
+            file.extend_from_slice(&source[index][..3]);
+        }
+        fs::write(&path, file)?;
+        let directory = super::navigation::ImageDirectory::scan(&scratch.0, &path)?;
+        let image = decode(&directory.files[directory.selected])?;
+        assert_eq!((image.width, image.height), (2, 2));
+        assert_eq!(image.pixels, source.concat());
+    }
+
+    let mut rle = tga_header(10, 3, 1, 32, 40);
+    rle.extend_from_slice(&[0x81, 200, 120, 40, 128, 0x00, 10, 20, 30, 255]);
+    fs::write(&path, rle)?;
+    assert_eq!(
+        decode(&path)?.pixels,
+        [100, 60, 20, 128, 100, 60, 20, 128, 10, 20, 30, 255]
+    );
+
+    let mut gray = tga_header(3, 2, 1, 16, 40);
+    gray.extend_from_slice(&[200, 128, 60, 255]);
+    fs::write(&path, gray)?;
+    assert_eq!(decode(&path)?.pixels, [100, 100, 100, 128, 60, 60, 60, 255]);
+
+    let mut palette = tga_header(1, 2, 1, 8, 32);
+    palette[1..8].copy_from_slice(&[1, 1, 4, 0, 2, 0, 16]);
+    palette.extend_from_slice(&[0x00, 0x7c, 0x1f, 0x00, 5, 4]);
+    fs::write(&path, palette)?;
+    assert_eq!(decode(&path)?.pixels, [255, 0, 0, 255, 0, 0, 255, 255]);
+    Ok(())
+}
+
+#[test]
+fn tga_rejects_truncation_bad_packets_and_oversized_dimensions() -> Result<()> {
+    // 不足 18 字节的 TGA 头会转交 WIC，当前线程须持有 MTA 直到解码结束。
+    let _com = ComMta::initialize()?;
+    let scratch = Scratch::new("tga-invalid")?;
+    let path = scratch.path("invalid.tga");
+    let mut complete = tga_header(10, 2, 1, 24, 32);
+    complete.extend_from_slice(&[0x81, 100, 60, 20]);
+    for end in 0..complete.len() {
+        fs::write(&path, &complete[..end])?;
+        assert!(decode(&path).is_err());
+    }
+    complete[18] = 0x82;
+    fs::write(&path, &complete)?;
+    assert!(decode(&path).is_err());
+    fs::write(&path, tga_header(2, u16::MAX, 1, 24, 32))?;
+    let error = decode(&path).expect_err("TGA 超限尺寸");
+    assert!(error.downcast_ref::<super::BudgetRejection>().is_some());
+    Ok(())
+}
+
+#[test]
+fn svg_browses_and_rasterizes_exact_premultiplied_pixels() -> Result<()> {
+    let scratch = Scratch::new("svg")?;
+    let path = scratch.path("image.SVG");
+    fs::write(
+        &path,
+        br##"<svg xmlns="http://www.w3.org/2000/svg" width="3" height="2" viewBox="0 0 6 4">
+      <rect width="2" height="4" fill="#c86432"/>
+      <g opacity=".5"><rect x="2" width="2" height="4" fill="#2864c8"/></g>
+    </svg>"##,
+    )?;
+    let directory = super::navigation::ImageDirectory::scan(&scratch.0, &path)?;
+    let image = decode(&directory.files[directory.selected])?;
+    assert_eq!((image.width, image.height, image.stride), (3, 2, 12));
+    assert_eq!(
+        image.pixels,
+        [50, 100, 200, 255, 100, 50, 20, 128, 0, 0, 0, 0].repeat(2)
+    );
+    Ok(())
+}
+
+#[test]
+fn svg_rejects_external_content_and_excess_complexity() -> Result<()> {
+    let scratch = Scratch::new("svg-invalid")?;
+    let path = scratch.path("invalid.svg");
+    for invalid in [
+        "<svg",
+        "<svg width='1' height='1'><script>run()</script></svg>",
+        "<svg width='1' height='1' onload='run()'/>",
+        "<svg width='1' height='1'><image href='file:///missing.png'/></svg>",
+        "<svg width='1' height='1'><image href='data:image/png;base64,AAAA'/></svg>",
+        "<svg width='1' height='1'><rect width='1' height='1' fill='url(https://example.invalid/a)'/></svg>",
+        "<!DOCTYPE svg SYSTEM 'file:///missing.dtd'><svg width='1' height='1'/>",
+        "<?xml-stylesheet href='https://example.invalid/a'?><svg width='1' height='1'/>",
+        "<svg width='8192' height='2'/>",
+        "<svg width='4096' height='4096'/>",
+        "<svg width='1' height='1'><svg width='1' height='1'/></svg>",
+        "<svg width='1' height='1'><line x2='1' stroke-dasharray='.000001 .000001'/></svg>",
+        "<svg width='1' height='1'><g opacity='.5'><rect width='8192' height='8192'/></g></svg>",
+    ] {
+        fs::write(&path, invalid)?;
+        assert!(decode(&path).is_err(), "意外接受了 {invalid}");
+    }
+    for excess in [
+        format!("<svg>{}</svg>", "<g/>".repeat(2048)),
+        format!("<svg>{}{}</svg>", "<g>".repeat(20), "</g>".repeat(20)),
+        format!("<svg><!--{}--></svg>", " ".repeat(256 * 1024)),
+    ] {
+        fs::write(&path, excess)?;
+        assert!(decode(&path).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn svg_declaration_passes_and_renamed_raster_falls_back() -> Result<()> {
+    let _com = ComMta::initialize()?;
+    let scratch = Scratch::new("svg-routing")?;
+    // Inkscape 等标准导出首行带 XML 声明，必须可浏览。
+    let declared = scratch.path("declared.svg");
+    fs::write(
+        &declared,
+        br##"<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="3" height="2" viewBox="0 0 6 4">
+  <rect width="2" height="4" fill="#c86432"/>
+</svg>"##,
+    )?;
+    let image = decode(&declared)?;
+    assert_eq!((image.width, image.height), (3, 2));
+    // 声明之外的处理指令仍旧拒绝。
+    let stylesheet = scratch.path("stylesheet.svg");
+    fs::write(
+        stylesheet,
+        "<?xml-stylesheet href='a.css'?><svg width='1' height='1'/>",
+    )?;
+    assert!(
+        decode(&scratch.path("stylesheet.svg")).is_err(),
+        "外部样式 PI 应继续被拒"
+    );
+    // 改名 .svg 的 PNG 与 AVIF 走 WIC 内容嗅探，与 QOI/TGA 回落行为一致。
+    let png_disguise = scratch.path("raster.svg");
+    {
+        let output = fs::File::create(&png_disguise)?;
+        let mut writer = png::Encoder::new(output, 1, 1).write_header()?;
+        writer.write_image_data(&[128])?;
+        writer.finish()?;
+    }
+    let image = decode(&png_disguise)?;
+    assert_eq!((image.width, image.height), (1, 1));
+    let avif_disguise = scratch.path("codec.svg");
+    fs::copy(AVIF_FIXTURE, &avif_disguise)?;
+    match decode(&avif_disguise) {
+        Ok(image) => assert_eq!((image.width, image.height), (64, 48)),
+        Err(error) if unavailable_codec(&error) => println!("AVIF 组件不可用，跳过该样本"),
+        Err(error) => return Err(error),
+    }
+    // 以 '<' 开头的伪 SVG（XML 本身无效）仍是硬错误，不许悄悄交给别的解码器。
+    fs::write(scratch.path("broken.svg"), "<svg <<<")?;
+    assert!(decode(&scratch.path("broken.svg")).is_err());
+    Ok(())
+}
+
+// 原创 3×2 RGBA 像素由 FFmpeg libjxl 以 distance=0 编码。保留原始码流供生产解码器读取。
+const JXL_RGBA: &[u8] = b"\xff\x0a\x08\x40\xb0\x12\x08\x00\x10\x00\xcc\x00\x4b\x12\xc5\x82\x85\x24\xd6\x50\x6f\x7a\x21\x40\x70\x55\xeb\x7b\x7f\x17\x10\x03\x60\x52\x9b\xcc\xc6\x5f\x38\x57\x63\xad\x5b\xa1\x1f\x3a\x82\xdc\x7f\x2a\x84\x57\x67\x04\xa0\xa0\x5e\x10\x6e\xab\xbd\x88\x00";
+
+#[test]
+fn jxl_browses_codestream_and_container_with_exact_pixels() -> Result<()> {
+    let scratch = Scratch::new("jxl")?;
+    let bare = scratch.path("1.jxl");
+    let boxed = scratch.path("2.JXL");
+    fs::write(&bare, JXL_RGBA)?;
+    let mut container = b"\0\0\0\x0cJXL \r\n\x87\n\0\0\0\x14ftypjxl \0\0\0\0jxl ".to_vec();
+    container.extend_from_slice(&(JXL_RGBA.len() as u32 + 8).to_be_bytes());
+    container.extend_from_slice(b"jxlc");
+    container.extend_from_slice(JXL_RGBA);
+    fs::write(&boxed, container)?;
+    let directory = super::navigation::ImageDirectory::scan(&scratch.0, &bare)?;
+    assert_eq!(directory.files, [bare, boxed]);
+    for path in directory.files {
+        let image = decode(&path)?;
+        assert_eq!((image.width, image.height, image.stride), (3, 2, 12));
+        assert_eq!(
+            image.pixels,
+            [
+                19, 46, 101, 128, 0, 0, 0, 0, 231, 122, 18, 255, 50, 14, 2, 64, 1, 10, 215, 224,
+                63, 131, 101, 255,
+            ]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn jxl_rejects_truncated_corrupt_and_oversized_data() -> Result<()> {
+    // 前两个截断样本没有完整的 JPEG XL 签名，回退到 WIC 时需要当前线程的 MTA。
+    let _com = ComMta::initialize()?;
+    let scratch = Scratch::new("jxl-invalid")?;
+    let path = scratch.path("invalid.jxl");
+    for end in 0..JXL_RGBA.len() {
+        fs::write(&path, &JXL_RGBA[..end])?;
+        assert!(decode(&path).is_err(), "意外接受了 {end} 字节的 JPEG XL");
+    }
+    fs::write(&path, b"\0\0\0\x0cJXL \r\n\x87\ninvalid")?;
+    assert!(decode(&path).is_err());
+
+    // 同一编码器生成的 32768×1 灰度图像头足以触发尺寸校验。
+    fs::write(&path, b"\xff\x0a\x00\x00\xff\xff\x00\x41\x71\x23\x08\x02\x01\x00\x1c\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x1c\xc0\x01\x1c\xc0\x01\x1c\xc0\x01\x1c\xc0\x01\x1c\xc0\x01\x1c\xc0\x01\x1c\xc0\x01\x1c\xc0")?;
+    let identity = super::SourceIdentity::read(&path)?;
+    let error = super::decode_wic_reserved(
+        &path,
+        &identity,
+        super::ImageBudget::default(),
+        |_, _| {},
+        || true,
+        &mut |_| panic!("JPEG XL 尺寸检查必须在像素分配前运行"),
+    )
+    .expect_err("JPEG XL 超限尺寸");
+    assert!(matches!(
+        error.downcast_ref::<super::BudgetRejection>(),
+        Some(super::BudgetRejection::Dimension { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn multipage_tiff_rejects_cycles_and_missing_pages() -> Result<()> {
+    let scratch = Scratch::new("tiff-index")?;
+    let path = scratch.path("cycle.tif");
+    write_tiff(&path, &[(4, 2)], true)?;
+    assert!(super::tiff::identify(&path, 1, || true).is_err());
+    let mut bytes = fs::read(&path)?;
+    bytes[142..146].copy_from_slice(&8u32.to_le_bytes());
+    fs::write(&path, bytes)?;
+    assert!(super::tiff::identify(&path, 1, || true).is_err());
+    assert!(
+        super::tiff::identify(&path, 0, || true)?
+            .tiff_page()
+            .is_none()
+    );
+    Ok(())
+}
+
+#[test]
+fn multipage_bigtiff_uses_selected_ifd_pixels_and_orientation() -> Result<()> {
+    let scratch = Scratch::new("bigtiff-pages")?;
+    let path = scratch.path("pages.tif");
+    write_bigtiff(&path, 4, 2, false, false, false)?;
+    let mut bytes = fs::read(&path)?;
+    let next = bytes.len();
+    // 第二页只有一个条带，目录内只需重定位 StripOffsets，方向改成 1。
+    bytes.extend_from_within(16..);
+    bytes[224..232].copy_from_slice(&(next as u64).to_le_bytes());
+    let pixels = next + 216;
+    bytes[next + 120..next + 128].copy_from_slice(&(pixels as u64).to_le_bytes());
+    bytes[next + 140..next + 142].copy_from_slice(&1u16.to_le_bytes());
+    bytes[pixels..pixels + 3].copy_from_slice(&[11, 22, 33]);
+    fs::write(&path, bytes)?;
+    let source = super::tiff::identify(&path, 1, || true)?;
+    assert_eq!(source.tiff_page().unwrap().position(), (2, 2));
+    let image = super::decode_wic(
+        &path,
+        &source,
+        super::ImageBudget::default(),
+        |_, _| {},
+        || true,
+    )?;
+    assert_eq!((image.width, image.height), (4, 2));
+    assert_eq!(&image.pixels[..4], &[33, 22, 11, 255]);
+    assert!(super::tiff::identify(&path, 2, || true).is_err());
+    Ok(())
+}
+
+const HDR_AVIF: &str = "tests/fixtures/pq10.avif";
+const HDR_HEIC: &str = "tests/fixtures/pq10.heic";
+
+// 只有 WIC 在打开阶段报告已知组件错误时，允许跳过依赖该组件的像素判据。
+fn unavailable_codec(error: &anyhow::Error) -> bool {
+    let Some(code) = error
+        .downcast_ref::<windows::core::Error>()
+        .map(|e| e.code())
+    else {
+        return false;
+    };
+    wic_open_failure_shape(code.0 as u32).is_some()
+        && error.to_string().contains(super::wic_open_hint(code))
+        && error
+            .to_string()
+            .contains(&format!("0x{:08X}", code.0 as u32))
+}
+
+#[test]
+fn hdr_heif_keeps_pq_codes_and_charges_the_rgba16_layout() -> Result<()> {
+    let _com = ComMta::initialize()?;
+    for file in [HDR_AVIF, HDR_HEIC] {
+        let path = Path::new(file);
+        let image = match decode(path) {
+            Ok(image) => image,
+            Err(error) if unavailable_codec(&error) => {
+                println!("{file} WIC 组件不可用，像素未验");
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        assert_eq!(image.format, super::PixelFormat::Rgba16Pq2020);
+        assert_eq!((image.width, image.height, image.stride), (512, 64, 4096));
+        assert_eq!(image.byte_cost(), 512 * 64 * 8);
+        let pixel = |x: usize, y: usize| {
+            let base = y * image.stride as usize + x * 8;
+            [0, 2, 4, 6].map(|offset| {
+                let i = base + offset;
+                u16::from_le_bytes([image.pixels[i], image.pixels[i + 1]])
+            })
+        };
+        // 编码前的渐变为 256..767。核对每个位置和相邻码值，只统计灰阶数会把抖动也算进去。
+        let mut levels = std::collections::HashSet::new();
+        let mut worst = 0;
+        for x in 0..512 {
+            let p = pixel(x, 8);
+            assert_eq!(p[3], u16::MAX);
+            levels.insert(p[0]);
+            let expected = ((x + 256) * 65535 / 1023) as u16;
+            for v in &p[..3] {
+                worst = worst.max(v.abs_diff(expected));
+            }
+        }
+        println!(
+            "{file} 红分量灰阶数={}，16 位最大码差={worst}",
+            levels.len()
+        );
+        assert!(
+            levels.len() > 256 && worst <= 4 * 65,
+            "{file} 灰阶丢失或偏移"
+        );
+        for (i, expected) in [[800, 180, 180], [180, 800, 180], [180, 180, 800], [900; 3]]
+            .into_iter()
+            .enumerate()
+        {
+            let p = pixel(i * 128 + 64, 48);
+            assert_eq!(p[3], u16::MAX);
+            for (actual, value) in p.into_iter().zip(expected) {
+                let code = (value * 65535u32 / 1023) as u16;
+                assert!(actual.abs_diff(code) <= 4 * 65, "{file} 色块 {i} 为 {p:?}");
+            }
+        }
+        let budget = super::ImageBudget {
+            max_decoded_bytes: 512 * 64 * 4,
+            ..Default::default()
+        };
+        let error = super::decode_wic_reserved(
+            path,
+            &super::SourceIdentity::read(path)?,
+            budget,
+            |_, _| {},
+            || true,
+            &mut |_| panic!("超出 RGBA16 预算时不应分配像素"),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<super::BudgetRejection>(),
+            Some(super::BudgetRejection::DecodedBytes { bytes: 262144, .. })
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn hdr_heif_rejects_truncation_and_eight_bit_pq() -> Result<()> {
+    let _com = ComMta::initialize()?;
+    let dir = Scratch::new("heif-hdr")?;
+    let low = Path::new("tests/fixtures/pq8.heic");
+    match decode(low) {
+        Err(error) if unavailable_codec(&error) => println!("HEIC 组件不可用，8 位 PQ 未验"),
+        Err(error) => assert!(format!("{error:#}").contains("8 位"), "{error:#}"),
+        Ok(image) => assert_ne!(image.format, super::PixelFormat::Rgba16Pq2020),
+    }
+    for file in [HDR_AVIF, HDR_HEIC] {
+        let data = fs::read(file)?;
+        let broken = dir.0.join(Path::new(file).file_name().unwrap());
+        let at = data.windows(4).position(|w| w == b"mdat").unwrap();
+        fs::write(&broken, &data[..at + 4])?;
+        let err = decode(&broken).expect_err("缺失图像数据时必须失败");
+        println!("{file} 缺少图像数据时 {err:#}");
+    }
+    Ok(())
+}
+
+fn pq16_to_reference_nits(code: u16) -> f64 {
+    let pq = f64::from(code) / 65535.;
+    let power = pq.powf(1. / 78.84375);
+    10000.
+        * ((power - 0.8359375).max(0.) / (18.8515625 - 18.6875 * power)).powf(1. / 0.1593017578125)
+}
+
+#[test]
+fn hdr_heif_p3_pq_preserves_highlights_and_primary_colors() -> Result<()> {
+    let _com = ComMta::initialize()?;
+    for file in [
+        "tests/fixtures/heif-p3-pq.avif",
+        "tests/fixtures/heif-p3-pq.heic",
+    ] {
+        let path = Path::new(file);
+        let image = match decode(path) {
+            Ok(image) => image,
+            Err(error) if unavailable_codec(&error) => {
+                println!("{file} 系统组件不可用");
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        assert_eq!(image.format, super::PixelFormat::Rgba16Pq2020);
+        assert_eq!((image.width, image.height, image.stride), (512, 64, 4096));
+        assert_eq!(image.byte_cost(), 262144);
+        let pixel = |x: usize, y: usize| {
+            let i = y * 4096 + x * 8;
+            let codes = [0, 2, 4, 6].map(|offset| {
+                u16::from_le_bytes([image.pixels[i + offset], image.pixels[i + offset + 1]])
+            });
+            assert_eq!(codes[3], 65535);
+            [codes[0], codes[1], codes[2]].map(pq16_to_reference_nits)
+        };
+        // 编码源的三原色和白色均为 PQ 767/1023。参考值来自 P3-D65
+        // 原色经 XYZ 变换到 BT.2020，裁掉 BT.2020 里约 -1 nit 的红色蓝分量。
+        let reference = [
+            [739.64, 44.88, 0.],
+            [194.86, 924.05, 17.27],
+            [46.68, 12.24, 965.09],
+            [981.18; 3],
+        ];
+        for (i, expected) in reference.into_iter().enumerate() {
+            let actual = pixel(i * 128 + 64, 48);
+            println!("{file} 色块 {i} 的 BT.2020 亮度 {actual:.2?} nit");
+            for (measured, expected) in actual.into_iter().zip(expected) {
+                assert!((measured - expected).abs() <= 4. + 0.025 * expected);
+            }
+        }
+        let budget = super::ImageBudget {
+            max_decoded_bytes: 512 * 64 * 4,
+            ..Default::default()
+        };
+        let error = super::decode_wic_reserved(
+            path,
+            &super::SourceIdentity::read(path)?,
+            budget,
+            |_, _| {},
+            || true,
+            &mut |_| panic!("P3 PQ 超出 RGBA16 预算时不应分配像素"),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<super::BudgetRejection>(),
+            Some(super::BudgetRejection::DecodedBytes { bytes: 262144, .. })
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn heif_hlg_keeps_the_existing_sdr_output() -> Result<()> {
+    let _com = ComMta::initialize()?;
+    let file = Path::new("tests/fixtures/heif-hlg.heic");
+    let image = match decode(file) {
+        Ok(image) => image,
+        Err(error) if unavailable_codec(&error) => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    assert_eq!(image.format, super::PixelFormat::Bgra8Premultiplied);
+    assert_eq!((image.width, image.height, image.stride), (512, 64, 2048));
+    let red = |x: usize| image.pixels[8 * 2048 + x * 4 + 2];
+    assert!(red(256) > red(0) && red(511) > red(256));
+    Ok(())
+}
+
+const PQ12_HEIC: &str = "tests/fixtures/pq12.heic";
+
+#[test]
+fn heic_pq12_opens_with_highlights_and_sdr_mapping() -> Result<()> {
+    let _com = ComMta::initialize()?;
+    let path = Path::new(PQ12_HEIC);
+    let identity = super::SourceIdentity::read(path)?;
+    let pool = super::memory::CpuMemory::new(8 * 1024 * 1024);
+    let mut reserve = |len| super::memory::allocate(len, pool.reserve(len as u64, false)?);
+    let image = match super::decode_wic_reserved(
+        path,
+        &identity,
+        super::ImageBudget::default(),
+        |_, _| {},
+        || true,
+        &mut reserve,
+    ) {
+        Ok(image) => image,
+        Err(error) if unavailable_codec(&error) => {
+            println!("{PQ12_HEIC} 系统组件不可用");
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
+    assert_eq!(image.format, super::PixelFormat::Rgba16Pq2020);
+    assert_eq!((image.width, image.height, image.stride), (512, 64, 4096));
+    assert_eq!(image.byte_cost(), 262144);
+    let output = image.byte_cost();
+    let peak = pool.usage().peak;
+    assert_eq!(pool.usage().total, output);
+    let code = |x: usize, y: usize| {
+        let at: usize = y * 4096 + x * 8;
+        u16::from_le_bytes(image.pixels[at..at + 2].try_into().unwrap())
+    };
+    let highlights = [code(511, 8), code(448, 48)];
+    let nits = highlights.map(pq16_to_reference_nits);
+    println!("PQ12 HEIC: PQ={highlights:?} nits={nits:?} pool_peak={peak}");
+    if peak > output {
+        assert_eq!(highlights, [49099, 57613]);
+    } else {
+        assert!(highlights[0].abs_diff(49099) <= 256);
+        assert!(highlights[1].abs_diff(57613) <= 256);
+    }
+    assert!(nits[0] > 930. && nits[1] > 3100.);
+    let sdr = image.sdr_row(8);
+    let red = [0, 256, 511].map(|x| sdr[x * 4 + 2]);
+    println!("PQ12 HEIC: SDR 红分量 {red:?}");
+    assert!(red[0] < red[1] && red[1] < red[2] && red[2] > 239);
+    assert!(sdr.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 255));
+    drop(image);
+    assert_eq!(pool.usage().total, 0);
+
+    if peak > output {
+        for cap in [peak - 1, peak] {
+            let pool = super::memory::CpuMemory::new(cap);
+            let result = super::decode_wic_reserved(
+                path,
+                &identity,
+                super::ImageBudget::default(),
+                |_, _| {},
+                || true,
+                &mut |len| super::memory::allocate(len, pool.reserve(len as u64, false)?),
+            );
+            if cap == peak {
+                assert_eq!(result?.byte_cost(), output);
+                assert_eq!(pool.usage().peak, peak);
+            } else {
+                let error = result.unwrap_err();
+                println!("PQ12 HEIC: 池上限 {cap}，{error:#}");
+                assert!(error.to_string().contains("CPU 像素额度不足"));
+            }
+            assert_eq!(pool.usage().total, 0);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn heic_pq12_does_not_publish_cancelled_or_changed_source() -> Result<()> {
+    use std::{cell::Cell, os::windows::fs::OpenOptionsExt};
+
+    let _com = ComMta::initialize()?;
+    let path = Path::new(PQ12_HEIC);
+    let identity = super::SourceIdentity::read(path)?;
+    let pool = super::memory::CpuMemory::new(8 * 1024 * 1024);
+    let allocations = Cell::new(0);
+    let result = super::decode_wic_reserved(
+        path,
+        &identity,
+        super::ImageBudget::default(),
+        |_, _| {},
+        || allocations.get() < 2,
+        &mut |len| {
+            allocations.set(allocations.get() + 1);
+            super::memory::allocate(len, pool.reserve(len as u64, false)?)
+        },
+    );
+    let uses_software = match result {
+        Err(error) if unavailable_codec(&error) => return Ok(()),
+        Err(error) => {
+            assert!(error.is::<super::DecodeCancelled>(), "{error:#}");
+            assert_eq!(allocations.get(), 2);
+            true
+        }
+        Ok(image) => {
+            assert_eq!(image.format, super::PixelFormat::Rgba16Pq2020);
+            assert_eq!(allocations.get(), 1);
+            false
+        }
+    };
+    assert_eq!(pool.usage().total, 0);
+
+    let scratch = Scratch::new("heic-source-revision")?;
+    let copy = scratch.path("pq12.heic");
+    fs::copy(path, &copy)?;
+    let identity = super::SourceIdentity::read(&copy)?;
+    // 解码所用的像素内容不变，时间戳变化代表文件修订已过期。
+    let then = fs::metadata(&copy)?.modified()? + std::time::Duration::from_secs(10);
+    let changed = Cell::new(false);
+    let update = fs::OpenOptions::new()
+        .access_mode(windows::Win32::Storage::FileSystem::FILE_WRITE_ATTRIBUTES.0)
+        .open(&copy)?;
+    let error = super::decode_wic_reserved(
+        &copy,
+        &identity,
+        super::ImageBudget::default(),
+        |metric, _| {
+            if matches!(metric, crate::diagnostics::Metric::WicCopyPixels) {
+                update.set_modified(then).expect("修改合成测试文件的修订");
+                changed.set(true);
+            }
+        },
+        || true,
+        &mut |len| super::memory::allocate(len, pool.reserve(len as u64, false)?),
+    )
+    .unwrap_err();
+    assert!(changed.get());
+    assert_ne!(identity, super::SourceIdentity::read(&copy)?);
+    assert!(
+        error.to_string().contains("图片在解码期间发生变化"),
+        "{error:#}"
+    );
+    assert_eq!(pool.usage().total, 0);
+    println!("PQ12 HEIC: 软件取消={uses_software}，过期文件像素未发布");
+    Ok(())
+}
+
+#[test]
+fn heic_pq12_refuses_missing_payload() -> Result<()> {
+    let _com = ComMta::initialize()?;
+    let dir = Scratch::new("heic-pq12-broken")?;
+    let path = dir.path("missing-payload.heic");
+    let data = fs::read(PQ12_HEIC)?;
+    let marker = data
+        .windows(4)
+        .position(|w| w == b"mdat")
+        .expect("夹具应有 mdat");
+    fs::write(&path, &data[..marker + 4])?;
+    let pool = super::memory::CpuMemory::new(8 * 1024 * 1024);
+    let allocations = std::cell::Cell::new(0);
+    let error = super::decode_wic_reserved(
+        &path,
+        &super::SourceIdentity::read(&path)?,
+        super::ImageBudget::default(),
+        |_, _| {},
+        || true,
+        &mut |len| {
+            allocations.set(allocations.get() + 1);
+            super::memory::allocate(len, pool.reserve(len as u64, false)?)
+        },
+    )
+    .unwrap_err();
+    println!("PQ12 HEIC 缺失 mdat 负载：{error:#}");
+    assert_eq!(pool.usage().total, 0);
+    if error
+        .downcast_ref::<windows::core::Error>()
+        .is_some_and(|e| e.code().0 as u32 == 0xC00D_36BE)
+    {
+        assert!(error.to_string().contains("图像数据损坏"));
+        assert!(allocations.get() <= 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn heic_pq12_keeps_wic_hresult_when_software_declines() -> Result<()> {
+    let _com = ComMta::initialize()?;
+    let dir = Scratch::new("heic-pq12-declined")?;
+    let path = dir.path("different-matrix.heic");
+    let mut data = fs::read(PQ12_HEIC)?;
+    let nclx = data
+        .windows(4)
+        .position(|w| w == b"nclx")
+        .expect("夹具应有 nclx");
+    // 将矩阵改为 BT.709，软件解码只接受 BT.2020 非恒定亮度矩阵。
+    data[nclx + 9] = 1;
+    fs::write(&path, data)?;
+    let pool = super::memory::CpuMemory::new(8 * 1024 * 1024);
+    let allocations = std::cell::Cell::new(0);
+    let result = super::decode_wic_reserved(
+        &path,
+        &super::SourceIdentity::read(&path)?,
+        super::ImageBudget::default(),
+        |_, _| {},
+        || true,
+        &mut |len| {
+            allocations.set(allocations.get() + 1);
+            super::memory::allocate(len, pool.reserve(len as u64, false)?)
+        },
+    );
+    match result {
+        Ok(image) => {
+            // 若这台机器的 WIC 能解码，软件路径依然不会接手。
+            assert_eq!(allocations.get(), 1);
+            drop(image);
+        }
+        Err(error) if allocations.get() > 1 => {
+            let wic = error
+                .downcast_ref::<windows::core::Error>()
+                .expect("应保留原 WIC 错误");
+            assert_eq!(wic.code().0 as u32, 0xC00D_3E8C);
+            assert!(error.to_string().contains("12 位 HEIC"));
+            println!("后备拒绝非 BT.2020 矩阵，保留 {error:#}");
+        }
+        Err(error) => {
+            assert!(error.is::<windows::core::Error>(), "{error:#}");
+        }
+    }
+    assert_eq!(pool.usage().total, 0);
+    Ok(())
+}
+
+fn check_pq12_ctb_coverage(path: &str, complete: bool) -> Result<()> {
+    const SIDE: u32 = 512;
+    const OUTPUT_BYTES: usize = SIDE as usize * SIDE as usize * 8;
+    let pool = super::memory::CpuMemory::new(32 * 1024 * 1024);
+    let mut allocate = |len| super::memory::allocate(len, pool.reserve(len as u64, false)?);
+    let (mut pixels, charge) = allocate(OUTPUT_BYTES)?;
+    pixels.fill(0xa5);
+
+    // 直接调用实际后备入口，确保安装不同版本的 WIC 时也能测到覆盖检查。
+    let decoded = super::heif::software::copy_pq12(
+        Path::new(path),
+        SIDE,
+        SIDE,
+        &mut pixels,
+        &mut allocate,
+        &|| true,
+    )?;
+    assert_eq!(decoded, complete, "{path}");
+    assert_eq!(pool.usage().total, OUTPUT_BYTES as u64);
+    if complete {
+        // 全范围 12 位输入 2048，映射为 PQ16 32776，Alpha 为 65535。
+        let gray = [8, 128, 8, 128, 8, 128, 255, 255];
+        assert!(
+            pixels.as_chunks::<8>().0.iter().all(|pixel| *pixel == gray),
+            "{path}"
+        );
+    } else {
+        assert!(pixels.iter().all(|&byte| byte == 0xa5), "{path}");
+    }
+    drop(pixels);
+    drop(charge);
+    assert_eq!(pool.usage().total, 0);
+    Ok(())
+}
+
+#[test]
+fn heic_pq12_ctb_rejects_missing_nonwpp_slice() -> Result<()> {
+    check_pq12_ctb_coverage("tests/fixtures/pq12-ctb-nonwpp-missing.heic", false)
+}
+
+#[test]
+fn heic_pq12_ctb_rejects_missing_wpp_slice() -> Result<()> {
+    check_pq12_ctb_coverage("tests/fixtures/pq12-ctb-wpp-missing.heic", false)
+}
+
+#[test]
+fn heic_pq12_ctb_decodes_complete_nonwpp_gray() -> Result<()> {
+    check_pq12_ctb_coverage("tests/fixtures/pq12-ctb-nonwpp-gray.heic", true)
+}
+
+#[test]
+fn heic_pq12_ctb_decodes_complete_wpp_gray() -> Result<()> {
+    check_pq12_ctb_coverage("tests/fixtures/pq12-ctb-wpp-gray.heic", true)
 }

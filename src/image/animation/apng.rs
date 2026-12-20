@@ -1,12 +1,7 @@
 //! APNG 动画容器：第三种合成器。结构预检由本模块自己扫块，位流解码交给仓库里已有的 `png` crate。
 //!
-//! ## 入口边界（本轮范围）
-//!
-//! 只有 **`.apng` 扩展名**进这条流水线，与 GIF/WebP 一样"扩展名选实现 + 内容标签复核"。
-//! 带 `acTL` 的 `.png` 文件**不嗅探**：按 PNG 规范自己的后向兼容定义，不认识动画块的解码器忽略
-//! 它们、显示静态默认图（<https://www.w3.org/TR/png-3/#apng-frame-based-animation>），
-//! 所以它走普通 PNG 静态路径、内容标签是 `Static`、不进动画 Session。这条边界是刻意定的，
-//! 不是"将来再说"：要跨出这一步得先改这里的判据。
+//! `.png` 与 `.apng` 共用结构检查和动画解码。WIC 先显示 IDAT 默认图，acTL 与 fcTL
+//! 合法的多帧文件再由动画 Session 接管。
 //!
 //! ## 为什么用 `png` crate 而不是 WIC
 //!
@@ -271,8 +266,7 @@ fn inspect<R: Read + Seek>(mut scan: Scan<R>, full_table: bool) -> Result<Info> 
         compression == 0 && filter == 0,
         "APNG 压缩/滤波方式非法（compression {compression}、filter {filter}）"
     );
-    // 规范允许隔行动画，但本仓库的大图 PNG 路径同样拒绝 Adam7（`large::stream`），动画路径不
-    // 例外：逐子帧的 pass 交织会把合成器变成第二套解交织实现。
+    // 动画解码按子帧行读取，目前只接受非隔行 APNG。
     ensure!(
         interlace == 0,
         "APNG 动画路径不支持隔行（Adam7）PNG，请另存为非隔行 APNG"
@@ -407,6 +401,8 @@ fn inspect<R: Read + Seek>(mut scan: Scan<R>, full_table: bool) -> Result<Info> 
                 }
             }
             b"IDAT" => {
+                // 探测普通静态 PNG 只读到第一个 IDAT，acTL 必须在它之前。
+                ensure!(full_table || actl.is_some(), "PNG 不含 IDAT 之前的 acTL");
                 ensure!(
                     !saw_fdat,
                     "IDAT 出现在 fdAT 之后：PNG 要求默认图的图像数据先于帧数据"
@@ -558,7 +554,6 @@ fn check_animation_file(path: &Path, current: &impl Fn() -> bool) -> Result<Chec
 
 /// 静态解码路径用的轻量判定：是不是动画、多少帧、首帧多久。结构读不通返回 None——
 /// 静态 PNG 的既有显示行为不因动画探测而变红，真正的坏文件仍会在解码时给出自己的错误。
-/// 调用方只在扩展名是 `.apng` 时才用它（`image::decode_wic_reserved`）。
 pub(super) fn poster_info(path: &Path) -> Option<Info> {
     let file = File::open(path).ok()?;
     let length = file.metadata().ok()?.len();
@@ -580,12 +575,8 @@ pub(super) fn poster_info(path: &Path) -> Option<Info> {
 fn identity(path: &Path) -> Result<SourceIdentity> {
     let mut source = SourceIdentity::read(path)?;
     ensure!(
-        source.content == ImageContent::Static
-            && source
-                .path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("apng")),
-        "APNG 动画 Session 只接受 .apng 入口"
+        source.content == ImageContent::Static && super::is_png_entry(&source.path),
+        "APNG 动画 Session 只接受 .png 或 .apng 入口"
     );
     source.content = ImageContent::ApngAnimationV1;
     Ok(source)
@@ -760,20 +751,20 @@ impl Decoder {
             u64::try_from(length)? <= MAX_FRAME_BYTES,
             "APNG 单帧解码后 {length} 字节，超过单帧上限 {MAX_FRAME_BYTES} 字节"
         );
-        if descriptor.controlled {
-            if let Some(control) = self.reader.info().frame_control {
-                let declared = [
-                    control.x_offset,
-                    control.y_offset,
-                    control.width,
-                    control.height,
-                ];
-                let expected = [x, y, w, h];
-                ensure!(
-                    declared == expected,
-                    "fcTL 声明的矩形 {declared:?} 与预检的帧表 {expected:?} 不符"
-                );
-            }
+        if descriptor.controlled
+            && let Some(control) = self.reader.info().frame_control
+        {
+            let declared = [
+                control.x_offset,
+                control.y_offset,
+                control.width,
+                control.height,
+            ];
+            let expected = [x, y, w, h];
+            ensure!(
+                declared == expected,
+                "fcTL 声明的矩形 {declared:?} 与预检的帧表 {expected:?} 不符"
+            );
         }
         let mut pixels = Pixels::new(pool, length)?;
         let line = w as usize * self.samples;
@@ -847,7 +838,10 @@ impl Decoder {
 fn convert_into(source: &[u8], target: &mut [u8], samples: usize) {
     debug_assert_eq!(target.len() / 4 * 4, target.len());
     debug_assert_eq!(source.len() / samples * samples, source.len());
-    for (from, to) in source.chunks_exact(samples).zip(target.chunks_exact_mut(4)) {
+    for (from, to) in source
+        .chunks_exact(samples)
+        .zip(target.as_chunks_mut::<4>().0)
+    {
         let (red, green, blue, alpha) = match samples {
             4 => (from[0], from[1], from[2], from[3]),
             3 => (from[0], from[1], from[2], 255),
@@ -954,7 +948,12 @@ impl Composer {
                 saved.data[src..src + row_bytes].copy_from_slice(target);
             }
             let source = &layer.pixels.data[src..src + row_bytes];
-            for (from, to) in source.chunks_exact(4).zip(target.chunks_exact_mut(4)) {
+            for (from, to) in source
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(target.as_chunks_mut::<4>().0)
+            {
                 if layer.over {
                     // blend_op=OVER：预乘 source-over，out = src + dst × (255 - src.a) / 255。
                     // 两端都是预乘值，不需要再除回 alpha；`premultiply_channel` 就是那一次乘法。
@@ -977,7 +976,10 @@ impl Composer {
         for row in 0..rect[3] {
             check_decode_current(current)?;
             let at = (((rect[1] + row) * self.width + rect[0]) * 4) as usize;
-            for pixel in self.canvas.data[at..at + (rect[2] * 4) as usize].chunks_exact_mut(4) {
+            for pixel in self.canvas.data[at..at + (rect[2] * 4) as usize]
+                .as_chunks_mut::<4>()
+                .0
+            {
                 pixel.copy_from_slice(&value);
             }
         }

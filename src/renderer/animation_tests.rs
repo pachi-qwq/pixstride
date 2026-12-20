@@ -400,8 +400,8 @@ fn release_animation_gpu_frames() -> Result<()> {
     for ordinal in 0..10 {
         let frame = next(&worker, key)?;
         let mut expected = oracle[ordinal % 5].clone();
-        for pixel in expected.chunks_exact_mut(4) {
-            if pixel == [0, 0, 0, 255] {
+        for pixel in expected.as_chunks_mut::<4>().0 {
+            if *pixel == [0, 0, 0, 255] {
                 pixel.fill(0);
             }
         }
@@ -441,7 +441,7 @@ fn release_animation_gpu_frames() -> Result<()> {
         assert_eq!(actual, expected, "ordinal={ordinal}");
         // CPU 合成不把任何观看器底色压进画布：恢复区保持 alpha 0（预乘即三通道同零），
         // 可见背景唯一地由 GPU 那张屏幕空间棋盘给出，逐位一致性见 view_tests 的同名回读。
-        for (index, pixel) in actual.chunks_exact(4).enumerate() {
+        for (index, pixel) in actual.as_chunks::<4>().0.iter().enumerate() {
             if pixel[3] == 0 {
                 assert_eq!(
                     pixel,
@@ -692,7 +692,7 @@ fn release_webp_gpu_frames() -> Result<()> {
             );
             uploads += 1;
             exact_pixels += actual.len() / 4;
-            for pixel in actual.chunks_exact(4) {
+            for pixel in actual.as_chunks::<4>().0 {
                 if pixel[3] == 0 {
                     assert_eq!(
                         pixel,
@@ -825,7 +825,7 @@ fn release_apng_gpu_frames() -> Result<()> {
             );
             uploads += 1;
             exact_pixels += actual.len() / 4;
-            for pixel in actual.chunks_exact(4) {
+            for pixel in actual.as_chunks::<4>().0 {
                 if pixel[3] == 0 {
                     assert_eq!(
                         pixel,

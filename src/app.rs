@@ -24,6 +24,8 @@ mod interaction_tests;
 #[path = "app/playback_tests.rs"]
 mod playback_tests;
 #[cfg(test)]
+pub(crate) mod raw_tests;
+#[cfg(test)]
 #[path = "app/view_tests.rs"]
 mod view_tests;
 #[cfg(test)]
@@ -231,11 +233,16 @@ pub(crate) struct Shared {
     // 代际不匹配时读写两侧都视为空。
     overview: Mutex<Option<(u64, Arc<crate::large::overview::OverviewFrame>)>>,
     ui_ready_event: Mutex<isize>,
+    #[cfg(test)]
+    pub(crate) raw_frames: Mutex<Option<std::sync::mpsc::Sender<raw_tests::Frame>>>,
     animation_completion: Mutex<Option<crate::image::animation::Completion>>,
     retired_animation_worker: Mutex<Option<crate::image::animation::AnimationWorker>>,
     /// GPU 纹理缓存是否至少装过一张图片。只由 Render Thread 在写入 `image_cache` 后置真，
     /// UI 只读：冷启动首图据此跳过必然未命中的 GPU 探测往返。
     gpu_cache_ever_warm: AtomicBool,
+    // UI 只比较 HMONITOR 的数值。渲染线程收到变更通知后自行查询显示器，不持有旧句柄。
+    output_monitor: std::sync::atomic::AtomicIsize,
+    output_changed: AtomicBool,
     /// 启动后要做的那一次过期缓存清理。UI 线程在启动时按当前偏好装填，
     /// 大图 I/O 线程在 `run()` 开头**取走一次**（`take`，不是 `clone`）后执行。
     ///
@@ -403,10 +410,10 @@ impl Shared {
             .retired_animation_worker
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(worker) = slot.as_mut() {
-            if !worker.join_completed()? {
-                return Ok(false);
-            }
+        if let Some(worker) = slot.as_mut()
+            && !worker.join_completed()?
+        {
+            return Ok(false);
         }
         slot.take();
         Ok(true)
@@ -679,16 +686,24 @@ impl Shared {
         Some(p.snapshot.clone())
     }
 
-    /// 记录成功返回的图片 Present 所对应的选择，不代表该帧已经显示。
+    #[cfg(test)]
     pub(crate) fn record_presented_generation(&self, generation: u64) {
+        self.record_image_present(generation, false);
+    }
+
+    /// 同一代际的显影帧也要唤醒 UI。选择次数和松键延迟只记首次成功的 Present。
+    pub(crate) fn record_image_present(&self, generation: u64, raw_preview: bool) {
         let progress = self.pending().image_generation != generation;
         let mut metrics = self
             .metrics
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        metrics.record_presented_generation(generation);
-        if progress {
-            metrics.increment(Counter::NavigationProgressPresented);
+        metrics.presented_raw_preview = raw_preview;
+        if metrics.presented_generation() != generation {
+            metrics.record_presented_generation(generation);
+            if progress {
+                metrics.increment(Counter::NavigationProgressPresented);
+            }
         }
         drop(metrics);
         if !progress {
@@ -1015,6 +1030,21 @@ impl Shared {
         self.wake_ui();
     }
 
+    /// 恢复可能持有旧图。检查代际与写入单槽在同一次持锁期间完成。
+    pub(crate) fn publish_recovery_miss(&self, selection: ResolvedSelection) {
+        let pending = self.pending();
+        if pending.shutdown || pending.image_generation != selection.generation {
+            return;
+        }
+        *self
+            .gpu_probe_reply
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(GpuProbeReply::Miss(selection));
+        drop(pending);
+        self.wake_ui();
+    }
+
     fn wake_ui(&self) {
         let event = *self
             .ui_ready_event
@@ -1085,8 +1115,8 @@ impl Shared {
         };
         self.publish(origin, |pending| {
             if width > 0 && height > 0 {
-                if let Some(viewed) = pending.view_image {
-                    if let Some(pan) = crate::view_transform::resized_pan_oriented(
+                if let Some(viewed) = pending.view_image
+                    && let Some(pan) = crate::view_transform::resized_pan_oriented(
                         pending.spread_size.unwrap_or(viewed.source),
                         pending.last_viewport,
                         (width, height),
@@ -1094,15 +1124,32 @@ impl Shared {
                         pending.snapshot.zoom,
                         pending.snapshot.pan,
                         pending.snapshot.orientation,
-                    ) {
-                        pending.snapshot.pan = pan;
-                    }
+                    )
+                {
+                    pending.snapshot.pan = pan;
                 }
                 pending.last_viewport = (width, height);
             }
             pending.snapshot.width = width;
             pending.snapshot.height = height;
         });
+    }
+
+    pub(crate) fn update_monitor(&self, monitor: isize) {
+        if self.output_monitor.swap(monitor, Ordering::Relaxed) != monitor {
+            self.invalidate_output();
+        }
+    }
+
+    pub(crate) fn invalidate_output(&self) {
+        // 高精度图片绘制前才会读取标志。刷新请求仍在等待处理时，后续通知无需再发布一帧。
+        if !self.output_changed.swap(true, Ordering::AcqRel) {
+            self.redraw();
+        }
+    }
+
+    pub(crate) fn take_output_change(&self) -> bool {
+        self.output_changed.swap(false, Ordering::Acquire)
     }
 
     pub(crate) fn redraw(&self) {
@@ -1238,6 +1285,11 @@ impl Shared {
             pending.snapshot.zoom = 1.0;
             pending.snapshot.pan = (0.0, 0.0);
         });
+    }
+
+    /// 设备移除和关闭同时唤醒时，渲染线程先检查关闭，不取走其他待处理工作。
+    pub(crate) fn shutdown_requested(&self) -> bool {
+        self.pending().shutdown
     }
 
     pub(crate) fn request_shutdown(&self) {
@@ -1537,8 +1589,11 @@ struct UiNavigation {
     pending_steps: i32,
     requested_at: Option<Instant>,
     fallback: Option<PreviousSelection>,
+    raw_preview_generation: Option<u64>,
     archive: Option<ArchiveSelection>,
     archive_target: Option<usize>,
+    tiff: Option<crate::image::tiff::Page>,
+    tiff_target: Option<crate::image::tiff::Turn>,
     directory_order: Option<SortOrder>,
     titled_generation: u64,
     /// 最近一次写入「正在加载」标题栏对应的代际；已展示加载条期间再次切图靠它触发标题刷新。
@@ -1608,6 +1663,7 @@ fn loading_subject(navigation: &UiNavigation) -> String {
 }
 
 struct PreviousSelection {
+    tiff: Option<crate::image::tiff::Page>,
     path: Option<PathBuf>,
     directory: Option<ImageDirectory>,
     archive: Option<ArchiveSelection>,
@@ -1624,11 +1680,14 @@ impl UiNavigation {
     fn preserve_selection(&mut self) {
         if self.fallback.is_none() {
             self.fallback = Some(PreviousSelection {
+                tiff: self.tiff_target.map(|t| t.previous).or(self.tiff),
                 path: self.current_path.take(),
                 directory: self.directory.take(),
                 archive: self.archive.take(),
             });
         }
+        self.tiff = None;
+        self.tiff_target = None;
         self.archive_target = None;
     }
 }
@@ -1951,9 +2010,13 @@ pub(crate) fn run() -> Result<()> {
         large_progress: Mutex::new(None),
         overview: Mutex::new(None),
         ui_ready_event: Mutex::new(0),
+        #[cfg(test)]
+        raw_frames: Mutex::new(None),
         animation_completion: Mutex::new(None),
         retired_animation_worker: Mutex::new(None),
         gpu_cache_ever_warm: AtomicBool::new(false),
+        output_monitor: Default::default(),
+        output_changed: AtomicBool::new(true),
         startup_cache_purge: Mutex::new(None),
     });
 
@@ -2097,11 +2160,9 @@ pub(crate) fn run() -> Result<()> {
             handles.push(loader.identity_completed_handle());
             targets.push(WaitTarget::IdentityDone);
         }
-        if !animation_done {
-            if let Some(handle) = shared.animation_done_handle() {
-                handles.push(handle);
-                targets.push(WaitTarget::AnimationDone);
-            }
+        if !animation_done && let Some(handle) = shared.animation_done_handle() {
+            handles.push(handle);
+            targets.push(WaitTarget::AnimationDone);
         }
         let timeout = loader_shutdown_started
             .map(remaining_worker_shutdown_ms)
@@ -2136,12 +2197,7 @@ pub(crate) fn run() -> Result<()> {
                 context.close_started = true;
             }
             Some(WaitTarget::LoaderReady) => {
-                process_loader_messages(&mut context, &loader, hwnd);
-                process_gpu_probe_reply(&mut context, &loader, hwnd);
-                spreads::sync(&mut context, &loader, hwnd);
-                refresh_presented_title(&mut context, hwnd);
-                // 读取结果落地之后统一刷一次画布反馈（进度卡该出现还是该消失）。
-                sync_feedback(&mut context, hwnd);
+                process_loader_ready(&mut context, &loader, hwnd);
             }
             Some(WaitTarget::LoaderDone) => {
                 loader_done = true;
@@ -2754,14 +2810,13 @@ fn rescan_if_order_changed(context: &WindowContext, loader: &ImageLoader) {
     if context.navigation.archive.is_none()
         && context.navigation.archive_target.is_none()
         && context.navigation.directory_order != Some(context.preferences.sort)
+        && let Some(path) = context.navigation.current_path.as_ref()
     {
-        if let Some(path) = context.navigation.current_path.as_ref() {
-            loader.rescan(
-                context.navigation.generation,
-                path.clone(),
-                context.preferences.sort,
-            );
-        }
+        loader.rescan(
+            context.navigation.generation,
+            path.clone(),
+            context.preferences.sort,
+        );
     }
 }
 
@@ -2835,36 +2890,35 @@ fn choose_recent_folder(
         }),
         count_template: crate::page_text::PageKey::RecentTotal,
     };
-    if let Some(index) = choose_list(context, hwnd, &request) {
-        if let Err(error) = request_open_target(context, loader, hwnd, paths[index].clone()) {
-            show_error(
-                hwnd,
-                &crate::page_text::formatted(
-                    crate::page_text::PageKey::ErrorFolderOpen,
-                    &[&format!("{error:#}")],
-                ),
-            );
-        }
+    if let Some(index) = choose_list(context, hwnd, &request)
+        && let Err(error) = request_open_target(context, loader, hwnd, paths[index].clone())
+    {
+        show_error(
+            hwnd,
+            &crate::page_text::formatted(
+                crate::page_text::PageKey::ErrorFolderOpen,
+                &[&format!("{error:#}")],
+            ),
+        );
     }
 }
 
 /// 推算双模式跳转「按路径打开」的默认起始目录：
 /// 优先当前打开的目录或压缩包所在目录，其次最近浏览目录，最后回退到 `%USERPROFILE%\Pictures`。
 fn jump_initial_dir(context: &WindowContext) -> Option<PathBuf> {
-    if let Some(directory) = &context.navigation.directory {
-        if let Some(parent) = directory
+    if let Some(directory) = &context.navigation.directory
+        && let Some(parent) = directory
             .files
             .get(directory.selected)
             .or_else(|| directory.files.first())
             .and_then(|path| path.parent())
-        {
-            return Some(parent.to_path_buf());
-        }
+    {
+        return Some(parent.to_path_buf());
     }
-    if let Some(archive) = &context.navigation.archive {
-        if let Some(parent) = archive.reader.source().parent() {
-            return Some(parent.to_path_buf());
-        }
+    if let Some(archive) = &context.navigation.archive
+        && let Some(parent) = archive.reader.source().parent()
+    {
+        return Some(parent.to_path_buf());
     }
     if let Some(parent) = context
         .navigation
@@ -2893,8 +2947,14 @@ fn choose_browse_target(
     loader: &ImageLoader,
     hwnd: windows::Win32::Foundation::HWND,
 ) {
-    let (labels, initial): (Vec<String>, usize) = if let Some(archive) = &context.navigation.archive
-    {
+    let (labels, initial): (Vec<String>, usize) = if let Some(page) = context.navigation.tiff {
+        (
+            (1..=page.total)
+                .map(|i| format!("TIFF  {i} / {}", page.total))
+                .collect(),
+            page.index as usize,
+        )
+    } else if let Some(archive) = &context.navigation.archive {
         (
             archive
                 .reader
@@ -3033,6 +3093,16 @@ fn choose_list(
 
 /// 跳到目录内的绝对位置（Home / End）。越界由 `jump_to` 钳制；位置没变就不重复调度。
 fn navigate_to(context: &mut WindowContext, loader: &ImageLoader, index: usize) {
+    if let Some(page) = context.navigation.tiff {
+        if let Some(turn) = page.target(context.navigation.tiff_target, index)
+            && let Some(path) = context.navigation.current_path.clone()
+        {
+            stop_navigation(context, loader);
+            context.navigation.tiff_target = Some(turn);
+            schedule_selection_with_kind(context, loader, path, LoadingKind::Image, None);
+        }
+        return;
+    }
     if context.navigation.archive.is_some() {
         select_archive_page(context, loader, index);
         return;
@@ -3086,6 +3156,9 @@ fn window_title(
 ///
 /// 只读现有状态，不新增计时或通知；构建完成（Ready）后不再占用标题。
 fn title_state(context: &WindowContext) -> Option<String> {
+    if context.navigation.raw_preview_generation == Some(context.navigation.generation) {
+        return Some(crate::image::raw::preview_label().into());
+    }
     let transient = context
         .navigation
         .large_stage
@@ -3113,24 +3186,39 @@ fn title_state(context: &WindowContext) -> Option<String> {
     }
 }
 
-fn refresh_presented_title(context: &mut WindowContext, hwnd: windows::Win32::Foundation::HWND) {
+/// 同尺寸预览与显影帧只能通过成功呈现的内容区分。解码已返回时，GPU 仍可能在画预览。
+fn presented_title_due(context: &mut WindowContext) -> bool {
     let generation = context.navigation.generation;
-    let presented = context
+    let metrics = context
         .shared
         .metrics
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .presented_generation();
-    if generation == 0
-        || generation != presented
-        || generation == context.navigation.titled_generation
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if generation == 0 || generation != metrics.presented_generation() {
+        return false;
+    }
+    if context.navigation.raw_preview_generation == Some(generation)
+        && !metrics.presented_raw_preview
     {
+        context.navigation.raw_preview_generation = None;
+        return true;
+    }
+    context.navigation.titled_generation != generation
+}
+
+fn refresh_presented_title(context: &mut WindowContext, hwnd: windows::Win32::Foundation::HWND) {
+    if !presented_title_due(context) {
         return;
     }
+    let generation = context.navigation.generation;
     if let Some(path) = context.navigation.current_path.clone() {
-        context.alert = None;
+        // 显影可能先于预览的 Present 失败，保留失败提示直到下一次选择。
+        if context.navigation.raw_preview_generation != Some(generation) {
+            context.alert = None;
+        }
         clear_loading_wait(&mut context.navigation);
         refresh_image_title(context, hwnd, &path);
+        context.navigation.tiff_target = None;
         context.navigation.titled_generation = generation;
     }
 }
@@ -3245,9 +3333,15 @@ fn image_title_location(
     } else {
         let position = context
             .navigation
-            .directory
-            .as_ref()
-            .and_then(ImageDirectory::position);
+            .tiff
+            .map(|page| page.position())
+            .or_else(|| {
+                context
+                    .navigation
+                    .directory
+                    .as_ref()
+                    .and_then(ImageDirectory::position)
+            });
         let name = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -3493,6 +3587,16 @@ fn delete_current_image_with(
 }
 
 fn navigate(context: &mut WindowContext, loader: &ImageLoader, delta: isize) {
+    let delta = if let Some(page) = context.navigation.tiff {
+        if let Some(index) = page.step(context.navigation.tiff_target, delta) {
+            navigate_to(context, loader, index);
+            return;
+        }
+        // 翻页键在目录中默认跳十张，从 TIFF 首尾离开时只进相邻文件。
+        delta.signum()
+    } else {
+        delta
+    };
     if let Some(index) = spreads::target(context, delta) {
         navigate_to(context, loader, index);
         return;
@@ -3538,6 +3642,10 @@ fn navigate_manually(
     once: bool,
 ) {
     if delta == 0 {
+        return;
+    }
+    if context.navigation.tiff.is_some() {
+        navigate_once(context, loader, delta);
         return;
     }
     let forward = delta > 0;
@@ -3605,6 +3713,8 @@ fn stop_navigation(context: &mut WindowContext, loader: &ImageLoader) {
 }
 
 fn schedule_selection(context: &mut WindowContext, loader: &ImageLoader, path: PathBuf) {
+    context.navigation.tiff = None;
+    context.navigation.tiff_target = None;
     schedule_selection_with_kind(context, loader, path, LoadingKind::Image, None);
 }
 
@@ -3644,15 +3754,16 @@ fn schedule_selection_with_kind(
         .navigation
         .directory
         .as_ref()
-        .filter(|_| !spreads::enabled(context))
+        .filter(|_| context.navigation.tiff.is_none() && !spreads::enabled(context))
         .map(ImageDirectory::neighbors)
         .unwrap_or_default();
-    loader.request_identity(
+    loader.request_page_identity(
         context.navigation.generation,
         path,
         requested_at,
         preloads,
         context.navigation.progress_floor,
+        context.navigation.tiff_target.map_or(0, |turn| turn.index),
     );
     spreads::request(context, loader);
     if context.navigation.directory.is_some() {
@@ -3667,39 +3778,40 @@ fn process_large_progress(context: &mut WindowContext, hwnd: windows::Win32::Fou
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take();
-    if let Some((generation, stage, elapsed)) = progress {
-        if !context.close_started && context.shared.is_image_generation_current(generation) {
-            if stage == crate::large::progress::Stage::Ready {
-                context.navigation.large_stage = None;
-                if let Some(path) = context.navigation.current_path.as_ref() {
-                    refresh_image_title(context, hwnd, path.as_ref());
-                }
-            } else {
-                // 把最新阶段留在 UI 线程状态中，保证紧随其后的 `sync_feedback` 能读到真实计数。
-                context.navigation.large_stage = Some((generation, stage));
-                if elapsed >= LOADING_NOTICE_DELAY {
-                    let now = Instant::now();
-                    let wait = context.navigation.loading.get_or_insert(LoadingWait {
-                        since: now.checked_sub(elapsed).unwrap_or(now),
-                        revealed: true,
-                    });
-                    wait.revealed = true;
-                }
-                if context.navigation.loading.is_some_and(|wait| wait.revealed) {
-                    if let Some(path) = context.navigation.current_path.as_ref() {
-                        set_window_title(
-                            hwnd,
-                            &crate::page_text::formatted(
-                                crate::page_text::PageKey::TitleLargeProgress,
-                                &[
-                                    &path.file_name().unwrap_or_default().to_string_lossy(),
-                                    &stage.description(),
-                                    &format!("{:.1}", elapsed.as_secs_f64()),
-                                ],
-                            ),
-                        );
-                    }
-                }
+    if let Some((generation, stage, elapsed)) = progress
+        && !context.close_started
+        && context.shared.is_image_generation_current(generation)
+    {
+        if stage == crate::large::progress::Stage::Ready {
+            context.navigation.large_stage = None;
+            if let Some(path) = context.navigation.current_path.as_ref() {
+                refresh_image_title(context, hwnd, path.as_ref());
+            }
+        } else {
+            // 把最新阶段留在 UI 线程状态中，保证紧随其后的 `sync_feedback` 能读到真实计数。
+            context.navigation.large_stage = Some((generation, stage));
+            if elapsed >= LOADING_NOTICE_DELAY {
+                let now = Instant::now();
+                let wait = context.navigation.loading.get_or_insert(LoadingWait {
+                    since: now.checked_sub(elapsed).unwrap_or(now),
+                    revealed: true,
+                });
+                wait.revealed = true;
+            }
+            if context.navigation.loading.is_some_and(|wait| wait.revealed)
+                && let Some(path) = context.navigation.current_path.as_ref()
+            {
+                set_window_title(
+                    hwnd,
+                    &crate::page_text::formatted(
+                        crate::page_text::PageKey::TitleLargeProgress,
+                        &[
+                            &path.file_name().unwrap_or_default().to_string_lossy(),
+                            &stage.description(),
+                            &format!("{:.1}", elapsed.as_secs_f64()),
+                        ],
+                    ),
+                );
             }
         }
     }
@@ -3751,7 +3863,7 @@ fn process_gpu_probe_reply(
                         .navigation
                         .directory
                         .as_ref()
-                        .filter(|_| !spreads::enabled(context))
+                        .filter(|_| context.navigation.tiff.is_none() && !spreads::enabled(context))
                         .map(ImageDirectory::neighbors)
                         .unwrap_or_default(),
                 );
@@ -3867,6 +3979,7 @@ fn ask_about_over_budget(
         let started = std::time::Instant::now();
         begin_loading_wait(&mut context.navigation, started);
         context.shared.request_large(crate::large::worker::Request {
+            page: context.navigation.tiff,
             generation,
             path,
             started,
@@ -3901,6 +4014,7 @@ fn ask_about_over_budget(
             let started = std::time::Instant::now();
             begin_loading_wait(&mut context.navigation, started);
             context.shared.request_large(crate::large::worker::Request {
+                page: context.navigation.tiff,
                 generation,
                 path,
                 started,
@@ -3924,12 +4038,34 @@ fn ask_about_over_budget(
     }
 }
 
+fn process_loader_ready(context: &mut WindowContext, loader: &ImageLoader, hwnd: HWND) {
+    process_loader_messages(context, loader, hwnd);
+    process_gpu_probe_reply(context, loader, hwnd);
+    spreads::sync(context, loader, hwnd);
+    refresh_presented_title(context, hwnd);
+    sync_feedback(context, hwnd);
+}
+
 fn process_loader_messages(
     context: &mut WindowContext,
     loader: &ImageLoader,
     hwnd: windows::Win32::Foundation::HWND,
 ) {
-    while let Some(message) = loader.try_receive() {
+    process_loader_batch(
+        context,
+        loader,
+        hwnd,
+        std::iter::from_fn(|| loader.try_receive()),
+    );
+}
+
+fn process_loader_batch(
+    context: &mut WindowContext,
+    loader: &ImageLoader,
+    hwnd: HWND,
+    messages: impl IntoIterator<Item = LoaderMessage>,
+) {
+    for message in messages {
         match message {
             LoaderMessage::IdentityResolved {
                 generation,
@@ -3945,6 +4081,15 @@ fn process_loader_messages(
                 }
                 match result {
                     Ok(identity) => {
+                        if context.navigation.archive.is_none() {
+                            context.navigation.tiff = identity.tiff_page();
+                            if context.navigation.tiff.is_none() {
+                                context.navigation.tiff_target = None;
+                            }
+                            if context.navigation.tiff.is_some() {
+                                spreads::reset_book(context);
+                            }
+                        }
                         diagnostics::cold_start_mark("identity_resolved");
                         let selection = ResolvedSelection {
                             generation,
@@ -3978,11 +4123,30 @@ fn process_loader_messages(
                     }
                 }
             }
+            LoaderMessage::RawPreview {
+                generation,
+                path,
+                requested_at,
+                image,
+            } => {
+                if context.navigation.generation == generation
+                    && context.navigation.pending_steps == 0
+                    && context.navigation.current_path.as_deref() == Some(path.as_path())
+                {
+                    context.navigation.raw_preview_generation = Some(generation);
+                    context.navigation.fallback = None;
+                    context
+                        .shared
+                        .set_image(generation, image, requested_at, false);
+                    refresh_image_title(context, hwnd, &path);
+                }
+            }
             LoaderMessage::Current {
                 generation,
                 path,
                 requested_at,
                 result,
+                raw_mismatch,
             } => {
                 let target = generation == context.navigation.generation
                     && context.navigation.current_path.as_deref() == Some(path.as_path());
@@ -4014,14 +4178,24 @@ fn process_loader_messages(
                         }
                         let subject = loading_subject(&context.navigation);
                         context.shared.increment(Counter::ImageLoadFailed);
-                        restore_navigation(context, hwnd);
-                        let summary = localized_image_failure_summary(&subject);
+                        let summary =
+                            if context.navigation.raw_preview_generation == Some(generation) {
+                                clear_loading_wait(&mut context.navigation);
+                                context.navigation.titled_generation = 0;
+                                crate::image::raw::preview_failure().to_owned()
+                            } else {
+                                restore_navigation(context, hwnd);
+                                match raw_mismatch {
+                                    Some(mismatch) => format!("{subject} · {mismatch}"),
+                                    None => localized_image_failure_summary(&subject),
+                                }
+                            };
                         report_failure(
                             context,
                             hwnd,
                             crate::page_text::PageKey::ErrorImageHeading,
                             summary,
-                            Some(error),
+                            raw_mismatch.is_none().then_some(error),
                         );
                     }
                 }
@@ -4037,6 +4211,7 @@ fn process_loader_messages(
                     context.navigation.fallback = None;
                     begin_loading_wait(&mut context.navigation, requested_at);
                     context.shared.request_large(crate::large::worker::Request {
+                        page: context.navigation.tiff,
                         generation,
                         path,
                         started: requested_at,
@@ -4090,7 +4265,7 @@ fn process_loader_messages(
                         }
                         spreads::request(context, loader);
                         if let Some(directory) = context.navigation.directory.as_ref() {
-                            if !spreads::enabled(context) {
+                            if context.navigation.tiff.is_none() && !spreads::enabled(context) {
                                 loader.request_preloads(generation, directory.neighbors());
                             }
                             if context.navigation.titled_generation == generation {
@@ -4259,7 +4434,11 @@ fn show_non_modal_error(hwnd: windows::Win32::Foundation::HWND, message: &str) {
 
 fn restore_navigation(context: &mut WindowContext, hwnd: windows::Win32::Foundation::HWND) {
     clear_loading_wait(&mut context.navigation);
+    if let Some(turn) = context.navigation.tiff_target.take() {
+        context.navigation.tiff = Some(turn.previous);
+    }
     if let Some(PreviousSelection {
+        tiff,
         path,
         directory,
         archive,
@@ -4272,6 +4451,7 @@ fn restore_navigation(context: &mut WindowContext, hwnd: windows::Win32::Foundat
         context.navigation.current_path = path.clone();
         context.navigation.directory = directory;
         context.navigation.archive = archive;
+        context.navigation.tiff = tiff;
         context.navigation.archive_target = None;
         context.navigation.pending_steps = 0;
         context.navigation.requested_at = None;
@@ -4284,9 +4464,12 @@ fn restore_navigation(context: &mut WindowContext, hwnd: windows::Win32::Foundat
 }
 
 fn choose_image(hwnd: windows::Win32::Foundation::HWND) -> Result<Option<PathBuf>> {
-    // 过滤器与 is_supported_path 保持一致；漏掉扩展名会让人以为功能没实现，而实际只是对话框没显示。
+    let patterns = crate::image::openable_extensions()
+        .map(|extension| format!("*.{extension}"))
+        .collect::<Vec<_>>()
+        .join(";");
     let filter_text = format!(
-        "{}\0*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.webp;*.apng;*.ico;*.cur;*.tif;*.tiff;*.avif;*.heic;*.heif;*.zip;*.cbz\0{}\0*.*\0\0",
+        "{}\0{patterns}\0{}\0*.*\0\0",
         crate::page_text::p(crate::page_text::PageKey::PickerImagesAndArchives),
         crate::page_text::p(crate::page_text::PageKey::PickerAllFiles),
     );
@@ -4518,12 +4701,30 @@ pub(crate) mod tests {
             large_progress: Mutex::new(None),
             overview: Mutex::new(None),
             ui_ready_event: Mutex::new(0),
+            raw_frames: Mutex::new(None),
             animation_completion: Mutex::new(None),
             retired_animation_worker: Mutex::new(None),
             gpu_cache_ever_warm: AtomicBool::new(false),
+            output_monitor: Default::default(),
+            output_changed: AtomicBool::new(true),
             startup_cache_purge: Mutex::new(None),
         });
         Ok((shared, event))
+    }
+
+    #[test]
+    fn display_changes_request_one_redraw_until_the_renderer_checks_output() -> Result<()> {
+        let (shared, _event) = test_shared()?;
+        assert!(shared.take_output_change());
+        let before = shared.current_snapshot().sequence;
+        shared.invalidate_output();
+        shared.invalidate_output();
+        assert_eq!(shared.current_snapshot().sequence, before + 1);
+        assert!(shared.take_output_change());
+        assert!(!shared.take_output_change());
+        shared.invalidate_output();
+        assert_eq!(shared.current_snapshot().sequence, before + 2);
+        Ok(())
     }
 
     #[test]
@@ -4536,6 +4737,7 @@ pub(crate) mod tests {
         shared.zoom_by(2.0);
         assert_eq!(shared.current_snapshot().pan, (20.0, 40.0));
         shared.request_large(crate::large::worker::Request {
+            page: None,
             generation: 3,
             path: "old.png".into(),
             started: Instant::now(),
@@ -4543,6 +4745,7 @@ pub(crate) mod tests {
         });
         assert!(shared.take_pending().large_request.is_none());
         shared.request_large(crate::large::worker::Request {
+            page: None,
             generation: 4,
             path: "new.png".into(),
             started: Instant::now(),
@@ -5927,6 +6130,7 @@ pub(crate) mod tests {
         let result = (|| -> Result<()> {
             shared.set_image_generation(1);
             shared.request_large(Request {
+                page: None,
                 generation: 1,
                 path: image,
                 started: Instant::now(),
@@ -7254,6 +7458,7 @@ pub(crate) mod tests {
             context.navigation.current_path = Some(source.clone());
             shared.set_image_generation(1);
             shared.request_large(crate::large::worker::Request {
+                page: None,
                 generation: 1,
                 path: source,
                 started: Instant::now(),

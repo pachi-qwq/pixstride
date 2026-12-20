@@ -697,6 +697,8 @@ impl Preferences {
 
     fn decode(text: &str) -> Self {
         let mut preferences = Self::default();
+        // trim 不移除 UTF-8 BOM。只处理文件开头的一个标记，保留路径中的同名字符。
+        let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
         for line in text.lines() {
             let Some((key, value)) = line.split_once('=') else {
                 continue;
@@ -858,6 +860,11 @@ const KEYS: &[(Preference, &str)] = &[
     (Preference::Nearest, "nearest_sampling"),
     (Preference::ConfirmRecycle, "confirm_recycle"),
 ];
+
+/// 1.0 验收补充用例：外部编辑器写过的 settings.ini（升级与损坏输入）。
+#[cfg(test)]
+#[path = "settings_upgrade_tests.rs"]
+mod upgrade_tests;
 
 #[cfg(test)]
 mod tests {

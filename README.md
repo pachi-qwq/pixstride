@@ -1,11 +1,14 @@
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-<!-- doc-id: readme; revision: 30; status: active -->
+<!-- doc-id: readme; revision: 35; status: active -->
 
 # Pixstride
 
-A native Windows image viewer written in Rust. Targets Windows 10 and 11 on x64. The stack is
-Rust Stable (edition 2024, minimum 1.85), Win32 through `windows-rs` 0.62, Direct3D 11, and a
+A native Windows image viewer written in Rust. Targets Windows 10 and 11 on x64. The statically
+imported `SetProcessDpiAwarenessContext` and the Per Monitor V2 awareness it selects require at
+least Windows 10 version 1703, which is therefore the load-time API minimum. Windows 10 has not
+been verified on real hardware; this states an API requirement, not a compatibility promise. The stack is
+Rust Stable (edition 2024, minimum 1.88), Win32 through `windows-rs` 0.62, Direct3D 11, and a
 DXGI Flip Model swap chain. No Electron, no web view, no cross-platform layer.
 
 ## What it does
@@ -17,10 +20,15 @@ DXGI Flip Model swap chain. No Electron, no web view, no cross-platform layer.
   regions. The viewport renders tiles with zoom and pan.
 - GIF, animated WebP, and APNG playback with autoplay, `Space` pause and resume, and `.` / `,`
   frame stepping.
+- Multi-page TIFF, BigTIFF, still JPEG XL, QOI, TGA and a subset of static SVG.
+- Camera RAW previews and development where the installed decoder supports the camera.
+- Regular-size still PNG with 16-bit samples, Display P3 and tagged PQ or HLG. HDR output requires Windows HDR.
 - Static WebP, ICO, and TIFF through the bounded WIC path. AVIF, HEIC and HEIF also decode
-  through WIC, using the image codec installed on the system.
+  through WIC, using the image codec installed on the system; on tested builds some 12-bit
+  PQ HEIC images fall back to a bounded built-in decoder when the WIC HDR10 copy fails.
 - EXIF orientation correction for tiled images.
-- Recovery from a lost device: when `Present` reports the adapter was removed or reset, the render
+- Recovery from a lost device: when `Present` reports the adapter was removed or reset, or when
+  the render thread's registered device-removal event fires while the window is idle, the render
   thread releases its D3D11 objects, rebuilds device and swap chain on the same window, and brings
   back the current picture and, for a large image, re-issues the tile build.
 - Cursor-anchored wheel zoom, left-drag pan, Fit and 100% view modes.
@@ -40,7 +48,7 @@ DXGI Flip Model swap chain. No Electron, no web view, no cross-platform layer.
 
 ## Status
 
-First public release: v0.2.0, a portable Windows x64 ZIP with a `SHA256SUMS.txt` checksum. Version 0.4.1.
+First public release: v0.2.0, a portable Windows x64 ZIP with a `SHA256SUMS.txt` checksum. Version 1.0.0.
 License: MIT OR Apache-2.0.
 
 ## Documentation

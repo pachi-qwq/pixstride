@@ -59,13 +59,13 @@ use windows::Win32::{
         WindowsAndMessaging::{
             BN_CLICKED, DestroyWindow, GWLP_USERDATA, GetClientRect, GetDlgCtrlID, GetDlgItem,
             GetWindowLongPtrW, GetWindowRect, IDCANCEL, IsWindow, LB_ADDSTRING, LB_GETCURSEL,
-            LB_GETITEMHEIGHT, LB_RESETCONTENT, LB_SETCURSEL, LBS_HASSTRINGS, LBS_NOINTEGRALHEIGHT,
-            LBS_NOTIFY, LBS_OWNERDRAWFIXED, PostMessageW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE,
-            SWP_NOMOVE, SWP_NOZORDER, SendDlgItemMessageW, SendMessageW, SetDlgItemTextW,
-            SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WM_CLOSE, WM_COMMAND,
-            WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_GETFONT, WM_INITDIALOG, WM_KEYDOWN,
-            WM_MEASUREITEM, WM_NCDESTROY, WM_SETFONT, WM_SETTINGCHANGE, WM_THEMECHANGED, WM_USER,
-            WS_BORDER, WS_TABSTOP, WS_VSCROLL,
+            LB_GETITEMHEIGHT, LB_RESETCONTENT, LB_SETCURSEL, LB_SETITEMHEIGHT, LBS_HASSTRINGS,
+            LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, LBS_OWNERDRAWFIXED, PostMessageW, SW_HIDE, SW_SHOW,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendDlgItemMessageW, SendMessageW,
+            SetDlgItemTextW, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WM_CLOSE,
+            WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_GETFONT,
+            WM_INITDIALOG, WM_KEYDOWN, WM_MEASUREITEM, WM_NCDESTROY, WM_SETFONT, WM_SETTINGCHANGE,
+            WM_THEMECHANGED, WM_USER, WS_BORDER, WS_TABSTOP, WS_VSCROLL,
         },
     },
 };
@@ -221,9 +221,11 @@ struct Session {
     rows: Vec<Row>,
     /// 像素几何。`None` 只出现在 `WM_INITDIALOG` 布局完成之前，那时绘制退回单列。
     geometry: Option<Geometry>,
-    /// 本窗口的 DPI。创建时读一次，之后所有换算都从这里走，不做二次缩放。
+    /// 创建和换屏时读取当前 DPI，始终按设计尺寸换算，避免来回缩放积累误差。
     dpi: i32,
-    /// 列表正在使用的对话框字体。句柄归控件所有，这里只借来看，**不删除**。
+    /// 系统撤掉模板字体时，由窗口持有替代字体，直到全部子控件换完字体或销毁。
+    body_fonts: Option<font::FontSet>,
+    /// 借自对话框或 body_fonts，不能单独删除。
     body_font: HFONT,
     /// 自建字体：文件名（大号半粗）与分区标题（正文字号半粗）。生命周期跟着窗口走，
     /// `WM_NCDESTROY`（所有子控件销毁后）统一 `DeleteObject`——绘制路径里绝不创建字体。
@@ -251,6 +253,7 @@ impl Session {
             rows: Vec::new(),
             geometry: None,
             dpi: 96,
+            body_fonts: None,
             body_font: HFONT::default(),
             name_font: HFONT::default(),
             heading_font: HFONT::default(),
@@ -394,6 +397,7 @@ fn start_read(dialog: HWND, session: &mut Session) {
 }
 
 const WM_APP_EXIF: u32 = WM_USER + 0x62;
+const WM_REFRESH_DPI: u32 = WM_USER + 0x63;
 
 /// 诊断输出：`PIXSTRIDE_INFO_TRACE` 指到哪个文件就追加到哪，没设这个环境变量时零开销直接返回。
 ///
@@ -928,6 +932,21 @@ unsafe extern "system" fn handle(
             close(dialog);
             1
         }
+        WM_DPICHANGED => {
+            // 让对话框管理器先应用建议矩形并更换系统字体，否则它会覆盖刚设置的自建字体。
+            // SAFETY: 只向当前线程的对话框投递无指针消息，不保留本次通知的建议矩形。
+            let _ = unsafe { PostMessageW(Some(dialog), WM_REFRESH_DPI, WPARAM(0), LPARAM(0)) };
+            0
+        }
+        WM_REFRESH_DPI => {
+            initialize(dialog, session);
+            // 固定行高列表不会再次发送 WM_MEASUREITEM，须按新 DPI 主动设置。
+            // SAFETY: dialog 属于当前线程，测量时窗口仍存活。
+            let height = unsafe { row_height_for(dialog) }.max(1);
+            dialog_message(dialog, ROWS_LIST, LB_SETITEMHEIGHT, 0, height);
+            refresh_window(dialog, session);
+            1
+        }
         // 系统外观切换或设置页修改语言时刷新文案并重绘。
         WM_SETTINGCHANGE | WM_THEMECHANGED => {
             refresh_window(dialog, session);
@@ -1127,7 +1146,7 @@ fn refresh_window(dialog: HWND, session: &mut Session) {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        // 自建字体跟着窗口一起走；`body_font` 归列表控件所有，这里绝不删除。
+        // 这里只释放手动创建的两款字体，正文用的字体集随 Session 自动析构。
         for font in [self.heading_font, self.name_font] {
             if !font.is_invalid() {
                 // SAFETY: 这两个句柄由本文件的 `CreateFontIndirectW` 创建，窗口已不再绘制。
@@ -1139,24 +1158,42 @@ impl Drop for Session {
     }
 }
 
-/// 建自建字体。只在 `WM_INITDIALOG`（或语言热切换）跑一次：绘制路径每次 `CreateFont` 是 GDI 泄漏的常见写法。
+/// 创建窗口或系统完成 DPI 切换后重新借用列表字体，并替换自建字体。
 fn initialize(dialog: HWND, session: &mut Session) {
     let Some(list) = control(dialog, ROWS_LIST) else {
         return;
     };
-    // SAFETY: 查询本线程刚创建的对话框 DPI，只读；`WM_GETFONT` 返回控件正在使用的字体句柄，
-    // 由控件持有，这里只借句柄、不释放。
-    let dpi = unsafe { GetDpiForWindow(dialog) }.max(96) as i32;
-    session.dpi = dpi;
-    session.body_font =
-        HFONT(unsafe { SendMessageW(list, WM_GETFONT, None, None) }.0 as *mut c_void);
+    // SAFETY: dialog 属于本线程，查询窗口当前的 DPI。
+    let dpi = unsafe { GetDpiForWindow(dialog) }.max(96);
+    session.dpi = dpi as i32;
+    // SAFETY: list 由上面的 control 查得，同步查询不转移字体所有权。
+    let body = HFONT(unsafe { SendMessageW(list, WM_GETFONT, None, None) }.0 as *mut c_void);
+    if body.is_invalid() || session.body_fonts.is_some() {
+        // 对话框管理器可能在换屏时清除控件字体。此后自行按 DPI 更新，
+        // 让列表绘制和列宽测量使用同一款字体，所有控件换完再释放旧字体。
+        let fonts = font::FontSet::new(dpi);
+        session.body_font = fonts.regular();
+        for id in [
+            SUMMARY_TEXT,
+            BASIC_TOGGLE,
+            ROWS_LIST,
+            GPS_TOGGLE,
+            COPY_HINT_TEXT,
+            CLOSE_BUTTON,
+        ] {
+            dialog_message(dialog, id, WM_SETFONT, session.body_font.0 as usize, 0);
+        }
+        session.body_fonts = Some(fonts);
+    } else {
+        session.body_font = body;
+    }
     rebuild_custom_fonts(dialog, session);
 }
 
 fn rebuild_custom_fonts(dialog: HWND, session: &mut Session) {
     let dpi = session.dpi.max(96);
     // 先创建新字体并挂到控件，再删除旧字体句柄，防止子控件短暂持有失效字体。
-    // SAFETY: `session.body_font` 归列表控件持有且本窗口尚未销毁，`variant_of` 只读其定义并新建句柄。
+    // SAFETY: `session.body_font` 由对话框或当前字体集持有且仍有效，`variant_of` 只读其定义并新建句柄。
     let new_heading =
         unsafe { variant_of(session.body_font, font_pixels(dpi), font::WEIGHT_SEMIBOLD) };
     // 文件名取 14 DIP / 半粗，与正文字号拉开清晰层级而不显厚重。
@@ -1173,7 +1210,7 @@ fn rebuild_custom_fonts(dialog: HWND, session: &mut Session) {
     }
 }
 
-/// 文件名换成自建的大号半粗字体，其余控件继续用模板里的对话框字体。
+/// 文件名使用单独的大号半粗字体。
 fn apply_fonts(dialog: HWND, session: &Session) {
     if session.name_font.is_invalid() {
         return;
@@ -2482,7 +2519,7 @@ fn pair(make: Option<&String>, model: Option<&String>) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
-// 单测：只测纯逻辑，不建窗口
+// 内容、排版和隐藏信息窗口的消息测试
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -2506,6 +2543,106 @@ mod tests {
             file_size: Some(112_742),
             format_label: "JPEG".to_owned(),
         }
+    }
+
+    #[test]
+    fn dpi_refreshes_info_fonts_and_rows_without_losing_selection() -> anyhow::Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, IsWindowVisible, MSG, PM_REMOVE, PeekMessageW,
+        };
+        // 隐藏模板只跳过初始化和销毁时的焦点转移，不读文件。其余消息走正式过程。
+        unsafe extern "system" fn hidden(dialog: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
+            match msg {
+                WM_INITDIALOG => 0,
+                WM_DESTROY => {
+                    detach_fonts(dialog);
+                    1
+                }
+                // SAFETY: 这是模板的原始消息参数，状态装入后由 WM_NCDESTROY 释放。
+                _ => unsafe { handle(dialog, msg, wp, lp) },
+            }
+        }
+        struct Hidden(HWND);
+        impl Drop for Hidden {
+            fn drop(&mut self) {
+                // SAFETY: 守卫独占本线程创建的隐藏对话框。
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+        let _dpi = crate::window::fullscreen::tests::Dpi::new();
+        // SAFETY: 回调在创建期间不读取初始化参数，模板由 create_hidden 持有到创建完成。
+        let owner = Hidden(unsafe { template("DPI").create_hidden(Some(hidden), LPARAM(0)) }?);
+        let dialog = owner.0;
+        let mut state = Box::new(Session::new(
+            HWND::default(),
+            target(),
+            InfoFileDefault::Expanded,
+        ));
+        state.state = ReadState::Failed("test".into());
+        initialize(dialog, &mut state);
+        render(dialog, &mut state);
+        let dpi = state.dpi;
+        let name_height = || {
+            let font = dialog_message(dialog, NAME_TEXT, WM_GETFONT, 0, 0);
+            font::font_descriptor(HFONT(font as *mut c_void))
+                .expect("文件名需要有效字体")
+                .lfHeight
+        };
+        let row = || dialog_message(dialog, ROWS_LIST, LB_GETITEMHEIGHT, 0, 0);
+        let expected = (name_height(), row());
+        assert!(expected.1 > 1);
+        // 模拟上一屏的自建字体和固定行高仍在，系统查询返回当前屏幕的真实 DPI。
+        state.dpi = if dpi == 96 { 192 } else { 96 };
+        rebuild_custom_fonts(dialog, &mut state);
+        let old_height = (expected.1 as i32 * state.dpi) / dpi;
+        dialog_message(dialog, ROWS_LIST, LB_SETITEMHEIGHT, 0, old_height);
+        dialog_message(dialog, ROWS_LIST, LB_SETCURSEL, 2, 0);
+        assert_ne!(name_height(), expected.0);
+        assert_eq!(row(), old_height as isize);
+        assert_eq!(dialog_message(dialog, ROWS_LIST, LB_GETCURSEL, 0, 0), 2);
+        let mut rect = RECT::default();
+        // SAFETY: 本线程独占隐藏窗口，状态交给其 WM_NCDESTROY，建议矩形在同步消息期间有效。
+        unsafe {
+            GetWindowRect(dialog, &mut rect)?;
+            SetWindowLongPtrW(dialog, GWLP_USERDATA, Box::into_raw(state) as isize);
+        }
+        for _ in 0..3 {
+            // SAFETY: 仅分派本线程隐藏窗口的 DPI 消息，栈上建议矩形在同步调用结束前有效。
+            unsafe {
+                SendMessageW(
+                    dialog,
+                    WM_DPICHANGED,
+                    Some(WPARAM((dpi | dpi << 16) as usize)),
+                    Some(LPARAM((&raw mut rect) as isize)),
+                );
+                let mut msg = MSG::default();
+                while PeekMessageW(
+                    &mut msg,
+                    Some(dialog),
+                    WM_REFRESH_DPI,
+                    WM_REFRESH_DPI,
+                    PM_REMOVE,
+                )
+                .as_bool()
+                {
+                    DispatchMessageW(&msg);
+                }
+                assert!(!IsWindowVisible(dialog).as_bool());
+            }
+            let body = dialog_message(dialog, ROWS_LIST, WM_GETFONT, 0, 0);
+            let descriptor =
+                font::font_descriptor(HFONT(body as *mut c_void)).expect("列表需要有效字体");
+            assert_eq!(descriptor.lfHeight, font::message_font(dpi as u32).lfHeight);
+            println!(
+                "INFO dpi={dpi} old_row={old_height} row={} name={} body={}",
+                row(),
+                name_height(),
+                descriptor.lfHeight
+            );
+            assert_eq!((name_height(), row()), expected);
+            assert_eq!(dialog_message(dialog, ROWS_LIST, LB_GETCURSEL, 0, 0), 2);
+        }
+        Ok(())
     }
 
     fn full_exif() -> Exif {

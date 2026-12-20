@@ -67,7 +67,7 @@ pub(crate) struct Outcome {
 /// 比不弹更让用户困惑。
 pub(crate) fn raise_gib(needed_bytes: u64) -> Option<u64> {
     let whole = needed_bytes / GIB;
-    let raised = if needed_bytes % GIB == 0 {
+    let raised = if needed_bytes.is_multiple_of(GIB) {
         whole
     } else {
         whole.checked_add(1)?

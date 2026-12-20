@@ -51,7 +51,9 @@ impl WindowContext {
 }
 
 pub(super) fn enabled(context: &WindowContext) -> bool {
-    context.reader.layout != SpreadLayout::Single && context.reader.mode != ReadingMode::Off
+    context.navigation.tiff.is_none()
+        && context.reader.layout != SpreadLayout::Single
+        && context.reader.mode != ReadingMode::Off
 }
 
 pub(super) fn reset_book(context: &mut WindowContext) {

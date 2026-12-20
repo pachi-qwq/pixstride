@@ -1,8 +1,9 @@
 [package]
 name = "pixstride"
-version = "0.4.1"
+version = "1.0.0"
 edition = "2024"
-rust-version = "1.85"
+# jxl-bitstream 1.1.0 使用 let 链，编译需要 Rust 1.88 或更高版本。
+rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 build = "build.rs"
 publish = false
@@ -12,10 +13,16 @@ anyhow = "1.0"
 crc32fast = "1.5.0"
 flate2 = { version = "1.1.10", default-features = false, features = ["rust_backend"] }
 image-webp = "0.2.5"
+jxl-oxide = { version = "0.12.6", default-features = false, features = ["moxcms"] }
 png = "0.18.1"
+qoi = "0.4.1"
 rawzip = "0.5.3"
+resvg = { version = "=0.45.1", default-features = false }
+roxmltree = "0.20.0"
+rust_h265 = { version = "=0.4.1", path = "vendor/rust_h265" }
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
+    "Win32_Devices_Display",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi",
@@ -43,6 +50,13 @@ windows = { version = "0.62.2", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Controls_Dialogs",
     "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+# 仅独立测试使用 D3D11On12 在 WARP 设备上验证移除通知。
+windows = { version = "0.62.2", features = [
+    "Win32_Graphics_Direct3D11on12",
+    "Win32_Graphics_Direct3D12",
 ] }
 
 [profile.dev]

@@ -584,6 +584,8 @@ struct BuildPreview {
 /// 延迟到首次大图才创建，不给普通图片启动路径增加线程或 GPU 对象。
 pub(super) struct Tiles {
     worker: Worker,
+    // 请求入队到正式场景就绪之间可能还没有任何可画的预览。
+    building: Option<u64>,
     scene: Option<Scene>,
     /// 构建中的粗览预览；Scene 一旦接管立即置空，正式瓦片路径行为与今天完全一致。
     build_preview: Option<BuildPreview>,
@@ -631,6 +633,7 @@ impl Tiles {
             .and_then(|a| a.cast::<IDXGIAdapter3>().ok());
         Ok(Self {
             worker: Worker::start(shared)?,
+            building: None,
             scene: None,
             build_preview: None,
             preview_grown: false,
@@ -645,11 +648,24 @@ impl Tiles {
             video_budget: None,
         })
     }
-    pub(super) fn request(&self, request: Request) -> Result<()> {
-        self.worker.build(request)
+    pub(super) fn request(&mut self, request: Request) -> Result<()> {
+        let generation = request.generation;
+        self.worker.build(request)?;
+        self.building = Some(generation);
+        Ok(())
+    }
+
+    /// 重建时还要恢复未出预览的构建，绘制时仍只看 active。
+    pub(super) fn needs_restore(&self, generation: u64) -> bool {
+        self.building == Some(generation)
+            || self
+                .scene
+                .as_ref()
+                .is_some_and(|s| s.generation == generation)
     }
     /// 换图/新选择到来：瓦片场景与构建期粗览一起回收，共享信箱同步清空，不留孤儿槽。
     pub(super) fn clear(&mut self, shared: &Shared) {
+        self.building = None;
         self.scene = None;
         self.build_preview = None;
         self.preview_grown = false;
@@ -699,6 +715,7 @@ impl Tiles {
                     preview,
                     started,
                 } if shared.is_image_generation_current(generation) => {
+                    self.building = None;
                     // generation 切换直接重建整阵；旧阵随 Scene 一起释放；构建期粗览由瓦片路径无缝接管。
                     self.build_preview = None;
                     self.preview_grown = false;
@@ -825,6 +842,7 @@ impl Tiles {
                     message,
                     over_budget,
                 } if shared.is_image_generation_current(generation) => {
+                    self.building = None;
                     // 构建失败且尚未 Ready：回收粗览槽，避免继续显示停在半程的预览。
                     if self.scene.is_none() {
                         self.build_preview = None;
@@ -853,69 +871,68 @@ impl Tiles {
             self.preview_grown = false;
             shared.clear_overview();
         }
-        if let Some(scene) = self.scene.as_mut() {
-            if scene.bytes() > self.peak {
-                self.peak = scene.bytes();
-                if let Some(adapter) = &self.adapter {
-                    let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-                    // SAFETY: Adapter3 和输出结构在调用期间有效；查询当前进程本地显存，不改变资源预算。
-                    if unsafe {
-                        adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info)
-                    }
-                    .is_ok()
-                    {
-                        self.video_peak = Some(self.video_peak.unwrap_or(0).max(info.CurrentUsage));
-                        self.video_budget = Some(info.Budget);
-                    }
+        if let Some(scene) = self.scene.as_mut()
+            && scene.bytes() > self.peak
+        {
+            self.peak = scene.bytes();
+            if let Some(adapter) = &self.adapter {
+                let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+                // SAFETY: Adapter3 和输出结构在调用期间有效；查询当前进程本地显存，不改变资源预算。
+                if unsafe {
+                    adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info)
+                }
+                .is_ok()
+                {
+                    self.video_peak = Some(self.video_peak.unwrap_or(0).max(info.CurrentUsage));
+                    self.video_budget = Some(info.Budget);
                 }
             }
         }
-        if let Some(scene) = self.scene.as_mut() {
-            if scene.sequence != Some(snapshot.sequence)
-                && shared.is_image_generation_current(scene.generation)
-            {
-                scene.pieces = view::pieces(&scene.cache.plan, &snapshot, scene.preview);
-                scene.update_direction(&snapshot);
-                scene.sequence = Some(snapshot.sequence);
-                scene.view_started = snapshot.requested_at;
-                scene.view_reported = false;
-                // 视口已经换人：还没上传的预取像素作废，只保留新视口真正需要的排队块。
-                let stale_view = scene.view_ids();
-                scene.pending.drop_stale(&stale_view);
-                let ids: Vec<_> = scene
-                    .pieces
-                    .iter()
-                    .filter(|p| !scene.resident(p.id))
-                    .map(|p| p.id)
-                    .collect();
-                let missing = ids.len();
-                scene
-                    .viewport_seen
-                    .extend(scene.pieces.iter().map(|piece| piece.id));
-                let prefetch = scene.pick_prefetch();
-                scene.dispatched_prefetch = prefetch.iter().copied().collect();
-                scene.prefetched.extend(prefetch.iter().copied());
-                let mut ids = ids;
-                ids.extend(prefetch);
-                scene.trace = ViewTrace {
-                    missing,
-                    dispatch: snapshot.requested_at.elapsed(),
-                    ..Default::default()
-                };
-                self.worker.view(
-                    scene.generation,
-                    snapshot.sequence,
-                    Arc::clone(&scene.cache),
-                    ids,
-                );
-                shared.record(Metric::TileViewDispatch, snapshot.requested_at.elapsed());
-            }
+        if let Some(scene) = self.scene.as_mut()
+            && scene.sequence != Some(snapshot.sequence)
+            && shared.is_image_generation_current(scene.generation)
+        {
+            scene.pieces = view::pieces(&scene.cache.plan, &snapshot, scene.preview);
+            scene.update_direction(&snapshot);
+            scene.sequence = Some(snapshot.sequence);
+            scene.view_started = snapshot.requested_at;
+            scene.view_reported = false;
+            // 视口已经换人：还没上传的预取像素作废，只保留新视口真正需要的排队块。
+            let stale_view = scene.view_ids();
+            scene.pending.drop_stale(&stale_view);
+            let ids: Vec<_> = scene
+                .pieces
+                .iter()
+                .filter(|p| !scene.resident(p.id))
+                .map(|p| p.id)
+                .collect();
+            let missing = ids.len();
+            scene
+                .viewport_seen
+                .extend(scene.pieces.iter().map(|piece| piece.id));
+            let prefetch = scene.pick_prefetch();
+            scene.dispatched_prefetch = prefetch.iter().copied().collect();
+            scene.prefetched.extend(prefetch.iter().copied());
+            let mut ids = ids;
+            ids.extend(prefetch);
+            scene.trace = ViewTrace {
+                missing,
+                dispatch: snapshot.requested_at.elapsed(),
+                ..Default::default()
+            };
+            self.worker.view(
+                scene.generation,
+                snapshot.sequence,
+                Arc::clone(&scene.cache),
+                ids,
+            );
+            shared.record(Metric::TileViewDispatch, snapshot.requested_at.elapsed());
         }
         // 限流上传放在视口更新之后，这样"是否视口需求"按最新一帧判断。
-        if let Some(scene) = self.scene.as_mut() {
-            if scene.flush(context, shared)? > 0 {
-                changed = Some(scene.generation);
-            }
+        if let Some(scene) = self.scene.as_mut()
+            && scene.flush(context, shared)? > 0
+        {
+            changed = Some(scene.generation);
         }
         Ok(changed)
     }

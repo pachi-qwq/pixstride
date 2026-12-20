@@ -790,12 +790,7 @@ pub(crate) fn webp_poster(path: &Path) -> Option<super::AnimationPoster> {
     })
 }
 
-/// 静态解码路径唯一需要知道的 APNG 事实：`.apng` 入口、结构读得通、确实带 acTL 时，
-/// 给出一帧数与首帧时长。与 `webp_poster` 同一契约：只看块头，不建帧表，不改内容标签，
-/// 结构读不通返回 None（静态路径的既有行为不变，坏字节仍由 WIC 自己报）。
-///
-/// 这条探测**只在扩展名是 `.apng` 时被调用**（见 `image::decode_wic_reserved`）：
-/// 带 `.png` 后缀的 APNG 不在本轮范围，按 PNG 的后向兼容定义就是静态默认图。
+/// 读取 APNG 默认图对应的播放元数据。结构检查失败时仍由 WIC 尝试显示默认图。
 pub(crate) fn apng_poster(path: &Path) -> Option<super::AnimationPoster> {
     let info = apng::poster_info(path)?;
     Some(super::AnimationPoster {
@@ -809,14 +804,13 @@ fn path_has_extension(path: &Path, name: &str) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case(name))
 }
 
+pub(super) fn is_png_entry(path: &Path) -> bool {
+    path_has_extension(path, "png") || path_has_extension(path, "apng")
+}
+
 impl Producer {
     /// 按入口扩展名选择容器后端，返回该 Session 的元数据与已分配好画布的生产者。
-    /// 扩展名与 `SourceIdentity::read` 的内容标签在这里合流：`.gif` 必须是 GifPosterV1 入口，
-    /// `.webp` 必须是 Static 入口且容器带 Animation 标记，`.apng` 必须是 Static 入口且容器带
-    /// acTL/fcTL，三边都在各自的 `identity()` 里核对。
-    ///
-    /// 只有 `.png` 后缀的 APNG 到不了这里——它不在入口集合里，`is_supported_path` 认它、
-    /// 静态路径按默认图显示它，但绝不起动画 Session。
+    /// 各后端在打开 Session 时核对文件内容。PNG 两种后缀都要通过 APNG 结构检查。
     fn open(
         request: &Request,
         pool: &CpuMemory,
@@ -839,7 +833,7 @@ impl Producer {
             )?;
             return Ok((metadata, Self::Gif { decoder, composer }));
         }
-        if path_has_extension(&request.path, "apng") {
+        if is_png_entry(&request.path) {
             // APNG 的合成器不吃 `background`：它唯一的恢复动作是"清成全透明黑"或"回退快照"，
             // 与文件背景色无关。bKGD 仍然进 `Metadata::logical_background`，供需要底色的一方取用。
             let decoder = Box::new(apng::Decoder::open(&request.path, pool, current)?);
@@ -849,7 +843,7 @@ impl Producer {
         }
         ensure!(
             path_has_extension(&request.path, "webp"),
-            "动画 Session 只接受 .gif、.webp 或 .apng 入口，当前是 {}",
+            "动画 Session 只接受 .gif、.webp、.png 或 .apng 入口，当前是 {}",
             request.path.display()
         );
         let decoder = webp::Decoder::open(&request.path, pool, current)?;

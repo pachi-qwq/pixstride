@@ -13,6 +13,7 @@ use std::{
 
 /// 复用 UI 选择 Generation，只传普通路径和时间，不传 HWND 或 COM 对象。
 pub(crate) struct Request {
+    pub(crate) page: Option<crate::image::tiff::Page>,
     pub(crate) generation: u64,
     pub(crate) path: PathBuf,
     pub(crate) started: Instant,
@@ -479,20 +480,19 @@ fn run(control: &Control) {
         .shared
         .upgrade()
         .and_then(|shared| shared.take_startup_cache_purge())
+        && plan.max_age.is_some()
     {
-        if plan.max_age.is_some() {
-            let started = Instant::now();
-            match cache::purge_expired(&plan.root, std::time::SystemTime::now(), plan.max_age) {
-                Ok(report) if report.removed_entries > 0 => println!(
-                    "大图缓存过期清理：删除 {} 份 / {} 字节，保留 {} 份；耗时 {:.1}s",
-                    report.removed_entries,
-                    report.removed_bytes,
-                    report.retained_entries,
-                    started.elapsed().as_secs_f64()
-                ),
-                Ok(_) => {}
-                Err(error) => eprintln!("大图缓存过期清理未完成，保留现有缓存：{error:#}"),
-            }
+        let started = Instant::now();
+        match cache::purge_expired(&plan.root, std::time::SystemTime::now(), plan.max_age) {
+            Ok(report) if report.removed_entries > 0 => println!(
+                "大图缓存过期清理：删除 {} 份 / {} 字节，保留 {} 份；耗时 {:.1}s",
+                report.removed_entries,
+                report.removed_bytes,
+                report.retained_entries,
+                started.elapsed().as_secs_f64()
+            ),
+            Ok(_) => {}
+            Err(error) => eprintln!("大图缓存过期清理未完成，保留现有缓存：{error:#}"),
         }
     }
 
@@ -554,7 +554,7 @@ fn run(control: &Control) {
                     true
                 });
                 let (cache, r) = cache::build_or_open_with_overview(
-                    &job.path,
+                    (&job.path, job.page),
                     &root,
                     budget,
                     || control.valid(job.generation),
@@ -952,6 +952,7 @@ mod tests {
         };
         for generation in 1..=1000 {
             worker.build(Request {
+                page: None,
                 generation,
                 path: PathBuf::from("own.png"),
                 started: Instant::now(),
@@ -963,6 +964,7 @@ mod tests {
         assert!(
             worker
                 .build(Request {
+                    page: None,
                     generation: 1001,
                     path: PathBuf::from("new.png"),
                     started: Instant::now(),
@@ -1013,6 +1015,7 @@ mod tests {
         for generation in 2..=100 {
             shared.set_image_generation(generation);
             worker.build(Request {
+                page: None,
                 generation,
                 path: image.clone(),
                 started: Instant::now(),

@@ -73,7 +73,14 @@ fn letter(pixel: &[u8]) -> char {
 fn grid(pixels: &[u8], width: u32) -> String {
     pixels
         .chunks_exact(4 * width as usize)
-        .map(|row| row.chunks_exact(4).map(letter).collect::<String>())
+        .map(|row| {
+            row.as_chunks::<4>()
+                .0
+                .iter()
+                // `as_chunks` 交出的是 `&[u8; 4]`，在调用点上按未尺寸强制转成 `&[u8]`。
+                .map(|pixel| letter(pixel))
+                .collect::<String>()
+        })
         .collect::<Vec<_>>()
         .join("/")
 }
@@ -879,14 +886,7 @@ fn apng_single_frame_container_and_static_png_stay_out() -> Result<()> {
     })?;
     let failed = wait_state(&worker, |s| s.phase == Phase::Failed);
     let error = failed.error.clone().unwrap_or_default();
-    assert!(
-        error.contains("只接受") && error.contains("入口"),
-        "静态 PNG 的错误应说明入口规则，实际：{error}"
-    );
-    assert!(
-        error.contains(".apng"),
-        "错误要写清三条入口扩展名，实际：{error}"
-    );
+    assert!(error.contains("acTL"), "静态 PNG 的动画错误：{error}");
     stop(&mut worker)?;
     assert_eq!(pool.usage().animation, 0, "静态 PNG 失败后不留动画像素");
     assert_eq!(pool.usage().total, 0, "静态 PNG 失败后不留像素");
@@ -937,29 +937,48 @@ fn apng_static_path_shows_the_default_image_and_offers_a_poster() -> Result<()> 
 }
 
 #[test]
-fn apng_png_suffix_container_is_not_sniffed() -> Result<()> {
-    // 决策 1 的边界：把一份合法 APNG 改名成 `.png`，它必须按 PNG 的后向兼容定义显示成
-    // 静态默认图——结构探测不看内容、动画 Session 直接拒绝入口、静态路径照旧出单帧。
+fn apng_png_suffix_plays_both_default_image_layouts() -> Result<()> {
     let _com = crate::image::ComMta::initialize()?;
     let dir = Directory::new()?;
-    let path = dir.0.join("renamed.png");
-    apng_fixture::write(&path, "idat-frame0")?;
-    assert!(
-        apng::poster_info(&path).is_some(),
-        "同一份字节的内容确实是动画（这条只证明下面的判定来自扩展名而不是内容）"
-    );
-    let decoded = crate::image::gif_tests::decode(&path)?;
-    assert_eq!(decoded.source.content, crate::image::ImageContent::Static);
-    assert!(
-        decoded.animation_poster.is_none(),
-        ".png 后缀的 APNG 不带动画 poster 元数据：不嗅探是刻意的范围边界"
-    );
-    assert_eq!(
-        decoded.pixels.len(),
-        4 * 3 * 4,
-        "显示的是默认图（整幅 4×3）"
-    );
-    assert_eq!(&decoded.pixels[..4], &R[..], "默认图第 0 个像素是红");
+    let pool = CpuMemory::new(ImageBudget::default().cpu_cache_bytes);
+    let mut worker = AnimationWorker::new(pool.clone());
+    let mut previous = None;
+    for (generation, (name, default, expected)) in [
+        ("idat-frame0", R, &["RRRR", "RRRR", "RRRR"][..]),
+        ("separate-default", Y, &["RRRR", "RRRR", "RRRR"][..]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = dir.0.join(format!("{name}.PNG"));
+        apng_fixture::write(&path, name)?;
+        let decoded = crate::image::gif_tests::decode(&path)?;
+        let poster = decoded
+            .animation_poster
+            .context("PNG 应带动画 poster 元数据")?;
+        assert_eq!(decoded.source.content, crate::image::ImageContent::Static);
+        assert_eq!(&decoded.pixels[..4], &default);
+        assert_eq!(decoded.pixels.len(), 4 * 3 * 4);
+        let info = apng::poster_info(&path).context("应识别为动画")?;
+        assert_eq!(poster.frames, info.frames);
+        assert_eq!(poster.delay_cs, info.poster_delay_cs.unwrap_or(0));
+
+        let key = worker.start(Request {
+            path,
+            selection_generation: generation as u64 + 1,
+            passes: std::num::NonZeroU32::new(1),
+            background: RestoreBackground::Transparent,
+        })?;
+        if let Some(old) = previous.replace(key) {
+            assert!(worker.poll(old).1.is_none(), "换图后不能取出旧动画帧");
+        }
+        let first = next(&worker, key)?;
+        assert_eq!(first.metadata.source.path, decoded.source.path);
+        expect_frame(0, &first, 4, 3, poster.frames, expected);
+        drop(first);
+    }
+    stop(&mut worker)?;
+    assert_eq!(pool.usage().total, 0);
     Ok(())
 }
 
@@ -979,39 +998,43 @@ fn corrupted_apng_animations_fail_in_plain_chinese_without_panicking() -> Result
         ("dropped-fctl", "fcTL"),
     ];
     for (name, needle) in cases {
-        let path = fixture(&dir, name)?;
-        let mut worker = AnimationWorker::new(pool.clone());
-        let started = worker.start(Request {
-            path,
-            selection_generation: 1,
-            passes: std::num::NonZeroU32::new(1),
-            background: RestoreBackground::Transparent,
-        });
-        match started {
-            Ok(_) => {
-                let snapshot = wait_state(&worker, |s| {
-                    matches!(s.phase, Phase::Failed | Phase::Completed)
-                });
-                assert_eq!(snapshot.phase, Phase::Failed, "{name} 不应被当成合法动画");
-                let error = snapshot.error.clone().unwrap_or_default();
-                assert!(
-                    error.contains(needle),
-                    "{name} 的错误文案应包含「{needle}」，实际：{error}"
-                );
-                assert!(
-                    error.chars().any(|c| ('一'..='鿿').contains(&c)),
-                    "{name} 的错误必须是中文说明：{error}"
-                );
-                stop(&mut worker)?;
+        for extension in ["apng", "png"] {
+            let path = dir.0.join(format!("{name}.{extension}"));
+            apng_fixture::write(&path, name)?;
+            assert!(apng::poster_info(&path).is_none());
+            let mut worker = AnimationWorker::new(pool.clone());
+            let started = worker.start(Request {
+                path,
+                selection_generation: 1,
+                passes: std::num::NonZeroU32::new(1),
+                background: RestoreBackground::Transparent,
+            });
+            match started {
+                Ok(_) => {
+                    let snapshot = wait_state(&worker, |s| {
+                        matches!(s.phase, Phase::Failed | Phase::Completed)
+                    });
+                    assert_eq!(snapshot.phase, Phase::Failed, "{name} 不应被当成合法动画");
+                    let error = snapshot.error.clone().unwrap_or_default();
+                    assert!(
+                        error.contains(needle),
+                        "{name} 的错误文案应包含「{needle}」，实际：{error}"
+                    );
+                    assert!(
+                        error.chars().any(|c| ('一'..='鿿').contains(&c)),
+                        "{name} 的错误必须是中文说明：{error}"
+                    );
+                    stop(&mut worker)?;
+                }
+                // 少数排布（比如整份文件都不成块）在 start 之前就报错，同样必须是中文主干。
+                Err(error) => assert!(
+                    format!("{error:#}").contains(needle),
+                    "{name} 的启动错误应包含「{needle}」，实际：{error:#}"
+                ),
             }
-            // 少数排布（比如整份文件都不成块）在 start 之前就报错，同样必须是中文主干。
-            Err(error) => assert!(
-                format!("{error:#}").contains(needle),
-                "{name} 的启动错误应包含「{needle}」，实际：{error:#}"
-            ),
+            assert_eq!(pool.usage().animation, 0, "{name} 失败后不留动画像素");
+            assert_eq!(pool.usage().total, 0, "{name} 失败后不留像素");
         }
-        assert_eq!(pool.usage().animation, 0, "{name} 失败后不留动画像素");
-        assert_eq!(pool.usage().total, 0, "{name} 失败后不留像素");
     }
     // 空文件与"非 PNG 内容顶着 .apng"也要走同一条中文错误。
     for (name, bytes, needle) in [
@@ -1474,7 +1497,7 @@ fn apng_reference_compositor_matches_the_pipeline() -> Result<()> {
         let (w, h) = (size[0] as usize, size[1] as usize);
         let mut canvas = vec![0u8; w * h * 4];
         if let Some(color) = bkgd {
-            for pixel in canvas.chunks_exact_mut(4) {
+            for pixel in canvas.as_chunks_mut::<4>().0 {
                 pixel.copy_from_slice(&color);
             }
         }
@@ -1517,7 +1540,7 @@ fn apng_reference_compositor_matches_the_pipeline() -> Result<()> {
             }
             // 展示的就是"画完之后、处置之前"的这块画面。
             let mut shown = Vec::with_capacity(canvas.len());
-            for pixel in canvas.chunks_exact(4) {
+            for pixel in canvas.as_chunks::<4>().0 {
                 // 直通过渡到预乘（全站像素契约），与本模块末尾的那次换算同式。
                 let a = pixel[3] as u16;
                 shown.push(((pixel[2] as u16 * a + 127) / 255) as u8);
@@ -1530,7 +1553,7 @@ fn apng_reference_compositor_matches_the_pipeline() -> Result<()> {
                 1 | 2 if snapshot.is_none() => {
                     for row in 0..fh {
                         let at = ((y + row) * w + x) * 4;
-                        for pixel in canvas[at..at + fw * 4].chunks_exact_mut(4) {
+                        for pixel in canvas[at..at + fw * 4].as_chunks_mut::<4>().0 {
                             pixel.copy_from_slice(&[0, 0, 0, 0]);
                         }
                     }
@@ -1589,7 +1612,9 @@ fn grid8(pixels: &[u8], width: u32) -> String {
     pixels
         .chunks_exact(4 * width as usize)
         .map(|row| {
-            row.chunks_exact(4)
+            row.as_chunks::<4>()
+                .0
+                .iter()
                 .map(|p| format!("[{},{},{},{}]", p[0], p[1], p[2], p[3]))
                 .collect::<Vec<_>>()
                 .join(" ")

@@ -90,21 +90,29 @@ impl<'a> OverviewCollector<'a> {
 
     /// 每个源行调用一次；`bgra` 是 convert 后的预乘 BGRA 行。
     pub(crate) fn on_row(&mut self, y: u32, bgra: &[u8]) {
-        if self.sink.is_none() {
+        self.on_sampled_row(y, bgra, 1);
+    }
+
+    /// 第一遍 Adam7 包含坐标为 8 的倍数的行列。采样因子至少为 8 时，可直接发布精确采样。
+    pub(crate) fn on_adam7_row(&mut self, y: u32, bgra: &[u8]) {
+        if self.factor >= 8 {
+            self.on_sampled_row(y, bgra, 8);
+        }
+    }
+
+    fn on_sampled_row(&mut self, y: u32, bgra: &[u8], sample_step: u32) {
+        if self.sink.is_none() || !y.is_multiple_of(self.factor) || y / self.factor < self.rows {
             return;
         }
-        if y % self.factor == 0 {
-            let row = (y / self.factor) as usize;
-            let stride = self.width as usize * 4;
-            let step = self.factor as usize * 4;
-            // 行距固定，先跳到目标概览行再逐点最近邻取样；bgra 行由 scan 保证覆盖全部采样列。
-            let (_, rest) = self.buffer.split_at_mut(row * stride);
-            for i in 0..self.width as usize {
-                let src = i * step;
-                rest[i * 4..i * 4 + 4].copy_from_slice(&bgra[src..src + 4]);
-            }
-            self.rows = self.rows.max(row as u32 + 1);
+        let row = (y / self.factor) as usize;
+        let stride = self.width as usize * 4;
+        let step = (self.factor / sample_step) as usize * 4;
+        let output = &mut self.buffer[row * stride..][..stride];
+        for (i, pixel) in output.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let src = i * step;
+            pixel.copy_from_slice(&bgra[src..src + 4]);
         }
+        self.rows = row as u32 + 1;
         let due = self.rows > self.published
             && (self.published == 0
                 || self.rows - self.published >= OVERVIEW_PUBLISH_ROWS
@@ -187,7 +195,7 @@ mod tests {
         .unwrap();
         for y in 0..3u32 {
             let mut row = vec![0u8; 5 * 4];
-            for (x, px) in row.chunks_exact_mut(4).enumerate() {
+            for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 px.copy_from_slice(&[(x as u32 * 10 + y) as u8, 7, 9, 255]);
             }
             collector.on_row(y, &row);

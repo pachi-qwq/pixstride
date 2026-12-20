@@ -1,13 +1,13 @@
 [English](building.md) | [简体中文](../zh-CN/building.md)
 
-<!-- doc-id: building; revision: 3; status: active -->
+<!-- doc-id: building; revision: 4; status: active -->
 
 # Building and testing
 
 ## Prerequisites
 
 - Windows 10 or 11, x64.
-- Rust Stable 1.85 or later. Install with `rustup toolchain install stable`.
+- Rust Stable 1.88 or later. Install with `rustup toolchain install stable`.
 - The `x86_64-pc-windows-msvc` target.
 - Python 3.11 or later (documentation checks only).
 
@@ -25,9 +25,9 @@ The binary lands in `target/release/pixstride.exe`.
 cargo test --locked
 ```
 
-The default suite runs unit tests and in-process integration tests. At the time of writing it
-reports 580 passed, 0 failed, 72 ignored. The ignored tests are GPU probes that need a real
-D3D11 device and a `--release` build.
+The default suite runs unit and in-process integration tests. Some tests need a D3D11 device,
+an optional system codec or a specific sample. List them with `cargo test --locked -- --list --ignored`,
+run them individually by name and check that at least one test passed.
 
 ## Run the PR verification gate
 

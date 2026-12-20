@@ -1,4 +1,4 @@
-//! 顺序扫描一次超大图片（PNG / JPEG / TIFF 首页），构建带边框的原始 PBGRA8 分块金字塔；
+//! 顺序扫描一次超大图片（PNG / JPEG / TIFF 指定页），构建带边框的原始 PBGRA8 分块金字塔；
 //! 只有完整校验并原子发布的缓存可复用。
 
 use super::overview::{self, OverviewSink};
@@ -186,6 +186,16 @@ struct Stamp {
     samples: [u32; 3],
 }
 impl Stamp {
+    fn read_page(path: &Path, page: Option<crate::image::tiff::Page>) -> Result<Self> {
+        let mut stamp = Self::read(path)?;
+        if let Some(page) = page.filter(|p| p.index != 0) {
+            // UTF-16 文件名不含 NUL，分隔后附加页号可区分同尺寸、同方向的页面。
+            stamp.path.extend([0, 0]);
+            stamp.path.extend(page.index.to_le_bytes());
+        }
+        Ok(stamp)
+    }
+
     fn read(path: &Path) -> Result<Self> {
         ensure_local(path)?;
         let p = fs::canonicalize(path)?;
@@ -667,12 +677,11 @@ impl<'a, W: Write> RowWriter<'a, W> {
         self.append_at += len as u64;
         slot.buf.clear();
         slot.rows = 0;
-        if slot.next_row >= last_row {
-            if let Some(slot) = self.slots[id].take() {
-                if slot.buf.capacity() > 0 {
-                    self.pool[level].push(slot.buf);
-                }
-            }
+        if slot.next_row >= last_row
+            && let Some(slot) = self.slots[id].take()
+            && slot.buf.capacity() > 0
+        {
+            self.pool[level].push(slot.buf);
         }
         Ok(())
     }
@@ -986,7 +995,7 @@ fn open_cache(directory: &Path, expected: &Stamp, expected_size: StreamSize) -> 
                 .context("缓存分段偏移溢出")?;
             ensure!(
                 len as usize >= stride
-                    && len as usize % stride == 0
+                    && (len as usize).is_multiple_of(stride)
                     && offset >= previous_end
                     && end <= plan.bytes,
                 "缓存 Tile 分段非法"
@@ -1081,7 +1090,12 @@ impl Drop for PartialBuild {
         // 超预算或非瞬时错误仍按「留待下一次 miss」吞掉。
         for attempt in 0..TRANSIENT_IO_ATTEMPTS {
             match remove_inactive(&self.0) {
-                Ok(()) => return,
+                Ok(()) => {
+                    // 允许共享删除的目录读者会让名字暂时留在父目录中。只在待删除时
+                    // 有限等待，超时或同名目录已被重建都不再删除，保留原始构建错误。
+                    let _ = path_blocked(&self.0);
+                    return;
+                }
                 Err(error)
                     if attempt + 1 < TRANSIENT_IO_ATTEMPTS
                         && error
@@ -1247,7 +1261,15 @@ const ERROR_PATH_PENDING_DELETE: i32 = 5;
 const PENDING_DELETE_ATTEMPTS: u32 = 60;
 const PENDING_DELETE_DELAY: Duration = Duration::from_millis(5);
 
+// 只在当前测试线程观察到待删除状态时释放模拟的目录读者，不按时钟猜测删除时机。
+#[cfg(test)]
+thread_local! {
+    static BUILD_READER: std::cell::Cell<Option<File>> = const { std::cell::Cell::new(None) };
+}
+
 fn pending_delete_wait() {
+    #[cfg(test)]
+    drop(BUILD_READER.take());
     std::thread::sleep(PENDING_DELETE_DELAY);
 }
 
@@ -1755,13 +1777,21 @@ pub(crate) fn build_or_open_with_progress(
     valid: impl Fn() -> bool,
     progress: impl FnMut(super::progress::Stage),
 ) -> Result<(DiskCache, CacheReport)> {
-    build_reporting(source, root, budget, valid, free_bytes, progress, None)
+    build_reporting(
+        (source, None),
+        root,
+        budget,
+        valid,
+        free_bytes,
+        progress,
+        None,
+    )
 }
 
 /// 大图 Worker 专用：在进度通知之外，扫描期间把粗览预览快照交给 `overview` sink 增量发布。
 /// sink 返回 false 表示代际过期；除发布之外不改变缓存格式、文件发布顺序及取消点。
 pub(crate) fn build_or_open_with_overview(
-    source: &Path,
+    source: (&Path, Option<crate::image::tiff::Page>),
     root: &Path,
     budget: CacheBudget,
     valid: impl Fn() -> bool,
@@ -1787,11 +1817,11 @@ fn build_with_space(
     valid: impl Fn() -> bool,
     available: impl Fn(&Path) -> Result<u64>,
 ) -> Result<(DiskCache, CacheReport)> {
-    build_reporting(source, root, budget, valid, available, |_| {}, None)
+    build_reporting((source, None), root, budget, valid, available, |_| {}, None)
 }
 
 fn build_reporting(
-    source: &Path,
+    (source, page): (&Path, Option<crate::image::tiff::Page>),
     root: &Path,
     budget: CacheBudget,
     valid: impl Fn() -> bool,
@@ -1804,8 +1834,16 @@ fn build_reporting(
     let started = Instant::now();
     ensure!(valid(), "大图任务已取消");
     progress.report(Stage::Checking);
-    let stamp = Stamp::read(source)?;
-    let size = stream::inspect(source)?;
+    let stamp = Stamp::read_page(source, page)?;
+    // 选页和大图构建可能相隔一次排队，文件被替换后不可沿用旧目录偏移。
+    if let Some(page) = page {
+        ensure!(
+            crate::image::tiff::Page::find(&mut File::open(source)?, page.index, &valid)?
+                == Some(page),
+            "TIFF 目录在选页后发生变化"
+        );
+    }
+    let (size, staging_bytes) = stream::inspect_for_cache(source, page)?;
     let mut plan = Plan::new(size, budget.tile_edge)?;
     fs::create_dir_all(root)?;
     let root = fs::canonicalize(root)?;
@@ -1865,6 +1903,7 @@ fn build_reporting(
     let needed = plan
         .bytes
         .checked_add(index_bytes)
+        .and_then(|bytes| bytes.checked_add(staging_bytes))
         .context("缓存大小溢出")?;
     if needed > budget.disk_bytes {
         // 这条报错必须一次把「要多少、上限多少、落在哪个盘、盘还剩多少、该去哪儿改」说全。
@@ -1932,18 +1971,38 @@ fn build_reporting(
             }),
         None => None,
     };
-    let report = stream::scan(source, StreamBudget::default(), &valid, |y, row, _| {
-        push_row(&plan, &mut writer, 0, y, row, &valid)?;
-        // 挂在 push_row 旁：row 已是 convert 后的预乘 BGRA，逐行最近邻采样不引入额外行缓冲。
-        if let Some(collector) = overview.as_mut() {
-            collector.on_row(y, row);
-        }
-        progress.report(Stage::Scanning {
-            rows: y + 1,
-            total: size.height,
-        });
-        Ok(())
-    })?;
+    let staging_path = temporary.join("adam7.tmp");
+    let staging = (staging_bytes != 0).then_some(stream::Adam7Staging {
+        path: &staging_path,
+        bytes: staging_bytes,
+    });
+    let report = stream::scan_with_staging(
+        source,
+        page,
+        StreamBudget::default(),
+        staging,
+        &valid,
+        |row, _| {
+            match row {
+                stream::ScanRow::Complete(y, row) => {
+                    push_row(&plan, &mut writer, 0, y, row, &valid)?;
+                    if let Some(collector) = overview.as_mut() {
+                        collector.on_row(y, row);
+                    }
+                    progress.report(Stage::Scanning {
+                        rows: y + 1,
+                        total: size.height,
+                    });
+                }
+                stream::ScanRow::Adam7Preview(y, row) => {
+                    if let Some(collector) = overview.as_mut() {
+                        collector.on_adam7_row(y, row);
+                    }
+                }
+            }
+            Ok(())
+        },
+    )?;
     let at = Instant::now();
     let total = plan.tiles.len();
     progress.report(Stage::Checksumming { tiles: 0, total });
@@ -1953,7 +2012,10 @@ fn build_reporting(
         total,
     });
     phases.checksum = at.elapsed();
-    ensure!(Stamp::read(source)? == stamp, "原图在缓存构建期间发生变化");
+    ensure!(
+        Stamp::read_page(source, page)? == stamp,
+        "原图在缓存构建期间发生变化"
+    );
     ensure!(valid(), "大图任务已取消");
     let at = Instant::now();
     progress.report(Stage::Syncing);
@@ -2201,7 +2263,7 @@ fn push_row(
     if level + 1 == plan.levels.len() {
         return Ok(());
     }
-    if y % 2 == 0 && y + 1 < l.height {
+    if y.is_multiple_of(2) && y + 1 < l.height {
         data.previous[level].copy_from_slice(row);
         data.has_previous[level] = true;
         return Ok(());
@@ -2224,6 +2286,11 @@ fn push_row(
 #[cfg(test)]
 #[path = "cache_recovery_tests.rs"]
 mod recovery_tests;
+
+/// 1.0 验收补充用例：「清空缓存」按钮（`purge_all`）与占用读数的端到端行为。
+#[cfg(test)]
+#[path = "cache_purge_all_tests.rs"]
+mod purge_all_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2253,7 +2320,7 @@ mod tests {
             true
         });
         let (cache, report) = build_or_open_with_overview(
-            &image,
+            (&image, None),
             &root.join("tiles"),
             CacheBudget::default(),
             || true,
@@ -2866,6 +2933,50 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn cancel_waits_for_the_pending_build_name_to_disappear() -> Result<()> {
+        use super::super::progress::Stage;
+        let root = root("cancel");
+        let image = root.join("own.png");
+        let tiles = root.join("tiles");
+        generate(&image, 65, 129)?;
+        let active = std::cell::Cell::new(true);
+        let mut held = None;
+        let result = build_or_open_with_progress(
+            &image,
+            &tiles,
+            CacheBudget::default(),
+            || active.get(),
+            |stage| {
+                if matches!(stage, Stage::Scanning { .. }) && active.replace(false) {
+                    // 允许共享删除，删除请求会成功，但最后一个目录句柄关闭前仍能枚举到名字。
+                    let path = fs::read_dir(&tiles)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().path())
+                        .find(|path| path.is_dir())
+                        .unwrap();
+                    let reader = OpenOptions::new()
+                        .read(true)
+                        .share_mode(7)
+                        .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
+                        .open(&path)
+                        .unwrap();
+                    BUILD_READER.set(Some(reader));
+                    held = Some(path);
+                }
+            },
+        );
+        let error = result.err().context("应在扫描时取消")?;
+        assert!(error.to_string().contains("取消"), "{error:#}");
+        let path = held.context("没有进入扫描阶段")?;
+        let listed = fs::read_dir(&tiles)?.collect::<io::Result<Vec<_>>>()?;
+        let visible = listed.iter().any(|entry| entry.path() == path);
+        drop(BUILD_READER.take());
+        assert!(!visible, "取消返回时父目录仍可枚举到半成品");
+        cleanup_root(root)?;
+        Ok(())
+    }
+
+    #[test]
     fn rejects_limits_and_cancellation_cleans_partial_build() -> Result<()> {
         let root = root("cancel");
         let image = root.join("own.png");
@@ -2992,6 +3103,73 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn tiff_same_geometry_pages_have_independent_tile_caches() -> Result<()> {
+        let root = root("tiff-pages");
+        let path = root.join("pages.tiff");
+        crate::image::formats_tests::write_oriented_tiff(&path, &[(42, 24); 2], true, 1)?;
+        for (index, hit) in [(0, false), (1, false), (0, true), (1, true)] {
+            let source = crate::image::tiff::identify(&path, index, || true)?;
+            let page = source.tiff_page().unwrap();
+            let (cache, report) = build_reporting(
+                (&path, Some(page)),
+                &root.join("tiles"),
+                CacheBudget::default(),
+                || true,
+                free_bytes,
+                |_| {},
+                None,
+            )?;
+            assert_eq!(report.cache_hit, hit);
+            let tile = cache.read_tile(cache.plan.levels[0].first)?;
+            let at = (tile.width as usize + 1) * 4;
+            let seed = (20 + 61 * index) as u8;
+            assert_eq!(&tile.bytes[at..at + 4], &[seed, seed, seed, 255]);
+        }
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn bigtiff_over_texture_limit_builds_real_tiles_and_reopens() -> Result<()> {
+        let root = root("big-tiff");
+        let path = root.join("big.tif");
+        crate::image::formats_tests::write_bigtiff(&path, 16_385, 7, false, false, true)?;
+        assert!(
+            crate::image::checked_layout(16_385, 7, crate::image::ImageBudget::default()).is_err()
+        );
+        for hit in [false, true] {
+            let (cache, report) =
+                build_or_open(&path, &root.join("tiles"), CacheBudget::default(), || true)?;
+            assert_eq!(report.cache_hit, hit);
+            assert_eq!(cache.plan.size.exif_orientation(), 6);
+            let tile = cache.read_tile(cache.plan.levels[0].first)?;
+            let at = (tile.width as usize + 2) * 4;
+            assert_eq!(&tile.bytes[at..at + 4], &[17, 21, 31, 255]);
+        }
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn tiff_rebuilds_legacy_upright_index_and_reopens_corrected_tiles() -> Result<()> {
+        let root = root("tiff-index");
+        let path = root.join("rotated.tif");
+        crate::image::formats_tests::write_oriented_tiff(&path, &[(43, 29)], true, 6)?;
+        let open = || build_or_open(&path, &root.join("tiles"), CacheBudget::default(), || true);
+        let (cache, _) = open()?;
+        let index = cache.directory.join("index.bin");
+        drop(cache);
+        rewrite_orientation(&index, 1)?;
+        for hit in [false, true] {
+            let (cache, report) = open()?;
+            assert_eq!(report.cache_hit, hit);
+            assert_eq!(cache.plan.size.exif_orientation(), 6);
+        }
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
     /// 原生 EXIF 方向随金字塔一起落盘、一起读回：冷构建 → 校验头字段 → 暖命中仍带同一方向 →
     /// 瓦片像素仍等于按定义式映射后的静态整帧。
     #[test]
@@ -3056,7 +3234,7 @@ mod tests {
             true
         });
         let (cache, report) = build_or_open_with_overview(
-            &image,
+            (&image, None),
             &root.join("tiles"),
             CacheBudget::default(),
             || true,
@@ -3432,7 +3610,8 @@ mod tests {
                 true
             },
         );
-        let (cache, r) = build_or_open_with_overview(&image, &root, budget, || true, |_| {}, sink)?;
+        let (cache, r) =
+            build_or_open_with_overview((&image, None), &root, budget, || true, |_| {}, sink)?;
         {
             let state = probe_state
                 .lock()
@@ -3491,7 +3670,9 @@ mod tests {
             reads.push(at.elapsed().as_micros());
             ensure!(
                 tile.bytes
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .all(|p| p[..3].iter().all(|&v| v <= p[3])),
                 "预乘通道大于 Alpha"
             );

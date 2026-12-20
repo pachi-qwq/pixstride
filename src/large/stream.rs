@@ -1,15 +1,19 @@
-//! 逐行读取超大静态图片（非隔行 PNG、JPEG、TIFF 首页），输出借用的 BGRA8 预乘像素；
+//! 逐行读取超大静态图片（PNG、JPEG、TIFF 指定页），输出借用的 BGRA8 预乘像素；
 //! 调用方不得将它当作完整图片缓冲区。
 //!
-//! PNG 走 `png` crate 的行解码 + 行批流水线；JPEG/TIFF 走 WIC 的条带（band）`CopyPixels`。
-//! 两条行来源共用同一个输出契约：按行号升序、每行 `width * 4` 字节的预乘 BGRA，恰好交付
+//! PNG 由 `png` crate 按行解码，非隔行走行批流水线，Adam7 借助磁盘暂存重组完整行。
+//! BigTIFF 按条带或瓦片读取，JPEG 和经典 TIFF 由 WIC 分批读取。
+//! 各种行来源共用同一个输出契约：按行号升序、每行 `width * 4` 字节的预乘 BGRA，恰好交付
 //! `height` 行。容器一律由魔术字节判定，不看扩展名。
 //!
 //! EXIF 方向属于几何而不属于像素：`StreamSize` 携带源图原生方向（JPEG 读 APP1 标签 274，
-//! TIFF/PNG 给确定值 1），而行来源永远按解码序交付。把方向烘焙进像素需要同时持有整幅帧
+//! TIFF 读目录标签 274，PNG 取 1），而行来源永远按解码序交付。把方向烘焙进像素需要同时持有整幅帧
 //! （镜像/180° 要倒带序，5..8 还要换轴），那正是这条路径要避免的事；方向由视图层的
 //! `destination` 与 `swap_uv` 复合，静态路径才走 `apply_orientation_bgra` 那一步。
 
+mod adam7;
+
+use crate::image::tiff::Page;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::{
     fs::{File, OpenOptions},
@@ -34,15 +38,13 @@ const PNG_READ_BUFFER_BYTES: usize = 512 * 1024;
 /// JPEG 段表只在文件头部有限范围内游走：EXIF/ICC/XMP 再加若干量化表也远小于此，超过仍找不到
 /// SOF 就当损坏拒绝，绝不为"也许在后面"把整段熵编码数据读进内存。
 const JPEG_HEAD_SCAN_BYTES: u64 = 128 * 1024;
-/// TIFF IFD0 条目数上限：合法首页目录只有几十个标签，超出即视为被篡改成 DoS 载荷。
-const TIFF_MAX_IFD_ENTRIES: u64 = 512;
-
 /// 行来源的容器种类；决定几何解析方式与解码线程形态。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Container {
     Png,
     Jpeg,
     Tiff,
+    BigTiff,
 }
 
 impl Container {
@@ -52,6 +54,7 @@ impl Container {
             Self::Png => "PNG",
             Self::Jpeg => "JPEG",
             Self::Tiff => "TIFF",
+            Self::BigTiff => "BigTIFF",
         }
     }
 }
@@ -63,8 +66,7 @@ impl Container {
 /// 由视图层复合。
 /// 字段是私有的，只有 `new` / `oriented` 两个入口，且 `oriented` 拒绝 1..=8 之外的编号——
 /// 非法方向在这条链上无法被表示出来，磁盘索引与渲染因此不可能拿到需要"再猜一次"的值。
-/// TIFF/PNG 在本路径没有方向语义（`inspect_tiff` 不读标签 274，PNG 没有等价标签），一律给确定值 1，
-/// 不留 `Option`：留 `Option` 会让每个下游都要写"不知道方向时怎么办"。
+/// TIFF 按页读取方向，PNG 以及无有效方向标签的图片按 1 显示。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StreamSize {
     pub(crate) width: u32,
@@ -73,7 +75,7 @@ pub(crate) struct StreamSize {
 }
 
 impl StreamSize {
-    /// 无方向（EXIF 1）的几何：PNG、TIFF 与所有既有调用点用它，与改动前的裸字面量逐位等价。
+    /// 按存储顺序显示的几何（EXIF 1）。
     pub(crate) fn new(width: u32, height: u32) -> Self {
         Self {
             width,
@@ -122,11 +124,12 @@ impl Default for StreamBudget {
 
 /// 单次行扫描的应用侧诊断，不表示屏幕呈现时间。
 ///
-/// 两条行来源对三个耗时字段的口径不同，按容器读，不要跨容器相加比较：
+/// 各行来源对三个耗时字段的口径不同，按容器读，不要跨容器相加比较：
 ///
-/// * PNG（`scan_png`）：`decode_rows` 是工作线程 `read_row`（inflate + 反滤波）累计，
-///   `convert_rows` 是调用线程 RGBA→预乘 BGRA 累计，`visitor` 是回调累计。
-/// * JPEG/TIFF（`scan_wic_bands`）：WIC 把解码和逐像素格式转换合成在同一个 `CopyPixels` 调用里，
+/// * PNG：`decode_rows` 是 `read_row` 与收尾累计，`convert_rows` 是样本转预乘 BGRA 累计，
+///   `visitor` 是回调累计。Adam7 暂存文件的读写和偶数行重组只计入总耗时。
+/// * BigTIFF 的读取和解压计入 decode_rows，差分还原和颜色转换计入 convert_rows。
+/// * JPEG/经典 TIFF（`scan_wic_bands`）：WIC 把解码和逐像素格式转换合成在同一个 `CopyPixels` 调用里，
 ///   无法按行拆开，所以 `decode_rows` 是条带 `CopyPixels` 累计，`convert_rows` 只含一次性的
 ///   格式转换器初始化（本路径没有"每行另做一次转换"的阶段），`visitor` 仍是回调累计。
 #[derive(Debug)]
@@ -134,7 +137,7 @@ pub(crate) struct StreamReport {
     pub(crate) container: Container,
     pub(crate) size: StreamSize,
     pub(crate) rows: u32,
-    /// 本次扫描自己持有的行缓冲字节数：PNG 是行批池 + 一份预乘缓冲，WIC 路径只有一份条带缓冲。
+    /// 本次扫描自己持有的行缓冲字节数：Adam7 使用三行缓冲，非隔行 PNG 使用行批池 + 一份预乘缓冲，WIC 持有条带，BigTIFF 持有采样行及输出缓冲。
     pub(crate) owned_row_bytes: usize,
     pub(crate) elapsed: Duration,
     pub(crate) decode_rows: Duration,
@@ -196,16 +199,6 @@ fn read_exact_at(file: &mut File, at: u64, buf: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
-/// 按 TIFF 的字节序读取一个无符号整数；长度只接受 2 或 4 字节。
-fn tiff_uint(bytes: &[u8], little: bool) -> u64 {
-    match (bytes.len(), little) {
-        (2, true) => u16::from_le_bytes(bytes.try_into().unwrap()) as u64,
-        (2, false) => u16::from_be_bytes(bytes.try_into().unwrap()) as u64,
-        (4, true) => u32::from_le_bytes(bytes.try_into().unwrap()) as u64,
-        _ => u32::from_be_bytes(bytes.try_into().unwrap()) as u64,
-    }
-}
-
 /// 只读魔术字节判定容器，不看扩展名：`.png` 改名的 JPEG 与扩展名正确的 TIFF 都出现过，
 /// 而选错行来源会把像素读歪，所以容器一律以文件内容为准。`inspect` 与 `scan` 共用它。
 fn detect(file: &mut File) -> Result<Container> {
@@ -232,8 +225,6 @@ fn container_of(magic: &[u8]) -> Result<Container> {
     if magic.len() >= 3 && magic[..3] == [0xff, 0xd8, 0xff] {
         return Ok(Container::Jpeg);
     }
-    // BigTIFF（版本号 43）的 IFD 是 8 字节偏移，按版本 42 解析会把偏移读成垃圾；这里显式拒绝，
-    // 绝不"当成 TIFF 试一下"，那只会产生看起来成功、像素全错的结果。
     let little = magic.len() >= 2 && magic[..2] == *b"II";
     let big = magic.len() >= 2 && magic[..2] == *b"MM";
     if magic.len() >= 4 && (little || big) {
@@ -242,10 +233,9 @@ fn container_of(magic: &[u8]) -> Result<Container> {
         } else {
             u16::from_be_bytes(magic[2..4].try_into()?)
         };
-        ensure!(
-            version != 43,
-            "超大图片流式瓦片路径暂不支持 BigTIFF（TIFF 版本 43），请另存为 TIFF 版本 42"
-        );
+        if version == 43 {
+            return Ok(Container::BigTiff);
+        }
         if version == 42 {
             return Ok(Container::Tiff);
         }
@@ -261,7 +251,7 @@ fn container_of(magic: &[u8]) -> Result<Container> {
 }
 
 /// 校验 PNG 固定 33 字节头；不解码 IDAT。`file` 的当前位置不保证，函数自己定位。
-fn inspect_png(file: &mut File) -> Result<StreamSize> {
+fn inspect_png(file: &mut File) -> Result<(StreamSize, bool)> {
     let mut h = [0u8; 33];
     read_exact_at(file, 0, &mut h)?;
     ensure!(
@@ -274,19 +264,28 @@ fn inspect_png(file: &mut File) -> Result<StreamSize> {
         crc32fast::hash(&h[12..29]) == u32::from_be_bytes(h[29..33].try_into()?),
         "PNG IHDR CRC 错误"
     );
+    let depth = h[24];
+    let valid_depth = match h[25] {
+        0 => matches!(depth, 1 | 2 | 4 | 8 | 16),
+        3 => matches!(depth, 1 | 2 | 4 | 8),
+        2 | 4 | 6 => matches!(depth, 8 | 16),
+        _ => false,
+    };
     ensure!(
-        h[24] <= 8 && h[28] == 0,
-        "超大 PNG 路径暂不支持 16-bit 或 Adam7 隔行"
+        valid_depth && h[26] == 0 && h[27] == 0 && h[28] <= 1,
+        "PNG IHDR 编码参数非法"
     );
-    Ok(StreamSize::new(
-        u32::from_be_bytes(h[16..20].try_into()?),
-        u32::from_be_bytes(h[20..24].try_into()?),
+    Ok((
+        StreamSize::new(
+            u32::from_be_bytes(h[16..20].try_into()?),
+            u32::from_be_bytes(h[20..24].try_into()?),
+        ),
+        h[28] == 1,
     ))
 }
 
-/// 从 JPEG 段表里取 SOF 的几何**与原生 EXIF 方向**。基线（C0）、扩展（C1）与渐进（C2）都支持；
-/// 精度非 8-bit、CMYK（4 分量）与找不到 SOF 一律在分配前拒绝，错误文案说明是"暂不支持"而不是
-/// "文件损坏"。方向 2..8 不拒绝，只记录（见函数内注释）：像素按解码序交付，方向留给视图复合。
+/// 从 JPEG 段表读取帧尺寸和原生 EXIF 方向。
+/// 四分量帧还要检查 Adobe APP14 和第一个 SOS，确认四分量共用一个基线扫描。
 fn inspect_jpeg(path: &Path, file: &mut File, length: u64) -> Result<StreamSize> {
     // SOI 之后的可用字节数；写成 `length.min(cap)` 会在小文件上多读两字节，让 `read_exact`
     // 因为撞到 EOF 而失败——4 KiB 的测试夹具正好会踩到。
@@ -307,6 +306,9 @@ fn inspect_jpeg(path: &Path, file: &mut File, length: u64) -> Result<StreamSize>
     file.seek(SeekFrom::Start(2))?;
     file.read_exact(&mut head)?;
     let mut at = 0usize;
+    let mut cmyk = None;
+    let mut adobe_count = 0;
+    let mut adobe_transform = None;
     // 段表上限按"每段至少 2 字节"给，防止被零长度段拖成死循环。
     for _ in 0..head_len / 2 + 1 {
         while at < head_len && head[at] != 0xff {
@@ -318,8 +320,9 @@ fn inspect_jpeg(path: &Path, file: &mut File, length: u64) -> Result<StreamSize>
         anyhow::ensure!(at < head_len, "JPEG 段表被截断");
         let marker = head[at];
         at += 1;
-        // 独立标记（RST、SOI、EOI、TEM）没有长度字段；熵编码数据一旦开始就再也找不到 SOF。
-        if marker == 0x01 || (0xd0..=0xd9).contains(&marker) {
+        ensure!(marker != 0xd9, "JPEG 段表在 SOF 或 SOS 之前结束");
+        // RST、SOI 与 TEM 没有长度字段。
+        if marker == 0x01 || (0xd0..=0xd8).contains(&marker) {
             continue;
         }
         anyhow::ensure!(at + 2 <= head_len, "JPEG 段长度被截断");
@@ -327,6 +330,11 @@ fn inspect_jpeg(path: &Path, file: &mut File, length: u64) -> Result<StreamSize>
         anyhow::ensure!(size >= 2, "JPEG 段长度非法");
         let body = at + 2;
         anyhow::ensure!(body + size - 2 <= head_len, "JPEG 段超出头部范围");
+        let end = body + size - 2;
+        if marker == 0xee && head[body..end].starts_with(b"Adobe") {
+            adobe_count += 1;
+            adobe_transform = head[body..end].get(11).copied();
+        }
         let is_sof = (0xc0..=0xcf).contains(&marker) && !matches!(marker, 0xc4 | 0xc8 | 0xcc);
         if is_sof {
             anyhow::ensure!(size >= 8, "JPEG SOF 段过短");
@@ -337,12 +345,12 @@ fn inspect_jpeg(path: &Path, file: &mut File, length: u64) -> Result<StreamSize>
             );
             let components = head[body + 5];
             ensure!(
-                components != 4,
-                "超大 JPEG 路径暂不支持 CMYK JPEG（4 分量），请另存为 RGB JPEG"
+                matches!(components, 1 | 3 | 4),
+                "JPEG SOF 分量数非法：{components}"
             );
             ensure!(
-                components == 1 || components == 3,
-                "JPEG SOF 分量数非法：{components}"
+                size == 8 + 3 * usize::from(components) && cmyk.is_none(),
+                "JPEG SOF 长度或段数量非法"
             );
             let height = u16::from_be_bytes(head[body + 1..body + 3].try_into()?) as u32;
             let width = u16::from_be_bytes(head[body + 3..body + 5].try_into()?) as u32;
@@ -359,117 +367,73 @@ fn inspect_jpeg(path: &Path, file: &mut File, length: u64) -> Result<StreamSize>
             // 那需要一份等长缓冲，也就是攒整幅帧——正是这条路径不能做的事。两条路径因此
             // 在"显示结果"这一层相等，而不是在"字节序"这一层相等；等价性判据按前者写。
             let orientation = crate::image::parse_jpeg_exif_orientation(path);
-            return StreamSize::oriented(width, height, orientation);
+            let geometry = StreamSize::oriented(width, height, orientation)?;
+            if components != 4 {
+                return Ok(geometry);
+            }
+            // 渐进 CMYK 的大图样本在 WIC 中占用超过 500 MiB。这里只接受基线编码。
+            ensure!(
+                marker == 0xc0,
+                "超大 CMYK JPEG 仅支持基线编码（SOF 0xC0），请另存为基线 JPEG"
+            );
+            cmyk = Some((
+                geometry,
+                [
+                    head[body + 6],
+                    head[body + 9],
+                    head[body + 12],
+                    head[body + 15],
+                ],
+            ));
         }
         if marker == 0xda {
-            bail!("JPEG 头部没有 SOF 段，无法确定尺寸");
+            let (geometry, mut frame_ids) = cmyk.context("JPEG 头部没有 SOF 段，无法确定尺寸")?;
+            // Adobe APP14 的 0 表示反相 CMYK，2 表示 YCCK。WIC 会处理这两种编码。
+            ensure!(
+                adobe_count == 1 && matches!(adobe_transform, Some(0 | 2)),
+                "超大 CMYK JPEG 需要 Adobe APP14（CMYK 或 YCCK）"
+            );
+            ensure!(
+                size == 14 && head[body] == 4 && head[end - 3..end] == [0, 63, 0],
+                "超大 CMYK JPEG 需要在同一个基线扫描中存储四个分量"
+            );
+            let mut scan_ids = [
+                head[body + 1],
+                head[body + 3],
+                head[body + 5],
+                head[body + 7],
+            ];
+            frame_ids.sort_unstable();
+            scan_ids.sort_unstable();
+            ensure!(
+                frame_ids == scan_ids && frame_ids.windows(2).all(|pair| pair[0] != pair[1]),
+                "CMYK JPEG 的 SOS 与 SOF 分量不符"
+            );
+            return Ok(geometry);
         }
-        at = body + size - 2;
+        at = end;
     }
     bail!("JPEG 头部 {} 字节内找不到 SOF 段", head_len)
 }
 
-/// 从 TIFF 版本 42 的 IFD0 取首页几何，并在分配前拒绝本路径不接的子格式。
-///
-/// 只信 Classic TIFF（版本号 42）；BigTIFF 已在 `container_of` 里拒绝。偏移一律对文件长度做
-/// 边界检查，越界即判定头部非法，避免把被篡改的目录当成真数据继续 seek。
-fn inspect_tiff(file: &mut File, length: u64) -> Result<StreamSize> {
-    let mut head = [0u8; 8];
-    read_exact_at(file, 0, &mut head)?;
-    let little = head[..2] == *b"II";
-    ensure!(
-        little || head[..2] == *b"MM",
-        "TIFF 字节序标记非法：{}{}",
-        head[0] as char,
-        head[1] as char
-    );
-    let uint = |bytes: &[u8]| tiff_uint(bytes, little);
-    let ifd_at = uint(&head[4..8]);
-    ensure!(ifd_at <= length, "TIFF IFD 偏移超出文件长度");
-    let mut count = [0u8; 2];
-    read_exact_at(file, ifd_at, &mut count)?;
-    let entries = uint(&count);
-    ensure!(
-        entries <= TIFF_MAX_IFD_ENTRIES,
-        "TIFF IFD 条目数 {entries} 超过上限"
-    );
-    let table = ifd_at + 2;
-    ensure!(
-        table + entries * 12 <= length,
-        "TIFF IFD 条目表超出文件长度"
-    );
-
-    // 只取首页几何与子格式判定要用的标签：256 宽、257 高、258 位深、262 色彩解释、277 分量数。
-    let mut width = None;
-    let mut height = None;
-    let mut bits = None;
-    let mut photometric = None;
-    let mut samples = None;
-    for index in 0..entries {
-        let mut entry = [0u8; 12];
-        read_exact_at(file, table + index * 12, &mut entry)?;
-        let tag = uint(&entry[..2]) as u16;
-        if !matches!(tag, 256 | 257 | 258 | 262 | 277) {
-            continue;
-        }
-        let field_type = uint(&entry[2..4]) as u16;
-        let repeat = uint(&entry[4..8]) as u32;
-        let step: u64 = match field_type {
-            1 | 2 | 6 | 7 => 1,
-            3 | 8 => 2,
-            4 | 9 | 11 => 4,
-            other => bail!("TIFF 标签 {tag} 的类型 {other} 不受支持"),
-        };
-        let total = u64::from(repeat)
-            .checked_mul(step)
-            .with_context(|| format!("TIFF 标签 {tag} 的数据长度溢出"))?;
-        let mut value = |offset: u64, slots: usize, step: usize| -> Result<u64> {
-            // 同一标签的多个值（BitsPerSample 是 3 或 4 个 SHORT）必须一致，否则行布局算不出来；
-            // 这里读回全部槽位逐个比较，而不是只看第一个，避免 8,8,16 这类混排被悄悄放过。
-            let mut buffer = vec![0u8; slots * step];
-            read_exact_at(file, offset, &mut buffer)?;
-            let mut first = None;
-            for slot in 0..slots {
-                let value = uint(&buffer[slot * step..(slot + 1) * step]);
-                match first {
-                    None => first = Some(value),
-                    Some(expected) => ensure!(
-                        value == expected,
-                        "TIFF 标签 {tag} 的分量取值不一致（{expected} 与 {value}）"
-                    ),
-                }
-            }
-            Ok(first.unwrap_or(0))
-        };
-        let step = step as usize;
-        let resolved = if total <= 4 {
-            uint(&entry[8..12])
-        } else {
-            let offset = uint(&entry[8..12]);
-            ensure!(
-                offset.checked_add(total).is_some_and(|end| end <= length),
-                "TIFF 标签 {tag} 的外部数据超出文件长度"
-            );
-            value(offset, repeat as usize, step)?
-        };
-        match tag {
-            256 => width = Some(resolved as u32),
-            257 => height = Some(resolved as u32),
-            258 => bits = Some(resolved as u32),
-            262 => photometric = Some(resolved as u32),
-            _ => samples = Some(resolved as u32),
-        }
-    }
+/// 在分配瓦片前检查 TIFF 的尺寸、位深和分量数。
+fn inspect_tiff(file: &mut File, page: Option<Page>) -> Result<StreamSize> {
+    let dir = crate::image::tiff::Directory::read(file, page)?;
+    let width = dir.uniform(file, 256)?;
+    let height = dir.uniform(file, 257)?;
+    let bits = dir.uniform(file, 258)?;
+    let photometric = dir.uniform(file, 262)?;
+    let samples = dir.uniform(file, 277)?;
     let width = width.context("TIFF IFD 缺少 ImageWidth 标签")?;
     let height = height.context("TIFF IFD 缺少 ImageLength 标签")?;
     let bits = bits.context("TIFF IFD 缺少 BitsPerSample 标签")?;
     let samples = samples.unwrap_or(1);
-    // PhotometricInterpretation 5 = Separate，配合 4 个分量就是 CMYK；WIC 会给出四通道像素，
-    // 而本路径的 BGRA8 契约需要 RGB 语义，所以在分配前明确拒绝。
-    ensure!(
-        !(samples == 4 && photometric == Some(5)),
-        "超大 TIFF 路径暂不支持 CMYK TIFF，请另存为 RGB TIFF"
-    );
+    if photometric == Some(5) {
+        ensure!(
+            samples == 4 && bits == 8 && dir.is_cmyk_strip_layout(file)?,
+            "超大 CMYK TIFF 仅支持按条带存储的 8-bit 交错 CMYK（无压缩或 LZW）"
+        );
+    }
     ensure!(
         matches!(samples, 1 | 3 | 4),
         "TIFF SamplesPerPixel 非法：{samples}"
@@ -478,29 +442,46 @@ fn inspect_tiff(file: &mut File, length: u64) -> Result<StreamSize> {
         bits == 8 || bits == 16,
         "超大 TIFF 路径暂不支持 {bits}-bit 位深，请另存为 8-bit 或 16-bit RGB TIFF"
     );
-    // TIFF 的 Orientation 是标签 274，本函数只读 256/257/258/262/277，所以这里给**确定值 1**，
-    // 不是"未知"：静态路径同样只按 JPEG 容器查 EXIF（`src/image.rs` 的 `decode_wic`），两条路径
-    // 对同一份 TIFF 得到同一个方向，才不会出现"换个入口打开就歪 90°"。
-    Ok(StreamSize::new(width, height))
+    StreamSize::oriented(width, height, dir.orientation())
 }
 
 /// 容器 + 几何一次读齐；`inspect` 与 `scan` 共用，避免为同一文件重复开两次头。
-fn inspect_container(path: &Path) -> Result<(Container, StreamSize)> {
+fn inspect_container(path: &Path, page: Option<Page>) -> Result<(Container, StreamSize, bool)> {
     let mut file = open_source(path)?;
     let length = file.metadata()?.len();
     let container = detect(&mut file)?;
-    let size = match container {
+    ensure!(
+        page.is_none() || matches!(container, Container::Tiff | Container::BigTiff),
+        "所选文件已不是 TIFF"
+    );
+    let (size, interlaced) = match container {
         Container::Png => inspect_png(&mut file)?,
-        Container::Jpeg => inspect_jpeg(path, &mut file, length)?,
-        Container::Tiff => inspect_tiff(&mut file, length)?,
+        Container::Jpeg => (inspect_jpeg(path, &mut file, length)?, false),
+        Container::Tiff | Container::BigTiff => (inspect_tiff(&mut file, page)?, false),
     };
     layout(size, StreamBudget::default(), container.label())?;
-    Ok((container, size))
+    Ok((container, size, interlaced))
 }
 
 /// 只读容器头部拿几何，不解码像素。调用前仍须检查云文件驻留属性。
+#[cfg(test)]
 pub(crate) fn inspect(path: &Path) -> Result<StreamSize> {
-    Ok(inspect_container(path)?.1)
+    inspect_page(path, None)
+}
+
+pub(crate) fn inspect_page(path: &Path, page: Option<Page>) -> Result<StreamSize> {
+    Ok(inspect_container(path, page)?.1)
+}
+
+/// 缓存准入同时预留 Adam7 前六遍需要的临时磁盘空间。
+pub(crate) fn inspect_for_cache(path: &Path, page: Option<Page>) -> Result<(StreamSize, u64)> {
+    let (_, size, interlaced) = inspect_container(path, page)?;
+    let staging = if interlaced {
+        adam7::staging_bytes(size)
+    } else {
+        0
+    };
+    Ok((size, staging))
 }
 
 /// 为可选元数据设较保守的压缩前上限，避免忽略文本/ICC 仍无法约束其他附加块。
@@ -564,8 +545,10 @@ fn wic_error(action: &str, path: &Path, error: windows::core::Error) -> anyhow::
 /// 3. 像素格式由 WIC 一次到位：始终转 `GUID_WICPixelFormat32bppPBGRA`，与 `src/image.rs`
 ///    静态路径用的是同一个目标 GUID。两边若选了不同格式，等价性测试就会去比两套不同的舍入，
 ///    "流式结果等于 WIC 全幅结果"这条判据立刻失效。
+///    CMYK 也由同一转换器处理。瓦片使用 WIC 默认颜色转换，未读取嵌入的 ICC profile。
 fn scan_wic_bands(
     path: &Path,
+    page: Option<Page>,
     container: Container,
     size: StreamSize,
     budget: StreamBudget,
@@ -612,13 +595,14 @@ fn scan_wic_bands(
     // 打开失败复用 `src/image.rs` 的那张提示表：缺解码组件与文件头损坏对用户是两件事，
     // 两条路径必须用同一句话、同一个 HRESULT 格式说同一件事。
     .map_err(|error| wic_error(crate::image::wic_open_hint(error.code()), path, error))?;
-    // 帧数只在失败文案里出现：多页 TIFF 取第 0 页是既定语义，读不到第 0 页时"共几页"才是
-    // 用户能判断"是文件问题还是我们的问题"的那条信息。
+    // SAFETY: decoder 在当前 MTA 线程中创建并持有，目标帧在此线程内读取。
     let frames = unsafe { decoder.GetFrameCount() }.unwrap_or(0);
-    // SAFETY: 索引 0 落在 GetFrameCount 报告的范围内；返回的帧接口由本线程持有。
-    let frame = unsafe { decoder.GetFrame(0) }.map_err(|error| {
+    let index = page.map_or(0, |p| p.index);
+    ensure!(index == 0 || index < frames, "TIFF 页码越界");
+    // SAFETY: 已核对 TIFF 帧索引，其余格式取默认首页。返回接口不跨线程。
+    let frame = unsafe { decoder.GetFrame(index) }.map_err(|error| {
         wic_error(
-            &format!("{label} 读取第 0 帧失败（共 {frames} 帧）"),
+            &format!("{label} 读取第 {index} 帧失败（共 {frames} 帧）"),
             path,
             error,
         )
@@ -755,25 +739,61 @@ const DECODE_BATCH_POOL: usize = 3;
 /// 时 17.0-18.9ms，等满 87 行则要 48-56ms。
 const FIRST_BATCH_ROWS: u32 = 4;
 
-/// 依次借出一行 PBGRA8；容器由魔术字节决定，PNG 走行批流水线，JPEG/TIFF 走 WIC 条带。
-///
-/// 两条行来源对外契约完全一致：`visit(y, row, size)` 按 `y` 升序恰好调用 `height` 次，每次给出
-/// 一行 `width * 4` 字节、预乘 BGRA8、只在回调期间有效的切片。取消一律 cooperative：
-/// 只能在两次交付之间退出，不能打断正在阻塞的 `read_row` / `CopyPixels`。
+/// 完整行用于瓦片构建。Adam7 第一遍的行每隔八列取一个像素，只用于提前发布粗览。
+pub(crate) enum ScanRow<'a> {
+    Complete(u32, &'a [u8]),
+    Adam7Preview(u32, &'a [u8]),
+}
+
+/// Adam7 暂存文件由缓存构建目录持有，空间在解码前已计入缓存磁盘预算。
+pub(crate) struct Adam7Staging<'a> {
+    pub(crate) path: &'a Path,
+    pub(crate) bytes: u64,
+}
+
+/// 按 y 升序借出完整的预乘 BGRA8 行。Adam7 粗览行可先到达，不参与完成行数。
+pub(crate) fn scan_with_staging(
+    path: &Path,
+    page: Option<Page>,
+    budget: StreamBudget,
+    staging: Option<Adam7Staging<'_>>,
+    valid: impl Fn() -> bool,
+    mut visit: impl FnMut(ScanRow<'_>, StreamSize) -> Result<()>,
+) -> Result<StreamReport> {
+    let (container, size, _) = inspect_container(path, page)?;
+    match container {
+        Container::Png => scan_png(path, size, budget, staging, valid, visit),
+        Container::BigTiff => {
+            crate::image::tiff::scan_big(path, page, size, budget, valid, |y, row, size| {
+                visit(ScanRow::Complete(y, row), size)
+            })
+        }
+        container => scan_wic_bands(
+            path,
+            page,
+            container,
+            size,
+            budget,
+            valid,
+            |y, row, size| visit(ScanRow::Complete(y, row), size),
+        ),
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn scan(
     path: &Path,
     budget: StreamBudget,
     valid: impl Fn() -> bool,
-    visit: impl FnMut(u32, &[u8], StreamSize) -> Result<()>,
+    mut visit: impl FnMut(u32, &[u8], StreamSize) -> Result<()>,
 ) -> Result<StreamReport> {
-    let (container, size) = inspect_container(path)?;
-    match container {
-        Container::Png => scan_png(path, budget, valid, visit),
-        container => scan_wic_bands(path, container, size, budget, valid, visit),
-    }
+    scan_with_staging(path, None, budget, None, valid, |row, size| match row {
+        ScanRow::Complete(y, row) => visit(y, row, size),
+        ScanRow::Adam7Preview(..) => Ok(()),
+    })
 }
 
-/// PNG 行来源：inflate + 反滤波搬到工作线程，预乘和写盘留在调用线程，两边用有界行批队列对接。
+/// 非隔行 PNG 将解码放在工作线程，Adam7 在调用线程解码和重组。
 ///
 /// inflate + 反滤波在 `png` 的 `read_row` 里是同一段串行工作，预乘和写盘又必须留在持有
 /// `RowWriter` 的调用线程上，所以这里把前者搬到工作线程、两边用有界行批队列对接。
@@ -785,13 +805,14 @@ pub(crate) fn scan(
 /// 66.7 MiB → 113.9 MiB。
 fn scan_png(
     path: &Path,
+    size: StreamSize,
     budget: StreamBudget,
+    staging: Option<Adam7Staging<'_>>,
     valid: impl Fn() -> bool,
-    mut visit: impl FnMut(u32, &[u8], StreamSize) -> Result<()>,
+    mut visit: impl FnMut(ScanRow<'_>, StreamSize) -> Result<()>,
 ) -> Result<StreamReport> {
     let started = Instant::now();
     ensure!(valid(), "PNG 扫描已取消");
-    let size = inspect(path)?;
     let rgba_len = row_layout(size, budget)?;
     // 与 open_source 同一共享位（含 DELETE）：这个句柄会随 BufReader 活到整场扫描结束。
     let mut file = OpenOptions::new()
@@ -812,11 +833,11 @@ fn scan_png(
     decoder.set_limits(png::Limits {
         bytes: budget.decoder_bytes,
     });
-    decoder.set_transformations(png::Transformations::EXPAND);
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
     let reader = decoder.read_info()?;
     ensure!(
-        !reader.info().interlaced && reader.info().animation_control.is_none(),
-        "不支持隔行/动画 PNG"
+        reader.info().animation_control.is_none(),
+        "超大图片路径暂不支持 APNG"
     );
     ensure!(
         reader.info().width == size.width && reader.info().height == size.height,
@@ -828,6 +849,15 @@ fn scan_png(
         .output_line_size(size.width)
         .context("PNG 输出行长度溢出")?;
     ensure!(raw_len <= budget.row_bytes, "PNG 输出行超过预算");
+    let shape = RowShape {
+        raw_len,
+        color,
+        size,
+    };
+    if reader.info().interlaced {
+        let staging = staging.context("Adam7 PNG 缺少缓存暂存空间")?;
+        return adam7::scan(reader, shape, staging, valid, visit, started);
+    }
     // 批行数上界：16 MiB 目标、128 行上限，再叠加"池内总行数不超过半帧"的行数收缩（高度 ≥ 6 时
     // 才收缩得到）。因此 `owned_row_bytes` 的绝对上界恒为 3 × 16 MiB + 一行预乘缓冲 ≤ 52 MiB；
     // 行数 ≤ 3 的极矮图会让池子达到甚至超过整幅位图，但绝对量只有十几 MiB（行宽上限 4 MiB）。
@@ -848,16 +878,18 @@ fn scan_png(
     }
     let stop = Arc::new(AtomicBool::new(false));
     let worker_stop = Arc::clone(&stop);
-    let shape = RowShape {
-        raw_len,
-        color,
-        size,
-    };
     let (consumed, worker) = thread::scope(|scope| {
         let decoder_thread = scope
             .spawn(move || decode_rows_worker(reader, shape, batch_rows, free_rx, tx, worker_stop));
         // consume_rows 拿走两个通道端点，返回即丢弃；解码线程因此只可能被唤醒，不会被 join 卡住。
-        let out = consume_rows(rx, free_tx, &mut bgra, shape, &valid, &mut visit);
+        let out = consume_rows(
+            rx,
+            free_tx,
+            &mut bgra,
+            shape,
+            &valid,
+            &mut |y, row, size| visit(ScanRow::Complete(y, row), size),
+        );
         stop.store(true, Ordering::Relaxed);
         (out, decoder_thread.join())
     });
@@ -1117,7 +1149,12 @@ unsafe fn convert_rgba_avx2(raw: &[u8], output: &mut [u8]) {
 }
 
 fn convert_rgba_scalar(raw: &[u8], output: &mut [u8]) {
-    for (src, dst) in raw.chunks_exact(4).zip(output.chunks_exact_mut(4)) {
+    for (src, dst) in raw
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(output.as_chunks_mut::<4>().0)
+    {
         let a = src[3];
         if a == 255 {
             dst[0] = src[2];
@@ -1144,7 +1181,7 @@ fn convert_row(raw: &[u8], output: &mut [u8], color: png::ColorType) -> Result<(
         _ => bail!("PNG 格式展开失败"),
     };
     ensure!(
-        raw.len() / channels == output.len() / 4 && raw.len() % channels == 0,
+        raw.len() / channels == output.len() / 4 && raw.len().is_multiple_of(channels),
         "PNG 行布局不符"
     );
     // 和预乘 BGRA 契约一致；在当前编码值域按四舍五入计算，不做 ICC/HDR 转换。
@@ -1159,7 +1196,12 @@ fn convert_row(raw: &[u8], output: &mut [u8], color: png::ColorType) -> Result<(
             convert_rgba_scalar(raw, output);
         }
         png::ColorType::Rgb => {
-            for (src, dst) in raw.chunks_exact(3).zip(output.chunks_exact_mut(4)) {
+            for (src, dst) in raw
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(output.as_chunks_mut::<4>().0)
+            {
                 dst[0] = src[2];
                 dst[1] = src[1];
                 dst[2] = src[0];
@@ -1167,7 +1209,7 @@ fn convert_row(raw: &[u8], output: &mut [u8], color: png::ColorType) -> Result<(
             }
         }
         png::ColorType::Grayscale => {
-            for (&g, dst) in raw.iter().zip(output.chunks_exact_mut(4)) {
+            for (&g, dst) in raw.iter().zip(output.as_chunks_mut::<4>().0) {
                 dst[0] = g;
                 dst[1] = g;
                 dst[2] = g;
@@ -1175,7 +1217,12 @@ fn convert_row(raw: &[u8], output: &mut [u8], color: png::ColorType) -> Result<(
             }
         }
         png::ColorType::GrayscaleAlpha => {
-            for (src, dst) in raw.chunks_exact(2).zip(output.chunks_exact_mut(4)) {
+            for (src, dst) in raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .zip(output.as_chunks_mut::<4>().0)
+            {
                 let a = src[1];
                 let v = premultiply_channel(src[0], a);
                 dst[0] = v;
@@ -1327,7 +1374,7 @@ pub(crate) mod tests {
             (x % 256) as u8,
             ((y + page * 37) % 256) as u8,
             ((x * 3 + y) % 256) as u8,
-            if (x + y) % 3 == 0 { 128 } else { 255 },
+            if (x + y).is_multiple_of(3) { 128 } else { 255 },
         ]
     }
 
@@ -1481,6 +1528,134 @@ pub(crate) mod tests {
             &windows::Win32::Graphics::Imaging::GUID_WICPixelFormat32bppBGRA,
             4,
         )
+    }
+
+    fn cmyk_fixture(name: &str) -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/cmyk")
+            .join(name)
+    }
+
+    fn assert_cmyk_bands(
+        path: &Path,
+        container: Container,
+        width: u32,
+        height: u32,
+        orientation: u16,
+        budget: StreamBudget,
+    ) -> Result<()> {
+        let size = inspect(path)?;
+        assert_eq!(
+            (size.width, size.height, size.exif_orientation()),
+            (width, height, orientation)
+        );
+        let mut next = 0;
+        let mut colors = [[0; 4]; 6];
+        super::reset_pixel_allocations();
+        let report = scan(
+            path,
+            budget,
+            || true,
+            |y, row, geometry| {
+                assert_eq!((y, geometry), (next, size));
+                assert_eq!(row.len(), width as usize * 4);
+                next += 1;
+                if y == height / 4 || y == height * 3 / 4 {
+                    for (slot, x) in [width / 6, width / 2, width * 5 / 6]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let i = usize::from(y >= height / 2) * 3 + slot;
+                        let at = x as usize * 4;
+                        colors[i].copy_from_slice(&row[at..at + 4]);
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        let (buffers, bytes) = super::pixel_allocations();
+        assert_eq!(
+            (next, report.rows, report.container, buffers),
+            (height, height, container, 1)
+        );
+        assert_eq!(report.owned_row_bytes, bytes);
+        assert!(
+            bytes > 0
+                && bytes <= budget.row_bytes
+                && (bytes as u64) < u64::from(width) * u64::from(height) * 4
+        );
+
+        // WIC 的默认 CMYK 转换使用系统颜色。用色块关系核对反相、各墨色与 K。
+        let [white, cyan, magenta, yellow, black, mixed] = colors;
+        assert!(colors.iter().all(|pixel| pixel[3] == 255), "{colors:?}");
+        assert!(white[..3].iter().all(|&v| v > 230), "{colors:?}");
+        assert!(black[..3].iter().all(|&v| v < 70), "{colors:?}");
+        assert!(cyan[0] > 120 && cyan[1] > 100 && cyan[2] < 80, "{colors:?}");
+        assert!(
+            magenta[0] > 80 && magenta[1] < 90 && magenta[2] > 150,
+            "{colors:?}"
+        );
+        assert!(
+            yellow[0] < 80 && yellow[1] > 160 && yellow[2] > 160,
+            "{colors:?}"
+        );
+        assert!(mixed[0] < mixed[1] && mixed[1] < mixed[2], "{colors:?}");
+        println!("{} {report:?} BGRA={colors:?}", path.display());
+        Ok(())
+    }
+
+    #[test]
+    fn cmyk_jpeg_bands_match_the_small_image_and_adobe_colors() -> Result<()> {
+        let budget = StreamBudget {
+            row_bytes: 96 * 4 * 7,
+            ..StreamBudget::default()
+        };
+        for (name, orientation) in [("adobe-cmyk.jpg", 6), ("adobe-ycck.jpg", 1)] {
+            let path = cmyk_fixture(name);
+            assert_cmyk_bands(&path, Container::Jpeg, 96, 80, orientation, budget)?;
+            println!(
+                "{name} 与小图的最大通道差为 {}",
+                assert_matches_full_decode(&path, budget, Container::Jpeg)?
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cmyk_tiff_bands_match_the_small_image_and_ink_colors() -> Result<()> {
+        let budget = StreamBudget {
+            row_bytes: 96 * 4 * 7,
+            ..StreamBudget::default()
+        };
+        for name in ["cmyk-raw.tif", "cmyk-lzw.tif"] {
+            let path = cmyk_fixture(name);
+            assert_cmyk_bands(&path, Container::Tiff, 96, 80, 6, budget)?;
+            println!(
+                "{name} 与小图的最大通道差为 {}",
+                assert_matches_full_decode(&path, budget, Container::Tiff)?
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "通过 PIXSTRIDE_STRESS_IMAGE 指定仓库外的 CMYK 合成大图"]
+    fn cmyk_large_wic_probe() -> Result<()> {
+        let path = std::path::PathBuf::from(
+            std::env::var_os("PIXSTRIDE_STRESS_IMAGE").context("缺少 PIXSTRIDE_STRESS_IMAGE")?,
+        );
+        let (w, h) = (8192, 8256);
+        let (container, orientation) = match path.file_name().and_then(|name| name.to_str()) {
+            Some("adobe-cmyk.jpg") => (Container::Jpeg, 6),
+            Some("adobe-ycck.jpg") => (Container::Jpeg, 1),
+            Some("cmyk-raw.tif" | "cmyk-lzw.tif") => (Container::Tiff, 6),
+            _ => bail!("请指定 make_cmyk.py --large 生成的基线 JPEG 或 TIFF"),
+        };
+        assert!(
+            u64::from(w) * u64::from(h) * 4
+                > crate::image::ImageBudget::default().max_decoded_bytes
+        );
+        assert_cmyk_bands(&path, container, w, h, orientation, StreamBudget::default())
     }
 
     /// 用 WIC 读出全幅预乘 BGRA，作为流式结果的对照；与 PNG 等价性测试同一套判据。
@@ -1658,6 +1833,22 @@ pub(crate) mod tests {
             StreamBudget::default().row_bytes,
             full,
         );
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn tiff_orientation_matches_static_pixels_for_all_eight_codes() -> Result<()> {
+        let root = root("tiff-orientation");
+        for code in 1..=8 {
+            let path = root.join(format!("{code}.tif"));
+            crate::image::formats_tests::write_oriented_tiff(&path, &[(37, 21)], true, code)?;
+            assert_eq!(inspect(&path)?.exif_orientation(), code);
+            assert_eq!(
+                assert_matches_full_decode(&path, StreamBudget::default(), Container::Tiff)?,
+                0
+            );
+        }
         std::fs::remove_dir_all(root)?;
         Ok(())
     }
@@ -1875,9 +2066,9 @@ pub(crate) mod tests {
         let odd = root.join("twelve.tif");
         write_raw_tiff(&odd, 64, 48, 12, 3, 2)?;
         expect_error(&odd, "位深", "12-bit TIFF")?;
-        // CMYK TIFF（PhotometricInterpretation 5 + 4 分量）同理。
+        // 16-bit CMYK TIFF 超出已验证的 8-bit 范围。
         let cmyk = root.join("cmyk.tif");
-        write_raw_tiff(&cmyk, 64, 48, 8, 4, 5)?;
+        write_raw_tiff(&cmyk, 64, 48, 16, 4, 5)?;
         expect_error(&cmyk, "CMYK", "CMYK TIFF")?;
         // 头声明了像素、文件里却没有：IFD 自洽所以头检放行，失败发生在 WIC 交付像素时，
         // 这条才是"必须带 HRESULT"的那个契约——读不出像素的唯一格式。
@@ -1892,7 +2083,7 @@ pub(crate) mod tests {
     }
 
     /// 手写最小 TIFF：只有头部、一个 IFD 与交错未压缩像素，用来合成 WIC 编码器给不了的子格式
-    /// （非 8-bit 位深、CMYK）。多页 TIFF 用上面的 `generate_tiff`，那条才是"取第 0 页"的判据。
+    /// （非 8-bit 位深、16-bit CMYK）。多页 TIFF 用上面的 `generate_tiff`，那条才是"取第 0 页"的判据。
     fn write_raw_tiff(
         path: &Path,
         width: u32,
@@ -2157,7 +2348,7 @@ pub(crate) mod tests {
     #[test]
     fn unsupported_encodings_are_refused_before_any_pixel_buffer() -> Result<()> {
         let root = root("unsupported-encodings");
-        // CMYK JPEG：把 SOF 的分量数改成 4（`FF` 位置 + 9）。
+        // 伪造 SOF 分量数，段长度和分量表仍是原来的三分量。
         let jpeg = root.join("cmyk.jpg");
         generate_jpeg(&jpeg, 337, 211)?;
         let mut bytes = std::fs::read(&jpeg)?;
@@ -2173,25 +2364,29 @@ pub(crate) mod tests {
         let sof = jpeg_sof_offset(&bytes)?;
         bytes[sof + 1] = 0xc9;
         std::fs::write(&arithmetic, &bytes)?;
-        // BigTIFF：版本号 43，IFD 偏移是 8 字节，按 42 解析会把像素读歪，所以显式拒绝。
+        // BigTIFF 的 8 字节 IFD 偏移缺失，必须在分配前报告截断。
         let bigtiff = root.join("big.tif");
         std::fs::write(&bigtiff, b"II\x2b\x00\x08\x00\x00\x00")?;
-        // 12-bit TIFF 与 CMYK TIFF：WIC 编码器写不出这两种子格式，用手写最小 TIFF 合成。
+        // 手写 12-bit RGB 与 16-bit CMYK TIFF 的头部。
         let twelve = root.join("twelve.tif");
         write_raw_tiff(&twelve, 64, 48, 12, 3, 2)?;
         let cmyk_tiff = root.join("cmyk.tif");
-        write_raw_tiff(&cmyk_tiff, 64, 48, 8, 4, 5)?;
+        write_raw_tiff(&cmyk_tiff, 64, 48, 16, 4, 5)?;
         // 尾检：砍掉后三分之二的码流（EOI 随之消失）同样不得进入像素分配。
         let truncated = root.join("truncated.jpg");
         let whole = std::fs::read(&plain)?;
         std::fs::write(&truncated, &whole[..whole.len() / 3])?;
 
+        let direct = cmyk_fixture("direct-cmyk.jpg");
+        let progressive = cmyk_fixture("adobe-cmyk-progressive.jpg");
         for (case, path, need) in [
-            ("CMYK JPEG", &jpeg, "CMYK"),
+            ("伪造 CMYK JPEG", &jpeg, "SOF"),
+            ("没有 Adobe APP14 的 CMYK JPEG", &direct, "APP14"),
+            ("渐进 CMYK JPEG", &progressive, "基线编码"),
             ("算术编码 JPEG", &arithmetic, "SOF 0xC9"),
             ("BigTIFF", &bigtiff, "BigTIFF"),
             ("12-bit TIFF", &twelve, "位深"),
-            ("CMYK TIFF", &cmyk_tiff, "CMYK"),
+            ("16-bit CMYK TIFF", &cmyk_tiff, "CMYK"),
             ("截断 JPEG", &truncated, "截断"),
         ] {
             // 先验头检本身（分配前的那道门），再验整条扫描：两条都必须失败。
@@ -2228,7 +2423,7 @@ pub(crate) mod tests {
             anyhow::ensure!(text.contains(need), "{case} 的扫描文案应同指一处：{text}");
             println!("{case} → {head}（pixels=0 rows=0）");
         }
-        // 正对照（缺了它上面六条 "pixels=0" 就只是在断言一个恒零的计数器）：
+        // 成功扫描作为像素缓冲计数的正对照。
         // 同一线程上一条**成功**的扫描必须把计数推到非零。计数是 thread-local 的，
         // 所以这里同时证明了两件事——JPEG 条带在调用线程分配，PNG 的行批池也在调用线程初始化
         // （`scan_png` 在 `thread::scope` 之前就把 DECODE_BATCH_POOL 个缓冲 send 进队列）。
@@ -2359,7 +2554,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn expands_rgb_gray_palette_and_rejects_unsupported_headers() -> Result<()> {
+    fn expands_rgb_gray_palette_and_rejects_invalid_headers() -> Result<()> {
         let root = root("colors");
         for (name, color, raw, expected) in [
             (
@@ -2411,7 +2606,7 @@ pub(crate) mod tests {
         let path = root.join("header.png");
         generate(&path, 8, 8)?;
         let original = std::fs::read(&path)?;
-        for (byte, value) in [(24, 16), (28, 1)] {
+        for (byte, value) in [(24, 12), (28, 2)] {
             let mut b = original.clone();
             b[byte] = value;
             let crc = crc32fast::hash(&b[12..29]);

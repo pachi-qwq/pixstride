@@ -42,11 +42,18 @@ pub(crate) enum LoaderMessage {
         preloads: Vec<PathBuf>,
         result: std::result::Result<SourceIdentity, String>,
     },
+    RawPreview {
+        generation: u64,
+        path: PathBuf,
+        requested_at: Instant,
+        image: Arc<DecodedImage>,
+    },
     Current {
         generation: u64,
         path: PathBuf,
         requested_at: Instant,
         result: std::result::Result<(Arc<DecodedImage>, bool), String>,
+        raw_mismatch: Option<super::raw::ExtensionMismatch>,
     },
     Large {
         generation: u64,
@@ -119,6 +126,7 @@ impl LocateImage {
 
 #[derive(Clone)]
 struct DecodeJob {
+    selected: Option<SourceIdentity>,
     generation: u64,
     path: PathBuf,
     requested_at: Instant,
@@ -129,6 +137,7 @@ struct DecodeJob {
 
 #[derive(Clone)]
 struct IdentityJob {
+    page_index: u32,
     generation: u64,
     path: PathBuf,
     requested_at: Instant,
@@ -289,10 +298,10 @@ impl WorkerControl {
             if let Some((started, release)) = state.test_gate.take() {
                 return Some(Work::TestGate(started, release));
             }
-            if let Some((generation, request)) = state.locate.take() {
-                if generation == state.generation {
-                    return Some(Work::Locate(generation, request));
-                }
+            if let Some((generation, request)) = state.locate.take()
+                && generation == state.generation
+            {
+                return Some(Work::Locate(generation, request));
             }
             if let Some(job) = state.current.take() {
                 state.active_current_generation = Some(job.generation);
@@ -306,10 +315,10 @@ impl WorkerControl {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 continue;
             }
-            if let Some(job) = state.scan.take() {
-                if job.generation == state.generation {
-                    return Some(Work::Scan(job));
-                }
+            if let Some(job) = state.scan.take()
+                && job.generation == state.generation
+            {
+                return Some(Work::Scan(job));
             }
             while state
                 .preloads
@@ -384,6 +393,15 @@ impl ImageLoader {
         self.control.lock().test_gate = Some((started_tx, release_rx));
         self.control.changed.notify_one();
         (started_rx, release_tx)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn decode_queued_for_test(&self, generation: u64) -> bool {
+        self.control
+            .lock()
+            .current
+            .as_ref()
+            .is_some_and(|job| job.generation == generation)
     }
 
     /// 仅用于回归：暂停已进入 CopyPixels 的当前请求，验证旧结果完成前发生的新 UI 意图。
@@ -628,6 +646,18 @@ impl ImageLoader {
         preloads: Vec<PathBuf>,
         progress_floor: Option<u64>,
     ) {
+        self.request_page_identity(generation, path, requested_at, preloads, progress_floor, 0);
+    }
+
+    pub(crate) fn request_page_identity(
+        &self,
+        generation: u64,
+        path: PathBuf,
+        requested_at: Instant,
+        preloads: Vec<PathBuf>,
+        progress_floor: Option<u64>,
+        page_index: u32,
+    ) {
         // 文件选择变化严格取消旧动画；动画帧本身不递增文件 Generation。
         if let Some(animation) = &self.animation {
             animation.cancel();
@@ -657,6 +687,7 @@ impl ImageLoader {
         state.generation = generation;
         state.spread = None;
         state.current = Some(IdentityJob {
+            page_index,
             generation,
             path,
             requested_at,
@@ -700,6 +731,7 @@ impl ImageLoader {
         state.selection_pending = false;
         state.generation = selection.generation;
         state.current = Some(DecodeJob {
+            selected: Some(selection.identity),
             generation: selection.generation,
             path: selection.path,
             requested_at: selection.requested_at,
@@ -719,6 +751,7 @@ impl ImageLoader {
             .into_iter()
             .take(2)
             .map(|path| DecodeJob {
+                selected: None,
                 generation: selection.generation,
                 path,
                 requested_at: selection.requested_at,
@@ -742,6 +775,7 @@ impl ImageLoader {
             .into_iter()
             .take(2)
             .map(|path| DecodeJob {
+                selected: None,
                 generation,
                 path,
                 requested_at: Instant::now(),
@@ -852,6 +886,24 @@ fn worker_loop(
             }
             Work::Current(job) => {
                 crate::diagnostics::cold_start_mark("decode_started");
+                if super::raw::is_camera_path(&job.path) {
+                    let current = || {
+                        control.is_current(job.generation)
+                            && shared.is_image_generation_current(job.generation)
+                    };
+                    if let Ok(Some(image)) = raw_preview(&job.path, cache, budget, current) {
+                        send(
+                            sender,
+                            ready,
+                            LoaderMessage::RawPreview {
+                                generation: job.generation,
+                                path: job.path.clone(),
+                                requested_at: job.requested_at,
+                                image: Arc::new(image),
+                            },
+                        );
+                    }
+                }
                 let result = service_image_job(cache, &job, control, budget, shared, true);
                 crate::diagnostics::cold_start_mark("decode_done");
                 shared.set_cpu_cache_bytes(lock_cache(cache).byte_cost());
@@ -876,6 +928,11 @@ fn worker_loop(
                             generation: job.generation,
                             path: job.path,
                             requested_at: job.requested_at,
+                            raw_mismatch: result
+                                .as_ref()
+                                .err()
+                                .and_then(|e| e.downcast_ref::<super::raw::ExtensionMismatch>())
+                                .copied(),
                             result: result.map_err(|e| format!("{e:#}")),
                         }
                     };
@@ -942,6 +999,24 @@ fn worker_loop(
     shared.set_cpu_cache_bytes(0);
 }
 
+/// 正常显影结果已缓存时直接交付原图；预览读取失败也继续尝试显影。
+fn raw_preview(
+    path: &Path,
+    cache: &Mutex<CpuCache>,
+    budget: ImageBudget,
+    current: impl Fn() -> bool,
+) -> Result<Option<DecodedImage>> {
+    check_decode_current(&current)?;
+    let source = SourceIdentity::read(path)?;
+    if lock_cache(cache).get(&source).is_some() {
+        return Ok(None);
+    }
+    super::raw::embedded(&source, budget, current, &mut |len| {
+        let charge = lock_cache(cache).reserve(len)?;
+        super::memory::allocate(len, charge)
+    })
+}
+
 /// 为同一个请求关联所有分项。队列来源使用同一选择 Generation，不增加新的版本域。
 fn service_image_job(
     cache: &Mutex<CpuCache>,
@@ -965,7 +1040,7 @@ fn service_image_job(
     let stages = RefCell::new(Vec::with_capacity(16));
     let result = load_with_cache(
         cache,
-        &job.path,
+        (&job.path, job.selected.as_ref()),
         budget,
         shared,
         current,
@@ -1086,7 +1161,7 @@ fn identity_loop(
                         let path = source.prepare(&mut next_leases, current)?;
                         let (image, _) = load_with_cache(
                             cache,
-                            &path,
+                            (&path, None),
                             budget,
                             shared,
                             false,
@@ -1124,7 +1199,9 @@ fn identity_loop(
             queue_started.saturating_duration_since(job.requested_at),
         );
         let identity_started = Instant::now();
-        let result = SourceIdentity::read(&job.path);
+        let result = super::tiff::identify(&job.path, job.page_index, || {
+            control.is_current(job.generation)
+        });
         shared.record(Metric::SourceIdentityRead, identity_started.elapsed());
         crate::diagnostics::cold_start_mark("identity_read");
         if control.is_current(job.generation) {
@@ -1174,7 +1251,7 @@ fn lock_cache(cache: &Mutex<CpuCache>) -> MutexGuard<'_, CpuCache> {
 
 fn load_with_cache(
     cache: &Mutex<CpuCache>,
-    path: &Path,
+    (path, selected): (&Path, Option<&SourceIdentity>),
     budget: ImageBudget,
     shared: &Shared,
     current: bool,
@@ -1183,13 +1260,20 @@ fn load_with_cache(
 ) -> Result<(Arc<DecodedImage>, bool)> {
     check_decode_current(&is_current)?;
     let identity_started = Instant::now();
-    let identity = match SourceIdentity::read(path) {
+    let mut identity = match SourceIdentity::read(path) {
         Ok(identity) => identity,
         Err(error) => {
             record(Metric::SourceIdentityRead, identity_started.elapsed());
             return Err(error);
         }
     };
+    if let Some(selected) = selected.filter(|s| s.tiff_page().is_some()) {
+        anyhow::ensure!(
+            selected.same_revision(&identity),
+            "TIFF 在选页后发生变化，请重新打开"
+        );
+        identity.content = selected.content;
+    }
     record(Metric::SourceIdentityRead, identity_started.elapsed());
     check_decode_current(&is_current)?;
     let lookup_started = Instant::now();
@@ -1229,13 +1313,13 @@ fn load_with_cache(
         if is_png(path) {
             crate::large::cache::ensure_local(path)?;
         }
-        if let Ok(size) = crate::large::stream::inspect(path) {
-            if let Err(e) = super::checked_layout(size.width, size.height, budget) {
-                if let Some(rejection) = e.downcast_ref::<BudgetRejection>() {
-                    lock_cache(cache).remember_rejection(identity, rejection.clone());
-                }
-                return Err(e);
+        if let Ok(size) = crate::large::stream::inspect_page(path, identity.tiff_page())
+            && let Err(e) = super::checked_layout(size.width, size.height, budget)
+        {
+            if let Some(rejection) = e.downcast_ref::<BudgetRejection>() {
+                lock_cache(cache).remember_rejection(identity, rejection.clone());
             }
+            return Err(e);
         }
     }
     let decode_started = Instant::now();
@@ -1329,6 +1413,7 @@ mod tests {
             let mut state = control.lock();
             state.generation = 1;
             state.current = Some(super::DecodeJob {
+                selected: None,
                 generation: 1,
                 path: PathBuf::from("old.jpg"),
                 requested_at: Instant::now(),
@@ -1337,6 +1422,7 @@ mod tests {
                 queued_behind_current: None,
             });
             state.preloads.push_back(super::DecodeJob {
+                selected: None,
                 generation: 1,
                 path: PathBuf::from("older.jpg"),
                 requested_at: Instant::now(),
@@ -1346,6 +1432,7 @@ mod tests {
             });
             state.generation = 2;
             state.current = Some(super::DecodeJob {
+                selected: None,
                 generation: 2,
                 path: PathBuf::from("latest.png"),
                 requested_at: Instant::now(),
@@ -1371,6 +1458,7 @@ mod tests {
             let mut state = control.lock();
             state.generation = 1;
             state.preloads.push_back(super::DecodeJob {
+                selected: None,
                 generation: 1,
                 path: PathBuf::from("slow-preload.jpg"),
                 requested_at: Instant::now(),
@@ -1386,6 +1474,7 @@ mod tests {
             let mut state = control.lock();
             state.generation = 2;
             state.current = Some(super::DecodeJob {
+                selected: None,
                 generation: 2,
                 path: PathBuf::from("latest.png"),
                 requested_at: Instant::now(),
@@ -1410,6 +1499,7 @@ mod tests {
             let mut state = control.lock();
             state.generation = 3;
             state.current = Some(super::DecodeJob {
+                selected: None,
                 generation: 3,
                 path: PathBuf::from("selected.jpg"),
                 requested_at: Instant::now(),
@@ -1418,6 +1508,7 @@ mod tests {
                 queued_behind_current: None,
             });
             state.preloads.push_back(super::DecodeJob {
+                selected: None,
                 generation: 3,
                 path: PathBuf::from("neighbor.jpg"),
                 requested_at: Instant::now(),
@@ -1453,6 +1544,99 @@ mod tests {
         assert!(control.can_finish_current(8));
         control.lock().stopping = true;
         assert!(!control.can_finish_current(8));
+    }
+
+    #[test]
+    fn tiff_loader_navigates_same_size_pages_and_reloads_replaced_source() -> anyhow::Result<()> {
+        use super::LoaderMessage;
+        use crate::image::formats_tests::write_oriented_tiff;
+        let root = crate::large::stream::tests::root("tiff-loader");
+        let path = root.join("pages.tif");
+        write_oriented_tiff(&path, &[(6, 4); 3], true, 1)?;
+        let (shared, _wake) = crate::app::tests::test_shared()?;
+        let loader = super::ImageLoader::start(super::ImageBudget::default(), shared.clone())?;
+        let timeout = Duration::from_secs(5);
+        for (generation, index, hit) in [
+            (1, 0, false),
+            (2, 1, false),
+            (3, 2, false),
+            (4, 0, true),
+            (5, 1, false),
+            (6, 2, false),
+        ] {
+            if generation == 5 {
+                write_oriented_tiff(&path, &[(7, 4), (7, 4), (16_385, 2)], true, 6)?;
+            }
+            shared.set_image_generation(generation);
+            let requested_at = Instant::now();
+            loader.request_page_identity(
+                generation,
+                path.clone(),
+                requested_at,
+                Vec::new(),
+                None,
+                index,
+            );
+            let LoaderMessage::IdentityResolved {
+                result: Ok(identity),
+                ..
+            } = loader.messages.recv_timeout(timeout)?
+            else {
+                panic!("未读到 TIFF 页面")
+            };
+            let page = identity.tiff_page().unwrap();
+            assert_eq!(page.position(), (index as usize + 1, 3));
+            assert_eq!(
+                page.target(None, usize::MAX).map(|t| t.index),
+                (index != 2).then_some(2)
+            );
+            assert_eq!(
+                page.target(None, 0).map(|t| t.index),
+                (index != 0).then_some(0)
+            );
+            if index == 0 {
+                assert_eq!(page.step(None, -1), None);
+                let next = page.target(None, page.step(None, 1).unwrap()).unwrap();
+                let last = page
+                    .target(Some(next), page.step(Some(next), 10).unwrap())
+                    .unwrap();
+                assert_eq!((next.index, last.index, last.previous), (1, 2, page));
+                assert_eq!(page.step(Some(last), -10), Some(1));
+                assert_eq!(page.step(Some(last), 1), None);
+            }
+            loader.request_decode(super::ResolvedSelection {
+                generation,
+                path: path.clone(),
+                identity,
+                requested_at,
+                preloads: Vec::new(),
+            });
+            if generation == 6 {
+                assert!(matches!(
+                    loader.messages.recv_timeout(timeout)?,
+                    LoaderMessage::Large { generation: 6, .. }
+                ));
+                continue;
+            }
+            let LoaderMessage::Current {
+                result: Ok((image, cached)),
+                ..
+            } = loader.messages.recv_timeout(timeout)?
+            else {
+                panic!("没有收到页面像素")
+            };
+            assert_eq!(cached, hit);
+            if generation == 5 {
+                assert_eq!((image.width, image.height), (4, 7));
+                assert_eq!(&image.pixels[12..16], &[81, 81, 81, 255]);
+            } else {
+                let seed = (20 + 61 * index) as u8;
+                assert_eq!(&image.pixels[..4], &[seed, seed, seed, 255]);
+            }
+        }
+        drop(loader);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]
@@ -1608,6 +1792,7 @@ mod tests {
             state: Mutex::new(super::IdentityState {
                 generation: 8,
                 current: Some(super::IdentityJob {
+                    page_index: 0,
                     generation: 8,
                     path: PathBuf::from("primary.jpg"),
                     requested_at: Instant::now(),
@@ -1655,6 +1840,7 @@ mod tests {
             let mut state = control.lock();
             state.generation = generation;
             state.current = Some(super::IdentityJob {
+                page_index: 0,
                 generation,
                 path: PathBuf::from("latest.jpg"),
                 requested_at: Instant::now(),

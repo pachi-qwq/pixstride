@@ -1,6 +1,6 @@
 [English](formats.md) | [简体中文](../zh-CN/formats.md)
 
-<!-- doc-id: formats; revision: 5; status: active -->
+<!-- doc-id: formats; revision: 13; status: active -->
 
 # Supported formats
 
@@ -8,11 +8,10 @@
 
 Pixstride uses three decoding paths. The choice depends on file size and format.
 
-**WIC single-frame path.** JPEG, PNG, BMP, static WebP, ICO, CUR, TIFF, AVIF, HEIC, and HEIF go
-through the Windows Imaging Component. The decoder produces `GUID_WICPixelFormat32bppPBGRA`
-pixels. EXIF orientation is applied after decode. ICO selects the largest frame in the directory
-rather than the first entry. Multi-page TIFF uses its first page. AVIF, HEIC and HEIF need a WIC
-codec installed on the system, which the next section measures.
+**WIC single-frame path.** Windows Imaging Component decodes JPEG, PNG, BMP, static WebP,
+ICO, CUR, classic TIFF, AVIF, HEIC and HEIF. The usual output is `GUID_WICPixelFormat32bppPBGRA`.
+High-precision PNG uses 16-bit RGBA. Pixstride applies orientation tags to JPEG and TIFF and
+selects the largest ICO frame. System codec requirements are listed below.
 
 **Rust native path.** GIF uses a built-in decoder (`src/image/gif.rs`). Animated WebP uses
 `image-webp` 0.2.5 (`src/image/animation/webp.rs`). APNG uses a built-in decoder that reads
@@ -32,12 +31,17 @@ them into the tile pyramid without materialising the full frame in memory.
 | GIF | `.gif` | Rust native | Poster and animation are distinct content tags |
 | WebP (static) | `.webp` | WIC | |
 | WebP (animated) | `.webp` | `image-webp` 0.2.5 | Same animation pipeline as GIF |
-| APNG | `.png`, `.apng` | Rust native | `.apng` extension forces animation path |
+| APNG | `.png`, `.apng` | Rust native | Both extensions support playback. Interlaced and oversized animations are excluded. |
 | ICO | `.ico` | WIC | Largest frame selected |
 | CUR | `.cur` | WIC | |
-| TIFF | `.tif`, `.tiff` | WIC or streaming | First page only; BigTIFF supported |
+| TIFF and BigTIFF | `.tif`, `.tiff` | WIC or Rust | Page navigation with per-page size and orientation |
+| JPEG XL | `.jxl` | `jxl-oxide` | Static codestream and container |
+| QOI | `.qoi` | `qoi` | RGB or RGBA |
+| TGA | `.tga` | Rust native | True colour, greyscale and indexed images, including RLE |
+| SVG | `.svg` | `resvg` | Static subset rasterised at document size |
+| Camera RAW | See below | WIC | Development depends on camera and system codec |
 | AVIF | `.avif` | WIC | Needs a system WIC codec; not part of the large-image path |
-| HEIC / HEIF | `.heic`, `.heif` | WIC | Needs a system WIC codec; not part of the large-image path |
+| HEIC / HEIF | `.heic`, `.heif` | WIC | Needs a system WIC codec; some 12-bit PQ HEIC images can use a bounded built-in fallback (see below); not part of the large-image path |
 
 ## Super-large JPEG directions
 
@@ -57,7 +61,7 @@ rather than reworded.
 AVIF, HEIC, and HEIF appear in the file open dialog, in directory listings, and in the browse
 path. Decoding is handed to whichever WIC codec the system has. When no codec is installed the
 viewer shows a readable hint together with the original HRESULT, instead of crashing or silently
-filtering the file (`src/image.rs:538` for extension admission, `src/image.rs:460` for
+filtering the file (`src/image.rs` for extension admission, `src/image.rs` for
 `wic_open_hint`).
 
 Two missing-codec shapes were measured, and each gets its own sentence. If nothing claims the
@@ -107,15 +111,79 @@ Container identity and picture assertions are held by three default tests:
 
 ## Archive formats
 
-ZIP and CBZ archives are recognised. The archive reader uses `rawzip` 0.5.3 and `flate2` 1.1.10
-(`Cargo.toml:13-16`).
+ZIP and CBZ archives are recognised. The archive reader uses `rawzip` 0.5.3 and `flate2` 1.1.10.
 
-## Known gaps
+## Camera RAW
 
-These encoding variants and profiles are not verified. They are listed as untested.
+The browser lists `.dng`, `.cr2`, `.cr3`, `.nef`, `.nrw`, `.arw`, `.raf`, `.rw2`, `.orf` and `.pef`.
+When Pixstride locates an embedded JPEG it shows a labelled preview, then replaces it with the
+image developed by the Windows RAW decoder. An existing preview remains visible if development
+fails. A file without a preview needs a codec that supports that camera. Listing an extension
+neither guarantees every model works nor changes Windows file associations.
 
-- Some PNG interlace methods and colour types.
-- Some JPEG subsampling modes and progressive scans.
-- Some TIFF compression methods.
-- ICC colour profiles.
-- HDR images.
+## Colour and display
+
+For ordinary WIC stills, Pixstride tries to convert an embedded ICC profile to sRGB before
+premultiplying alpha. Missing, invalid or unsupported profiles leave the decoder output unchanged.
+Regular-size 16-bit still PNGs retain high-precision samples. PNG files tagged with full-range
+RGB `cICP` can use Display P3 or BT.2100 PQ and HLG. Supported matrix-based Display P3 ICC
+profiles on PNGs also preserve wide gamut.
+
+> This product includes Gain Map technology under license by Adobe.
+
+A regular-size Google Ultra HDR 1.0 JPEG can contain an SDR base image and a gain map.
+Pixstride reads the XMP directory in the first 64 KiB and reconstructs BT.2020 PQ using the
+base image’s orientation and colour profile. Gain maps are limited to 16 MiB compressed and
+32 MiB decoded. An unsupported directory, damaged gain map or insufficient memory leaves the
+SDR base image visible.
+
+When the installed HEIF decoder offers native HDR10, Pixstride checks the encoding depth and
+colour tags of the primary AVIF or HEIC image. Supported BT.2020 PQ inputs have 10 or 12 bits.
+The decoder delivers 10-bit RGB. Codec capabilities vary by system.
+
+On the measurement machine (`Microsoft.HEIFImageExtension 1.2.70.0`), the 12-bit PQ sample
+`tests/fixtures/pq12.heic` opens and is recognised by WIC, yet the HDR10 `CopyPixels` call
+returns `0xC00D3E8C`. There Pixstride then attempts a bounded built-in fallback covering only
+single-image `heix`/`hvc1` streams with a direct image item, one IDR picture, 12-bit 4:2:0
+full-range samples and nclx 9/16/9, writing into the same 16-bit PQ buffer. Tiled HEVC layouts
+are rejected; a single-slice wavefront (WPP) stream may still be read within the size limits,
+while picture dimensions that, after rounding up to 64-pixel alignment, exceed twice the visible
+area are not. An accepted image must come out with every CTB decoded: files with undecoded or
+unverifiable regions are reported as failures rather than published with filled gaps, though no
+pre-publication check of this kind detects every form of corruption. Readable HEIC files are
+limited to these structures and budgets rather than any size or layout. AVIF, 10-bit and SDR
+inputs stay outside this fallback. The fallback still requires the system codec to open and
+recognise the container; on systems where the WIC HDR10 copy succeeds, WIC keeps priority. When
+the fallback judges a stream inapplicable or invalid, the original WIC error and HRESULT remain
+the reported failure. On the measured machine this fallback passed its entry-level tests with
+`tests/fixtures/pq12.heic`; cancelled or changed sources publish no pixels, and display-side
+behaviour is still unverified.
+
+A separate high-precision subset covers Display P3 PQ HEIF images. It applies only when the
+WIC decoder does not offer HDR10, the primary frame arrives natively as 16-bit half-float RGB
+(`GUID_WICPixelFormat64bppRGBAHalf`), the encoding is 10 or 12 bits, and the primary image's
+nclx colour information is exactly Display P3 primaries with PQ transfer and BT.2020 matrix
+flags. WIC then delivers linear scRGB, which Pixstride converts to absolute luminance with an
+80-nit white point and then to BT.2020 PQ for the existing HDR pipeline. `tests/fixtures/heif-p3-pq.avif`
+and `tests/fixtures/heif-p3-pq.heic` were checked at the decoder entry on the measured machine
+only; these figures were not confirmed on a physical screen. HLG-tagged HEIF keeps the regular
+SDR path. The Display P3 and PQ/HLG `cICP` support described earlier applies to PNG and must not
+be read as covering HEIF.
+
+When Windows HDR is enabled and the swap chain supports scRGB, Pixstride uses floating-point
+output with the current display’s peak brightness and SDR white level. SDR displays use tone mapping.
+Animations and large-image tiles still use 8-bit pixels.
+
+## Encoding and size limits
+
+- In a standalone multi-page TIFF, use the arrow or page keys to turn pages and Home or End
+  for the first or last page. Turning past either end opens the adjacent file in the folder.
+  BigTIFF accepts uncompressed or Deflate strips and tiles of
+  8-bit or 16-bit unsigned greyscale, interleaved RGB or RGBA.
+- Large still PNGs can use 16-bit samples and Adam7. Adam7 stages partial rows in the build
+  directory after checking disk space. Large CMYK JPEG requires baseline CMYK or YCCK with
+  Adobe APP14. Large CMYK TIFF requires 8-bit interleaved strips, uncompressed or LZW.
+- Still JPEG XL has a 64 MiB input limit and a 2 MiB header limit. Interleaved TGA is unsupported.
+- SVG accepts up to 256 KiB, 2,048 XML nodes, 4,096 pixels per side and a 16 MiB canvas. Basic
+  shapes, paths, groups and gradients work. No scripts, fonts or external resources load.
+  Files with text, images, filters, masks or clipping paths are rejected.

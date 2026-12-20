@@ -30,7 +30,6 @@ use windows::Win32::{
             DRAWITEMSTRUCT, ODS_FOCUS, ODS_SELECTED, PBM_GETPOS, PBM_GETRANGE, PBM_SETMARQUEE,
             PBM_SETPOS, PBM_SETRANGE32, PBS_SMOOTH, WM_MOUSELEAVE,
         },
-        HiDpi::GetDpiForWindow,
         Input::KeyboardAndMouse::{
             GetFocus, GetKeyState, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
             VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_TAB,
@@ -171,14 +170,14 @@ const ID_OPEN: u32 = 600;
 const ID_RECENT_FOLDERS: u32 = 601;
 const ID_PREVIOUS: u32 = 602;
 const ID_NEXT: u32 = 603;
-const ID_DISMISS: u32 = 610;
+pub(crate) const ID_DISMISS: u32 = 610;
 const ID_TOGGLE_PLAY: u32 = 620;
 const ID_FRAME_BACK: u32 = 621;
 const ID_FRAME_FORWARD: u32 = 622;
 /// 展开 / 收起错误原文。层内自处理，不映射 `NoticeIntent`。
 const ID_ALERT_DETAILS: u32 = 631;
 
-const ID_TEXT_HEADING: u32 = 640;
+pub(crate) const ID_TEXT_HEADING: u32 = 640;
 const ID_TEXT_SUBJECT: u32 = 641;
 const ID_TEXT_READOUT: u32 = 642;
 const ID_TEXT_DETAIL: u32 = 643;
@@ -227,10 +226,10 @@ const PBS_MARQUEE: u32 = 0x0008;
 
 fn desired_kind(want: Option<&Notice>, dismissed: Option<&DismissKey>) -> Option<Kind> {
     let notice = want?;
-    if let Some(dismissed) = dismissed {
-        if notice.dismiss_key().as_ref() == Some(dismissed) {
-            return None;
-        }
+    if let Some(dismissed) = dismissed
+        && notice.dismiss_key().as_ref() == Some(dismissed)
+    {
+        return None;
     }
     Some(notice.kind())
 }
@@ -466,7 +465,7 @@ fn group_thousands(value: u32) -> String {
     let digits = value.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index) % 3 == 0 {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
             out.push(',');
         }
         out.push(digit);
@@ -690,18 +689,16 @@ fn layout_card(
         });
         cursor += BAR_ROW + LINE_GAP;
     }
-    if !degraded {
-        if let Some(readout) = &sheet.readout {
-            placed.push(Placed {
-                id: readout.id,
-                role: Role::Readout,
-                rect: (left_pad, cursor, inner, body_row),
-                text: readout.text.clone(),
-                counts: (0, 0),
-                indeterminate: false,
-            });
-            cursor += body_row + LINE_GAP;
-        }
+    if !degraded && let Some(readout) = &sheet.readout {
+        placed.push(Placed {
+            id: readout.id,
+            role: Role::Readout,
+            rect: (left_pad, cursor, inner, body_row),
+            text: readout.text.clone(),
+            counts: (0, 0),
+            indeterminate: false,
+        });
+        cursor += body_row + LINE_GAP;
     }
 
     let mut buttons: Vec<&Button> = sheet.buttons.iter().collect();
@@ -1171,12 +1168,12 @@ fn tab_button_in_card(card: HWND, current: HWND, reverse: bool) {
     if let Some(target) = next {
         // SAFETY: target 为本卡片内下一个可聚焦按钮，与当前 UI 线程一致。
         let _ = unsafe { SetFocus(Some(target)) };
-    } else if let Ok(parent) = unsafe { GetParent(card) } {
-        if !parent.is_invalid() {
-            // 越过首尾按钮后把焦点交回主画布，避免键盘陷在浮条内出不去。
-            // SAFETY: parent 为本线程主窗口，SetFocus 只转移焦点不抢前台。
-            let _ = unsafe { SetFocus(Some(parent)) };
-        }
+    } else if let Ok(parent) = unsafe { GetParent(card) }
+        && !parent.is_invalid()
+    {
+        // 越过首尾按钮后把焦点交回主画布，避免键盘陷在浮条内出不去。
+        // SAFETY: parent 为本线程主窗口，SetFocus 只转移焦点不抢前台。
+        let _ = unsafe { SetFocus(Some(parent)) };
     }
 }
 
@@ -1252,10 +1249,10 @@ unsafe extern "system" fn button_subclass(
             let key = wparam.0 as u32;
             if key == VK_ESCAPE.0 as u32 {
                 // SAFETY: 读取卡片宿主主窗口并归还焦点。
-                if let Ok(owner) = unsafe { GetParent(card) } {
-                    if !owner.is_invalid() {
-                        let _ = unsafe { SetFocus(Some(owner)) };
-                    }
+                if let Ok(owner) = unsafe { GetParent(card) }
+                    && !owner.is_invalid()
+                {
+                    let _ = unsafe { SetFocus(Some(owner)) };
                 }
                 return LRESULT(0);
             }
@@ -1779,9 +1776,9 @@ impl Notices {
             self.teardown();
             return;
         }
-        // SAFETY: owner 属于当前 UI 线程，只读 DPI 与客户区矩形。
-        let dpi = unsafe { GetDpiForWindow(owner) }.max(96);
+        let dpi = super::window_dpi(owner).max(96);
         let mut bounds = RECT::default();
+        // SAFETY: owner 属于本线程，bounds 是本次调用的可写缓冲区。
         if unsafe { GetClientRect(owner, &mut bounds) }.is_err() {
             return;
         }
@@ -2690,6 +2687,69 @@ mod tests {
         }
     }
 
+    #[test]
+    fn fullscreen_dpi_change_refreshes_notices_checker_and_output_without_resize() -> Result<()> {
+        use crate::window::{create_main_window, fullscreen, monitor_physical_size, window_dpi};
+        use windows::Win32::UI::{
+            Input::KeyboardAndMouse::VK_F11,
+            WindowsAndMessaging::{IsWindowVisible, WM_DPICHANGED},
+        };
+
+        let _dpi = fullscreen::tests::Dpi::new();
+        let (shared, _wake) = crate::app::tests::test_shared()?;
+        let mut context = crate::app::tests::window_context(shared.clone());
+        // 隐藏主窗口先于 context 析构，窗口过程始终能访问原来的 Box。
+        let owner = HiddenOwner(create_main_window(&mut context)?);
+        let hwnd = owner.0;
+        // SAFETY: 本线程只向自有的隐藏窗口同步发送 F11，不调用显示窗口的入口。
+        unsafe { SendMessageW(hwnd, WM_KEYDOWN, Some(WPARAM(VK_F11.0 as usize)), None) };
+        assert!(context.fullscreen.is_fullscreen());
+        let bounds = fullscreen::window_rect(hwnd)?;
+        let dpi = window_dpi(hwnd);
+        let (width, height) = monitor_physical_size(hwnd, &shared).unwrap();
+        assert_eq!(
+            (bounds.right - bounds.left, bounds.bottom - bounds.top),
+            (width as i32, height as i32)
+        );
+        let cell = crate::checker::cell_px_for_screen(width, height, dpi);
+        let notice = progress("a.png", PageKey::StatusScanning);
+        context.notices.sync(hwnd, Some(&notice))?;
+        assert!(!context.notices.card_hwnd().is_invalid());
+
+        // 注入上一屏留下的字体、格宽和显示器标识。合成消息不会改变系统 DPI。
+        context.notices.fonts.dpi = dpi + 48;
+        shared.set_checker_cell_px(if cell == 32 { 48 } else { 32 });
+        shared.update_monitor(0);
+        assert!(shared.take_output_change());
+        let mut suggested = RECT {
+            right: 500,
+            bottom: 300,
+            ..Default::default()
+        };
+        // SAFETY: 同线程同步调用，栈上的 RECT 在消息处理结束前有效。
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_DPICHANGED,
+                Some(WPARAM((dpi | dpi << 16) as usize)),
+                Some(LPARAM((&raw mut suggested) as isize)),
+            )
+        };
+        // SAFETY: owner 仍持有本线程的隐藏主窗口。
+        assert!(!unsafe { IsWindowVisible(hwnd) }.as_bool());
+        assert_eq!(fullscreen::window_rect(hwnd)?, bounds);
+        assert!(!context.notices.card_hwnd().is_invalid());
+        assert_eq!(
+            (
+                context.notices.fonts.dpi,
+                shared.current_snapshot().checker_cell_px,
+                shared.take_output_change()
+            ),
+            (dpi, cell, true),
+        );
+        Ok(())
+    }
+
     /// B6 与 B10：进度提示从短名不定进度切到长名确定进度时，原地复用 `card` HWND 不闪烁重建；
     /// 字体失配（DPI 或语言变更）时先拆除引用旧字体的子控件再替换 `FontSet`。
     #[test]
@@ -2736,7 +2796,7 @@ mod tests {
         notices.sync(owner.0, Some(&third)).unwrap();
         assert!(!notices.card_hwnd().is_invalid());
         // SAFETY: owner.0 为本测试线程持有的宿主窗口，GetDpiForWindow 只读其 DPI。
-        let expected_dpi = unsafe { GetDpiForWindow(owner.0) }.max(96);
+        let expected_dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(owner.0) }.max(96);
         assert_eq!(notices.fonts.dpi, expected_dpi);
         notices.destroy();
         assert!(notices.card_hwnd().is_invalid());

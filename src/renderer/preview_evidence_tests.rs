@@ -68,7 +68,12 @@ fn content_box(pixels: &[u8], width: u32, height: u32, top: usize) -> (usize, Op
     };
     let row_ratio = |y: usize| -> f64 {
         let row = &pixels[y * width * 4..(y + 1) * width * 4];
-        row.chunks_exact(4).filter(|p| is_content(p)).count() as f64 / width as f64
+        row.as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| is_content(&p[..]))
+            .count() as f64
+            / width as f64
     };
     let mut total = 0usize;
     for y in 0..height {
@@ -333,6 +338,7 @@ fn release_large_preview_progressive_evidence() -> Result<()> {
     let image_top = image_rect(source_size, &shared.current_snapshot()).top as usize;
     let started = Instant::now();
     tiles.request(Request {
+        page: None,
         generation: 1,
         path: source,
         started,

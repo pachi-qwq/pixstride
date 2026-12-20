@@ -56,7 +56,14 @@ fn letter(p: &[u8]) -> char {
 fn grid(pixels: &[u8], width: u32) -> String {
     pixels
         .chunks_exact(4 * width as usize)
-        .map(|row| row.chunks_exact(4).map(letter).collect::<String>())
+        .map(|row| {
+            row.as_chunks::<4>()
+                .0
+                .iter()
+                // `as_chunks` 交出的是 `&[u8; 4]`，在调用点上按未尺寸强制转成 `&[u8]`。
+                .map(|pixel| letter(pixel))
+                .collect::<String>()
+        })
         .collect::<Vec<_>>()
         .join("/")
 }
@@ -89,9 +96,9 @@ pub(super) fn sha256(bytes: &[u8]) -> [u8; 32] {
         message.push(0);
     }
     message.extend_from_slice(&bits.to_be_bytes());
-    for block in message.chunks_exact(64) {
+    for block in message.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
-        for (word, source) in w.iter_mut().zip(block.chunks_exact(4)) {
+        for (word, source) in w.iter_mut().zip(block.as_chunks::<4>().0) {
             *word = u32::from_be_bytes([source[0], source[1], source[2], source[3]]);
         }
         for i in 16..64 {

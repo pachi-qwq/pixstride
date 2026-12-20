@@ -1,8 +1,20 @@
 [English](CHANGELOG.md) | [简体中文](CHANGELOG.zh-CN.md)
 
-<!-- doc-id: changelog; revision: 8; status: active -->
+<!-- doc-id: changelog; revision: 9; status: active -->
 
 # 变更日志
+
+## 1.0.0
+
+- 支持播放 APNG，打开多页 TIFF 和 BigTIFF，以及查看静态 JPEG XL、QOI、TGA 和受支持的静态 SVG。
+- 可查看相机 RAW 内嵌预览。系统解码器支持对应机型时，可以显影完整图像。
+- 支持常规尺寸的 16 位 PNG，以及带标记的 Display P3、PQ 和 HLG 内容。HDR 输出要求 Windows 开启
+  HDR。部分 12 位 PQ HEIC 静态图片在 WIC 的 HDR10 拷贝失败时可由内置解码器打开。
+- D3D11 设备丢失后，在同一窗口恢复当前图片。窗口空闲时也能触发恢复。已用 WARP 和注入失败验证，
+  拔除实体显卡和驱动重置仍未验证。
+- 窗口 DPI 变化时刷新全屏视图和信息对话框。
+
+解码器和图片的限制见[支持的格式](docs/zh-CN/formats.md)。
 
 ## 0.4.1 - 2026-12-19
 

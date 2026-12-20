@@ -3,20 +3,28 @@
 pub(crate) mod animation;
 pub(crate) mod archive;
 mod cache;
+mod color;
+#[cfg(test)]
+mod color_tests;
 #[cfg(test)]
 pub(crate) mod dib_tests;
 pub(crate) mod exif;
 #[cfg(test)]
 pub(crate) mod formats_tests;
+mod gainmap;
 mod gif;
 #[cfg(test)]
 pub(crate) mod gif_tests;
+mod heif;
 pub(crate) mod memory;
 pub(crate) mod navigation;
 #[cfg(test)]
 pub(crate) mod orientation_tests;
+pub(crate) mod raw;
 #[cfg(test)]
 mod recycle_share_tests;
+mod static_formats;
+pub(crate) mod tiff;
 pub(crate) mod worker;
 
 use std::{
@@ -100,10 +108,14 @@ impl Default for ImageBudget {
     }
 }
 
-/// 当前解码契约使用 WIC 的 32-bit premultiplied BGRA 像素。
+/// 像素按行紧密排列。两种位深都在编码空间内预乘 Alpha。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PixelFormat {
     Bgra8Premultiplied,
+    Rgba16Srgb,
+    Rgba16Pq2020,
+    Rgba16Hlg2020,
+    Rgba16DisplayP3,
 }
 
 /// 缓存内容的固定语义；GIF poster 不与原始局部帧或未来动画帧共用身份。
@@ -111,12 +123,13 @@ pub(crate) enum PixelFormat {
 /// WebP 动画帧同样有独立语义：`WebPAnimationV1` 只描述动画流水线输出的整幅合成画布，
 /// 与静态单帧 WebP 的 `Static` 互不冒充——一帧 WebP 绝不能顶着 GIF 的标签进缓存或被渲染侧接受。
 ///
-/// `ApngAnimationV1` 是第三条容器的标签，只在 `.apng` 入口的动画 Session 里出现（见
-/// `image/animation/apng.rs`）。带 `.png` 后缀的 APNG 文件仍然是 `Static`：按 PNG 自己的后向
-/// 兼容定义显示为静态默认图，本仓库不嗅探 `.png` 里的 `acTL`。
+/// `ApngAnimationV1` 只描述 APNG Session 的合成画布。WIC 交付的 PNG 默认图仍使用
+/// `Static` 缓存身份，动画帧数和时长由 `AnimationPoster` 携带。
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum ImageContent {
     Static,
+    RawPreview,
+    TiffPage(tiff::Page),
     GifPosterV1,
     GifAnimationV1,
     WebPAnimationV1,
@@ -136,6 +149,13 @@ pub(crate) struct SourceIdentity {
 }
 
 impl SourceIdentity {
+    pub(crate) fn tiff_page(&self) -> Option<tiff::Page> {
+        match self.content {
+            ImageContent::TiffPage(page) => Some(page),
+            _ => None,
+        }
+    }
+
     /// 比较同一文件修订，允许 Poster 与动画两种内容语义在显式交接处核对。
     pub(crate) fn same_revision(&self, other: &Self) -> bool {
         self.path == other.path
@@ -193,8 +213,8 @@ impl SourceIdentity {
 
 /// WIC 解码后的、可在线程间安全传递的拥有型像素数据。
 ///
-/// `pixels` 采用 premultiplied BGRA8，`stride` 是每行字节数；数据不包含 WIC COM 接口，
-/// 因而可以通过 `Arc` 交给渲染线程。GPU 纹理创建使用相同的 BGRA 通道顺序。
+/// 像素顺序和位深见 PixelFormat，`stride` 是每行字节数；数据不包含 WIC COM 接口，
+/// 因而可以通过 `Arc` 交给渲染线程。GPU 纹理沿用相同的字节顺序。
 #[derive(Debug)]
 pub(crate) struct DecodedImage {
     pub(crate) source: SourceIdentity,
@@ -239,7 +259,7 @@ pub(crate) const SOURCE_SHARE_MODE_RW: u32 = 1 | 2 | 4;
 ///   必须逐行倒置搬运。P6 曾取负高度（字节原样搬），人工验收换来的是"画图能贴、QQ 拒收"：
 ///   top-down 的兼容风险摊在接收端各家解析器上，而主流查看器（IrfanView/ShareX）交出的
 ///   都是 bottom-up——剪贴板是对外契约，正统方向是成本最低的确定性。
-/// - 行宽 `width * 4` 天然 4 字节对齐，因此不需要补 pad（`checked_layout` 保证 stride 就是这个值）。
+/// - 行宽 `width * 4` 天然 4 字节对齐，因此不需要补 pad，高精度行先转为 BGRA8。
 /// - alpha 保留解码端的**预乘**语义。Windows 并未规定 32bpp CF_DIB 的 alpha 该怎么解释，
 ///   反预乘要引入有损除法；需要同质 alpha 契约的接收端走同一次复制里的 `"PNG"` 负载
 ///   （见 `build_png`），忽略 alpha 的 GDI 接收端则不受影响。完全透明像素仍是 `[0,0,0,0]`。
@@ -247,7 +267,7 @@ pub(crate) const SOURCE_SHARE_MODE_RW: u32 = 1 | 2 | 4;
 /// 缓冲长度与表头不符时（只可能来自 cfg(test) 手工构造的极小 Fixture）按表头补齐或截断，
 /// 让返回值永远自洽，而不是叫接收端读到半张图。
 pub(crate) fn build_dib(image: &DecodedImage) -> Vec<u8> {
-    let row_bytes = image.stride as usize;
+    let row_bytes = image.width as usize * 4;
     let payload_bytes = row_bytes.saturating_mul(image.height as usize);
     let mut out = Vec::with_capacity(DIB_HEADER_BYTES + payload_bytes);
     out.extend_from_slice(&40u32.to_le_bytes()); // biSize
@@ -261,17 +281,12 @@ pub(crate) fn build_dib(image: &DecodedImage) -> Vec<u8> {
     out.extend_from_slice(&0u32.to_le_bytes()); // biYPelsPerMeter
     out.extend_from_slice(&0u32.to_le_bytes()); // biClrUsed
     out.extend_from_slice(&0u32.to_le_bytes()); // biClrImportant
-    debug_assert_eq!(
-        row_bytes,
-        usize::try_from(image.width).unwrap_or(usize::MAX) * 4,
-        "CF_DIB 假定行宽就是 width*4；stride 变了就要逐行补 pad"
-    );
     // bottom-up 复制：负载第 0 行是源图最底行。短缓冲逐行补零、多给的尾巴丢弃，
     // 与旧实现"整段搬运再 truncate/resize"在缺失/多余语义上等价。
     for row in (0..image.height as usize).rev() {
-        let start = row.saturating_mul(row_bytes).min(image.pixels.len());
-        let take = (image.pixels.len() - start).min(row_bytes);
-        out.extend_from_slice(&image.pixels[start..start + take]);
+        let bytes = image.sdr_row(row);
+        let take = bytes.len();
+        out.extend_from_slice(&bytes);
         if take < row_bytes {
             out.resize(out.len() + (row_bytes - take), 0);
         }
@@ -287,19 +302,15 @@ pub(crate) fn build_dib(image: &DecodedImage) -> Vec<u8> {
 /// 舍入损耗是格式要求，不是本函数的选择。Chromium 系应用（新版 QQ / 微信 / Discord）
 /// 粘贴图像时优先读这个格式。长度语义与 `build_dib` 同一套：缺行补零、尾巴丢弃。
 pub(crate) fn build_png(image: &DecodedImage) -> Result<Vec<u8>> {
-    let row_bytes = image.stride as usize;
     let width = image.width as usize;
     let height = image.height as usize;
     // PNG 是直通 alpha：先整幅还原（BGRA 预乘 → RGBA 直通），再一次性编码。
     let mut rgba = vec![0u8; width * height * 4];
     for y in 0..height {
-        let start = y.saturating_mul(row_bytes).min(image.pixels.len());
+        let row = image.sdr_row(y);
         for x in 0..width {
-            let offset = start + x * 4;
-            let quad = image
-                .pixels
-                .get(offset..offset + 4)
-                .unwrap_or([0; 4].as_slice());
+            let offset = x * 4;
+            let quad = row.get(offset..offset + 4).unwrap_or([0; 4].as_slice());
             let (blue, green, red, alpha) = (quad[0], quad[1], quad[2], quad[3]);
             let (straight_b, straight_g, straight_r) = if alpha == 0 {
                 (0u8, 0u8, 0u8)
@@ -407,6 +418,15 @@ pub(crate) fn checked_layout(
     height: u32,
     budget: ImageBudget,
 ) -> Result<(u32, usize, u64)> {
+    checked_pixel_layout(width, height, budget, 4)
+}
+
+fn checked_pixel_layout(
+    width: u32,
+    height: u32,
+    budget: ImageBudget,
+    bytes_per_pixel: u64,
+) -> Result<(u32, usize, u64)> {
     if width == 0 || height == 0 {
         bail!("图片尺寸不能为零");
     }
@@ -419,7 +439,7 @@ pub(crate) fn checked_layout(
         .into());
     }
     let stride = u64::from(width)
-        .checked_mul(4)
+        .checked_mul(bytes_per_pixel)
         .context("图片行跨度计算溢出")?;
     let bytes = stride
         .checked_mul(u64::from(height))
@@ -534,15 +554,27 @@ pub(crate) const ASSOCIATION_EXTENSIONS: &[&str] = &[
     "jpg", "jpeg", "png", "bmp", "gif", "webp", "apng", "ico", "cur", "tif", "tiff",
 ];
 
-/// 可选的 WIC 格式也参与浏览；缺少解码器时，由打开路径报告缺失组件。
+/// 文件选择器、目录和压缩包共用的图片扩展名。
+pub(crate) fn browsable_extensions() -> impl Iterator<Item = &'static str> {
+    ASSOCIATION_EXTENSIONS
+        .iter()
+        .chain(["avif", "heic", "heif", "qoi", "tga", "svg", "jxl"].iter())
+        .chain(raw::EXTENSIONS.iter())
+        .copied()
+}
+
+pub(crate) const ARCHIVE_EXTENSIONS: &[&str] = &["zip", "cbz"];
+
+/// 文件选择器与搜索也接受压缩包，包内仍只列图片。
+pub(crate) fn openable_extensions() -> impl Iterator<Item = &'static str> {
+    browsable_extensions().chain(ARCHIVE_EXTENSIONS.iter().copied())
+}
+
 pub(crate) fn is_supported_path(path: &Path) -> bool {
     path.extension()
         .and_then(OsStr::to_str)
         .is_some_and(|extension| {
-            ASSOCIATION_EXTENSIONS
-                .iter()
-                .chain(["avif", "heic", "heif"].iter())
-                .any(|supported| extension.eq_ignore_ascii_case(supported))
+            browsable_extensions().any(|supported| extension.eq_ignore_ascii_case(supported))
         })
 }
 
@@ -609,6 +641,11 @@ pub(crate) fn decode_wic_reserved(
     if !is_supported_path(path) {
         bail!("不支持的图片扩展名：{}", path.display());
     }
+    if identity.content == ImageContent::Static
+        && let Some(decoded) = static_formats::decode(identity, budget, &is_current, allocate)?
+    {
+        return Ok(decoded);
+    }
     let identity = identity.clone();
     // 24-bit 无压缩 BMP 走零 COM 快速路径；PNG 实测 WIC 更快，其余格式统一由 WIC 解码。
     if identity.content == ImageContent::Static
@@ -616,12 +653,10 @@ pub(crate) fn decode_wic_reserved(
             .path
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("bmp"))
-    {
-        if let Some(decoded) =
+        && let Some(decoded) =
             try_decode_bmp_fast(&identity, budget, &record, &is_current, allocate)?
-        {
-            return Ok(decoded);
-        }
+    {
+        return Ok(decoded);
     }
     // WebP 走纯 Rust 内置解码，不经过 WIC：windows-latest 没有微软商店 WebP Image Extension，
     // WIC 对 WebP 报 HRESULT 0x88982F8B，会让静态与动图 WebP 在 CI 上红掉。这里把**真** WebP
@@ -637,6 +672,12 @@ pub(crate) fn decode_wic_reserved(
         && webp_container_magic(&identity)?
     {
         return decode_webp_builtin_reserved(&identity, budget, &record, &is_current, allocate);
+    }
+    let tiff_name = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("tiff") || e.eq_ignore_ascii_case("tif"));
+    if tiff_name && tiff::has_big_header(&identity.path) {
+        return tiff::decode_big(&identity, budget, is_current, allocate);
     }
     let gif = if identity.content == ImageContent::GifPosterV1 {
         let started = Instant::now();
@@ -662,15 +703,28 @@ pub(crate) fn decode_wic_reserved(
             WICDecodeMetadataCacheOnDemand,
         )
     };
+    let camera_raw = raw::is_camera_path(path);
+    let opened = if camera_raw {
+        raw::select_sensor_decoder(&factory, &identity.path, opened)
+    } else {
+        opened
+    };
     let decoder = match opened {
         Ok(decoder) => decoder,
         Err(error) => {
+            if !tiff_name && gif.is_none() && tiff::has_big_header(&identity.path) {
+                return tiff::decode_big(&identity, budget, is_current, allocate);
+            }
             // 保留原始 HRESULT：缺组件、文件损坏与权限问题对用户是三件事，只有已知码才翻译成
             // 中文建议，未知码不猜语义。错误链同时带上路径，便于状态栏与日志复用同一句文案。
             let code = error.code();
             return Err(anyhow::Error::new(error).context(format!(
                 "{}：{}（HRESULT 0x{:08X}）",
-                wic_open_hint(code),
+                if camera_raw {
+                    raw::open_hint(code)
+                } else {
+                    wic_open_hint(code)
+                },
                 identity.path.display(),
                 code.0 as u32
             )));
@@ -680,6 +734,11 @@ pub(crate) fn decode_wic_reserved(
     check_decode_current(&is_current)?;
     // SAFETY: 当前线程拥有 decoder，返回 GUID 不借用 COM 内存。
     let container = unsafe { decoder.GetContainerFormat() }?;
+    if camera_raw {
+        // SAFETY: decoder 属于当前 MTA，CLSID 按值返回。
+        let clsid = unsafe { decoder.GetDecoderInfo()?.GetCLSID()? };
+        raw::require_sensor_decoder(container, clsid)?;
+    }
     if let Some(gif) = gif {
         anyhow::ensure!(
             container == windows::Win32::Graphics::Imaging::GUID_ContainerFormatGif,
@@ -703,14 +762,9 @@ pub(crate) fn decode_wic_reserved(
     // 动画 WebP 仍然走这条静态单帧路径（WIC 的第 0 帧就是合成好的首帧，与改动前显示的内容相同），
     // 只是额外把"多少帧、首帧多久"作为 poster 元数据带下去，渲染侧才知道要不要起动画 Session。
     // 探测只看容器头，不建帧表、不改 `SourceIdentity` 的 `Static` 标签，因此缓存身份不变。
-    //
-    // APNG 走同一形状但入口判据不同：只看 `.apng` 扩展名，不看容器 GUID（容器就是 PNG）。
-    // 于是带 `acTL` 的 `.png` 在这条路径上仍然是"一张静态默认图"，正是 PNG 规范规定的后向
-    // 兼容行为，也是本轮的范围边界（见 `image/animation/apng.rs` 模块头）。
-    let animation_poster = if identity
-        .path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("apng"))
+    let animation_poster = if container
+        == windows::Win32::Graphics::Imaging::GUID_ContainerFormatPng
+        && animation::is_png_entry(&identity.path)
     {
         animation::apng_poster(&identity.path)
     } else if container == windows::Win32::Graphics::Imaging::GUID_ContainerFormatWebp {
@@ -721,15 +775,22 @@ pub(crate) fn decode_wic_reserved(
     let frame_timer = timer(Metric::WicFrameMetadata);
     let get_frame_timer = timer(Metric::WicGetFrame);
     // ICO/ANI 一个容器里带多种尺寸，WIC 的第 0 帧不保证是最大那张，直接取会用 16px 缩略图当主图。
-    // 因此只对 ICO 容器按实际像素面积挑主帧；TIFF 的多页按文档约定取第 0 页（首页即主图），
-    // 其余单帧格式仍取索引 0。索引始终落在 GetFrameCount 报出的有效范围内。
     let primary = if container == windows::Win32::Graphics::Imaging::GUID_ContainerFormatIco {
         widest_ico_frame(&decoder)?
+    } else if let Some(page) = identity.tiff_page().filter(|page| page.index != 0) {
+        anyhow::ensure!(
+            container == windows::Win32::Graphics::Imaging::GUID_ContainerFormatTiff,
+            "所选文件已不是 TIFF"
+        );
+        // SAFETY: 解码器归当前 MTA 线程所有，取帧前确认页号有效。
+        let frames = unsafe { decoder.GetFrameCount() }?;
+        anyhow::ensure!(page.index < frames, "TIFF 页码越界");
+        page.index
     } else {
         0
     };
-    // SAFETY: primary 由上面按 GetFrameCount 收敛，索引在 Decoder 的有效帧范围内。
-    let frame = unsafe { decoder.GetFrame(primary) }.context("读取图片首帧失败")?;
+    // SAFETY: 页号来自已校验的目录或默认首页，帧和解码器均由本线程持有。
+    let frame = unsafe { decoder.GetFrame(primary) }.context("读取图片帧失败")?;
     drop(get_frame_timer);
     check_decode_current(&is_current)?;
     // 先检查原始尺寸；旋转不改变总像素字节，也不会改变两个边长均须合规的结论。
@@ -738,11 +799,80 @@ pub(crate) fn decode_wic_reserved(
     // SAFETY: 两个输出槽是有效 u32，frame 始终由当前 MTA 线程持有。
     unsafe { frame.GetSize(&mut source_width, &mut source_height) }
         .context("读取图片原始尺寸失败")?;
-    let (source_stride, buffer_len, _) = checked_layout(source_width, source_height, budget)?;
+    use windows::Win32::Graphics::Imaging as wic;
+    let native_png = if container == wic::GUID_ContainerFormatPng && animation_poster.is_none() {
+        // SAFETY: 当前线程持有解码帧，返回的格式 GUID 按值复制。
+        Some(unsafe { frame.GetPixelFormat() }?)
+    } else {
+        None
+    };
+    let native_16 = native_png.is_some_and(|native| {
+        [
+            wic::GUID_WICPixelFormat48bppRGB,
+            wic::GUID_WICPixelFormat64bppRGBA,
+            wic::GUID_WICPixelFormat16bppGray,
+        ]
+        .contains(&native)
+    });
+    let base_format = if native_16 {
+        PixelFormat::Rgba16Srgb
+    } else {
+        PixelFormat::Bgra8Premultiplied
+    };
+    // 先按原始位深检查预算。普通 PNG 只有在识别出宽色域后才改按八字节检查。
+    let base_layout = checked_pixel_layout(
+        source_width,
+        source_height,
+        budget,
+        if native_16 { 8 } else { 4 },
+    )?;
+    let cicp = if native_png.is_some() {
+        color::cicp_format(&identity.path, base_format)?
+    } else {
+        None
+    };
+    let heif_hdr = if container == wic::GUID_ContainerFormatHeif {
+        heif::hdr_transform(&frame, &identity.path)?
+    } else {
+        None
+    };
+    let profile = if animation_poster.is_none() && cicp.is_none() && heif_hdr.is_none() {
+        color::embedded_profile(&factory, &frame)
+    } else {
+        None
+    };
+    let format = if heif_hdr.is_some() {
+        PixelFormat::Rgba16Pq2020
+    } else if native_png.is_some() && profile.as_ref().is_some_and(color::Profile::display_p3) {
+        PixelFormat::Rgba16DisplayP3
+    } else {
+        cicp.unwrap_or(base_format)
+    };
+    let (output, bytes) = if format == PixelFormat::Bgra8Premultiplied {
+        (GUID_WICPixelFormat32bppPBGRA, 4)
+    } else {
+        (wic::GUID_WICPixelFormat64bppPRGBA, 8)
+    };
+    let (source_stride, buffer_len, _) = if !native_16 && bytes == 8 {
+        checked_pixel_layout(source_width, source_height, budget, bytes)?
+    } else {
+        base_layout
+    };
     drop(source_budget_timer);
     let exif_timer = timer(Metric::WicExif);
+    let mut gain_map = None;
     let orientation = if container == windows::Win32::Graphics::Imaging::GUID_ContainerFormatJpeg {
-        parse_jpeg_exif_orientation(&identity.path)
+        jpeg_header(&identity.path, |header| {
+            gain_map = gainmap::locate(header, identity.length);
+        })
+    } else if camera_raw {
+        raw::orientation(&frame)
+    } else if container == windows::Win32::Graphics::Imaging::GUID_ContainerFormatTiff {
+        // WIC 已经读到帧，附加方向信息读取失败时仍可显示原始像素。
+        fs::File::open(&identity.path)
+            .ok()
+            .and_then(|mut file| tiff::Directory::read(&mut file, identity.tiff_page()).ok())
+            .map_or(1, |dir| dir.orientation())
     } else {
         1
     };
@@ -757,27 +887,46 @@ pub(crate) fn decode_wic_reserved(
     } else {
         (source_width, source_height)
     };
-    let (stride, _, _) = checked_layout(width, height, budget)?;
+    let (stride, _, _) = checked_pixel_layout(width, height, budget, bytes)?;
     drop(layout_timer);
     check_decode_current(&is_current)?;
 
     let conversion_timer = timer(Metric::PixelFormatConversion);
-    // SAFETY: Factory 与 frame 属于当前 MTA 线程；始终按原始方向顺序解码，
-    // 避开 IWICBitmapFlipRotator 对流式 JPEG 90/270° 旋转触发的 O(W*H*W) 重复解码。
-    let converter = unsafe { factory.CreateFormatConverter() }
-        .context("创建 WIC Pixel Format Converter 失败")?;
-    // SAFETY: `frame` 在转换器初始化期间有效；输出 GUID 指向静态常量，palette=None 表示真彩色转换。
-    unsafe {
-        converter.Initialize(
-            &frame,
-            &GUID_WICPixelFormat32bppPBGRA,
-            WICBitmapDitherTypeNone,
-            None,
-            0.0,
-            WICBitmapPaletteTypeCustom,
-        )
-    }
-    .context("将图片转换为 premultiplied BGRA8 失败")?;
+    let converted = if format == base_format {
+        profile
+            .as_ref()
+            .and_then(|p| p.to_srgb(&factory, &frame, native_16))
+    } else {
+        None
+    };
+    // 转换器与上游色彩变换都在当前解码线程内存活到 CopyPixels 返回。
+    let source: &windows::Win32::Graphics::Imaging::IWICBitmapSource = match &converted {
+        Some(transform) => transform,
+        None => &frame,
+    };
+    let gray = native_png == Some(wic::GUID_WICPixelFormat16bppGray) && converted.is_none();
+    let converter;
+    let pixels_source: &wic::IWICBitmapSource = if gray || heif_hdr.is_some() {
+        source
+    } else {
+        // SAFETY: Factory 与 source 属于当前 MTA 线程；始终按原始方向顺序解码，
+        // 避开 IWICBitmapFlipRotator 对流式 JPEG 90/270° 旋转触发的 O(W*H*W) 重复解码。
+        converter = unsafe { factory.CreateFormatConverter() }
+            .context("创建 WIC Pixel Format Converter 失败")?;
+        // SAFETY: source 在转换器初始化期间有效；输出 GUID 指向静态常量，palette=None 表示真彩色转换。
+        unsafe {
+            converter.Initialize(
+                source,
+                &output,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+        }
+        .context("转换为预乘 Alpha 像素失败")?;
+        &converter
+    };
     drop(conversion_timer);
     check_decode_current(&is_current)?;
 
@@ -786,9 +935,59 @@ pub(crate) fn decode_wic_reserved(
     drop(allocation_timer);
     check_decode_current(&is_current)?;
     let copy_timer = timer(Metric::WicCopyPixels);
-    // SAFETY: source_stride 与原始宽度匹配 BGRA8，已分配长度等于 source_stride × source_height。
-    unsafe { converter.CopyPixels(std::ptr::null(), source_stride, &mut pixels) }
+    if let Some(hdr) = heif_hdr {
+        match hdr {
+            heif::HdrSource::Hdr10 { transform, hevc12 } => {
+                if let Err(wic_error) =
+                    heif::copy_hdr10(&transform, source_width, source_height, &mut pixels, hevc12)
+                {
+                    // WIC 识别了这类 HEVC 帧，却在读取像素时拒绝该编码。损坏文件、
+                    // 缺组件和其他 WIC 错误继续走原错误路径。
+                    if !hevc12
+                        || wic_error
+                            .downcast_ref::<windows::core::Error>()
+                            .is_none_or(|error| error.code().0 as u32 != heif::MF_E_INVALID_FORMAT)
+                    {
+                        return Err(wic_error);
+                    }
+                    check_decode_current(&is_current)?;
+                    if identity != SourceIdentity::read(&identity.path)? {
+                        bail!("图片在解码期间发生变化，已丢弃本次结果");
+                    }
+                    if !heif::software::copy_pq12(
+                        &identity.path,
+                        source_width,
+                        source_height,
+                        &mut pixels,
+                        allocate,
+                        &is_current,
+                    )? {
+                        return Err(wic_error);
+                    }
+                }
+            }
+            heif::HdrSource::P3PqScRgb => heif::copy_p3_pq(&frame, source_stride, &mut pixels)?,
+        }
+    } else {
+        // WIC 将 Gray16 转为预乘 RGBA16 时会改变最低位。原生灰度先写入缓冲前四分之一，
+        // 再从末尾向前扩展，不会覆盖尚未读取的样本，也无需额外的整图分配。
+        let divisor = if gray { 4 } else { 1 };
+        // SAFETY: Gray16 每像素两字节，其余格式按目标跨度写入。切片长度等于传入跨度乘以原始高度。
+        unsafe {
+            pixels_source.CopyPixels(
+                std::ptr::null(),
+                source_stride / divisor,
+                &mut pixels[..buffer_len / divisor as usize],
+            )
+        }
         .context("WIC 解码图片像素失败")?;
+        if gray {
+            for i in (0..buffer_len / 8).rev() {
+                let (lo, hi) = (pixels[2 * i], pixels[2 * i + 1]);
+                pixels[i * 8..i * 8 + 8].copy_from_slice(&[lo, hi, lo, hi, lo, hi, 255, 255]);
+            }
+        }
+    }
     if orientation != 1 {
         let (rotated, new_charge) = apply_orientation_bgra(
             pixels,
@@ -804,23 +1003,37 @@ pub(crate) fn decode_wic_reserved(
     drop(copy_timer);
     check_decode_current(&is_current)?;
 
-    let verification_timer = timer(Metric::SourceIdentityVerify);
-    let after = SourceIdentity::read(&identity.path)?;
-    drop(verification_timer);
-    check_decode_current(&is_current)?;
-    if identity != after {
-        bail!("图片在解码期间发生变化，已丢弃本次结果");
-    }
-    Ok(DecodedImage {
+    let mut image = DecodedImage {
         source: identity,
         width,
         height,
-        format: PixelFormat::Bgra8Premultiplied,
+        format,
         stride,
         pixels,
         animation_poster,
         _charge: Some(charge),
-    })
+    };
+    if let Some(region) = gain_map {
+        // 附图损坏或超过预算时仍可看 SDR 主图。取消请求与源文件变化仍需向上报告。
+        let _ = gainmap::reconstruct(
+            &mut image,
+            region,
+            orientation,
+            budget,
+            &is_current,
+            allocate,
+        );
+        check_decode_current(&is_current)?;
+    }
+    let identity = &image.source;
+    let verification_timer = timer(Metric::SourceIdentityVerify);
+    let after = SourceIdentity::read(&identity.path)?;
+    drop(verification_timer);
+    check_decode_current(&is_current)?;
+    if !identity.same_revision(&after) || (identity.tiff_page().is_none() && *identity != after) {
+        bail!("图片在解码期间发生变化，已丢弃本次结果");
+    }
+    Ok(image)
 }
 
 pub(crate) fn wide_nul(path: &Path) -> Vec<u16> {
@@ -829,6 +1042,11 @@ pub(crate) fn wide_nul(path: &Path) -> Vec<u16> {
 
 /// 纯 Rust 有界解析 JPEG APP1 EXIF 方向（Tag 274），避免 WIC COM 元数据查询长尾。
 pub(crate) fn parse_jpeg_exif_orientation(path: &Path) -> u16 {
+    jpeg_header(path, |_| {})
+}
+
+// 增益图目录与 EXIF 共用一次有界读取，普通 JPEG 不额外打开文件。
+fn jpeg_header(path: &Path, inspect: impl FnOnce(&[u8])) -> u16 {
     let Ok(mut file) = OpenOptions::new()
         .read(true)
         .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
@@ -845,6 +1063,7 @@ pub(crate) fn parse_jpeg_exif_orientation(path: &Path) -> u16 {
             Err(_) => return 1,
         }
     }
+    inspect(&header[..len]);
     parse_jpeg_exif_orientation_bytes(&header[..len])
 }
 
@@ -915,12 +1134,12 @@ fn parse_jpeg_exif_orientation_bytes(data: &[u8]) -> u16 {
             for idx in 0..entries.min(256) {
                 let entry = ifd + 2 + idx * 12;
                 if rd16(entry) == Some(274) {
-                    if rd16(entry + 2) == Some(3) && rd32(entry + 4) == Some(1) {
-                        if let Some(value) = rd16(entry + 8) {
-                            if (1..=8).contains(&value) {
-                                return value;
-                            }
-                        }
+                    if rd16(entry + 2) == Some(3)
+                        && rd32(entry + 4) == Some(1)
+                        && let Some(value) = rd16(entry + 8)
+                        && (1..=8).contains(&value)
+                    {
+                        return value;
                     }
                     return 1;
                 }
@@ -1103,7 +1322,10 @@ pub(crate) fn straight_to_premultiplied_bgra(straight: &[u8], samples: usize, ou
     debug_assert_eq!(out.len() % 4, 0);
     debug_assert_eq!(straight.len() % samples, 0);
     debug_assert_eq!(straight.len() / samples * 4, out.len());
-    for (from, to) in straight.chunks_exact(samples).zip(out.chunks_exact_mut(4)) {
+    for (from, to) in straight
+        .chunks_exact(samples)
+        .zip(out.as_chunks_mut::<4>().0)
+    {
         let (red, green, blue, alpha) = match samples {
             4 => (from[0], from[1], from[2], from[3]),
             3 => (from[0], from[1], from[2], 255),
@@ -1305,7 +1527,12 @@ fn try_decode_bmp_fast(
             let dst_y = if top_down { y } else { height as usize - 1 - y };
             let src = &strip[r * src_row_bytes..r * src_row_bytes + w_bytes];
             let dst = &mut pixels[dst_y * dst_row_bytes..(dst_y + 1) * dst_row_bytes];
-            for (s, d) in src.chunks_exact(3).zip(dst.chunks_exact_mut(4)) {
+            for (s, d) in src
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(dst.as_chunks_mut::<4>().0)
+            {
                 d[0] = s[0];
                 d[1] = s[1];
                 d[2] = s[2];
@@ -1557,7 +1784,13 @@ mod tests {
                     height,
                     pixels.len()
                 );
-                assert!(pixels.chunks_exact(4).all(|pixel| pixel[3] == 255));
+                assert!(
+                    pixels
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .all(|pixel| pixel[3] == 255)
+                );
             }
             Ok(())
         })
@@ -1677,10 +1910,11 @@ mod tests {
             "image.PnG",
             "scan.bmp",
             "poster.GiF",
+            "vector.SvG",
         ] {
             assert!(is_supported_path(Path::new(name)));
         }
-        for name in ["camera.raw", "vector.svg", "text.png.exe"] {
+        for name in ["camera.raw", "vector.svgz", "text.png.exe"] {
             assert!(!is_supported_path(Path::new(name)));
         }
     }

@@ -1,8 +1,22 @@
 [English](CHANGELOG.md) | [简体中文](CHANGELOG.zh-CN.md)
 
-<!-- doc-id: changelog; revision: 8; status: active -->
+<!-- doc-id: changelog; revision: 9; status: active -->
 
 # Changelog
+
+## 1.0.0
+
+- Play APNG, open multi-page TIFF and BigTIFF, and view still JPEG XL, QOI, TGA and supported static SVG.
+- View embedded camera RAW previews and develop the full image when the installed decoder supports
+  the camera.
+- Display regular-size 16-bit PNG and tagged Display P3, PQ and HLG content. HDR output requires
+  Windows HDR. Some 12-bit PQ HEIC stills can use the built-in decoder when WIC's HDR10 copy fails.
+- Recover the current image on the same window after D3D11 device loss, including when the window
+  is idle. Recovery tests use WARP and injected failures. Physical adapter removal and driver
+  reset remain unverified.
+- Refresh the fullscreen view and information dialog when window DPI changes.
+
+See [supported formats](docs/en/formats.md) for decoder and image limits.
 
 ## 0.4.1 - 2026-12-19
 

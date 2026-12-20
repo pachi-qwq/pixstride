@@ -5045,7 +5045,7 @@ pub(crate) fn group_thousands(value: usize) -> String {
     let digits = value.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (index, character) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index) % 3 == 0 {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
             out.push(',');
         }
         out.push(character);
@@ -5100,6 +5100,11 @@ impl ImeGate {
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
+
+/// 1.0 验收补充用例：对话框布局在 125%/150%/175%/200%/300%/400% 等 DPI 档下的自洽性。
+#[cfg(test)]
+#[path = "choice_dpi_tests.rs"]
+mod dpi_tests;
 
 #[cfg(test)]
 mod tests {

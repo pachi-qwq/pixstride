@@ -174,10 +174,10 @@ fn explorer_verb_key(extension: &str) -> String {
 fn register_explorer_verb(root: HKEY, executable: &Path) -> Result<()> {
     for extension in crate::image::ASSOCIATION_EXTENSIONS {
         let path = explorer_verb_key(extension);
-        if let Some(key) = open_verb(root, &path)? {
-            if !owns_explorer_verb(key.0, PCWSTR::null())? {
-                return Err(ExplorerVerbConflict { extension }.into());
-            }
+        if let Some(key) = open_verb(root, &path)?
+            && !owns_explorer_verb(key.0, PCWSTR::null())?
+        {
+            return Err(ExplorerVerbConflict { extension }.into());
         }
     }
     let owner = wide(OsStr::new(EXPLORER_VERB));
@@ -586,6 +586,11 @@ impl Drop for Apartment {
         unsafe { CoUninitialize() };
     }
 }
+
+/// 1.0 验收补充用例：只读侧的关联契约（候选类型可打开、注册表标识稳定、版本探测可用）。
+#[cfg(test)]
+#[path = "associations_contract_tests.rs"]
+mod contract_tests;
 
 #[cfg(test)]
 mod tests {
