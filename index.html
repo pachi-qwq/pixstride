@@ -1,0 +1,113 @@
+<!-- [English](index.html) | [简体中文](zh-CN.html) -->
+<!doctype html>
+<!-- doc-id: homepage; revision: 1; status: active -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pixstride — Portable image viewer for Windows</title>
+  <meta name="description" content="Browse folders, zoom in on large scans and read ZIP or CBZ comics with Pixstride, an open-source image viewer for Windows x64.">
+  <link rel="alternate" hreflang="en" href="index.html">
+  <link rel="alternate" hreflang="zh-CN" href="zh-CN.html">
+  <link rel="icon" type="image/svg+xml" href="assets/pixstride.svg">
+  <link rel="stylesheet" href="assets/site/home.css">
+  <script defer src="assets/site/lens.js"></script>
+</head>
+<body>
+  <main>
+    <div class="hero">
+      <header class="wrap">
+        <a class="brand" href="index.html"><img src="assets/pixstride.svg" width="36" height="36" alt="">Pixstride</a>
+        <nav aria-label="Main">
+          <a class="wide" href="#guide">Quick guide</a>
+          <a class="wide" href="#formats">Formats</a>
+          <a href="https://github.com/pachi-qwq/pixstride"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m8 6-6 6 6 6m8-12 6 6-6 6m-2-15-4 18"/></svg>GitHub</a>
+          <a lang="zh-CN" href="zh-CN.html"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 5h12M8 2v3M5 8c1 4 4 7 7 8M12 5c-1 6-5 11-10 13M12 22l5-13 5 13m-8-5h6"/></svg>简体中文</a>
+        </nav>
+      </header>
+      <div class="wrap intro">
+        <h1>Pixstride</h1>
+        <h2>Portable image viewer for Windows</h2>
+        <p>Browse a folder of photos, zoom in on a large scan or read a comic two pages at a time.</p>
+        <a class="download" href="https://github.com/pachi-qwq/pixstride/releases/latest/download/pixstride-windows-x64.zip"><svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m-5-5 5 5 5-5M3 15v4a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-4"/></svg>Download for Windows</a>
+        <div class="meta">x64 ZIP <span>·</span> <a href="https://github.com/pachi-qwq/pixstride/releases/latest/download/SHA256SUMS.txt">SHA-256</a> <span>·</span> <a href="https://github.com/pachi-qwq/pixstride/releases/latest">Release notes</a></div>
+      </div>
+      <div class="art"><div class="scene">
+        <img class="landscape" src="assets/site/alpine.svg" alt="A cabin on an alpine lake under an orange sun" width="1600" height="820" draggable="false">
+        <div class="demo" hidden>
+          <div class="lens" role="group" tabindex="0" aria-label="Illustration magnifier. Drag or use the arrow keys to move.">
+            <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v20M2 12h20M8 6l4-4 4 4m-8 12 4 4 4-4M6 8l-4 4 4 4m12-8 4 4-4 4"/></svg>
+          </div>
+          <div class="tools" role="group" aria-label="Magnifier zoom">
+            <button type="button" aria-label="Zoom out"><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/></svg></button>
+            <output aria-live="polite">2×</output>
+            <button type="button" aria-label="Zoom in"><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M12 5v14"/></svg></button>
+          </div>
+        </div>
+      </div></div>
+    </div>
+    <section class="wrap split" id="guide">
+      <div>
+        <h2>Quick guide</h2>
+        <p>Drop an image onto the window or press Ctrl+O to open a file.</p>
+        <a href="https://github.com/pachi-qwq/pixstride/blob/main/docs/en/viewer.md">All viewer controls</a>
+      </div>
+      <div class="commands">
+        <details>
+          <summary>Browse the folder<span><kbd>←</kbd> <kbd>→</kbd></span></summary>
+          <p>Open a photo and use the arrow keys to see its neighbors. Pixstride loads nearby pictures in the background.</p>
+        </details>
+        <details>
+          <summary>Inspect a large scan<span><kbd>F</kbd> <kbd>1</kbd></span></summary>
+          <p>Scroll over a detail to zoom in. Press F to fit the image to the window or 1 to see it at 100%. Large PNG, JPEG and TIFF files can show a preview while tiles load.</p>
+        </details>
+        <details>
+          <summary>Step through an animation<span><kbd>Space</kbd> <kbd>,</kbd> <kbd>.</kbd></span></summary>
+          <p>Pause a GIF, animated WebP or APNG with Space. Use the comma and period keys to move back or forward one frame.</p>
+        </details>
+        <details>
+          <summary>Read a comic<span><kbd>D</kbd></span></summary>
+          <p>Open a ZIP or CBZ directly. Press D for a two-page spread and choose a reading direction in the Reading menu.</p>
+        </details>
+      </div>
+    </section>
+    <section class="wrap split" id="formats">
+      <div>
+        <h2>Image formats</h2>
+        <a href="https://github.com/pachi-qwq/pixstride/blob/main/docs/en/formats.md">Format requirements and limits</a>
+      </div>
+      <div>
+        <div class="icons">
+          <img src="assets/icons/jpeg.svg" width="56" height="56" alt="JPEG">
+          <img src="assets/icons/png.svg" width="56" height="56" alt="PNG">
+          <img src="assets/icons/gif.svg" width="56" height="56" alt="GIF">
+          <img src="assets/icons/webp.svg" width="56" height="56" alt="WebP">
+          <img src="assets/icons/bmp.svg" width="56" height="56" alt="BMP">
+          <img src="assets/icons/tiff.svg" width="56" height="56" alt="TIFF">
+          <img src="assets/icons/apng.svg" width="56" height="56" alt="APNG">
+        </div>
+        <p>Also opens multipage BigTIFF, ICO, CUR, static JPEG XL, QOI, TGA and a subset of static SVG.</p>
+        <p>AVIF, HEIC and HEIF generally need a Windows codec. For camera RAW files, Pixstride can show an embedded JPEG. Full development requires Microsoft Raw Image Extension support for your camera.</p>
+      </div>
+    </section>
+    <section class="wrap split" id="setup">
+      <div>
+        <h2>Getting started</h2>
+        <a href="https://github.com/pachi-qwq/pixstride/releases/latest">Latest release on GitHub</a>
+      </div>
+      <div>
+        <h3>Windows 10 (1703+) or Windows 11 · x64</h3>
+        <p>Tested on Windows 11. Windows 10 hardware is unverified.</p>
+        <p>Download the ZIP and SHA256SUMS.txt from the same release. Run this command in PowerShell from the download folder.</p>
+        <code>(Get-FileHash .&#92;pixstride-windows-x64.zip -Algorithm SHA256).Hash</code>
+        <p>If the hash matches, ignoring letter case, extract the ZIP and open pixstride.exe.</p>
+      </div>
+    </section>
+  </main>
+  <footer class="wrap">
+    <span class="brand"><img src="assets/pixstride.svg" width="36" height="36" alt="">Pixstride</span>
+    <a href="https://github.com/pachi-qwq/pixstride/issues">Report an issue</a>
+    <span><a href="https://github.com/pachi-qwq/pixstride/blob/main/LICENSE-MIT">MIT</a> or <a href="https://github.com/pachi-qwq/pixstride/blob/main/LICENSE-APACHE">Apache-2.0</a></span>
+  </footer>
+</body>
+</html>

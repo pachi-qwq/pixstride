@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 32 32">
+  <path fill="#F2FBFF" stroke="#41617A" stroke-width="1.1" stroke-linejoin="round"
+        d="M4 5 Q4 1.5 7.5 1.5 H20.5 L28 9 V27 Q28 30.5 24.5 30.5 H7.5 Q4 30.5 4 27 Z"/>
+  <path fill="#B4D5E6" stroke="#41617A" stroke-width="1.1" stroke-linejoin="round"
+        d="M20.5 1.5 V6.5 Q20.5 9 23 9 H28 Z"/>
+  <circle fill="#FF9229" cx="10" cy="7.5" r="2.8"/>
+  <path fill="#073C56" d="M7 20 L17.5 10.2 Q18.3 9.5 19.1 10.2 L27.45 17 V21 H7 Z"/>
+  <path fill="#00C5A0" d="M4.55 16.5 L10.6 11.8 Q11.4 11.2 12.2 11.8 L24 21 H4.55 Z"/>
+  <rect x="1" y="17" width="30" height="14" rx="3" fill="#007C5D" stroke="#FFFFFF" stroke-width=".6"/>
+  <g fill="#FFFFFF" fill-rule="evenodd" transform="scale(1)">
+    <path transform="translate(3 20) scale(0.896552 1)" d="M0 0H2L3 5.2L3.8 1H5.2L6 5.2L7 0H9L7.2 8H5.1L4.5 4.8L3.9 8H1.8Z"/>
+    <path transform="translate(11.9655 20) scale(0.896552 1)" d="M0 0H5V1.7H2V3.1H4.7V4.8H2V6.3H5V8H0Z"/>
+    <path transform="translate(17.3448 20) scale(0.896552 1)" d="M0 0H3.4Q5.8 0 5.8 2Q5.8 3.3 4.8 3.8Q6 4.2 6 5.7Q6 8 3.5 8H0Z M2 1.6V3.1H3.1Q3.9 3.1 3.9 2.35T3.1 1.6Z M2 4.7V6.4H3.2Q4 6.4 4 5.55T3.2 4.7Z"/>
+    <path transform="translate(23.6207 20) scale(0.896552 1)" d="M0 8V0H3.1Q6 0 6 2.8T3.1 5.6H2V8Z M2 1.7V3.9H3Q4 3.9 4 2.8T3 1.7Z"/>
+  </g>
+</svg>
