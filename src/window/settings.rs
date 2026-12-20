@@ -1373,6 +1373,7 @@ unsafe extern "system" fn dialog_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> isize {
+    super::app_icon::on_message(dialog, message, wparam);
     match message {
         WM_INITDIALOG => {
             // SAFETY: lparam 为 `show` 栈上 `RefCell<Session>` 的指针。

@@ -432,6 +432,7 @@ unsafe extern "system" fn dialog_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> isize {
+    super::app_icon::on_message(dialog, message, wparam);
     match message {
         WM_INITDIALOG => {
             // SAFETY: DialogTemplate::run 把 ask 的栈上 RefCell<Context> 指针原样交回。

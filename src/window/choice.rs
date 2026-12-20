@@ -1822,6 +1822,7 @@ unsafe extern "system" fn dialog_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> isize {
+    super::app_icon::on_message(dialog, message, wparam);
     match message {
         WM_INITDIALOG => {
             // SAFETY: DialogTemplate::run 把栈上 `RefCell<State>` 指针原样交回，此刻指针有效。
@@ -5632,6 +5633,15 @@ mod tests {
         // SAFETY: 本测试线程创建并持有该隐藏对话框。
         let _ = unsafe { DestroyWindow(dialog) };
         result
+    }
+
+    #[cfg(target_env = "msvc")]
+    #[test]
+    fn hidden_jump_dialog_uses_app_icons() -> Result<()> {
+        with_hidden_jump_dialog("icons", |dialog, _| {
+            crate::window::app_icon::assert_window_icons(dialog, crate::window::window_dpi(dialog));
+            Ok(())
+        })
     }
 
     /// 拉伸判据零：行区下限。绕过 `WM_GETMINMAXINFO` 的输入（程序化改尺寸、换 DPI 后

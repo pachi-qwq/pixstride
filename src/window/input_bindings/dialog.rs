@@ -378,6 +378,7 @@ fn with_draft<R>(dialog: HWND, action: impl FnOnce(&mut Draft) -> R) -> Option<R
 }
 
 unsafe extern "system" fn handle(dialog: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> isize {
+    crate::window::app_icon::on_message(dialog, msg, wparam);
     match msg {
         WM_INITDIALOG => {
             // SAFETY: 模态初始化参数指向调用者仍持有的 `RefCell<Draft>`，仅由本 UI 线程使用。
