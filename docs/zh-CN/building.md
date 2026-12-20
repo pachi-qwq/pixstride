@@ -1,33 +1,54 @@
 [English](../en/building.md) | [简体中文](building.md)
 
-<!-- doc-id: building; revision: 6; status: active -->
+<!-- doc-id: building; revision: 7; status: active -->
 
 # 构建与测试
 
 ## 前置条件
 
-- Windows 10 或 11，x64。
-- Rust Stable 1.88 或更高。用 `rustup toolchain install stable` 安装。
-- `x86_64-pc-windows-msvc` 目标。
-- Windows 10 或 11 SDK，包含着色器编译器 `fxc.exe` 和资源编译器 `rc.exe`。
-  MSVC 构建先在 `fxc.exe` 同目录查找 `rc.exe`，再查找 SDK 目录。
-- 验证门禁需要 PowerShell 7，文档检查需要 Python 3.11 或更高版本。
+在 x64 版 Windows 10 或 11 上构建。安装 MSVC 链接器和 Windows 10 或 11 SDK。
+用 `rustup toolchain install stable` 安装 Rust 稳定版，最低版本为 1.88，目标选择
+`x86_64-pc-windows-msvc`。要运行完整的拉取请求（PR）检查，还需要 Rust 的
+`rustfmt` 和 `clippy` 组件、PowerShell 7，以及 Python 3.11 或更高版本。
+
+构建需要两个 SDK 工具。着色器由 `fxc.exe` 编译。如果找不到它，把 `PIXSTRIDE_FXC`
+设为该程序的路径。图标由 `rc.exe` 编译，MSVC 构建会先在 `fxc.exe` 所在目录查找，
+再查 SDK 目录。
 
 ## 构建
+
+在仓库根目录运行以下命令。
 
 ```sh
 cargo build --release --locked
 ```
 
-产物默认在 `target/release/pixstride.exe`。构建时会嵌入 `assets/icons/` 下的 Windows 图标。
-首组 101 是程序图标，102 至 109 依次是通用图片、JPEG、PNG、GIF、WebP、BMP、TIFF 和 APNG 图标。
+使用默认输出目录且未显式指定目标平台时，产物为 `target/release/pixstride.exe`。
+构建时会把应用清单和 `assets/icons/` 下的 ICO 嵌入程序。程序图标排在首位，资源号为
+101。102 至 109 依次对应通用图片、JPEG、PNG、GIF、WebP、BMP、TIFF 和 APNG。
 
-每个 ICO 含 11 档正方形图像，边长为 16、20、24、28、32、40、48、56、64、128 和 256 像素。
-构建直接使用仓库里的 ICO。只有修改图稿后才需要用支持 RSVG 的 ImageMagick 7 和
-`python -B scripts/generate_icons.py` 重新生成图标。
+平时构建直接使用仓库内的 ICO。改过图稿后，才需要安装支持 RSVG 的 ImageMagick 7，
+并运行 `python -B scripts/generate_icons.py`。每个 ICO 含 11 帧正方形 PNG，
+边长分别为 16、20、24、28、32、40、48、56、64、128 和 256 像素。
 
-PR 门禁和 Windows 打包流程会比对嵌入的图标组、各帧和源 ICO 文件。便携 ZIP 的图标包含在
-`pixstride.exe` 中。
+要按 Windows 打包流程构建，在同一个 PowerShell 会话里运行以下命令。打包时显式指定
+x64 目标，并静态链接 C 运行库。
+
+```powershell
+$env:RUSTFLAGS = '-C target-feature=+crt-static'
+cargo +stable test --release --locked --target x86_64-pc-windows-msvc
+cargo +stable build --release --locked --target x86_64-pc-windows-msvc
+```
+
+这次构建的默认产物为 `target/x86_64-pc-windows-msvc/release/pixstride.exe`。
+要检查已有程序的图标，把程序路径传给检查脚本。检查 ZIP 时，传入解包后的程序路径。
+
+```powershell
+pwsh -File scripts/verify_icons.ps1 -Executable target/x86_64-pc-windows-msvc/release/pixstride.exe
+```
+
+脚本直接读取程序资源，无需启动查看器。它检查程序图标是否排在首位、九个图标组的编号是否正确，
+并将全部 99 帧与源 ICO 逐帧比对。ZIP 的文件清单和校验方式见 [CI](verification.md#ci)。
 
 ## 跑默认测试套件
 
@@ -35,45 +56,29 @@ PR 门禁和 Windows 打包流程会比对嵌入的图标组、各帧和源 ICO 
 cargo test --locked
 ```
 
-默认套件包含单元测试和进程内集成测试。部分测试需要真实 D3D11 设备、可选的系统解码器或指定的样本。
-用 `cargo test --locked -- --list --ignored` 查看这些测试，按名称单独运行，并确认通过数量大于零。
+这条命令运行默认的单元测试和进程内集成测试。用 `cargo test --locked -- --list --ignored`
+列出需要单独运行的用例。先看用例的运行条件。有的需要 D3D11 设备，有的需要特定解码器或本地样本。
+运行默认跳过的 release 探针时，用完整测试名替换下面的占位符。
+
+```sh
+cargo test --release --locked <full-test-name> -- --exact --ignored --nocapture
+```
+
+查看测试摘要，确认至少有一个用例通过。即使名称一个也没匹配到，Cargo 仍可能正常退出。
 
 ## 跑 PR 门禁
 
-门禁脚本 `scripts/verify_pr.ps1` 跑 25 步：静态检查、单元测试、文档检查、release 构建、
-19 个命名探针（18 个 GPU 探针加 1 个 WIC 解码组件探针）。每个探针步骤要求至少执行一个用例。
-`cargo test` 在名字过滤器匹配零用例时仍退出 0，所以门禁脚本自己检查 `running 1 test` 行。
+选择能运行 D3D11 和窗口测试的 Windows 机器。用 `PIXSTRIDE_TEST_ROOT` 或 `-TestRoot`
+指定测试数据和日志的存放目录。目录必须在仓库外，自身和各级父目录都不能是重解析点。
+默认位置相对于仓库根目录为 `..\..\logs\pixstride-verify`。
 
 ```powershell
 pwsh -File scripts/verify_pr.ps1
 ```
 
-探针步骤需要一个仓库外的测试夹具目录。设置 `PIXSTRIDE_TEST_ROOT` 环境变量，或让脚本
-在仓库的 `..\..\logs\pixstride-verify` 下自动创建。
-
-19 个命名探针：
-
-| 步骤名 | 证明什么 |
-|---|---|
-| `probe-a1-recovery` | 瓦片缓存热路径 p50 低于 1000 us |
-| `probe-a1-unattended-viewer` | 查看器跨会话的缓存命中序列 |
-| `probe-tile-gpu-readback` | 瓦片像素到达 GPU 纹理 |
-| `probe-checker-background-gpu-pixels` | 棋盘背景像素数、平移缩放不变性、缩放锚点 |
-| `probe-view-transform-gpu-pixels` | ViewTransform 输出与 GPU 回读一致 |
-| `probe-fullscreen-gpu-pixels` | 全屏渲染产出正确像素 |
-| `probe-fullscreen-viewer` | 全屏查看器窗口生命周期 |
-| `probe-tile-rotation-gpu-readback` | 90 度瓦片旋转在 shader 中交换 UV 轴 |
-| `probe-tile-jpeg-gpu-readback` | 大 JPEG 瓦片在四档质量下逐像素一致 |
-| `probe-tile-exif-gpu-readback` | 全部 8 种 EXIF 方向产出正确瓦片，32 种配置 |
-| `probe-webp-gpu-frames` | WebP 动画帧到达 GPU，像素正确 |
-| `probe-webp-animation-memory` | WebP 动画 credit 与队列上限 |
-| `probe-apng-animation-memory` | APNG 动画 credit 上限与 DISPOSE_OP_PREVIOUS 恢复快照开销 |
-| `probe-apng-gpu-frames` | APNG 帧到达 GPU，像素与 alpha 正确 |
-| `probe-streaming-memory` | 行流式内存用 `owned_row_bytes`，不用进程工作集 |
-| `probe-wic-band-memory` | WIC 条带路径占用低于整幅的一半 |
-| `probe-jump-resize` | 跳转对话框控件在四档缩放下保持在客户区内 |
-| `probe-avif-heic-wic-codec` | AVIF/HEIC 由哪个 WIC 组件解、交出的是可见几何还是编码面；缺组件时只认账已记录的三种失败码 |
-| `probe-device-lost-rebuild` | 注入一次掉卡后重建出的那一帧与同内容新建渲染器逐字节相等 |
+完整检查共 25 步，其中 19 步是按名称运行的 release 探针。运行目录里的 `verify-report.json`
+列出提交号、各步结果和日志路径。排查失败时，既要看通过数，也要看该探针要求的输出。
+`running 1 test` 只表示测试已经开始。各项判据见 [PR 门禁](verification.md#pr-门禁)。
 
 ## 文档检查
 
@@ -82,5 +87,5 @@ python -B scripts/check_docs.py
 python -B -m unittest discover -s scripts/tests
 ```
 
-第一条命令校验 UTF-8 无 BOM、LF 行尾、末尾换行、标题结构、链接目标和文档对目录。
-第二条测试检查器自身。
+改过正文后运行第一条命令，检查编码、Markdown 结构、本地链接和双语文档目录。
+改过文档工具后，两条命令都要运行。

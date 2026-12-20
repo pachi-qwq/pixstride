@@ -82,7 +82,7 @@
       "id": "building",
       "en": "docs/en/building.md",
       "zh-CN": "docs/zh-CN/building.md",
-      "revision": 6,
+      "revision": 7,
       "shared_literals": [
         "fxc.exe",
         "rc.exe",
@@ -185,7 +185,7 @@
       "id": "verification",
       "en": "docs/en/verification.md",
       "zh-CN": "docs/zh-CN/verification.md",
-      "revision": 6,
+      "revision": 7,
       "shared_literals": [
         "580",
         "25",
