@@ -495,7 +495,8 @@ fn classify(prog_id: Option<&str>, friendly: Option<&str>, read_failed: bool) ->
     if read_failed {
         return OwnerState::Unknown;
     }
-    if prog_id.is_some_and(|value| value.eq_ignore_ascii_case(associations::PROG_ID)) {
+    // 旧别名与按格式的专属 ProgID 都归属 Pixstride，判定名单由 associations 单源提供。
+    if prog_id.is_some_and(associations::owns_prog_id) {
         return OwnerState::Pixstride;
     }
     if friendly.is_some() || prog_id.is_some() {
@@ -4611,6 +4612,23 @@ mod tests {
         assert_eq!(
             classify(Some("pixstride.image"), None, false),
             OwnerState::Pixstride
+        );
+        // 升级后按类型选默认会落在格式组上，设置页必须仍认作 Pixstride。
+        assert_eq!(
+            classify(Some("Pixstride.Jpeg"), Some("Pixstride JPEG 图片"), false),
+            OwnerState::Pixstride
+        );
+        assert_eq!(
+            classify(Some("Pixstride.Ico"), None, false),
+            OwnerState::Pixstride
+        );
+        // 前缀相近但非本家的 ProgID 不能被误认。
+        assert_eq!(
+            classify(Some("PixstrideImages"), None, false),
+            OwnerState::Other {
+                friendly: None,
+                prog_id: Some("PixstrideImages".to_owned()),
+            }
         );
         assert_eq!(
             classify(Some(associations::PROG_ID), Some("Pixstride"), true),

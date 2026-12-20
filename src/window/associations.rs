@@ -42,6 +42,96 @@ const WINDOWS_11_BUILD: u32 = 22000;
 const EXPLORER_VERB: &str = "Pixstride.OpenImage";
 const EXPLORER_OWNER: &str = "PixstrideOwner";
 
+/// 按格式登记的一组扩展名共用一个专属 ProgID 与一个图标资源号，资源号取自
+/// `icons` 模块（与 `assets/icons` 的统一约定一致）。后缀集合必须是
+/// `ASSOCIATION_EXTENSIONS` 的子集（契约测试钉死）；jpg/jpeg 与 tif/tiff 同组；
+/// ico/cur 的 `icon` 为 `None`，图标位置写 `%1`，让系统显示文件自身内容的图标，
+/// 避免用程序图标覆盖 .ico 本体。
+struct IconGroup {
+    prog_id: &'static str,
+    friendly: &'static str,
+    extensions: &'static [&'static str],
+    icon: Option<u16>,
+}
+
+const ICON_GROUPS: &[IconGroup] = &[
+    IconGroup {
+        prog_id: "Pixstride.Jpeg",
+        friendly: "Pixstride JPEG 图片",
+        extensions: &["jpg", "jpeg"],
+        icon: Some(super::icons::JPEG),
+    },
+    IconGroup {
+        prog_id: "Pixstride.Png",
+        friendly: "Pixstride PNG 图片",
+        extensions: &["png"],
+        icon: Some(super::icons::PNG),
+    },
+    IconGroup {
+        prog_id: "Pixstride.Gif",
+        friendly: "Pixstride GIF 图片",
+        extensions: &["gif"],
+        icon: Some(super::icons::GIF),
+    },
+    IconGroup {
+        prog_id: "Pixstride.Webp",
+        friendly: "Pixstride WebP 图片",
+        extensions: &["webp"],
+        icon: Some(super::icons::WEBP),
+    },
+    IconGroup {
+        prog_id: "Pixstride.Bmp",
+        friendly: "Pixstride BMP 图片",
+        extensions: &["bmp"],
+        icon: Some(super::icons::BMP),
+    },
+    IconGroup {
+        prog_id: "Pixstride.Tiff",
+        friendly: "Pixstride TIFF 图片",
+        extensions: &["tif", "tiff"],
+        icon: Some(super::icons::TIFF),
+    },
+    IconGroup {
+        prog_id: "Pixstride.Apng",
+        friendly: "Pixstride APNG 图片",
+        extensions: &["apng"],
+        icon: Some(super::icons::APNG),
+    },
+    IconGroup {
+        prog_id: "Pixstride.Ico",
+        friendly: "Pixstride ICO 文件",
+        extensions: &["ico", "cur"],
+        icon: None,
+    },
+];
+
+/// 扩展名所属的格式组。未入组的后缀（含旧版本登记的后缀）回落通用 `Pixstride.Image`。
+fn icon_group(extension: &str) -> Option<&'static IconGroup> {
+    ICON_GROUPS
+        .iter()
+        .find(|group| group.extensions.contains(&extension))
+}
+
+/// ProgID 归属判定：旧别名 `Pixstride.Image` 与各格式组都算 Pixstride 的。
+/// 设置页的 `classify` 与此共用一份名单，避免两处各写一遍。
+pub(crate) fn owns_prog_id(value: &str) -> bool {
+    let value = value.trim();
+    value.eq_ignore_ascii_case(PROG_ID)
+        || ICON_GROUPS
+            .iter()
+            .any(|group| value.eq_ignore_ascii_case(group.prog_id))
+}
+
+/// 图标位置串：`<exe 路径>,-<资源号>`，负号表示按资源 ID 取图标。路径不加引号——
+/// Explorer 按最后一个逗号切分图标位置，引号会进入路径本体。`icon` 为 `None` 时
+/// 返回 `%1`，即「用文件自身的图标」。
+fn icon_location(executable: &Path, icon: Option<u16>) -> String {
+    match icon {
+        Some(resource) => format!("{},-{}", executable.display(), resource),
+        None => "%1".to_owned(),
+    }
+}
+
 /// 同名右键命令归属其他程序时的结构化错误，供设置页将其与权限/注册表错误区分呈现。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ExplorerVerbConflict {
@@ -103,24 +193,51 @@ fn register(executable: &Path) -> Result<()> {
     let prog_id_key = format!(r"{CLASSES}\{PROG_ID}");
     set_string(&prog_id_key, "", OsStr::new("Pixstride 图片"))?;
     set_value(&prog_id_key, "AllowSilentDefaultTakeOver", None)?;
+    // 旧别名保持可直接打开：命令不变，另配通用图标。老用户已有的 UserChoice 指向它，
+    // 升级后再点一次登记就会拿到图标；没点也仍能正常打开。
+    set_string(
+        &format!(r"{prog_id_key}\DefaultIcon"),
+        "",
+        OsStr::new(&icon_location(executable, Some(super::icons::IMAGE))),
+    )?;
     let command = open_command(executable);
     set_value(
         &format!(r"{prog_id_key}\shell\open\command"),
         "",
         Some(&command),
     )?;
+    // 每个格式组一个专属 ProgID，指向同一个 exe 的不同图标资源。
+    for group in ICON_GROUPS {
+        let key = format!(r"{CLASSES}\{}", group.prog_id);
+        set_string(&key, "", OsStr::new(group.friendly))?;
+        set_string(
+            &format!(r"{key}\DefaultIcon"),
+            "",
+            OsStr::new(&icon_location(executable, group.icon)),
+        )?;
+        set_value(&format!(r"{key}\shell\open\command"), "", Some(&command))?;
+    }
     set_string(CAPABILITIES, "ApplicationName", OsStr::new(APP_NAME))?;
     set_string(
         CAPABILITIES,
         "ApplicationDescription",
         OsStr::new("使用 Pixstride 浏览图片。"),
     )?;
+    // 程序图标（资源号 101）供默认应用界面与"应用"条目取图。
+    set_string(
+        CAPABILITIES,
+        "ApplicationIcon",
+        OsStr::new(&icon_location(executable, Some(super::icons::APP))),
+    )?;
     let associations = format!(r"{CAPABILITIES}\FileAssociations");
     for extension in crate::image::ASSOCIATION_EXTENSIONS {
-        let extension = format!(".{extension}");
-        set_string(&associations, &extension, OsStr::new(PROG_ID))?;
+        // 默认应用按类型选择时落在格式组 ProgID 上；未入组的后缀仍登记通用别名。
+        let advertised = icon_group(extension).map_or(PROG_ID, |group| group.prog_id);
+        let dotted = format!(".{extension}");
+        set_string(&associations, &dotted, OsStr::new(advertised))?;
+        // "打开方式"菜单维持单一 Pixstride 条目（通用别名），避免同名命令成倍出现。
         set_value(
-            &format!(r"{CLASSES}\{extension}\OpenWithProgids"),
+            &format!(r"{CLASSES}\{dotted}\OpenWithProgids"),
             PROG_ID,
             None,
         )?;
