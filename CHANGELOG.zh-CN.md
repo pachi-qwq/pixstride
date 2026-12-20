@@ -1,20 +1,35 @@
 [English](CHANGELOG.md) | [简体中文](CHANGELOG.zh-CN.md)
 
-<!-- doc-id: changelog; revision: 9; status: active -->
+<!-- doc-id: changelog; revision: 10; status: active -->
 
 # 变更日志
 
 ## 1.0.0
 
-- 支持播放 APNG，打开多页 TIFF 和 BigTIFF，以及查看静态 JPEG XL、QOI、TGA 和受支持的静态 SVG。
-- 可查看相机 RAW 内嵌预览。系统解码器支持对应机型时，可以显影完整图像。
-- 支持常规尺寸的 16 位 PNG，以及带标记的 Display P3、PQ 和 HLG 内容。HDR 输出要求 Windows 开启
-  HDR。部分 12 位 PQ HEIC 静态图片在 WIC 的 HDR10 拷贝失败时可由内置解码器打开。
-- D3D11 设备丢失后，在同一窗口恢复当前图片。窗口空闲时也能触发恢复。已用 WARP 和注入失败验证，
-  拔除实体显卡和驱动重置仍未验证。
-- 窗口 DPI 变化时刷新全屏视图和信息对话框。
+- 可以播放 APNG，打开多页 TIFF 和 BigTIFF，也能看静态 JPEG XL、QOI、TGA，以及解析器接受的静态 SVG。
+- 相机 RAW 显示内嵌预览。要显影完整 RAW，得有支持该机型的系统解码器。
+- 常规尺寸的 16 位 PNG 正常显示，Display P3、PQ、HLG 标记会被识别。输出 HDR 需要 Windows 开启
+  HDR。部分 12 位 PQ HEIC 静态图在 WIC 的 HDR10 拷贝失败时改用内置解码器。
+- 程序有了自己的图标，主窗口、它的对话框、标题栏、任务栏和 Alt-Tab 都用它。图标按屏幕缩放取档：
+  168 DPI 下大小图标分别用 28 和 56 像素的原始帧，不是把大图缩小。
+- 每种格式各登记一个文件图标：JPEG、PNG、GIF、WebP、BMP、TIFF、APNG 各一个，`.jpg` 和 `.jpeg`
+  共用一个，`.tif` 和 `.tiff` 共用一个。`.ico` 和 `.cur` 写 `%1`，让 Windows 显示文件自身的内容，
+  而不是 Pixstride 的图案。
+- 这些登记只写当前用户，而且只在你在 Pixstride 里打开「设置 → 默认应用」并点击
+  「前往 Windows 设置设为默认…」时才做。登记不会替你选默认程序：程序只读 `UserChoice`，从不写它。
+  已经设为 Pixstride 的类型若仍显示通用图标，请在「默认应用」里为它重新选一次 Pixstride。
+  重新登记时，只有旧版本在 `OpenWithProgids` 下给该扩展名写的零字节 `REG_NONE` 值会被清掉，
+  `Pixstride.Image` 保留，继续服务已有的默认关联。
+- D3D11 设备丢失后仍在同一窗口恢复当前图片，窗口空闲时也一样。测试用的是 WARP 和注入的失败，
+  真的拔卡和驱动重置仍未验证。
+- 窗口 DPI 变化时刷新全屏视图。信息对话框会重载字体和行高，选中的文件不丢。
+- 构建 `*-pc-windows-msvc` 需要 Windows SDK 的资源编译器 `rc.exe`，因为 `build.rs` 现在会把图标
+  编进可执行文件。
 
-解码器和图片的限制见[支持的格式](docs/zh-CN/formats.md)。
+默认关联登记的名单是 `.jpg`、`.jpeg`、`.png`、`.bmp`、`.gif`、`.webp`、`.apng`、`.ico`、`.cur`、
+`.tif`、`.tiff`，不含 HEIC、AVIF、JPEG XL、QOI、TGA、SVG 和压缩包类型。PR 门禁会把可执行文件里的
+每一帧图标与源文件逐一比对，但 Windows 在某台机器的桌面上如何缓存和重绘这些图标，本文没有验证。
+解码与图片限制见[支持的格式](docs/zh-CN/formats.md)，图标与关联行为见[查看器界面](docs/zh-CN/viewer.md)。
 
 ## 0.4.1 - 2026-12-19
 

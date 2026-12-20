@@ -1,22 +1,44 @@
 [English](CHANGELOG.md) | [简体中文](CHANGELOG.zh-CN.md)
 
-<!-- doc-id: changelog; revision: 9; status: active -->
+<!-- doc-id: changelog; revision: 10; status: active -->
 
 # Changelog
 
 ## 1.0.0
 
-- Play APNG, open multi-page TIFF and BigTIFF, and view still JPEG XL, QOI, TGA and supported static SVG.
-- View embedded camera RAW previews and develop the full image when the installed decoder supports
-  the camera.
-- Display regular-size 16-bit PNG and tagged Display P3, PQ and HLG content. HDR output requires
-  Windows HDR. Some 12-bit PQ HEIC stills can use the built-in decoder when WIC's HDR10 copy fails.
-- Recover the current image on the same window after D3D11 device loss, including when the window
-  is idle. Recovery tests use WARP and injected failures. Physical adapter removal and driver
-  reset remain unverified.
-- Refresh the fullscreen view and information dialog when window DPI changes.
+- Plays APNG, opens multi-page TIFF and BigTIFF, and shows still JPEG XL, QOI, TGA, and static SVG
+  files that the parser accepts.
+- Shows the embedded preview of a camera RAW file. Developing the full RAW image needs a system
+  decoder for that camera model.
+- Renders 16-bit PNG at ordinary sizes and reads the Display P3, PQ, and HLG tags. HDR output
+  requires Windows HDR. Some 12-bit PQ HEIC stills fall back to the built-in decoder when WIC's
+  HDR10 copy fails.
+- Gives the application an icon. Windows uses it for the main window, its dialogs, the title bar,
+  the taskbar, and Alt-Tab, and picks the frame for the display scale: at 168 DPI the small and
+  large icons use the 28 and 56 pixel frames rather than a shrunk copy.
+- Registers a file icon per format. JPEG, PNG, GIF, WebP, BMP, TIFF, and APNG each get one.
+  `.jpg` and `.jpeg` share one, and `.tif` and `.tiff` share one. `.ico` and `.cur` use `%1`, so
+  Windows draws each file's own content instead of a Pixstride picture.
+- Writes those entries for your user account, and only when you open **Settings → Default apps** in
+  Pixstride and choose **Open Windows Default apps…**. Registration does not pick a default for you:
+  Pixstride reads `UserChoice` and never writes it. If a type you already set to Pixstride keeps
+  showing the generic icon, choose Pixstride for it once more in **Default apps**. Re-registering
+  removes the zero-byte `REG_NONE` entry that an older Pixstride build wrote under
+  `OpenWithProgids` for that extension, and leaves `Pixstride.Image` in place for existing defaults.
+- Recovers the current image in the same window after a D3D11 device loss, including when the window
+  sits idle. The tests use WARP and injected failures. A real adapter removal and a driver reset
+  stay unverified.
+- Refreshes the fullscreen view when the window DPI changes. The information dialog reloads its
+  fonts and row height and keeps the selected file.
+- Needs the Windows SDK resource compiler `rc.exe` for `*-pc-windows-msvc` builds, because `build.rs`
+  now compiles the icon files into the executable.
 
-See [supported formats](docs/en/formats.md) for decoder and image limits.
+The default-association list covers `.jpg`, `.jpeg`, `.png`, `.bmp`, `.gif`, `.webp`, `.apng`,
+`.ico`, `.cur`, `.tif`, and `.tiff`. It does not cover HEIC, AVIF, JPEG XL, QOI, TGA, SVG, or the
+archive types. The PR gate compares every embedded icon frame with its source file, but how Windows
+caches and repaints those icons on a given desktop is not verified here. See
+[supported formats](docs/en/formats.md) for decoder and image limits, and
+[Viewer UI](docs/en/viewer.md) for the icon and association behavior.
 
 ## 0.4.1 - 2026-12-19
 
