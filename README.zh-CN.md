@@ -1,70 +1,98 @@
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-<!-- doc-id: readme; revision: 36; status: active -->
+<!-- doc-id: readme; revision: 37; status: active -->
 
 # Pixstride
 
 <img src="assets/pixstride.svg" alt="Pixstride 程序图标" width="48">
 
-用 Rust 编写的 Windows 原生图片查看器。目标平台 Windows 10 和 11 x64。可执行文件静态导入了
-`SetProcessDpiAwarenessContext`，它与所选的 Per Monitor V2 感知要求至少 Windows 10 1703 版，
-因此加载期 API 下限为 1703。Windows 10 实机仍未验证；此句陈述的是 API 必要条件，不构成兼容性承诺。技术栈为 Rust
-Stable（edition 2024，最低 1.88）、通过 `windows-rs` 0.62 调用 Win32、Direct3D 11、
-DXGI Flip Model 交换链。没有 Electron，没有 WebView，没有跨平台层。
+Pixstride 是一款免安装的看图软件，适用于 x64 版 Windows 10 和 Windows 11。
+打开一张照片，就能接着翻看同一文件夹里的其他图片。遇到大幅扫描件，可以放大看细节。
+读 ZIP 或 CBZ 漫画时，还可以把两页并排显示。
+
+程序用到的系统 API 要求 Windows 10 至少为 1703 版。目前只在 Windows 11 上做过实机测试。
+
+## 打开第一张图片
+
+1. 在 [GitHub 发布页](https://github.com/pachi-qwq/pixstride/releases) 下载同一版本的
+   `pixstride-windows-x64.zip` 和 `SHA256SUMS.txt`。
+2. 在下载目录打开 PowerShell，运行
+   `(Get-FileHash .\pixstride-windows-x64.zip -Algorithm SHA256).Hash`。
+   将结果与 `SHA256SUMS.txt` 里的校验值比较，忽略字母大小写。两者一致再继续。
+3. 解压 ZIP，双击解压目录里的 `pixstride.exe`。
+4. 按 `Ctrl+O` 打开图片或压缩包，也可以把文件拖进窗口。
 
 ## 能做什么
 
-- Win32 原生 UI，D3D11 硬件渲染。
-- JPEG、PNG、BMP 浏览：后台 WIC 解码、目录导航、CPU 与 GPU 缓存、相邻文件预载。
-- 大图行流式解码：PNG、JPEG、TIFF。磁盘瓦片金字塔存储已解码区域，视口渲染瓦片，
-  支持缩放与平移。
-- 能打开万萝图。
-- GIF、动图 WebP、APNG 播放：自动播放、`Space` 暂停/恢复、`.` / `,` 逐帧步进。
-- 支持多页 TIFF、BigTIFF、静态 JPEG XL、QOI、TGA 和部分静态 SVG。
-- 相机 RAW 可先看内嵌预览。显影需要系统解码器支持对应机型。
-- 常规尺寸静态 PNG 支持 16 位采样、Display P3 和带标记的 PQ、HLG。HDR 输出需要 Windows 开启 HDR。
-- 静态 WebP、ICO、TIFF 走有上限的 WIC 路径。AVIF、HEIC、HEIF 同样由 WIC 解码，
-  用的是系统里装的图像编解码组件；在已验证的构建上，部分 12 位 PQ HEIC 在 WIC 的
-  HDR10 拷贝失败时可回退到内置的有界解码。
-- 瓦片路径的 EXIF 方向校正。
-- 设备丢失后自动恢复：`Present` 报告显卡被收回或重置，或空闲时渲染线程注册的设备移除事件
-  到达时，渲染线程释放全部 D3D11 对象，在同一个窗口上重建设备与交换链，并把当前图片接回来；
-  大图还会重发瓦片构建任务。
-- 鼠标指针锚点的滚轮缩放、左键拖拽平移、Fit 和 100% 视图模式。
-- 无边框全屏（F11 和 Esc）。
-- 双页漫画阅读与边缘翻页。
-- 跳转到图片对话框，可选集成 Everything 搜索。
-- Per Monitor V2 每显示器 DPI 感知。
+| 要做的事 | 默认操作 |
+| --- | --- |
+| 浏览当前文件夹 | 按左方向键看上一张，按右方向键看下一张。 |
+| 查找图片 | 在「浏览」菜单选择「跳转到图片…」。也可以用 Everything 搜索。 |
+| 查看细节 | 把指针移到想看的位置，用滚轮缩放。按住鼠标左键拖动可平移图片。 |
+| 切换显示比例 | 按 `F` 让图片适应窗口，按 `1` 以 100% 显示。 |
+| 全屏看图 | 按 `F11` 进入无边框全屏，按 `Esc` 退出。 |
+| 控制动图 | GIF、动态 WebP 和 APNG 会自动播放。按 `Space` 暂停或继续，按 `.` 看下一帧，按 `,` 看上一帧。 |
+| 阅读漫画 | 在「阅读」菜单选择阅读方向，按 `D` 切换双页阅读。滚到页顶或页底后继续滚动即可翻页。按住 `Ctrl` 用滚轮缩放。 |
+
+要把 Pixstride 设为默认看图软件，打开 Pixstride 的「设置 → 默认应用」，点击
+「前往 Windows 设置设为默认…」。这一步只为当前账户登记程序路径和图标，不会更改默认应用。
+在 Windows 设置中，为想更改的扩展名选定 Pixstride。升级或移动 `pixstride.exe` 后，重复以上步骤。
+
+### 图片格式
+
+Pixstride 能打开 JPEG、PNG、BMP、静态 WebP、ICO、CUR、多页 TIFF、BigTIFF、静态 JPEG XL、
+QOI、TGA 和部分静态 SVG。翻图时，程序会在后台预先解码相邻图片，并将图片缓存在内存和显存中。
+
+- 打开支持分块的 **PNG、JPEG 或 TIFF 大图** 时，程序会先显示预览，同时在磁盘上建立缓存。
+  这时就能缩放和平移。程序分批读取图像行，按 EXIF 方向校正图片，保存不同分辨率的分块。
+  [大图测试](docs/zh-CN/large-images.md) 用过一张 48,000 × 32,000 像素的 PNG（万萝图）。
+- **相机 RAW** 文件里如果有可读的内嵌 JPEG，Pixstride 会先显示这张预览图。
+  显影需要 Windows 解码器支持相应机型。显影失败时，预览图会保留。没有可读的内嵌预览时，
+  只有显影成功后才能看到图片。
+- 要打开 **AVIF、HEIC 或 HEIF** 文件，系统须装有相应的 Windows 图像处理组件（WIC）解码器。
+  在已测试的版本中，如果 WIC 复制 HDR10 像素失败，内置解码器仍可读取部分 12 位 PQ HEIC
+  文件，具体取决于图片尺寸和编码格式。
+- 常规尺寸的 **静态 PNG** 支持 16 位采样、Display P3 和带标记的 PQ 或 HLG。
+  要以 HDR 显示，请先在 Windows 中开启 HDR。
 
 ## 还没做到的事
 
-- 设备丢失（Device Lost）恢复没有对真实拔卡或驱动重置（TDR）验证过；目前是用注入失败
-  加 GPU 回读证明的。
-- 部分 PNG、JPEG、TIFF 编码与 ICC 或 HDR 配置不支持。
-- 冷启动、暖态输入到 Present、30 分钟长时间稳定性已实测（见[性能](docs/zh-CN/performance.md)）；
-  Input-to-Photon 仍未测——那需要 PresentMon/ETW 或外接采集，本机没有这条通路。
+WIC 整帧解码有图片大小限制，静态 WebP、ICO 和经典 TIFF 都受此限制。
+部分 PNG、JPEG、TIFF 编码以及 ICC 或 HDR 配置尚不支持。遇到文件打不开或颜色不对时，
+可查阅 [格式限制](docs/zh-CN/formats.md)。
+
+当 `Present` 报告设备移除或重置，或窗口空闲时收到设备移除通知，渲染线程会释放 D3D11 对象，
+尝试在原窗口重建设备和交换链。重建成功后，程序会恢复当前图片。如果是大图，还会重新提交分块生成任务。
+[恢复测试](docs/zh-CN/verification.md) 会注入故障，再从 GPU 回读像素，检查图片是否恢复。
+拔出实体显卡或驱动程序因超时而重置（TDR）的情况还未实测。
+
+[性能报告](docs/zh-CN/performance.md) 记录了启动耗时、缓存预热后从输入到 `Present` 的耗时，
+以及一次 29.8 分钟的稳定性测试。延迟测试只记录程序内部的处理时间，未测新画面何时出现在屏幕上。
+PresentMon 和 ETW 可跟踪帧显示事件。要测到屏幕实际发光的时刻，需要外部采集设备。
 
 ## 状态
 
-首个公开发布是 v0.2.0，Windows x64 便携 ZIP，附 `SHA256SUMS.txt` 校验。版本 1.0.0。许可证：MIT OR Apache-2.0。
+本仓库的源码版本为 1.0.0，首个公开发布的版本为 v0.2.0。许可证为 `MIT OR Apache-2.0`。
+
+构建 Pixstride 需要 Rust Stable 1.88 或更高版本（edition 2024）。原生 Win32 界面使用
+`windows-rs` 0.62，不依赖 Electron、WebView 或跨平台界面框架。Pixstride 用 Direct3D 11（D3D11）
+渲染图片，通过 DXGI 翻转模型交换链显示画面。
+
+程序静态导入 `SetProcessDpiAwarenessContext` 来启用 Per Monitor V2，让界面跟随各显示器的
+缩放比例调整。这决定了程序对 Windows 10 版本的最低要求。
 
 ## 文档
 
-- [概述](docs/zh-CN/overview.md)
-- [架构](docs/zh-CN/architecture.md)
+- [查看器操作](docs/zh-CN/viewer.md) 和 [动图播放](docs/zh-CN/animation.md)
+- [支持的格式](docs/zh-CN/formats.md) 和 [大图](docs/zh-CN/large-images.md)
+- [项目概述](docs/zh-CN/overview.md) 和 [架构](docs/zh-CN/architecture.md)
 - [构建与测试](docs/zh-CN/building.md)
-- [支持的格式](docs/zh-CN/formats.md)
-- [大图](docs/zh-CN/large-images.md)
-- [查看器界面](docs/zh-CN/viewer.md)
-- [动画](docs/zh-CN/animation.md)
-- [验证](docs/zh-CN/verification.md)
-- [性能](docs/zh-CN/performance.md)
-- [贡献指南](CONTRIBUTING.zh-CN.md)
-- [变更日志](CHANGELOG.zh-CN.md)
+- [验证](docs/zh-CN/verification.md) 和 [性能实测](docs/zh-CN/performance.md)
+- [贡献指南](CONTRIBUTING.zh-CN.md) 和 [变更日志](CHANGELOG.zh-CN.md)
 
 ## 文档工具
 
-Python 3.11 或更高，仅需标准库：
+在仓库根目录运行以下两条命令。需要 Python 3.11 或更高版本，只用标准库。
 
 ```sh
 python -B scripts/check_docs.py
