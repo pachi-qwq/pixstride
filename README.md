@@ -39,6 +39,10 @@ Click **Open Windows Default apps…** to register the program and its icons for
 Registration alone leaves your defaults unchanged. In Windows Settings, choose Pixstride for
 each extension you want to change. Repeat these steps if you upgrade or move `pixstride.exe`.
 
+If the graphics device is lost, Pixstride can restore the current image in the same window.
+Tests cover recovery from injected failures. Physical adapter removal and driver resets
+remain untested. See the [recovery tests](docs/en/verification.md).
+
 ### Image formats
 
 Pixstride opens JPEG, PNG, BMP, static WebP, ICO, CUR, multi-page TIFF, BigTIFF, still JPEG XL,
@@ -62,20 +66,15 @@ background and caches images in system and GPU memory.
 ## What it does not do yet
 
 If a file fails to open or its colours look wrong, check the [format limits](docs/en/formats.md).
-Pixstride limits the size of frames it decodes with WIC, including static WebP, ICO, and classic
-TIFF. It cannot read all PNG, JPEG, or TIFF encodings or apply all ICC or HDR profiles.
+Some PNG, JPEG, and TIFF encodings and some ICC or HDR profiles are unsupported.
 
-Pixstride detects device loss when `Present` reports a removal or reset, or when a removal
-notification arrives while the window is idle. The render thread releases its D3D11 objects
-and tries to rebuild the device and swap chain in the same window. It then restores the
-picture and requests a new tile build for large images.
-[Recovery tests](docs/en/verification.md) inject failures and read pixels back from the GPU.
-They don't cover physical adapter removal or a real driver reset (TDR).
+For ordinary images, Pixstride caps each side at 16,384 pixels and the decoded pixel buffer
+at 256 MiB by default. Both the built-in static WebP decoder and the WIC path for ICO and
+classic TIFF use this budget.
 
-The [performance report](docs/en/performance.md) covers startup, input to `Present` with warm
-caches, and a 29.8-minute stability run. The latency tests cover application processing
-only. They don't measure when the screen changes. PresentMon and ETW can trace display events.
-Measuring when the screen emits light requires external capture.
+The tests cover cold startup, input latency with warm caches, and a 29.8-minute stability
+run. The timing ends when the app finishes submitting a frame. Screen response time remains
+unmeasured. See the [performance report](docs/en/performance.md).
 
 ## Status
 
