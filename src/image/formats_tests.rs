@@ -1349,6 +1349,8 @@ fn tga_browses_original_rle_gray_and_palette_pixels() -> Result<()> {
 
 #[test]
 fn tga_rejects_truncation_bad_packets_and_oversized_dimensions() -> Result<()> {
+    // 不足 18 字节的 TGA 头会转交 WIC，当前线程须持有 MTA 直到解码结束。
+    let _com = ComMta::initialize()?;
     let scratch = Scratch::new("tga-invalid")?;
     let path = scratch.path("invalid.tga");
     let mut complete = tga_header(10, 2, 1, 24, 32);
@@ -1500,6 +1502,8 @@ fn jxl_browses_codestream_and_container_with_exact_pixels() -> Result<()> {
 
 #[test]
 fn jxl_rejects_truncated_corrupt_and_oversized_data() -> Result<()> {
+    // 前两个截断样本没有完整的 JPEG XL 签名，回退到 WIC 时需要当前线程的 MTA。
+    let _com = ComMta::initialize()?;
     let scratch = Scratch::new("jxl-invalid")?;
     let path = scratch.path("invalid.jxl");
     for end in 0..JXL_RGBA.len() {
