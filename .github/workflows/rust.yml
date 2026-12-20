@@ -38,36 +38,8 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: Run tests
-        id: suite
         run: cargo test --locked
       - name: Build release binary
         run: cargo build --release --locked
       - name: Build Rust documentation
         run: cargo doc --no-deps --locked
-
-      - name: Compare WIC lifetime in paired image tests
-        if: github.event_name == 'pull_request' && github.event.number == 55 && !cancelled() && (steps.suite.outcome == 'failure' || steps.suite.outcome == 'success')
-        shell: pwsh
-        run: |
-          $pairs = @(
-            @('tga_rejects_truncation_bad_packets_and_oversized_dimensions', 'svg_declaration_passes_and_renamed_raster_falls_back'),
-            @('jxl_rejects_truncated_corrupt_and_oversized_data', 'multipage_tiff_uses_the_first_page')
-          )
-          $failed = @()
-          foreach ($pair in $pairs) {
-            $names = @($pair | ForEach-Object { "image::formats_tests::$($_)" })
-            foreach ($trial in 1..6) {
-              foreach ($mode in 'original','owned') {
-                if ($mode -eq 'owned') { $env:PIXSTRIDE_DIAG_OWN_MTA = '1' }
-                else { $env:PIXSTRIDE_DIAG_OWN_MTA = $null }
-                $label = "$mode $trial $($pair[0])"
-                Write-Host "PAIR $label"
-                $lines = cargo test --locked -- --exact @names --test-threads=2 --nocapture 2>&1
-                $code = $LASTEXITCODE
-                $lines | ForEach-Object { "$_" }
-                if ($code -ne 0 -or !($lines -match 'test result: ok\. 2 passed; 0 failed; 0 ignored;')) { $failed += $label }
-                Write-Host "EXIT $code"
-              }
-            }
-          }
-          if ($failed.Count) { throw "Failed replays $failed" }

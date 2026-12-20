@@ -271,10 +271,6 @@ fn apng_generated_table_covers_every_fixture() {
 
 #[test]
 fn apng_fixtures_are_deterministic_and_pinned() {
-    let _ = std::io::Write::write_all(
-        &mut std::io::stderr(),
-        b"BEGIN apng_fixtures_are_deterministic_and_pinned\n",
-    );
     // 同一段生成代码跑两次必须逐字节相同，再拿字节数与 SHA-256 钉住每条夹具。
     for (name, bytes, digest) in GENERATED {
         let first =
@@ -299,10 +295,6 @@ fn apng_fixtures_are_deterministic_and_pinned() {
 
 #[test]
 fn apng_materialized_fixture_names_match_the_manifest() -> Result<()> {
-    let _ = std::io::Write::write_all(
-        &mut std::io::stderr(),
-        b"BEGIN apng_materialized_fixture_names_match_the_manifest\n",
-    );
     // 探针落盘路径的自检：目录里的文件名必须全部来自清单，且清单里每条都能落盘。
     let dir = Directory::new()?;
     for (name, _, _) in GENERATED {
