@@ -1,6 +1,6 @@
 [English](building.md) | [简体中文](../zh-CN/building.md)
 
-<!-- doc-id: building; revision: 7; status: active -->
+<!-- doc-id: building; revision: 8; status: active -->
 
 # Building and testing
 
@@ -12,8 +12,8 @@ Install stable Rust 1.88 or later with `rustup toolchain install stable`. Select
 components `rustfmt` and `clippy`, PowerShell 7, and Python 3.11 or later.
 
 The build needs two SDK tools. `fxc.exe` compiles the shaders. If the build cannot find it,
-set `PIXSTRIDE_FXC` to the executable's path. For the icons, the MSVC build looks for
-`rc.exe` beside `fxc.exe` first, then searches the SDK.
+set `PIXSTRIDE_FXC` to the executable's path. The MSVC build uses `rc.exe` to compile the icons and
+version information. It looks for `rc.exe` beside `fxc.exe` first, then searches the SDK.
 
 ## Build
 
@@ -24,8 +24,12 @@ cargo build --release --locked
 ```
 
 With the default target directory and no explicit target triple, the executable is
-`target/release/pixstride.exe`. The build embeds the application manifest and the ICO files
-from `assets/icons/`. The first icon group (101) is the application icon. Groups 102 through
+`target/release/pixstride.exe`. The build embeds the application manifest, the ICO files
+from `assets/icons/`, and a Windows version resource (`RT_VERSION`). The PR gate reads
+`FileVersion` and `ProductVersion` from the executable and checks both against the package
+version in `Cargo.toml`.
+
+The first icon group (101) is the application icon. Groups 102 through
 109 are the generic image, JPEG, PNG, GIF, WebP, BMP, TIFF, and APNG icons, respectively.
 
 Use the checked-in ICO files for a normal build. If you change the artwork, regenerate them with
@@ -42,8 +46,8 @@ cargo +stable build --release --locked --target x86_64-pc-windows-msvc
 ```
 
 The default output for this build is `target/x86_64-pc-windows-msvc/release/pixstride.exe`.
-To check the icons in an existing executable, pass its path to the verifier. Use the extracted
-copy when checking a ZIP.
+To check the icons and version information in an existing executable, pass its path to the
+verifier. For a ZIP, extract the executable first and pass the path to that copy.
 
 ```powershell
 pwsh -File scripts/verify_icons.ps1 -Executable target/x86_64-pc-windows-msvc/release/pixstride.exe
