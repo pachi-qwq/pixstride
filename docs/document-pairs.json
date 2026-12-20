@@ -142,7 +142,7 @@
       "id": "viewer",
       "en": "docs/en/viewer.md",
       "zh-CN": "docs/zh-CN/viewer.md",
-      "revision": 7,
+      "revision": 8,
       "shared_literals": [
         "AllowSilentDefaultTakeOver",
         "OpenWithProgids",
